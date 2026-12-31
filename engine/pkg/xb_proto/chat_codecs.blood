@@ -1,0 +1,487 @@
+/// Protocol 779 signed chat, command-signature, last-seen and profile-key wire
+/// codecs matching Java 26.4.1 `StreamCodec` layouts byte-for-byte.
+namespace xb_proto
+
+pub const PROFILE_PUBLIC_KEY_MAX_DER: u64 = 512u64
+pub const PROFILE_PUBLIC_KEY_MAX_SIGNATURE: u64 = 4096u64
+pub const MESSAGE_SIGNATURE_BYTES: u64 = 256u64
+pub const MESSAGE_SIGNATURE_FULL_ID: i32 = -1i32
+pub const LAST_SEEN_MESSAGES_MAX: u64 = 20u64
+pub const ARGUMENT_SIGNATURES_MAX: u64 = 8u64
+pub const ARGUMENT_NAME_MAX: u64 = 16u64
+
+pub const FILTER_MASK_PASS_THROUGH: i32 = 0i32
+pub const FILTER_MASK_FULLY_FILTERED: i32 = 1i32
+pub const FILTER_MASK_PARTIALLY_FILTERED: i32 = 2i32
+
+pub fn bytes_copy(xs: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(xs.len())
+    out.push_bytes(xs)
+    out
+}
+
+fn bytes_equal(a: std.bytes.Bytes, b: std.bytes.Bytes) -> bool {
+    std.bytes.eq(a.view_of(), b.view_of())
+}
+
+/// Floor division by 1000, matching `Instant.ofEpochMilli(ms).getEpochSecond()`.
+pub fn epoch_second_floor(ms: i64) -> i64 {
+    let q = ms / 1000i64
+    let r = ms % 1000i64
+    if r < 0i64 {
+        q - 1i64
+    } else {
+        q
+    }
+}
+
+/// `ProfilePublicKey.Data` (protocol 779): `i64_be(expires_at_ms) ||
+/// byte_array(key_der <= 512) || byte_array(key_signature <= 4096)`.
+pub struct ProfilePublicKeyData {
+    pub expires_at_ms: i64,
+    pub key_der: std.bytes.Bytes,
+    pub key_signature: std.bytes.Bytes,
+}
+
+impl std.Eq for ProfilePublicKeyData {
+    fn eq(a: ProfilePublicKeyData, b: ProfilePublicKeyData) -> bool {
+        a.expires_at_ms == b.expires_at_ms
+            && bytes_equal(a.key_der, b.key_der)
+            && bytes_equal(a.key_signature, b.key_signature)
+    }
+}
+
+impl std.Show for ProfilePublicKeyData {
+    fn show(p: ProfilePublicKeyData, mut s: str) {
+        s.push("ProfilePublicKeyData { expires_at_ms: ")
+        s.push_i64(p.expires_at_ms)
+        s.push(", key_der_len: ")
+        s.push_u64(p.key_der.len())
+        s.push(", key_signature_len: ")
+        s.push_u64(p.key_signature.len())
+        s.push(" }")
+    }
+}
+
+pub fn ProfilePublicKeyData.encode(p: ProfilePublicKeyData, mut w: PacketWriter) fails { ProtoError } {
+    let der = p.key_der.view_of()
+    if der.len() == 0u64 || der.len() > PROFILE_PUBLIC_KEY_MAX_DER {
+        fail .InvalidData("invalid profile public key DER length")
+    }
+    let sig = p.key_signature.view_of()
+    if sig.len() > PROFILE_PUBLIC_KEY_MAX_SIGNATURE {
+        fail .InvalidData("invalid profile public key signature length")
+    }
+    w.write_i64_be(p.expires_at_ms)
+    w.write_byte_array(der)
+    w.write_byte_array(sig)
+}
+
+pub fn ProfilePublicKeyData.decode(mut r: PacketReader) -> ProfilePublicKeyData fails { ProtoError } {
+    let expires_at_ms = r.read_i64_be()?
+    let der = r.read_byte_array(PROFILE_PUBLIC_KEY_MAX_DER)?
+    if der.len() == 0u64 {
+        fail .InvalidData("empty profile public key DER")
+    }
+    let key_der = bytes_copy(der)
+    let sig = r.read_byte_array(PROFILE_PUBLIC_KEY_MAX_SIGNATURE)?
+    let key_signature = bytes_copy(sig)
+    ProfilePublicKeyData {
+        expires_at_ms,
+        key_der,
+        key_signature,
+    }
+}
+
+/// `RemoteChatSession.Data` (protocol 779): `uuid(session_id) ||
+/// ProfilePublicKeyData`.
+pub struct RemoteChatSessionData {
+    pub session_id: Uuid,
+    pub profile_public_key: ProfilePublicKeyData,
+}
+
+impl std.Eq for RemoteChatSessionData {
+    fn eq(a: RemoteChatSessionData, b: RemoteChatSessionData) -> bool {
+        a.session_id == b.session_id && a.profile_public_key == b.profile_public_key
+    }
+}
+
+impl std.Show for RemoteChatSessionData {
+    fn show(a: RemoteChatSessionData, mut s: str) {
+        s.push("RemoteChatSessionData { session_id: ")
+        s.push(a.session_id.to_dashed_str())
+        s.push(", profile_public_key: ")
+        s.push(std.text.show(a.profile_public_key))
+        s.push(" }")
+    }
+}
+
+pub fn RemoteChatSessionData.encode(p: RemoteChatSessionData, mut w: PacketWriter) fails { ProtoError } {
+    w.write_uuid(p.session_id)
+    p.profile_public_key.encode(mut w)?
+}
+
+pub fn RemoteChatSessionData.decode(mut r: PacketReader) -> RemoteChatSessionData fails { ProtoError } {
+    let session_id = r.read_uuid()?
+    let profile_public_key = ProfilePublicKeyData.decode(mut r)?
+    RemoteChatSessionData { session_id, profile_public_key }
+}
+
+/// `ServerboundChatSessionUpdatePacket` (play, id 10): `RemoteChatSessionData`.
+pub struct SbChatSessionUpdate {
+    pub session: RemoteChatSessionData,
+}
+
+impl std.Eq for SbChatSessionUpdate {
+    fn eq(a: SbChatSessionUpdate, b: SbChatSessionUpdate) -> bool {
+        a.session == b.session
+    }
+}
+
+impl std.Show for SbChatSessionUpdate {
+    fn show(p: SbChatSessionUpdate, mut s: str) {
+        s.push("SbChatSessionUpdate { session: ")
+        s.push(std.text.show(p.session))
+        s.push(" }")
+    }
+}
+
+pub fn SbChatSessionUpdate.encode(p: SbChatSessionUpdate, mut w: PacketWriter) fails { ProtoError } {
+    p.session.encode(mut w)?
+}
+
+pub fn SbChatSessionUpdate.decode(mut r: PacketReader) -> SbChatSessionUpdate fails { ProtoError } {
+    SbChatSessionUpdate { session: RemoteChatSessionData.decode(mut r)? }
+}
+
+/// `MessageSignature`: exactly 256 raw bytes, no length prefix.
+pub struct MessageSignature {
+    pub bytes: std.bytes.Bytes,
+}
+
+impl std.Eq for MessageSignature {
+    fn eq(a: MessageSignature, b: MessageSignature) -> bool {
+        bytes_equal(a.bytes, b.bytes)
+    }
+}
+
+impl std.Show for MessageSignature {
+    fn show(a: MessageSignature, mut s: str) {
+        s.push("MessageSignature { len: ")
+        s.push_u64(a.bytes.len())
+        s.push(" }")
+    }
+}
+
+pub fn MessageSignature.new(move bytes: std.bytes.Bytes) -> MessageSignature {
+    MessageSignature { bytes }
+}
+
+pub fn MessageSignature.encode(p: MessageSignature, mut w: PacketWriter) fails { ProtoError } {
+    let raw = p.bytes.view_of()
+    if raw.len() != MESSAGE_SIGNATURE_BYTES {
+        fail .InvalidData("invalid message signature length")
+    }
+    w.write_bytes(raw)
+}
+
+pub fn MessageSignature.decode(mut r: PacketReader) -> MessageSignature fails { ProtoError } {
+    let raw = r.read_bytes(MESSAGE_SIGNATURE_BYTES)?
+    MessageSignature { bytes: bytes_copy(raw) }
+}
+
+/// `MessageSignature.Packed`: `VarInt(id + 1)` followed by 256 raw bytes only
+/// when `id == -1` (wire value 0).
+pub struct MessageSignaturePacked {
+    pub id: i32,
+    pub full_signature: Option<std.bytes.Bytes>,
+}
+
+impl std.Eq for MessageSignaturePacked {
+    fn eq(a: MessageSignaturePacked, b: MessageSignaturePacked) -> bool {
+        if a.id != b.id {
+            return false
+        }
+        match (a.full_signature, b.full_signature) {
+            (.None, .None) => true,
+            (.Some(x), .Some(y)) => bytes_equal(x, y),
+            _ => false,
+        }
+    }
+}
+
+impl std.Show for MessageSignaturePacked {
+    fn show(p: MessageSignaturePacked, mut s: str) {
+        s.push("MessageSignaturePacked { id: ")
+        s.push_i64(p.id.to_i64())
+        s.push(", full: ")
+        match p.full_signature {
+            .Some(sig) => {
+                s.push("Some(")
+                s.push_u64(sig.len())
+                s.push(")")
+            },
+            .None => s.push("None"),
+        }
+        s.push(" }")
+    }
+}
+
+pub fn MessageSignaturePacked.encode(p: MessageSignaturePacked, mut w: PacketWriter) fails { ProtoError } {
+    if p.id < MESSAGE_SIGNATURE_FULL_ID {
+        fail .InvalidData("invalid packed message signature id")
+    }
+    if p.id == MESSAGE_SIGNATURE_FULL_ID {
+        let .Some(sig) = p.full_signature else {
+            fail .InvalidData("missing full packed message signature")
+        }
+        let raw = sig.view_of()
+        if raw.len() != MESSAGE_SIGNATURE_BYTES {
+            fail .InvalidData("invalid message signature length")
+        }
+        w.write_varint(0)
+        w.write_bytes(raw)
+    } else {
+        if p.full_signature is .Some(_) {
+            fail .InvalidData("unexpected full packed message signature")
+        }
+        if p.id == 2147483647i32 {
+            fail .InvalidData("packed message signature id overflow")
+        }
+        w.write_varint(p.id + 1i32)
+    }
+}
+
+pub fn MessageSignaturePacked.decode(mut r: PacketReader) -> MessageSignaturePacked fails { ProtoError } {
+    let raw_id = r.read_varint()?
+    if raw_id < 0i32 {
+        fail .InvalidData("invalid packed message signature id")
+    }
+    if raw_id == 0i32 {
+        let sig = r.read_bytes(MESSAGE_SIGNATURE_BYTES)?
+        MessageSignaturePacked {
+            id: MESSAGE_SIGNATURE_FULL_ID,
+            full_signature: .Some(bytes_copy(sig)),
+        }
+    } else {
+        MessageSignaturePacked { id: raw_id - 1i32, full_signature: .None }
+    }
+}
+
+/// `LastSeenMessages.Update`: `VarInt(offset) || 3-byte fixed 20-bit bitset ||
+/// i8(checksum)`.
+@derive(Copy, Eq, Show)
+pub struct LastSeenMessagesUpdate {
+    pub offset: i32,
+    pub acknowledged: [u8; 3],
+    pub checksum: i8,
+}
+
+pub fn LastSeenMessagesUpdate.encode(p: LastSeenMessagesUpdate, mut w: PacketWriter) {
+    w.write_varint(p.offset)
+    w.write_bytes(p.acknowledged)
+    w.write_i8(p.checksum)
+}
+
+pub fn LastSeenMessagesUpdate.decode(mut r: PacketReader) -> LastSeenMessagesUpdate fails { ProtoError } {
+    let offset = r.read_varint()?
+    let bits = r.read_bytes(3u64)?
+    let acknowledged: [u8; 3] = [bits[0], bits[1], bits[2]]
+    let checksum = r.read_i8()?
+    LastSeenMessagesUpdate { offset, acknowledged, checksum }
+}
+
+/// `LastSeenMessages.Packed`: `VarInt(count <= 20) || packed signatures*`.
+pub struct LastSeenMessagesPacked {
+    pub entries: Vec<MessageSignaturePacked>,
+}
+
+impl std.Eq for LastSeenMessagesPacked {
+    fn eq(a: LastSeenMessagesPacked, b: LastSeenMessagesPacked) -> bool {
+        if a.entries.len() != b.entries.len() {
+            return false
+        }
+        for i in 0..a.entries.len() {
+            if !(a.entries[i] == b.entries[i]) {
+                return false
+            }
+        }
+        true
+    }
+}
+
+impl std.Show for LastSeenMessagesPacked {
+    fn show(p: LastSeenMessagesPacked, mut s: str) {
+        s.push("LastSeenMessagesPacked { entries: ")
+        s.push_u64(p.entries.len())
+        s.push(" }")
+    }
+}
+
+pub fn LastSeenMessagesPacked.encode(p: LastSeenMessagesPacked, mut w: PacketWriter) fails { ProtoError } {
+    if p.entries.len() > LAST_SEEN_MESSAGES_MAX {
+        fail .InvalidData("too many last-seen message signatures")
+    }
+    w.write_varint(p.entries.len().to_i32())
+    for i in 0..p.entries.len() {
+        p.entries[i].encode(mut w)?
+    }
+}
+
+pub fn LastSeenMessagesPacked.decode(mut r: PacketReader) -> LastSeenMessagesPacked fails { ProtoError } {
+    let count = r.read_varint()?
+    if count < 0i32 || count.to_u64() > LAST_SEEN_MESSAGES_MAX {
+        fail .InvalidData("invalid last-seen message count")
+    }
+    let n = count.to_u64()
+    let entries: Vec<MessageSignaturePacked> = Vec.with_capacity(n)
+    for _ in 0..n {
+        entries.push(MessageSignaturePacked.decode(mut r)?)
+    }
+    LastSeenMessagesPacked { entries: move entries }
+}
+
+/// `ArgumentSignatures.Entry`: `string(<=16) || MessageSignature(256 raw bytes)`.
+pub struct ArgumentSignatureEntry {
+    pub name: str,
+    pub signature: std.bytes.Bytes,
+}
+
+impl std.Eq for ArgumentSignatureEntry {
+    fn eq(a: ArgumentSignatureEntry, b: ArgumentSignatureEntry) -> bool {
+        a.name == b.name && bytes_equal(a.signature, b.signature)
+    }
+}
+
+impl std.Show for ArgumentSignatureEntry {
+    fn show(a: ArgumentSignatureEntry, mut s: str) {
+        s.push("ArgumentSignatureEntry { name: ")
+        s.push(a.name)
+        s.push(", signature_len: ")
+        s.push_u64(a.signature.len())
+        s.push(" }")
+    }
+}
+
+pub fn ArgumentSignatureEntry.encode(p: ArgumentSignatureEntry, mut w: PacketWriter) fails { ProtoError } {
+    w.write_str_checked(p.name, ARGUMENT_NAME_MAX)?
+    let raw = p.signature.view_of()
+    if raw.len() != MESSAGE_SIGNATURE_BYTES {
+        fail .InvalidData("invalid argument signature length")
+    }
+    w.write_bytes(raw)
+}
+
+pub fn ArgumentSignatureEntry.decode(mut r: PacketReader) -> ArgumentSignatureEntry fails { ProtoError } {
+    let name = r.read_str(ARGUMENT_NAME_MAX)?
+    let sig = r.read_bytes(MESSAGE_SIGNATURE_BYTES)?
+    ArgumentSignatureEntry { name, signature: bytes_copy(sig) }
+}
+
+/// Canonical `PlayerChatMessage` signature payload:
+/// `i32(1 BE) || sender(16) || session(16) || index(i32 BE) || salt(i64 BE) ||
+/// floor_epoch_second(i64 BE) || utf8_len(i32 BE) || utf8 ||
+/// last_seen_count(i32 BE) || each 256-byte signature`.
+pub fn signed_message_payload(
+    sender: Uuid,
+    session_id: Uuid,
+    index: i32,
+    salt: i64,
+    timestamp_ms: i64,
+    content: str,
+    last_seen_sigs: [std.bytes.Bytes],
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(4u64 + 16u64 + 16u64 + 4u64 + 8u64 + 8u64 + 4u64 + content.len() + 4u64 + last_seen_sigs.len() * 256u64)
+    let w = PacketWriter { buf: move out }
+    w.write_i32_be(1i32)
+    w.write_uuid(sender)
+    w.write_uuid(session_id)
+    w.write_i32_be(index)
+    w.write_i64_be(salt)
+    w.write_i64_be(epoch_second_floor(timestamp_ms))
+    w.write_i32_be(content.len().to_i32())
+    w.buf.push_str(content)
+    w.write_i32_be(last_seen_sigs.len().to_i32())
+    for i in 0..last_seen_sigs.len() {
+        w.write_bytes(last_seen_sigs[i].view_of())
+    }
+    w.buf
+}
+
+/// Canonical `ProfilePublicKey.Data.signedPayload`: `player_uuid(16) ||
+/// expires_at_ms(i64 BE) || key_der`.
+pub fn profile_key_signed_payload(
+    player_uuid: Uuid,
+    expires_at_ms: i64,
+    key_der: [u8],
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(16u64 + 8u64 + key_der.len())
+    let w = PacketWriter { buf: move out }
+    w.write_uuid(player_uuid)
+    w.write_i64_be(expires_at_ms)
+    w.buf.push_bytes(key_der)
+    w.buf
+}
+
+/// Writes Java `FilterMask` (protocol 779): `VarInt(type)`; partially filtered
+/// additionally writes `byteArray(BitSet.toByteArray())`. Bits are supplied as
+/// Java `BitSet.toLongArray()` words (little-endian 64-bit words).
+pub fn write_chat_filter_mask(mask_type: i32, bits: [i64], mut w: PacketWriter) fails { ProtoError } {
+    if mask_type < FILTER_MASK_PASS_THROUGH || mask_type > FILTER_MASK_PARTIALLY_FILTERED {
+        fail .InvalidData("invalid chat filter mask type")
+    }
+    w.write_varint(mask_type)
+    if mask_type == FILTER_MASK_PARTIALLY_FILTERED {
+        let bytes = std.bytes.Bytes.with_capacity(bits.len() * 8u64)
+        for i in 0..bits.len() {
+            bytes.push_u64_le(bits[i].cast_unsigned())
+        }
+        let raw = bytes.view_of()
+        let end = if raw.len() > 0u64 {
+            let e = raw.len()
+            while e > 0u64 && raw[e - 1u64] == 0u8 {
+                e -= 1u64
+            }
+            e
+        } else {
+            0u64
+        }
+        w.write_varint(end.to_i32())
+        if end > 0u64 {
+            w.write_bytes(raw[0..end])
+        }
+    }
+}
+
+/// Decodes Java `FilterMask`; returns `(type, toLongArray words)`.
+pub fn read_chat_filter_mask(mut r: PacketReader) -> (i32, Vec<i64>) fails { ProtoError } {
+    let mask_type = r.read_varint()?
+    if mask_type < FILTER_MASK_PASS_THROUGH || mask_type > FILTER_MASK_PARTIALLY_FILTERED {
+        fail .InvalidData("invalid chat filter mask type")
+    }
+    let out: Vec<i64> = []
+    if mask_type == FILTER_MASK_PARTIALLY_FILTERED {
+        let raw = r.read_byte_array(128u64)?
+        let word_count = (raw.len() + 7u64) / 8u64
+        let words: Vec<i64> = Vec.with_capacity(word_count)
+        for wi in 0..word_count {
+            let word: u64 = 0u64
+            for bi in 0..8u64 {
+                let idx = wi * 8u64 + bi
+                if idx < raw.len() {
+                    word = word | (raw[idx].to_u64() << (bi * 8u64))
+                }
+            }
+            words.push(word.cast_signed())
+        }
+        let keep = words.len()
+        let kept = keep
+        while kept > 0u64 && words[kept - 1u64] == 0i64 {
+            kept -= 1u64
+        }
+        for i in 0..kept {
+            out.push(words[i])
+        }
+    }
+    (mask_type, out)
+}

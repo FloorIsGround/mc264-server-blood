@@ -2209,6 +2209,22 @@ pub fn ChatBoundFieldCb.encode(p: ChatBoundFieldCb, mut w: PacketWriter) {
     }
 }
 
+pub fn ChatBoundFieldCb.decode(mut r: PacketReader) -> ChatBoundFieldCb fails { ProtoError } {
+    let raw = r.read_varint()?
+    if raw <= 0 {
+        fail .InvalidData("invalid chat type holder id")
+    }
+    let type_id = raw - 1i32
+    let name = r.read_nbt_network_tag()?
+    let has_target = r.read_bool()?
+    let target_name: Option<xb_nbt.NbtTag> = if has_target {
+        .Some(r.read_nbt_network_tag()?)
+    } else {
+        .None
+    }
+    ChatBoundFieldCb { type_id, name, target_name }
+}
+
 /// `ClientboundDisguisedChatPacket` (id 34).
 @derive(Eq)
 pub struct DisguisedChatCb {
@@ -2221,9 +2237,8 @@ pub fn DisguisedChatCb.encode(p: DisguisedChatCb, mut w: PacketWriter) {
     p.chat_type.encode(mut w)
 }
 
-/// `ClientboundPlayerChatPacket` (id 67), unsigned form: no signature,
-/// empty last-seen, no unsigned content override, pass-through filter mask.
-@derive(Eq)
+/// `ClientboundPlayerChatPacket` (id 67). Defaults preserve the original
+/// unsigned encoding byte-for-byte; signed fields mirror Java 26.4.1.
 pub struct PlayerChatCb {
     pub global_index: i32,
     pub sender: Uuid,
@@ -2232,20 +2247,154 @@ pub struct PlayerChatCb {
     pub timestamp: i64,
     pub salt: i64,
     pub chat_type: ChatBoundFieldCb,
+    pub signature: Option<std.bytes.Bytes> = .None,
+    pub last_seen: Vec<MessageSignaturePacked> = [],
+    pub unsigned_content: Option<xb_nbt.NbtTag> = .None,
+    pub filter_mask_type: i32 = FILTER_MASK_PASS_THROUGH,
+    pub filter_mask_bits: Vec<i64> = [],
+}
+
+impl std.Eq for PlayerChatCb {
+    fn eq(a: PlayerChatCb, b: PlayerChatCb) -> bool {
+        if a.global_index != b.global_index || a.sender != b.sender || a.index != b.index
+            || a.content != b.content || a.timestamp != b.timestamp || a.salt != b.salt
+            || !(a.chat_type == b.chat_type)
+            || a.filter_mask_type != b.filter_mask_type
+            || a.filter_mask_bits.len() != b.filter_mask_bits.len() {
+            return false
+        }
+        for i in 0..a.filter_mask_bits.len() {
+            if a.filter_mask_bits[i] != b.filter_mask_bits[i] {
+                return false
+            }
+        }
+        match (a.signature, b.signature) {
+            (.None, .None) => {},
+            (.Some(x), .Some(y)) => {
+                if !std.bytes.eq(x.view_of(), y.view_of()) { return false }
+            },
+            _ => { return false },
+        }
+        if a.last_seen.len() != b.last_seen.len() {
+            return false
+        }
+        for i in 0..a.last_seen.len() {
+            if !(a.last_seen[i] == b.last_seen[i]) {
+                return false
+            }
+        }
+        a.unsigned_content == b.unsigned_content
+    }
 }
 
 pub fn PlayerChatCb.encode(p: PlayerChatCb, mut w: PacketWriter) {
     w.write_varint(p.global_index)
     w.write_uuid(p.sender)
     w.write_varint(p.index)
-    w.write_bool(false)
+    match p.signature {
+        .Some(sig) => {
+            w.write_bool(true)
+            w.write_bytes(sig.view_of())
+        },
+        .None => {
+            w.write_bool(false)
+        },
+    }
     w.write_str(p.content)
     w.write_i64_be(p.timestamp)
     w.write_i64_be(p.salt)
-    w.write_varint(0)
-    w.write_bool(false)
-    w.write_varint(0)
+    w.write_varint(p.last_seen.len().to_i32())
+    for i in 0..p.last_seen.len() {
+        let e = p.last_seen[i]
+        if e.id == MESSAGE_SIGNATURE_FULL_ID {
+            w.write_varint(0)
+            match e.full_signature {
+                .Some(sig) => w.write_bytes(sig.view_of()),
+                .None => {},
+            }
+        } else {
+            w.write_varint(e.id + 1i32)
+        }
+    }
+    match p.unsigned_content {
+        .Some(tag) => {
+            w.write_bool(true)
+            write_text_nbt(tag, mut w)
+        },
+        .None => {
+            w.write_bool(false)
+        },
+    }
+    w.write_varint(p.filter_mask_type)
+    if p.filter_mask_type == FILTER_MASK_PARTIALLY_FILTERED {
+        let bytes = std.bytes.Bytes.with_capacity(p.filter_mask_bits.len() * 8u64)
+        for i in 0..p.filter_mask_bits.len() {
+            bytes.push_u64_le(p.filter_mask_bits[i].cast_unsigned())
+        }
+        let raw = bytes.view_of()
+        let end = if raw.len() > 0u64 {
+            let e = raw.len()
+            while e > 0u64 && raw[e - 1u64] == 0u8 {
+                e -= 1u64
+            }
+            e
+        } else {
+            0u64
+        }
+        w.write_varint(end.to_i32())
+        if end > 0u64 {
+            w.write_bytes(raw[0..end])
+        }
+    }
     p.chat_type.encode(mut w)
+}
+
+pub fn PlayerChatCb.decode(mut r: PacketReader) -> PlayerChatCb fails { ProtoError } {
+    let global_index = r.read_varint()?
+    let sender = r.read_uuid()?
+    let index = r.read_varint()?
+    let has_sig = r.read_bool()?
+    let signature: Option<std.bytes.Bytes> = if has_sig {
+        .Some(bytes_copy(r.read_bytes(MESSAGE_SIGNATURE_BYTES)?))
+    } else {
+        .None
+    }
+    let content = r.read_str(256u64)?
+    let timestamp = r.read_i64_be()?
+    let salt = r.read_i64_be()?
+    let last_count = r.read_varint()?
+    if last_count < 0i32 || last_count.to_u64() > LAST_SEEN_MESSAGES_MAX {
+        fail .InvalidData("invalid last-seen message count")
+    }
+    let last_n = last_count.to_u64()
+    let last_seen: Vec<MessageSignaturePacked> = Vec.with_capacity(last_n)
+    for _ in 0..last_n {
+        last_seen.push(MessageSignaturePacked.decode(mut r)?)
+    }
+    let has_unsigned = r.read_bool()?
+    let unsigned_content: Option<xb_nbt.NbtTag> = if has_unsigned {
+        .Some(r.read_nbt_network_tag()?)
+    } else {
+        .None
+    }
+    let mask = read_chat_filter_mask(mut r)?
+    let filter_mask_type = mask.0
+    let filter_mask_bits = mask.1
+    let chat_type = ChatBoundFieldCb.decode(mut r)?
+    PlayerChatCb {
+        global_index,
+        sender,
+        index,
+        content,
+        timestamp,
+        salt,
+        chat_type,
+        signature,
+        last_seen: move last_seen,
+        unsigned_content,
+        filter_mask_type,
+        filter_mask_bits: move filter_mask_bits,
+    }
 }
 
 /// `ClientboundBlockEntityDataPacket` (id 7) body.

@@ -1,5 +1,6 @@
 /* Blood & Metal dedicated-session transport. All secrets stay in the
  * OpenSSL boundary. Network requests run on a bounded pair of workers. */
+#include <arpa/inet.h>
 #include <limits.h>
 #include <pthread.h>
 #include <stdint.h>
@@ -20,6 +21,7 @@
 #define BAM_PUBLIC 44u
 #define BAM_NAME_MAX 16u
 #define BAM_DIGEST 40u
+#define BAM_ADDR_MAX 64u
 
 /* The production verifier accepts only a protocol name and one session digest.
  * It owns the endpoint, TLS policy, timeout and maximum response size. */
@@ -34,7 +36,7 @@ typedef struct {
     EVP_CIPHER_CTX *incoming, *outgoing;
     uint8_t hello[8 + BAM_PUBLIC];
     char name[BAM_NAME_MAX + 1];
-    char address[16];
+    char address[BAM_ADDR_MAX];
     uint8_t *profile;
     size_t profile_size;
 } Session;
@@ -42,7 +44,7 @@ typedef struct {
 typedef struct {
     uint64_t token;
     char name[BAM_NAME_MAX + 1];
-    char address[16];
+    char address[BAM_ADDR_MAX];
     char proof[BAM_DIGEST + 1];
 } Request;
 
@@ -158,14 +160,30 @@ static int valid_name(const uint8_t *name, size_t len) {
     return 1;
 }
 
+static int valid_address(const uint8_t *address, size_t len) {
+    if (len >= BAM_ADDR_MAX || (len && !address)) return 0;
+    for (size_t i = 0; i < len; ++i) {
+        unsigned c = address[i];
+        int ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+                 (c >= 'A' && c <= 'F') || c == '.' || c == ':';
+        if (!ok) return 0;
+    }
+    if (len) {
+        char tmp[BAM_ADDR_MAX];
+        struct in_addr v4;
+        struct in6_addr v6;
+        memcpy(tmp, address, len);
+        tmp[len] = '\0';
+        if (inet_pton(AF_INET, tmp, &v4) != 1 && inet_pton(AF_INET6, tmp, &v6) != 1) return 0;
+    }
+    return 1;
+}
+
 /* Output is the eight-byte network-order nonce followed by X.509 SPKI. */
 uint64_t bam_session_start(const uint8_t *name, size_t len, const uint8_t *address, size_t addr_len,
                            uint8_t *out, size_t size) {
     if (!valid_name(name, len) || !out || size != sizeof(pool.sessions[0].hello)) return 0;
-    if (addr_len > 15 || (addr_len && !address)) return 0;
-    for (size_t i = 0; i < addr_len; ++i) {
-        if (address[i] != '.' && (address[i] < '0' || address[i] > '9')) return 0;
-    }
+    if (!valid_address(address, addr_len)) return 0;
     uint64_t token = 0;
     pthread_mutex_lock(&pool.mutex);
     if (!pool.stopping) for (unsigned i = 0; i < BAM_SESSIONS; ++i) {
@@ -178,7 +196,9 @@ uint64_t bam_session_start(const uint8_t *name, size_t len, const uint8_t *addre
         if (s->ephemeral && RAND_bytes(s->hello, 8) == 1 &&
             i2d_PUBKEY(s->ephemeral, NULL) == BAM_PUBLIC &&
             i2d_PUBKEY(s->ephemeral, &dst) == BAM_PUBLIC) {
+            memset(s->name, 0, sizeof(s->name));
             memcpy(s->name, name, len);
+            memset(s->address, 0, sizeof(s->address));
             if (addr_len) memcpy(s->address, address, addr_len);
             memcpy(out, s->hello, size);
             token = s->token = next;

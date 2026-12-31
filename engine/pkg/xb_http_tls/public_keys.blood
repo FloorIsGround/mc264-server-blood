@@ -1,0 +1,199 @@
+/// Mojang Services public-keys response parser and bounded fail-closed HTTPS
+/// fetch helpers for protocol 779 profile-key verification.
+namespace xb_http_tls
+
+pub const MAX_MOJANG_PUBLIC_KEYS_JSON: u64 = 65536u64
+pub const MAX_MOJANG_DISCOVERY_JSON: u64 = 65536u64
+pub const MAX_MOJANG_PUBLIC_KEYS: u64 = 64u64
+pub const MAX_MOJANG_PUBLIC_KEY_B64_LEN: u64 = 2048u64
+pub const MAX_MOJANG_PUBLIC_KEY_DER_LEN: u64 = 1024u64
+
+pub const MOJANG_DISCOVERY_URL: str = "https://discovery.minecraftservices.com/minecraft/client"
+pub const MOJANG_PUBLIC_KEYS_URL: str = "https://api.minecraftservices.com/publickeys"
+
+@derive(Eq, Show)
+pub enum PublicKeysError {
+    InvalidSize
+    InvalidJson
+    InvalidKey
+    InvalidBase64
+    TooManyKeys
+}
+
+priv fn decode_public_key_b64(s: str) -> std.bytes.Bytes fails { PublicKeysError } {
+    if s.len() == 0u64 || s.len() > MAX_MOJANG_PUBLIC_KEY_B64_LEN {
+        fail .InvalidKey
+    }
+    let raw = std.bytes.of_str(s)
+    let decoded: Vec<u8> = try {
+        std.enc.base64_decode_vec_with(raw.view_of(), .Standard, .Strict)?
+    } catch {
+        std.Malformed { .. } => {
+            let fallback: Option<Vec<u8>> = try {
+                .Some(std.enc.base64_decode_vec_with(raw.view_of(), .StandardNoPad, .Strict)?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+            let .Some(v) = fallback else {
+                fail .InvalidBase64
+            }
+            v
+        },
+    }
+    if decoded.len() == 0u64 || decoded.len() > MAX_MOJANG_PUBLIC_KEY_DER_LEN {
+        fail .InvalidKey
+    }
+    std.bytes.Bytes.from_vec(move decoded)
+}
+
+priv fn parse_public_keys_inner(data: [u8]) -> Vec<std.bytes.Bytes> fails { PublicKeysError, std.json.Bad } {
+    let p = std.json.Pull.new(data)
+    p.enter_object()?
+    let keys: Vec<std.bytes.Bytes> = []
+    loop {
+        let key_opt = p.next_field_key()?
+        let .Some(key) = key_opt else { break }
+        if std.json.key_eq(key, "playerCertificateKeys") {
+            let kind = p.peek_kind()?
+            if kind is .Null {
+                p.read_null()?
+            } else {
+                p.enter_array()?
+                loop {
+                    let elem_opt = p.next_elem_kind()?
+                    let .Some(elem_kind) = elem_opt else { break }
+                    if !(elem_kind is .Object) {
+                        fail .InvalidJson
+                    }
+                    if keys.len() >= MAX_MOJANG_PUBLIC_KEYS {
+                        fail .TooManyKeys
+                    }
+                    p.enter_object()?
+                    let public_key: Option<std.bytes.Bytes> = .None
+                    loop {
+                        let field_opt = p.next_field_key()?
+                        let .Some(field) = field_opt else { break }
+                        if std.json.key_eq(field, "publicKey") {
+                            let b64 = p.read_str()?
+                            public_key = .Some(decode_public_key_b64(b64)?)
+                        } else {
+                            p.skip_value()?
+                        }
+                    }
+                    let .Some(pk) = public_key else {
+                        fail .InvalidKey
+                    }
+                    keys.push(pk)
+                }
+            }
+        } else {
+            p.skip_value()?
+        }
+    }
+    if !p.at_end() {
+        fail .InvalidJson
+    }
+    keys
+}
+
+/// Strict parser for the Mojang `publickeys` JSON response:
+/// `playerCertificateKeys[].publicKey` (standard base64) -> X.509 SPKI DER.
+pub fn parse_mojang_public_keys_json(data: [u8]) -> Result<Vec<std.bytes.Bytes>, PublicKeysError> {
+    if data.len() == 0u64 || data.len() > MAX_MOJANG_PUBLIC_KEYS_JSON {
+        return .Err(.InvalidSize)
+    }
+    let parsed: Result<Vec<std.bytes.Bytes>, PublicKeysError> = try {
+        .Ok(parse_public_keys_inner(data)?)
+    } catch {
+        std.json.Bad { .. } => .Err(.InvalidJson),
+        e => .Err(e),
+    }
+    parsed
+}
+
+/// Fail-closed parse path returning an empty key list on any malformed input.
+pub fn parse_mojang_public_keys_or_empty(data: [u8]) -> Vec<std.bytes.Bytes> {
+    match parse_mojang_public_keys_json(data) {
+        .Ok(keys) => keys,
+        .Err(_) => [],
+    }
+}
+
+/// Extracts `discovery.authentication.endpoints.getPublicKeys.uri` from the
+/// Minecraft Services discovery response and validates it against the GET
+/// allowlist. Returns `.None` on any malformed or disallowed response.
+pub fn parse_mojang_discovery_public_keys_url(data: [u8]) -> Option<str> {
+    if data.len() == 0u64 || data.len() > MAX_MOJANG_DISCOVERY_JSON {
+        return .None
+    }
+    let c = std.json.Cursor.new(data)
+    let discovery = try {
+        c.field("discovery")?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let authentication = try {
+        discovery.field("authentication")?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let endpoints = try {
+        authentication.field("endpoints")?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let get_public_keys = try {
+        endpoints.field("getPublicKeys")?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let uri_c = try {
+        get_public_keys.field("uri")?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let uri = try {
+        uri_c.as_str()?
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if uri.len() == 0u64 || uri.len() > MAX_URL_LEN || !validate_get_url(uri) {
+        return .None
+    }
+    if uri != "https://api.minecraftservices.com/publickeys"
+        && uri != "https://api.minecraftservices.com:443/publickeys" {
+        return .None
+    }
+    .Some(uri)
+}
+
+/// Offline test-injection path: parses an already-fetched public-keys body.
+pub fn fetch_mojang_public_keys_from_json(data: [u8]) -> Vec<std.bytes.Bytes> {
+    parse_mojang_public_keys_or_empty(data)
+}
+
+/// Bounded fail-closed HTTPS fetch of a public-keys JSON document from an
+/// allowlisted Mojang host. Returns an empty list on any error.
+pub fn fetch_mojang_public_keys_from_url(url: str, limit: u64) -> Vec<std.bytes.Bytes> needs { Native } {
+    if limit == 0u64 || limit > MAX_MOJANG_PUBLIC_KEYS_JSON {
+        return []
+    }
+    let body = match get(url, limit) {
+        .Ok(bytes) => bytes,
+        .Err(_) => return [],
+    }
+    fetch_mojang_public_keys_from_json(body.view_of())
+}
+
+/// Fetches the Mojang Services public keys through the verified discovery
+/// endpoint, then fetches and parses `getPublicKeys`. Fail-closed empty list.
+pub fn fetch_mojang_public_keys() -> Vec<std.bytes.Bytes> needs { Native } {
+    let discovery = match get(MOJANG_DISCOVERY_URL, MAX_MOJANG_DISCOVERY_JSON) {
+        .Ok(bytes) => bytes,
+        .Err(_) => return [],
+    }
+    let .Some(url) = parse_mojang_discovery_public_keys_url(discovery.view_of()) else {
+        return []
+    }
+    fetch_mojang_public_keys_from_url(url, MAX_MOJANG_PUBLIC_KEYS_JSON)
+}

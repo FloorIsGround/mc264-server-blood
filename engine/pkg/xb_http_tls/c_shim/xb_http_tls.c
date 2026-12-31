@@ -37,6 +37,7 @@
 
 #include <openssl/bio.h>
 #include <openssl/crypto.h>
+#include <openssl/evp.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <openssl/tls1.h>
@@ -326,7 +327,9 @@ static int xb_parse_url(const uint8_t *url, size_t url_len, int mode,
     int allowed = 0;
     if (mode == XB_MODE_GET) {
         allowed = xb_exact_eq(host, host_len, "piston-meta.mojang.com") ||
-                  xb_exact_eq(host, host_len, "piston-data.mojang.com");
+                  xb_exact_eq(host, host_len, "piston-data.mojang.com") ||
+                  xb_exact_eq(host, host_len, "discovery.minecraftservices.com") ||
+                  xb_exact_eq(host, host_len, "api.minecraftservices.com");
     } else if (mode == XB_MODE_POST) {
         allowed = xb_exact_eq(host, host_len, "discord.com") ||
                   xb_exact_eq(host, host_len, "discordapp.com");
@@ -1843,19 +1846,155 @@ done:
     return handle;
 }
 
+static int xb_url_encode_ip(const uint8_t *src, size_t len, char *dst, size_t cap) {
+    static const char hex[] = "0123456789ABCDEF";
+    size_t out = 0u;
+    for (size_t i = 0u; i < len; i++) {
+        unsigned char c = (unsigned char)src[i];
+        int unreserved = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+                         (c >= 'a' && c <= 'z') || c == '-' || c == '_' || c == '~' || c == '.';
+        if (unreserved) {
+            if (out + 1u >= cap) return 0;
+            dst[out++] = (char)c;
+        } else {
+            if (out + 3u >= cap) return 0;
+            dst[out++] = '%';
+            dst[out++] = hex[c >> 4];
+            dst[out++] = hex[c & 15u];
+        }
+    }
+    dst[out] = '\0';
+    return 1;
+}
+
+/* Strict OpenSSL 3 RSA PKCS#1 v1.5 signature verification for Minecraft
+ * services keys. Returns 1 valid, 0 invalid signature, -1 bad key/input. */
+static int32_t xb_rsa_verify(const uint8_t *key_der, size_t key_len,
+                             const uint8_t *msg, size_t msg_len,
+                             const uint8_t *sig, size_t sig_len,
+                             const EVP_MD *md) {
+    static const uint8_t empty = 0u;
+    if (!key_der || key_len == 0u || key_len > 1024u) return -1;
+    if (sig_len > 4096u) return -1;
+    if (!msg && msg_len != 0u) return -1;
+    if (!sig && sig_len != 0u) return -1;
+    const unsigned char *p = key_der;
+    EVP_PKEY *pkey = d2i_PUBKEY(NULL, &p, (long)key_len);
+    if (!pkey) {
+        ERR_clear_error();
+        return -1;
+    }
+    int bits = EVP_PKEY_get_bits(pkey);
+    if (p != key_der + key_len || !EVP_PKEY_is_a(pkey, "RSA") || bits < 1024 || bits > 4096) {
+        EVP_PKEY_free(pkey);
+        ERR_clear_error();
+        return -1;
+    }
+    int canon_len = i2d_PUBKEY(pkey, NULL);
+    unsigned char *canon = NULL;
+    if (canon_len <= 0 || (size_t)canon_len != key_len) {
+        EVP_PKEY_free(pkey);
+        ERR_clear_error();
+        return -1;
+    }
+    int encoded_len = i2d_PUBKEY(pkey, &canon);
+    if (encoded_len != canon_len || !canon ||
+        CRYPTO_memcmp(canon, key_der, key_len) != 0) {
+        OPENSSL_free(canon);
+        EVP_PKEY_free(pkey);
+        ERR_clear_error();
+        return -1;
+    }
+    OPENSSL_free(canon);
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    if (!ctx) {
+        EVP_PKEY_free(pkey);
+        ERR_clear_error();
+        return -1;
+    }
+    int32_t result = -1;
+    const unsigned char *m = msg ? msg : &empty;
+    const unsigned char *s = sig ? sig : &empty;
+    if (EVP_DigestVerifyInit(ctx, NULL, md, NULL, pkey) == 1) {
+        int r = EVP_DigestVerify(ctx, s, sig_len, m, msg_len);
+        if (r == 1) result = 1;
+        else if (r == 0) result = 0;
+    }
+    if (result <= 0) ERR_clear_error();
+    EVP_MD_CTX_free(ctx);
+    EVP_PKEY_free(pkey);
+    return result;
+}
+
+int32_t bam_rsa_verify_sha1(const uint8_t *key_der, size_t key_len,
+                            const uint8_t *msg, size_t msg_len,
+                            const uint8_t *sig, size_t sig_len) {
+    return xb_rsa_verify(key_der, key_len, msg, msg_len, sig, sig_len, EVP_sha1());
+}
+
+int32_t bam_rsa_verify_sha256(const uint8_t *key_der, size_t key_len,
+                              const uint8_t *msg, size_t msg_len,
+                              const uint8_t *sig, size_t sig_len) {
+    return xb_rsa_verify(key_der, key_len, msg, msg_len, sig, sig_len, EVP_sha256());
+}
+
+static int xb_chars_allowed(const uint8_t *p, size_t n, const char *allowed) {
+    for (size_t i = 0u; i < n; i++) {
+        if (p[i] == 0u || strchr(allowed, (int)p[i]) == NULL) return 0;
+    }
+    return 1;
+}
+
+static int32_t xb_build_profile_path(const uint8_t *name, size_t name_len,
+                                     const uint8_t *proof, size_t proof_len,
+                                     const uint8_t *address, size_t address_len,
+                                     uint8_t *out, size_t capacity) {
+    if (!out || !capacity || !name || !proof || (address_len && !address)) return -2;
+    if (name_len == 0u || name_len > 16u ||
+        !xb_chars_allowed(name, name_len, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_")) return -2;
+    if (proof_len != 40u ||
+        !xb_chars_allowed(proof, proof_len, "0123456789ABCDEFGHIJKLMNOPQRSTUV")) return -2;
+    if (address_len > 63u ||
+        (address_len && !xb_chars_allowed(address, address_len, "0123456789abcdefABCDEF.:"))) return -2;
+    if (address_len) {
+        char addr_tmp[64];
+        struct in_addr v4;
+        struct in6_addr v6;
+        memcpy(addr_tmp, address, address_len);
+        addr_tmp[address_len] = '\0';
+        if (inet_pton(AF_INET, addr_tmp, &v4) != 1 && inet_pton(AF_INET6, addr_tmp, &v6) != 1) return -2;
+    }
+    char encoded_ip[192];
+    if (!xb_url_encode_ip(address, address_len, encoded_ip, sizeof(encoded_ip))) return -2;
+    char path[512];
+    int n = snprintf(path, sizeof(path), "/session/minecraft/hasJoined?username=%.*s&serverId=%.*s%s%.*s",
+                     (int)name_len, (const char *)name, (int)proof_len, (const char *)proof,
+                     address_len ? "&ip=" : "", (int)(address_len ? strlen(encoded_ip) : 0u),
+                     address_len ? encoded_ip : "");
+    if (n < 0 || (size_t)n >= sizeof(path) || (size_t)n >= capacity) return -2;
+    memcpy(out, path, (size_t)n + 1u);
+    return (int32_t)n;
+}
+
+int32_t bam_build_profile_path(const uint8_t *name, size_t name_len,
+                               const uint8_t *proof, size_t proof_len,
+                               const uint8_t *address, size_t address_len,
+                               uint8_t *out, size_t capacity) {
+    return xb_build_profile_path(name, name_len, proof, proof_len, address, address_len, out, capacity);
+}
+
 /* Invoked exclusively from the authentication worker. Never accept a URL,
  * return a redirect to a client, or log the query string. */
 int bam_check_profile(const char *name, const char *proof, const char *address,
                       uint8_t *out, size_t capacity) {
     if (!out || !capacity || capacity > 65536 || !name || !proof || !address) return -2;
-    if (!name[0] || strlen(name) > 16 ||
-        strspn(name, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_") != strlen(name) ||
-        strlen(proof) != 40 || strspn(proof, "0123456789ABCDEFGHIJKLMNOPQRSTUV") != 40 ||
-        strlen(address) > 15 || strspn(address, "0123456789.") != strlen(address)) return -2;
-    char path[192];
-    int n = snprintf(path, sizeof(path), "/session/minecraft/hasJoined?username=%s&serverId=%s%s%s",
-                     name, proof, *address ? "&ip=" : "", address);
-    if (n < 0 || (size_t)n >= sizeof(path)) return -2;
+    char path[512];
+    int32_t built = xb_build_profile_path((const uint8_t *)name, strlen(name),
+                                          (const uint8_t *)proof, strlen(proof),
+                                          (const uint8_t *)address, strlen(address),
+                                          (uint8_t *)path, sizeof(path));
+    if (built < 0) return -2;
+    int n = (int)built;
     int status = 0;
     uint8_t error[96] = {0};
     uint64_t h = xb_get_endpoint("sessionserver.mojang.com", path, (size_t)n,
