@@ -28,6 +28,7 @@ pub const ARMADILLO_SCUTE_MAX_TICKS: i32 = 10800
 pub const ARMADILLO_BRUSH_DAMAGE: u16 = 16u16
 pub const ARMADILLO_SCARE_H: f64 = 7.0
 pub const ARMADILLO_SCARE_V: f64 = 2.0
+pub const ARMADILLO_SCARE_CHECK_INTERVAL: u64 = 5u64
 
 @derive(Copy, Eq, Hash, Show)
 pub enum ArmadilloRollState {
@@ -43,6 +44,10 @@ pub struct ArmadilloState {
     pub state_ticks: u16,
     pub scute_time: i32,
     pub peek_ticks: u16,
+    /// Live horizontal movement flag refreshed by the server each tick.
+    pub is_moving: bool,
+    /// Throttled undead-threat result retained between 5-tick scans.
+    pub undead_threat: bool,
 }
 
 pub fn ArmadilloState.new(mut rng: xb_rng.LegacyRandom) -> ArmadilloState {
@@ -53,7 +58,26 @@ pub fn ArmadilloState.new(mut rng: xb_rng.LegacyRandom) -> ArmadilloState {
         state_ticks: 0u16,
         scute_time,
         peek_ticks: 0u16,
+        is_moving: false,
+        undead_threat: false,
     }
+}
+
+/// Live horizontal motion predicate used by the server armadillo tick.
+pub fn armadillo_is_moving(vx: f64, vz: f64) -> bool {
+    vx * vx + vz * vz > 1.0e-4
+}
+
+/// World-wired armadillo tick that records live movement before advancing state.
+pub fn armadillo_tick_world(
+    mut a: ArmadilloState,
+    threat_present: bool,
+    is_baby: bool,
+    is_moving: bool,
+    mut rng: xb_rng.LegacyRandom,
+) -> ArmadilloTickResult {
+    a.is_moving = is_moving
+    armadillo_tick(mut a, threat_present, is_baby, mut rng)
 }
 
 /// Vanilla threat test: sprinting player, mounted player, or undead mob within 7.0 H / 2.0 V.
@@ -122,7 +146,9 @@ pub fn armadillo_tick(
         }
     }
 
-    a.state_ticks += 1u16
+    if a.state_ticks < 65535u16 {
+        a.state_ticks += 1u16
+    }
     match a.roll_state {
         .Idle => {
             if threat_present {
@@ -311,7 +337,8 @@ pub struct SnifferState {
     pub phase_ticks: u16,
     pub dig_cooldown: u16,
     pub target_pos: Option<xb_math.BlockPos>,
-    pub explored: Vec<xb_math.BlockPos>,
+    /// Explored dig positions tagged with their dimension (`GlobalPos`).
+    pub explored: Vec<(u8, xb_math.BlockPos)>,
 }
 
 pub fn SnifferState.new() -> SnifferState {
@@ -341,7 +368,20 @@ pub fn sniffer_is_diggable_block(name: str) -> bool {
     }
 }
 
-priv fn amb_sniffer_record_explored(mut s: SnifferState, pos: xb_math.BlockPos) {
+/// Sniffer target cell is valid when the ground is diggable and air is above it.
+pub fn sniffer_can_dig_at(ground_block: str, has_space: bool, in_water: bool) -> bool {
+    !in_water && has_space && sniffer_is_diggable_block(ground_block)
+}
+
+/// Records an explored dig position and clears it from the 20-entry ring buffer policy.
+pub fn sniffer_remember_explored(mut s: SnifferState, dim: u8, pos: xb_math.BlockPos) {
+    if sniffer_has_explored(s, dim, pos) {
+        return
+    }
+    amb_sniffer_record_explored(mut s, dim, pos)
+}
+
+priv fn amb_sniffer_record_explored(mut s: SnifferState, dim: u8, pos: xb_math.BlockPos) {
     if s.explored.len() >= SNIFFER_MAX_EXPLORED {
         // Shift left to keep the 20 most recent positions in ring order.
         let keep = Vec.with_capacity(SNIFFER_MAX_EXPLORED)
@@ -350,13 +390,14 @@ priv fn amb_sniffer_record_explored(mut s: SnifferState, pos: xb_math.BlockPos) 
         }
         s.explored = keep
     }
-    s.explored.push(pos)
+    s.explored.push((dim, pos))
 }
 
-/// Checks if `pos` is already in the sniffer's explored memory.
-pub fn sniffer_has_explored(s: SnifferState, pos: xb_math.BlockPos) -> bool {
+/// Checks if `pos` in dimension `dim` is already in the sniffer's explored memory.
+pub fn sniffer_has_explored(s: SnifferState, dim: u8, pos: xb_math.BlockPos) -> bool {
     for i in 0..s.explored.len() {
-        if s.explored[i] == pos {
+        let entry = s.explored[i]
+        if entry.0 == dim && entry.1 == pos {
             return true
         }
     }
@@ -367,6 +408,7 @@ pub fn sniffer_has_explored(s: SnifferState, pos: xb_math.BlockPos) -> bool {
 /// Returns `.Some("minecraft:torchflower_seeds")` or `.Some("minecraft:pitcher_pod")` when digging finishes.
 pub fn sniffer_tick(
     mut s: SnifferState,
+    dim: u8,
     can_sniff_now: bool,
     arrived_at_target: bool,
     dig_pos: Option<xb_math.BlockPos>,
@@ -378,7 +420,9 @@ pub fn sniffer_tick(
     }
 
     let dropped: Option<str> = .None
-    s.phase_ticks += 1u16
+    if s.phase_ticks < 65535u16 {
+        s.phase_ticks += 1u16
+    }
 
     match s.phase {
         .Idling => {
@@ -402,7 +446,7 @@ pub fn sniffer_tick(
         .Sniffing => {
             if s.phase_ticks >= SNIFFER_SNIFFING_TICKS {
                 if dig_pos is .Some(p) {
-                    if sniffer_is_diggable_block(ground_block) && !sniffer_has_explored(s, p) {
+                    if sniffer_is_diggable_block(ground_block) && !sniffer_has_explored(s, dim, p) {
                         s.target_pos = .Some(p)
                         s.phase = .Searching
                         s.phase_ticks = 0u16
@@ -433,6 +477,10 @@ pub fn sniffer_tick(
                 } else {
                     .Some("minecraft:pitcher_pod")
                 }
+                if s.target_pos is .Some(p) {
+                    sniffer_remember_explored(mut s, dim, p)
+                }
+                s.dig_cooldown = SNIFFER_DIG_COOLDOWN
                 s.phase = .Rising
                 s.phase_ticks = 0u16
             }
@@ -440,7 +488,7 @@ pub fn sniffer_tick(
         .Rising => {
             if s.phase_ticks >= SNIFFER_RISING_TICKS {
                 if s.target_pos is .Some(p) {
-                    amb_sniffer_record_explored(mut s, p)
+                    sniffer_remember_explored(mut s, dim, p)
                 }
                 s.target_pos = .None
                 s.dig_cooldown = SNIFFER_DIG_COOLDOWN

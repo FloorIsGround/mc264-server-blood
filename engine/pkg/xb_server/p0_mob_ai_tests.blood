@@ -1,0 +1,976 @@
+/// Wave 5 P0 mob live-world wiring regressions:
+/// M19 Turtle, M25 Breeze/Creaking, M35 Bee/Armadillo, M36 Sniffer/Frog.
+namespace xb_server
+
+priv fn p0_mob_load_root() -> str needs { std.sys.Env } {
+    std.sys.Env.var("XBEICHEN_VANILLA_DATA") ?? "../.tools/reference/beichen-full-779"
+}
+
+priv fn p0_mob_new_chunk(mut srv: ServerState, cx: i32, cz: i32, biome: u32) {
+    let col = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(cx, cz), -64, 24, biome)
+    let _ = srv.world.insert_chunk(move col)
+}
+
+priv fn p0_mob_set_block(mut srv: ServerState, x: i32, y: i32, z: i32, name: str) -> u32 {
+    let .Some(st) = resolve_block_state_arg(srv, name) else {
+        assert false
+        return 0u32
+    }
+    let _ = srv.world.set_block(xb_math.BlockPos.new(x, y, z), st)
+    st
+}
+
+priv fn p0_mob_set_block_prop(
+    mut srv: ServerState, x: i32, y: i32, z: i32, name: str, key: str, val: str,
+) -> u32 {
+    let st = p0_mob_set_block(mut srv, x, y, z, name)
+    if s6_state_with_prop(srv, st, key, val) is .Some(ns) {
+        let _ = srv.world.set_block(xb_math.BlockPos.new(x, y, z), ns)
+        return ns
+    }
+    st
+}
+
+priv fn p0_mob_fill_floor_span(
+    mut srv: ServerState, x0: i32, x1: i32, y: i32, z0: i32, z1: i32,
+) {
+    let .Some(stone) = resolve_block_state_arg(srv, "minecraft:stone") else {
+        assert false
+        return
+    }
+    for x in x0..x1 {
+        for z in z0..z1 {
+            let _ = srv.world.set_block(xb_math.BlockPos.new(x, y, z), stone)
+        }
+    }
+}
+
+priv fn p0_mob_fill_floor(mut srv: ServerState, y: i32) {
+    p0_mob_fill_floor_span(mut srv, 0, 16, y, 0, 16)
+}
+
+priv fn p0_mob_add_player(
+    mut srv: ServerState,
+    cid: xb_net.ConnId,
+    eid: i32,
+    x: f64, y: f64, z: f64,
+    gm: xb_player.GameMode,
+    sprinting: bool,
+    yaw: f32,
+) {
+    let p = Session.new(cid, "loopback")
+    p.phase = .Play
+    p.loaded = true
+    p.name = "P0Mob${eid}"
+    p.entity_id = eid
+    p.x = x
+    p.y = y
+    p.z = z
+    p.yaw = yaw
+    p.pitch = 0.0f32
+    p.on_ground = true
+    p.sprinting = sprinting
+    p.vitals.gamemode = gm
+    srv.sessions.insert(cid.raw, move p)
+    srv.entity_to_conn.insert(eid, cid.raw)
+    let _ = srv.play_conns.insert(cid.raw)
+}
+
+priv fn p0_mob_ground_item_name(srv: ServerState, item_name: str) -> bool {
+    for eid in srv.ground_stacks.keys_view() {
+        if srv.ground_stacks.get_view(eid) is .Some(st) {
+            if item_name_by_id(srv, st.item_id) == item_name {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn p0_mob_ground_count(srv: ServerState) -> u64 {
+    srv.ground_stacks.len()
+}
+
+priv fn p0_mob_ground_item_dim(srv: ServerState, item_name: str) -> Option<u8> {
+    for eid in srv.ground_stacks.keys_view() {
+        if srv.ground_stacks.get_view(eid) is .Some(st) {
+            if item_name_by_id(srv, st.item_id) == item_name {
+                return .Some(srv.stage8.entity_dims.lookup(eid) ?? 0u8)
+            }
+        }
+    }
+    .None
+}
+
+priv fn p0_mob_set_two_props(
+    mut srv: ServerState,
+    x: i32, y: i32, z: i32,
+    name: str,
+    k1: str, v1: str,
+    k2: str, v2: str,
+) -> u32 {
+    let .Some(st0) = resolve_block_state_arg(srv, name) else {
+        assert false
+        return 0u32
+    }
+    let mut_st = st0
+    if s6_state_with_prop(srv, mut_st, k1, v1) is .Some(ns) {
+        mut_st = ns
+    }
+    if s6_state_with_prop(srv, mut_st, k2, v2) is .Some(ns) {
+        mut_st = ns
+    }
+    let _ = srv.world.set_block(xb_math.BlockPos.new(x, y, z), mut_st)
+    mut_st
+}
+
+priv fn p0_mob_block_name(srv: ServerState, x: i32, y: i32, z: i32) -> str {
+    s6_block_name_for_state(srv, srv.world.get_block(xb_math.BlockPos.new(x, y, z)))
+}
+
+test "P0 mob M19 turtle sand home egg laying and homing" {
+    provide { std.sys.Host } {
+        let root = p0_mob_load_root()
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(lay) } {
+            p0_mob_new_chunk(mut srv, 0, 0, 0)
+            p0_mob_fill_floor(mut srv, 63)
+            let _ = p0_mob_set_block(mut srv, 4, 63, 4, "minecraft:stone")
+            let .Ok((_, tid0)) = summon_mob_raw(mut srv, "minecraft:turtle", 4.5, 64.0, 4.5) else { assert false; return }
+            let tid = tid0
+            let .Some(tu0) = srv.stage8.ambient_store.turtles.remove(tid) else { assert false; return }
+            let tu = tu0
+            tu.has_egg = true
+            srv.stage8.ambient_store.turtles.insert(tid, move tu)
+            for _ in 0..220 {
+                srv.tick += 1u64
+                s8_smp_tick(mut srv)
+            }
+            assert p0_mob_block_name(srv, 4, 64, 4) == "minecraft:air"
+            let .Some(still) = srv.stage8.ambient_store.turtles.get_view(tid) else { assert false; return }
+            assert still.has_egg
+
+            let _ = p0_mob_set_block(mut srv, 4, 63, 4, "minecraft:sand")
+            for _ in 0..220 {
+                srv.tick += 1u64
+                s8_smp_tick(mut srv)
+            }
+            assert p0_mob_block_name(srv, 4, 64, 4) == "minecraft:turtle_egg"
+            let .Some(laid) = srv.stage8.ambient_store.turtles.get_view(tid) else { assert false; return }
+            assert !laid.has_egg
+
+            // Gravid turtle away from home (beyond the 9-block home radius)
+            // is driven toward home_pos through the movement-intent path.
+            let .Ok((_, tid2_0)) = summon_mob_raw(mut srv, "minecraft:turtle", 14.5, 64.0, 10.5) else { assert false; return }
+            let tid2 = tid2_0
+            let .Some(tu20) = srv.stage8.ambient_store.turtles.remove(tid2) else { assert false; return }
+            let tu2 = tu20
+            tu2.has_egg = true
+            tu2.home_pos = xb_math.BlockPos.new(2, 64, 4)
+            srv.stage8.ambient_store.turtles.insert(tid2, move tu2)
+            srv.tick += 1u64
+            s8_smp_tick(mut srv)
+            let .Some(intent) = srv.stage8.mobs.move_intents.lookup(tid2) else { assert false; return }
+            assert intent.x < 14.5 && intent.z < 10.5
+            assert xb_mobs.turtle_needs_home(tu2.home_pos, 14.5, 64.0, 10.5, true)
+            assert !xb_mobs.turtle_needs_home(tu2.home_pos, 8.5, 64.0, 10.5, true)
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "P0 mob M25 breeze live survival target jump and wind charge" {
+    provide { std.sys.Host } {
+        let root = p0_mob_load_root()
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(lay) } {
+            p0_mob_new_chunk(mut srv, 0, 0, 0)
+            p0_mob_fill_floor(mut srv, 63)
+            let cid = xb_net.client_connect(hub, "loopback")
+            p0_mob_add_player(mut srv, cid, 1, 14.5, 64.0, 4.5, .Survival, false, 90.0f32)
+            let .Ok((_, bid0)) = summon_mob_raw(mut srv, "minecraft:breeze", 4.5, 64.0, 4.5) else { assert false; return }
+            let bid = bid0
+            let saw_shot = false
+            let saw_jump = false
+            for _ in 0..70 {
+                srv.tick += 1u64
+                s8_smp_tick(mut srv)
+                let .Some(row) = srv.stage8.mobs.row_of(bid) else { assert false; return }
+                if row < srv.stage8.mobs.hot.len() {
+                    let v = srv.stage8.mobs.hot.view_of()
+                    if v.vx[row] != 0.0 || v.vy[row] != 0.0 || v.vz[row] != 0.0 {
+                        saw_jump = true
+                    }
+                }
+                for ex in srv.stage8.extras {
+                    if ex.alive && ex.kind == S8_EXTRA_BREEZE_WIND_CHARGE {
+                        if ex.vx * ex.vx + ex.vy * ex.vy + ex.vz * ex.vz > 0.01 {
+                            saw_shot = true
+                        }
+                    }
+                }
+            }
+            let .Some(row) = srv.stage8.mobs.row_of(bid) else { assert false; return }
+            assert srv.stage8.mobs.hot.view_of().target_entity_id[row] == 1u32
+            assert saw_shot
+            assert saw_jump
+            let .Some(state) = srv.stage8.hostile_store.breezes.get_view(bid) else { assert false; return }
+            assert state.jump_cooldown <= 40u16
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "P0 mob M25 breeze ignores creative and other dimension players" {
+    provide { std.sys.Host } {
+        let root = p0_mob_load_root()
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(lay) } {
+            p0_mob_new_chunk(mut srv, 0, 0, 0)
+            p0_mob_fill_floor(mut srv, 63)
+            let cid_creative = xb_net.client_connect(hub, "loopback")
+            p0_mob_add_player(mut srv, cid_creative, 1, 8.5, 64.0, 4.5, .Creative, false, 90.0f32)
+            let cid_nether = xb_net.client_connect(hub, "loopback")
+            p0_mob_add_player(mut srv, cid_nether, 2, 5.5, 64.0, 4.5, .Survival, false, 90.0f32)
+            srv.stage10.player_dims.insert(cid_nether.raw, xb_survival.SurvivalDim.Nether)
+            let .Ok((_, bid0)) = summon_mob_raw(mut srv, "minecraft:breeze", 4.5, 64.0, 4.5) else { assert false; return }
+            let bid = bid0
+            for _ in 0..70 {
+                srv.tick += 1u64
+                s8_smp_tick(mut srv)
+            }
+            let .Some(row) = srv.stage8.mobs.row_of(bid) else { assert false; return }
+            assert srv.stage8.mobs.hot.view_of().target_entity_id[row] == 0u32
+            assert srv.stage8.mobs.hot.view_of().vx[row] == 0.0
+            for ex in srv.stage8.extras {
+                assert !(ex.alive && ex.kind == S8_EXTRA_BREEZE_WIND_CHARGE)
+            }
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "P0 mob M25 creaking single tick gaze freeze movement and crumble" {
+    provide { std.sys.Host } {
+        let root = p0_mob_load_root()
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay) } {
+            p0_mob_new_chunk(mut srv, 0, 0, 0)
+            p0_mob_fill_floor(mut srv, 63)
+            srv.stage7.gamerules.do_mob_spawning = false
+            srv.stage7.world_time.day_time = 18000i64
+            let cid = xb_net.client_connect(hub, "loopback")
+            p0_mob_add_player(mut srv, cid, 1, 4.5, 64.0, 10.5, .Survival, false, 180.0f32)
+            let heart = xb_math.BlockPos.new(7, 64, 4)
+            let _ = p0_mob_set_block(mut srv, 7, 64, 4, "minecraft:creaking_heart")
+            let .Ok((_, cid0)) = summon_mob_raw(mut srv, "minecraft:creaking", 4.5, 64.0, 4.5) else { assert false; return }
+            let crid = cid0
+            let cs = xb_mobs.CreakingState.new(.Some(heart), false)
+            cs.resin_cooldown = 50u16
+            srv.stage8.hostile_store.creakings.insert(crid, cs)
+            // One full server step ticks the creaking exactly once (parity skip + pre tick).
+            srv.tick += 1u64
+            step_stage8_tick(mut srv)
+            let .Some(after_one) = srv.stage8.hostile_store.creakings.get_view(crid) else { assert false; return }
+            assert after_one.resin_cooldown == 49u16
+            assert !after_one.can_move
+            let .Some(p0) = srv.stage8.mobs.pos_of(crid) else { assert false; return }
+            for _ in 0..5 {
+                srv.tick += 1u64
+                step_stage8_tick(mut srv)
+            }
+            let .Some(p1) = srv.stage8.mobs.pos_of(crid) else { assert false; return }
+            assert (p1.0 - p0.0).abs() < 0.002 && (p1.2 - p0.2).abs() < 0.002
+            // Look away: the creaking can move again.
+            if srv.sessions.remove(cid.raw) is .Some(ps0) {
+                let ps = ps0
+                ps.yaw = 0.0f32
+                srv.sessions.insert(cid.raw, move ps)
+            }
+            for _ in 0..25 {
+                srv.tick += 1u64
+                step_stage8_tick(mut srv)
+            }
+            let .Some(after_walk) = srv.stage8.hostile_store.creakings.get_view(crid) else { assert false; return }
+            assert after_walk.can_move
+            let .Some(p2) = srv.stage8.mobs.pos_of(crid) else { assert false; return }
+            assert (p2.0 - p1.0).abs() + (p2.2 - p1.2).abs() > 0.01
+            // Daytime crumble for a non-persistent heart-bound creaking.
+            srv.stage7.world_time.day_time = 6000i64
+            srv.tick += 1u64
+            step_stage8_tick(mut srv)
+            assert !srv.stage8.mobs.contains(crid)
+            // Broken heart crumbles after teardown.
+            srv.stage7.world_time.day_time = 18000i64
+            let heart2 = xb_math.BlockPos.new(9, 64, 4)
+            let _ = p0_mob_set_block(mut srv, 9, 64, 4, "minecraft:creaking_heart")
+            let .Ok((_, c2id0)) = summon_mob_raw(mut srv, "minecraft:creaking", 11.5, 64.0, 4.5) else { assert false; return }
+            let c2id = c2id0
+            srv.stage8.hostile_store.creakings.insert(c2id, xb_mobs.CreakingState.new(.Some(heart2), false))
+            let _ = p0_mob_set_block(mut srv, 9, 64, 4, "minecraft:air")
+            for _ in 0..45 {
+                srv.tick += 1u64
+                step_stage8_tick(mut srv)
+            }
+            assert !srv.stage8.mobs.contains(c2id)
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "P0 mob M35 bee flower pollination crop growth and no-flower control" {
+    provide { std.sys.Host } {
+        let root = p0_mob_load_root()
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(lay) } {
+            p0_mob_new_chunk(mut srv, 0, 0, 0)
+            p0_mob_fill_floor(mut srv, 62)
+            let _ = p0_mob_set_block(mut srv, 4, 63, 4, "minecraft:dirt")
+            let _ = p0_mob_set_block_prop(mut srv, 4, 64, 4, "minecraft:wheat", "age", "3")
+            let _ = p0_mob_set_block(mut srv, 6, 64, 4, "minecraft:poppy")
+            let .Ok((_, bee0)) = summon_mob_raw(mut srv, "minecraft:bee", 4.5, 65.0, 4.5) else { assert false; return }
+            let bee = bee0
+            let .Some(b00) = srv.stage8.ambient_store.bees.remove(bee) else { assert false; return }
+            let b0 = b00
+            b0.pollinating_ticks = xb_mobs.BEE_POLLINATION_TICKS - 1u16
+            srv.stage8.ambient_store.bees.insert(bee, move b0)
+            let .Ok((_, bee2_0)) = summon_mob_raw(mut srv, "minecraft:bee", 10.5, 65.0, 10.5) else { assert false; return }
+            let bee2 = bee2_0
+            let .Some(b200) = srv.stage8.ambient_store.bees.remove(bee2) else { assert false; return }
+            let b20 = b200
+            b20.pollinating_ticks = xb_mobs.BEE_POLLINATION_TICKS - 1u16
+            srv.stage8.ambient_store.bees.insert(bee2, move b20)
+            let grew = false
+            for _ in 0..1200 {
+                srv.tick += 1u64
+                s8_smp_tick(mut srv)
+                let st = srv.world.get_block(xb_math.BlockPos.new(4, 64, 4))
+                if p0_mob_block_name(srv, 4, 64, 4) == "minecraft:wheat" {
+                    if s6_prop_i32(srv, st, "age") > 3i32 {
+                        grew = true
+                        break
+                    }
+                }
+            }
+            assert grew
+            let .Some(b1) = srv.stage8.ambient_store.bees.get_view(bee) else { assert false; return }
+            assert b1.has_nectar
+            let .Some(b2) = srv.stage8.ambient_store.bees.get_view(bee2) else { assert false; return }
+            assert !b2.has_nectar
+            let .Some(ex) = srv.stage8.mob_nbt_extra.get_view(bee) else { assert false; return }
+            assert ex.get_bool("HasNectar") == .Some(true)
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+
+test "P0 mob M35 bee hive entry exit and honey level" {
+    provide { std.sys.Host } {
+        let root = p0_mob_load_root()
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(lay) } {
+            p0_mob_new_chunk(mut srv, 0, 0, 0)
+            p0_mob_fill_floor(mut srv, 63)
+            let hp = xb_math.BlockPos.new(6, 64, 4)
+            let hst = p0_mob_set_block(mut srv, 6, 64, 4, "minecraft:beehive")
+            let _ = s6_create_block_entity(mut srv, hp, "minecraft:beehive", hst)
+            let .Ok((_, bee0)) = summon_mob_raw(mut srv, "minecraft:bee", 5.5, 64.0, 4.5) else { assert false; return }
+            let bee = bee0
+            let .Some(b0) = srv.stage8.ambient_store.bees.remove(bee) else { assert false; return }
+            let b = b0
+            b.has_nectar = true
+            b.hive_pos = .Some(hp)
+            srv.stage8.ambient_store.bees.insert(bee, move b)
+            cf_set_extra_bool(mut srv, bee, "HasNectar", true)
+            srv.tick += 1u64
+            s8_smp_tick(mut srv)
+            assert !srv.stage8.mobs.contains(bee)
+            let .Some(.Beehive(h1)) = srv.stage6.block_entities.get_view(hp) else { assert false; return }
+            assert h1.bees.len() == 1u64
+            let .Some(.Beehive(h10)) = srv.stage6.block_entities.remove(hp) else { assert false; return }
+            let h2 = h10
+            h2.bees[0].ticks_in_hive = 0
+            h2.bees[0].min_ticks_in_hive = 0
+            srv.stage6.block_entities.insert(hp, .Beehive(move h2))
+            srv.tick += 1u64
+            s8_smp_tick(mut srv)
+            let hst2 = srv.world.get_block(hp)
+            assert s6_prop_i32(srv, hst2, "honey_level") >= 1i32
+            let new_bee = false
+            let hv = srv.stage8.mobs.hot.view_of()
+            for i in 0..srv.stage8.mobs.hot.len() {
+                if hv.alive[i] && xb_mobs.MobKind.from_id(hv.kind_id[i]) == .Some(.Bee) {
+                    new_bee = true
+                }
+            }
+            assert new_bee
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "P0 mob M35 armadillo threats rolls and scute shed" {
+    provide { std.sys.Host } {
+        let root = p0_mob_load_root()
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(lay) } {
+            for cx in 0i32..4i32 { p0_mob_new_chunk(mut srv, cx, 0, 0) }
+            p0_mob_fill_floor_span(mut srv, 0, 64, 63, 0, 16)
+            let cid_a = xb_net.client_connect(hub, "loopback")
+            p0_mob_add_player(mut srv, cid_a, 1, 2.5, 64.0, 8.5, .Survival, true, 0.0f32)
+            let cid_b = xb_net.client_connect(hub, "loopback")
+            p0_mob_add_player(mut srv, cid_b, 2, 18.5, 64.0, 8.5, .Survival, false, 0.0f32)
+            let cid_c = xb_net.client_connect(hub, "loopback")
+            p0_mob_add_player(mut srv, cid_c, 3, 34.5, 64.0, 8.5, .Creative, true, 0.0f32)
+            let .Ok((_, a0)) = summon_mob_raw(mut srv, "minecraft:armadillo", 2.5, 64.0, 2.5) else { assert false; return }
+            let aid = a0
+            let .Ok((_, b0)) = summon_mob_raw(mut srv, "minecraft:armadillo", 18.5, 64.0, 2.5) else { assert false; return }
+            let bid = b0
+            let .Ok((_, c0)) = summon_mob_raw(mut srv, "minecraft:armadillo", 34.5, 64.0, 2.5) else { assert false; return }
+            let cid_arm = c0
+            let .Ok((_, d0)) = summon_mob_raw(mut srv, "minecraft:armadillo", 50.5, 64.0, 2.5) else { assert false; return }
+            let did = d0
+            let .Ok((_, z0)) = summon_mob_raw(mut srv, "minecraft:zombie", 50.5, 64.0, 8.5) else { assert false; return }
+            let _ = z0
+            let .Some(ad0) = srv.stage8.ambient_store.armadillos.remove(did) else { assert false; return }
+            let ad = ad0
+            ad.scute_time = 1
+            srv.stage8.ambient_store.armadillos.insert(did, move ad)
+            for _ in 0..5 {
+                srv.tick += 1u64
+                s8_smp_tick(mut srv)
+            }
+            let .Some(sa) = srv.stage8.ambient_store.armadillos.get_view(aid) else { assert false; return }
+            let .Some(sb) = srv.stage8.ambient_store.armadillos.get_view(bid) else { assert false; return }
+            let .Some(sc) = srv.stage8.ambient_store.armadillos.get_view(cid_arm) else { assert false; return }
+            let .Some(sd) = srv.stage8.ambient_store.armadillos.get_view(did) else { assert false; return }
+            assert sa.roll_state != .Idle
+            assert sb.roll_state == .Idle
+            assert sc.roll_state == .Idle
+            assert sd.roll_state != .Idle
+            assert p0_mob_ground_item_name(srv, "minecraft:armadillo_scute")
+            for _ in 0..12 {
+                srv.tick += 1u64
+                s8_smp_tick(mut srv)
+            }
+            let .Some(sa2) = srv.stage8.ambient_store.armadillos.get_view(aid) else { assert false; return }
+            assert sa2.roll_state == .Scared
+            assert p0_mob_ground_count(srv) == 1u64
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "P0 mob M36 sniffer grass dig explored control and stone no dig" {
+    provide { std.sys.Host } {
+        let root = p0_mob_load_root()
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(lay) } {
+            p0_mob_new_chunk(mut srv, 0, 0, 0)
+            p0_mob_fill_floor(mut srv, 63)
+            let _ = p0_mob_set_block(mut srv, 4, 63, 4, "minecraft:grass_block")
+            let _ = p0_mob_set_block(mut srv, 10, 63, 4, "minecraft:stone")
+            let .Ok((_, s1_0)) = summon_mob_raw(mut srv, "minecraft:sniffer", 4.5, 64.0, 4.5) else { assert false; return }
+            let s1 = s1_0
+            let .Ok((_, s2_0)) = summon_mob_raw(mut srv, "minecraft:sniffer", 10.5, 64.0, 4.5) else { assert false; return }
+            let s2 = s2_0
+            for _ in 0..340 {
+                srv.tick += 1u64
+                s8_smp_tick(mut srv)
+            }
+            let dropped = false
+            for eid in srv.ground_stacks.keys_view() {
+                if srv.ground_stacks.get_view(eid) is .Some(st) {
+                    let n = item_name_by_id(srv, st.item_id)
+                    if n == "minecraft:torchflower_seeds" || n == "minecraft:pitcher_pod" {
+                        dropped = true
+                    }
+                }
+            }
+            assert dropped
+            assert p0_mob_ground_count(srv) == 1u64
+            let target = xb_math.BlockPos.new(4, 63, 4)
+            let .Some(sn10) = srv.stage8.ambient_store.sniffers.remove(s1) else { assert false; return }
+            let sn1 = sn10
+            assert xb_mobs.sniffer_has_explored(sn1, 0u8, target)
+            // Even with cooldown cleared, the explored memory blocks re-digging the same spot.
+            sn1.phase = .Idling
+            sn1.phase_ticks = 0u16
+            sn1.dig_cooldown = 0u16
+            srv.stage8.ambient_store.sniffers.insert(s1, move sn1)
+            let .Some(sn2) = srv.stage8.ambient_store.sniffers.get_view(s2) else { assert false; return }
+            assert sn2.explored.len() == 0u64
+            for _ in 0..400 {
+                srv.tick += 1u64
+                s8_smp_tick(mut srv)
+            }
+            assert p0_mob_ground_count(srv) == 1u64
+            let .Some(sn1b) = srv.stage8.ambient_store.sniffers.get_view(s1) else { assert false; return }
+            assert xb_mobs.sniffer_has_explored(sn1b, 0u8, target)
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "P0 mob M36 frog eats variant magma cube and frogspawn breeding" {
+    provide { std.sys.Host } {
+        let root = p0_mob_load_root()
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(lay) } {
+            p0_mob_new_chunk(mut srv, 0, 0, 0)
+            p0_mob_fill_floor(mut srv, 63)
+            let .Ok((_, f0)) = summon_mob_raw(mut srv, "minecraft:frog", 4.5, 64.0, 4.5) else { assert false; return }
+            let frog = f0
+            srv.stage8.ambient_store.frogs.insert(frog, xb_mobs.FrogState.new(.Warm))
+            let .Ok((_, m0)) = summon_mob_raw(mut srv, "minecraft:magma_cube", 5.5, 64.0, 4.5) else { assert false; return }
+            let magma = m0
+            smp_extra_set_i32(mut srv, magma, "Size", 0i32)
+            let mut_ate = false
+            for _ in 0..12 {
+                srv.tick += 1u64
+                s8_smp_tick(mut srv)
+                if !srv.stage8.mobs.contains(magma) {
+                    mut_ate = true
+                    break
+                }
+            }
+            assert mut_ate
+            assert p0_mob_ground_item_name(srv, "minecraft:pearlescent_froglight")
+
+            // Frog breeding places frogspawn on nearby water instead of a baby frog.
+            let _ = p0_mob_set_block(mut srv, 9, 64, 8, "minecraft:water")
+            let .Ok((_, fa0)) = summon_mob_raw(mut srv, "minecraft:frog", 8.5, 65.0, 8.5) else { assert false; return }
+            let fa = fa0
+            let .Ok((_, fb0)) = summon_mob_raw(mut srv, "minecraft:frog", 10.5, 65.0, 8.5) else { assert false; return }
+            let fb = fb0
+            for fe in [fa, fb] {
+                let .Some(row) = srv.stage8.mobs.row_of(fe) else { continue }
+                let v = srv.stage8.mobs.hot.view_of_mut()
+                v.love_ticks[row] = 600u16
+                v.breed_cooldown[row] = 0u16
+            }
+            let before_mobs = srv.stage8.mobs.len()
+            srv.tick += 1u64
+            s8_smp_tick(mut srv)
+            assert p0_mob_block_name(srv, 9, 65, 8) == "minecraft:frogspawn"
+            assert p0_mob_block_name(srv, 9, 64, 8) == "minecraft:water"
+            assert srv.stage8.mobs.len() == before_mobs
+            let .Some(fa_row) = srv.stage8.mobs.row_of(fa) else { assert false; return }
+            assert srv.stage8.mobs.hot.view_of().love_ticks[fa_row] == 0u16
+            assert srv.stage8.mobs.hot.view_of().breed_cooldown[fa_row] == 6000u16
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "P0 mob M36 tadpole conversion selects biome matched frog variant" {
+    provide { std.sys.Host } {
+        let root = p0_mob_load_root()
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(lay) } {
+            // Minimal biome registry: index 2 = the_end (cold), index 1 = nether_wastes (warm).
+            p0_mob_new_chunk(mut srv, 0, 0, 2)
+            p0_mob_new_chunk(mut srv, 1, 0, 1)
+            let .Ok((_, cold0)) = summon_mob_raw(mut srv, "minecraft:tadpole", 4.5, 64.0, 4.5) else { assert false; return }
+            let cold = cold0
+            let .Ok((_, warm0)) = summon_mob_raw(mut srv, "minecraft:tadpole", 20.5, 64.0, 4.5) else { assert false; return }
+            let warm = warm0
+            for eid in [cold, warm] {
+                if srv.stage8.ambient_store.tadpoles.remove(eid) is .Some(t0) {
+                    let t = t0
+                    t.age_ticks = xb_mobs.TADPOLE_GROW_TICKS - 1
+                    srv.stage8.ambient_store.tadpoles.insert(eid, t)
+                }
+            }
+            srv.tick += 1u64
+            s8_smp_tick(mut srv)
+            assert srv.stage8.mobs.kind_of(cold) == .Some(.Frog)
+            assert srv.stage8.mobs.kind_of(warm) == .Some(.Frog)
+            let .Some(fc) = srv.stage8.ambient_store.frogs.get_view(cold) else { assert false; return }
+            let .Some(fw) = srv.stage8.ambient_store.frogs.get_view(warm) else { assert false; return }
+            assert fc.variant == .Cold
+            assert fw.variant == .Warm
+            let .Some(ec) = srv.stage8.mob_nbt_extra.get_view(cold) else { assert false; return }
+            let .Some(ew) = srv.stage8.mob_nbt_extra.get_view(warm) else { assert false; return }
+            assert ec.get_str("variant") == .Some("minecraft:cold")
+            assert ew.get_str("variant") == .Some("minecraft:warm")
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "P0 mob M36 nether frog drops froglight in nether dimension" {
+    provide { std.sys.Host } {
+        let root = p0_mob_load_root()
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(lay) } {
+            p0_mob_new_chunk(mut srv, 0, 0, 0)
+            p0_mob_fill_floor(mut srv, 63)
+            let .Ok((_, f0)) = summon_mob_raw(mut srv, "minecraft:frog", 4.5, 64.0, 4.5) else { assert false; return }
+            let frog = f0
+            srv.stage8.ambient_store.frogs.insert(frog, xb_mobs.FrogState.new(.Warm))
+            s8_set_entity_dim_u8(mut srv, frog.cast_signed(), 1u8)
+            let .Ok((_, m0)) = summon_mob_raw(mut srv, "minecraft:magma_cube", 5.5, 64.0, 4.5) else { assert false; return }
+            let magma = m0
+            smp_extra_set_i32(mut srv, magma, "Size", 0i32)
+            s8_set_entity_dim_u8(mut srv, magma.cast_signed(), 1u8)
+            let mut_ate = false
+            for _ in 0..12 {
+                srv.tick += 1u64
+                s8_smp_tick(mut srv)
+                if !srv.stage8.mobs.contains(magma) {
+                    mut_ate = true
+                    break
+                }
+            }
+            assert mut_ate
+            let .Some(drop_dim) = p0_mob_ground_item_dim(srv, "minecraft:pearlescent_froglight") else {
+                assert false
+                return
+            }
+            assert drop_dim == 1u8
+            assert drop_dim != 0u8
+            for eid in srv.ground_stacks.keys_view() {
+                assert (srv.stage8.entity_dims.lookup(eid) ?? 0u8) == 1u8
+            }
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "P0 mob M35 nether bee cannot corrupt overworld hive block entities" {
+    provide { std.sys.Host } {
+        let root = p0_mob_load_root()
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(lay) } {
+            p0_mob_new_chunk(mut srv, 0, 0, 0)
+            p0_mob_fill_floor(mut srv, 63)
+            let hp = xb_math.BlockPos.new(6, 64, 4)
+            let _ = p0_mob_set_block(mut srv, 6, 64, 4, "minecraft:beehive")
+            let .Ok((_, b0)) = summon_mob_raw(mut srv, "minecraft:bee", 5.5, 64.0, 4.5) else { assert false; return }
+            let bee = b0
+            let .Some(bs0) = srv.stage8.ambient_store.bees.remove(bee) else { assert false; return }
+            let bs = bs0
+            bs.has_nectar = true
+            bs.hive_pos = .Some(hp)
+            srv.stage8.ambient_store.bees.insert(bee, bs)
+            s8_set_entity_dim_u8(mut srv, bee.cast_signed(), 1u8)
+            for _ in 0..25 {
+                srv.tick += 1u64
+                s8_smp_tick(mut srv)
+            }
+            assert srv.stage8.mobs.contains(bee)
+            assert !srv.stage6.block_entities.entries.contains(hp.pack_long())
+            assert srv.stage6.block_entities.entries.is_empty()
+            let .Some(after) = srv.stage8.ambient_store.bees.get_view(bee) else { assert false; return }
+            assert after.hive_pos.is_none()
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "P0 mob M35 bee torchflower matures and pitcher crop grows upper half" {
+    provide { std.sys.Host } {
+        let root = p0_mob_load_root()
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(lay) } {
+            p0_mob_new_chunk(mut srv, 0, 0, 0)
+            p0_mob_fill_floor(mut srv, 62)
+            let _ = p0_mob_set_block(mut srv, 4, 63, 4, "minecraft:dirt")
+            let _ = p0_mob_set_block_prop(mut srv, 4, 64, 4, "minecraft:torchflower_crop", "age", "1")
+            let .Ok((_, bee0)) = summon_mob_raw(mut srv, "minecraft:bee", 4.5, 65.0, 4.5) else { assert false; return }
+            let bee = bee0
+            let .Some(bs0) = srv.stage8.ambient_store.bees.remove(bee) else { assert false; return }
+            let bs = bs0
+            bs.has_nectar = true
+            srv.stage8.ambient_store.bees.insert(bee, bs)
+            cf_set_extra_bool(mut srv, bee, "HasNectar", true)
+            let mut_torch = false
+            for _ in 0..1500 {
+                srv.tick += 1u64
+                s8_smp_tick(mut srv)
+                if p0_mob_block_name(srv, 4, 64, 4) == "minecraft:torchflower" {
+                    mut_torch = true
+                    break
+                }
+            }
+            assert mut_torch
+
+            // Pitcher crop lower half at age 2 grows into age 3 and places
+            // its upper half in the air above.
+            let _ = p0_mob_set_block(mut srv, 10, 63, 4, "minecraft:dirt")
+            let _ = p0_mob_set_two_props(mut srv, 10, 64, 4, "minecraft:pitcher_crop", "half", "lower", "age", "2")
+            let .Ok((_, pbee0)) = summon_mob_raw(mut srv, "minecraft:bee", 10.5, 65.0, 4.5) else { assert false; return }
+            let pbee = pbee0
+            let .Some(pb0) = srv.stage8.ambient_store.bees.remove(pbee) else { assert false; return }
+            let pb = pb0
+            pb.has_nectar = true
+            srv.stage8.ambient_store.bees.insert(pbee, pb)
+            cf_set_extra_bool(mut srv, pbee, "HasNectar", true)
+            let mut_grew = false
+            for _ in 0..1500 {
+                srv.tick += 1u64
+                s8_smp_tick(mut srv)
+                let lower_st = srv.world.get_block(xb_math.BlockPos.new(10, 64, 4))
+                if s6_prop_i32(srv, lower_st, "age") >= 3i32 {
+                    mut_grew = true
+                    break
+                }
+            }
+            assert mut_grew
+            assert p0_mob_block_name(srv, 10, 64, 4) == "minecraft:pitcher_crop"
+            assert p0_mob_block_name(srv, 10, 65, 4) == "minecraft:pitcher_crop"
+            let lower_st = srv.world.get_block(xb_math.BlockPos.new(10, 64, 4))
+            let upper_st = srv.world.get_block(xb_math.BlockPos.new(10, 65, 4))
+            assert s6_prop_value(srv, lower_st, "half") == .Some("lower")
+            assert s6_prop_value(srv, upper_st, "half") == .Some("upper")
+            assert s6_prop_i32(srv, lower_st, "age") == 3i32
+            assert s6_prop_i32(srv, upper_st, "age") == 3i32
+
+            // Obstructed upper half aborts growth instead of overwriting stone.
+            let _ = p0_mob_set_block(mut srv, 14, 63, 4, "minecraft:dirt")
+            let _ = p0_mob_set_two_props(mut srv, 14, 64, 4, "minecraft:pitcher_crop", "half", "lower", "age", "2")
+            let _ = p0_mob_set_block(mut srv, 14, 65, 4, "minecraft:stone")
+            let .Ok((_, obee0)) = summon_mob_raw(mut srv, "minecraft:bee", 14.5, 65.0, 4.5) else { assert false; return }
+            let obee = obee0
+            let .Some(ob0) = srv.stage8.ambient_store.bees.remove(obee) else { assert false; return }
+            let ob = ob0
+            ob.has_nectar = true
+            srv.stage8.ambient_store.bees.insert(obee, ob)
+            cf_set_extra_bool(mut srv, obee, "HasNectar", true)
+            for _ in 0..1500 {
+                srv.tick += 1u64
+                s8_smp_tick(mut srv)
+            }
+            assert p0_mob_block_name(srv, 14, 65, 4) == "minecraft:stone"
+            assert p0_mob_block_name(srv, 14, 64, 4) == "minecraft:pitcher_crop"
+            let blocked_st = srv.world.get_block(xb_math.BlockPos.new(14, 64, 4))
+            assert s6_prop_i32(srv, blocked_st, "age") == 2i32
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "P0 mob M36 sniffer headroom and baby do not dig" {
+    provide { std.sys.Host } {
+        let root = p0_mob_load_root()
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(lay) } {
+            p0_mob_new_chunk(mut srv, 0, 0, 0)
+            p0_mob_fill_floor(mut srv, 63)
+            let _ = p0_mob_set_block(mut srv, 2, 63, 2, "minecraft:grass_block")
+            let _ = p0_mob_set_block(mut srv, 6, 63, 6, "minecraft:grass_block")
+            let _ = p0_mob_set_block(mut srv, 6, 65, 6, "minecraft:stone")
+            let _ = p0_mob_set_block(mut srv, 10, 63, 10, "minecraft:grass_block")
+            let .Ok((_, open0)) = summon_mob_raw(mut srv, "minecraft:sniffer", 2.5, 64.0, 2.5) else { assert false; return }
+            let open_sn = open0
+            let .Ok((_, block0)) = summon_mob_raw(mut srv, "minecraft:sniffer", 6.5, 64.0, 6.5) else { assert false; return }
+            let blocked_sn = block0
+            let .Ok((_, baby0)) = summon_mob_raw(mut srv, "minecraft:sniffer", 10.5, 64.0, 10.5) else { assert false; return }
+            let baby_sn = baby0
+            let .Some(brow) = srv.stage8.mobs.row_of(baby_sn) else { assert false; return }
+            {
+                let v = srv.stage8.mobs.hot.view_of_mut()
+                v.age_ticks[brow] = -1i32
+            }
+            for _ in 0..340 {
+                srv.tick += 1u64
+                s8_smp_tick(mut srv)
+            }
+            assert p0_mob_ground_count(srv) == 1u64
+            assert p0_mob_ground_item_name(srv, "minecraft:torchflower_seeds")
+                || p0_mob_ground_item_name(srv, "minecraft:pitcher_pod")
+            let .Some(blocked_state) = srv.stage8.ambient_store.sniffers.get_view(blocked_sn) else { assert false; return }
+            assert blocked_state.phase == .Idling
+            assert blocked_state.explored.len() == 0u64
+            let .Some(baby_state) = srv.stage8.ambient_store.sniffers.get_view(baby_sn) else { assert false; return }
+            assert baby_state.phase == .Idling
+            assert baby_state.explored.len() == 0u64
+            let .Some(open_state) = srv.stage8.ambient_store.sniffers.get_view(open_sn) else { assert false; return }
+            assert open_state.explored.len() == 1u64
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "P0 mob M35 stung bee ticks sting once and exiting bee respects stay out" {
+    provide { std.sys.Host } {
+        let root = p0_mob_load_root()
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(lay) } {
+            p0_mob_new_chunk(mut srv, 0, 0, 0)
+            p0_mob_fill_floor(mut srv, 63)
+            let hp = xb_math.BlockPos.new(8, 64, 4)
+            let hst = p0_mob_set_block(mut srv, 8, 64, 4, "minecraft:beehive")
+            let _ = s6_create_block_entity(mut srv, hp, "minecraft:beehive", hst)
+            let .Ok((_, s0)) = summon_mob_raw(mut srv, "minecraft:bee", 2.5, 64.0, 2.5) else { assert false; return }
+            let stung_bee = s0
+            let _ = srv.stage8.mobs.bee_has_stung.insert(stung_bee, true)
+            let _ = srv.stage8.mobs.bee_sting_ticks.insert(stung_bee, 0u16)
+            let .Ok((_, e0)) = summon_mob_raw(mut srv, "minecraft:bee", 7.5, 64.0, 4.5) else { assert false; return }
+            let exiting_bee = e0
+            let .Some(eb0) = srv.stage8.ambient_store.bees.remove(exiting_bee) else { assert false; return }
+            let eb = eb0
+            eb.has_nectar = true
+            eb.hive_pos = .Some(hp)
+            srv.stage8.ambient_store.bees.insert(exiting_bee, eb)
+            cf_set_extra_bool(mut srv, exiting_bee, "HasNectar", true)
+            cf_set_extra_i32(mut srv, exiting_bee, "StayOutOfHive", 400)
+            srv.tick += 1u64
+            s8_smp_tick(mut srv)
+            let .Some(stung_state) = srv.stage8.ambient_store.bees.get_view(stung_bee) else { assert false; return }
+            assert stung_state.ticks_since_sting == 1u16
+            assert srv.stage8.mobs.bee_sting_ticks.lookup(stung_bee) == .Some(1u16)
+            srv.tick += 1u64
+            s8_smp_tick(mut srv)
+            let .Some(stung_state2) = srv.stage8.ambient_store.bees.get_view(stung_bee) else { assert false; return }
+            assert stung_state2.ticks_since_sting == 2u16
+            assert srv.stage8.mobs.bee_sting_ticks.lookup(stung_bee) == .Some(2u16)
+            assert srv.stage8.mobs.contains(exiting_bee)
+            let .Some(exiting_state) = srv.stage8.ambient_store.bees.get_view(exiting_bee) else { assert false; return }
+            assert exiting_state.stay_out_of_hive_countdown > 0u16
+            let .Some(.Beehive(h0)) = srv.stage6.block_entities.get_view(hp) else { assert false; return }
+            assert h0.bees.len() == 0u64
+            for _ in 0..10 {
+                srv.tick += 1u64
+                s8_smp_tick(mut srv)
+            }
+            assert srv.stage8.mobs.contains(exiting_bee)
+            let .Some(.Beehive(h1)) = srv.stage6.block_entities.get_view(hp) else { assert false; return }
+            assert h1.bees.len() == 0u64
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "P0 mob M19 turtle lays eggs within nine block home radius" {
+    provide { std.sys.Host } {
+        let root = p0_mob_load_root()
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(lay) } {
+            p0_mob_new_chunk(mut srv, 0, 0, 0)
+            p0_mob_fill_floor(mut srv, 63)
+            let _ = p0_mob_set_block(mut srv, 8, 63, 4, "minecraft:sand")
+            let .Ok((_, tid0)) = summon_mob_raw(mut srv, "minecraft:turtle", 8.5, 64.0, 4.5) else { assert false; return }
+            let tid = tid0
+            let .Some(tu0) = srv.stage8.ambient_store.turtles.remove(tid) else { assert false; return }
+            let tu = tu0
+            tu.has_egg = true
+            tu.home_pos = xb_math.BlockPos.new(2, 64, 4)
+            srv.stage8.ambient_store.turtles.insert(tid, tu)
+            assert xb_mobs.turtle_is_near_home(tu.home_pos, 8.5, 64.0, 4.5)
+            assert !xb_mobs.turtle_needs_home(tu.home_pos, 8.5, 64.0, 4.5, true)
+            for _ in 0..220 {
+                srv.tick += 1u64
+                s8_smp_tick(mut srv)
+            }
+            assert p0_mob_block_name(srv, 8, 64, 4) == "minecraft:turtle_egg"
+            let egg_st = srv.world.get_block(xb_math.BlockPos.new(8, 64, 4))
+            assert s6_prop_value(srv, egg_st, "hatch") == .Some("0")
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "P0 mob M36 frog ignores size two slimes" {
+    provide { std.sys.Host } {
+        let root = p0_mob_load_root()
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(lay) } {
+            p0_mob_new_chunk(mut srv, 0, 0, 0)
+            p0_mob_fill_floor(mut srv, 63)
+            let .Ok((_, f0)) = summon_mob_raw(mut srv, "minecraft:frog", 4.5, 64.0, 4.5) else { assert false; return }
+            let frog = f0
+            srv.stage8.ambient_store.frogs.insert(frog, xb_mobs.FrogState.new(.Temperate))
+            let .Ok((_, s1_0)) = summon_mob_raw(mut srv, "minecraft:slime", 5.5, 64.0, 4.5) else { assert false; return }
+            let slime_nbt = s1_0
+            smp_extra_set_i32(mut srv, slime_nbt, "Size", 1i32)
+            let .Ok((_, s2_0)) = summon_mob_raw(mut srv, "minecraft:slime", 4.5, 64.0, 5.5) else { assert false; return }
+            let slime_hp = s2_0
+            if srv.stage8.mobs.row_of(slime_hp) is .Some(r) {
+                if r < srv.stage8.mobs.hot.len() {
+                    let v = srv.stage8.mobs.hot.view_of_mut()
+                    v.max_hp[r] = 4.0f32
+                    v.hp[r] = 4.0f32
+                }
+            }
+            for _ in 0..40 {
+                srv.tick += 1u64
+                s8_smp_tick(mut srv)
+            }
+            assert srv.stage8.mobs.contains(slime_nbt)
+            assert srv.stage8.mobs.contains(slime_hp)
+            assert p0_mob_ground_count(srv) == 0u64
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}

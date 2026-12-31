@@ -63,8 +63,8 @@ pub fn s8_smp_tick(mut srv: ServerState) needs { xb_net.NetTransport } {
     s8_smp_tick_player_armor(mut srv)
     s8_smp_tick_trident(mut srv)
     cf_tick_taming(mut srv)
-    cf_tick_beehives(mut srv)
     s8_smp_tick_parity_stores(mut srv)
+    cf_tick_beehives(mut srv)
 }
 
 // ---------------------------------------------------------------------------
@@ -145,6 +145,10 @@ priv fn smp_state_prop_is(srv: ServerState, st: u32, key: str, val: str) -> bool
         }
     }
     false
+}
+
+priv fn smp_mob_dim(srv: ServerState, ueid: u32) -> u8 {
+    srv.stage8.entity_dims.lookup(ueid.cast_signed()) ?? 0u8
 }
 
 priv fn smp_set_block_dim(
@@ -883,6 +887,11 @@ priv fn s8_smp_tick_bee_sting_death(mut srv: ServerState) needs { xb_net.NetTran
         let ueid = buf[i]
         let stung = srv.stage8.mobs.bee_has_stung.lookup(ueid) ?? false
         if !stung || !srv.stage8.mobs.contains(ueid) {
+            continue
+        }
+        // Live bees are ticked by `smp_tick_live_bees` / `bee_tick_state`,
+        // which is the single owner of their `ticks_since_sting` counter.
+        if srv.stage8.ambient_store.bees.contains(ueid) {
             continue
         }
         let t = (srv.stage8.mobs.bee_sting_ticks.lookup(ueid) ?? 0u16) + 1u16
@@ -2877,13 +2886,17 @@ priv fn s8_drop_named_at_mob(
     ueid: u32,
     item_name: str,
     count: u8,
+    dim: u8,
 ) -> bool needs { xb_net.NetTransport } {
     if count == 0u8 {
         return false
     }
     let .Some((mx, my, mz)) = srv.stage8.mobs.pos_of(ueid) else { return false }
+    let prior = srv.stage8.pending_dim
+    srv.stage8.pending_dim = dim
     if new_item_stack_by_name(srv, item_name, count) is .Some(st) {
         let _ = drop_at(mut srv, mx, my + 0.5, mz, move st)
+        srv.stage8.pending_dim = prior
         return true
     }
     let fb_id = match item_name {
@@ -2901,7 +2914,1290 @@ priv fn s8_drop_named_at_mob(
     }
     let st = xb_menu.ItemStack.new(fb_id, count, 64u8)
     let _ = drop_at(mut srv, mx, my + 0.5, mz, move st)
+    srv.stage8.pending_dim = prior
     true
+}
+
+
+// ---------------------------------------------------------------------------
+// Live world wiring for Turtle, Breeze/Creaking, Bee/Armadillo, Sniffer/Frog
+// ---------------------------------------------------------------------------
+
+priv fn smp_dim_block_name(srv: ServerState, dim: u8, pos: xb_math.BlockPos) -> str {
+    smp_state_block_name(srv, s8_dim_block(srv, dim, pos))
+}
+
+priv fn smp_dim_los(
+    srv: ServerState,
+    dim: u8,
+    ax: f64, ay: f64, az: f64,
+    bx: f64, by: f64, bz: f64,
+) -> bool {
+    let pa = xb_math.BlockPos.new(floor_to_i32(ax), floor_to_i32(ay), floor_to_i32(az)).chunk_pos()
+    let pb = xb_math.BlockPos.new(floor_to_i32(bx), floor_to_i32(by), floor_to_i32(bz)).chunk_pos()
+    if dim == 0u8 {
+        if !srv.world.contains_chunk(pa) || !srv.world.contains_chunk(pb) { return true }
+        xb_ai.has_line_of_sight(srv.world, srv.stage8.node_table, ax, ay, az, bx, by, bz)
+    } else if dim == 1u8 {
+        if !srv.stage10.nether_world.contains_chunk(pa) || !srv.stage10.nether_world.contains_chunk(pb) { return true }
+        xb_ai.has_line_of_sight(srv.stage10.nether_world, srv.stage8.node_table, ax, ay, az, bx, by, bz)
+    } else {
+        if !srv.stage10.end_world.contains_chunk(pa) || !srv.stage10.end_world.contains_chunk(pb) { return true }
+        xb_ai.has_line_of_sight(srv.stage10.end_world, srv.stage8.node_table, ax, ay, az, bx, by, bz)
+    }
+}
+
+priv fn smp_drop_named_at_pos(
+    mut srv: ServerState,
+    x: f64, y: f64, z: f64,
+    item_name: str,
+    count: u8,
+    dim: u8,
+) -> bool needs { xb_net.NetTransport } {
+    if count == 0u8 {
+        return false
+    }
+    let prior = srv.stage8.pending_dim
+    srv.stage8.pending_dim = dim
+    if new_item_stack_by_name(srv, item_name, count) is .Some(st) {
+        let _ = drop_at(mut srv, x, y, z, move st)
+        srv.stage8.pending_dim = prior
+        return true
+    }
+    let fb_id = match item_name {
+        "minecraft:armadillo_scute" => 4201u32,
+        "minecraft:torchflower_seeds" => 4202u32,
+        "minecraft:pitcher_pod" => 4203u32,
+        "minecraft:ochre_froglight" => 4204u32,
+        "minecraft:pearlescent_froglight" => 4205u32,
+        "minecraft:verdant_froglight" => 4206u32,
+        "minecraft:slime_ball" => 4207u32,
+        "minecraft:turtle_scute" => 4211u32,
+        _ => 4200u32,
+    }
+    let st = xb_menu.ItemStack.new(fb_id, count, 64u8)
+    let _ = drop_at(mut srv, x, y, z, move st)
+    srv.stage8.pending_dim = prior
+    true
+}
+
+priv fn smp_is_air_name(name: str) -> bool {
+    name == "minecraft:air" || name == "minecraft:cave_air" || name == "minecraft:void_air"
+}
+
+priv fn smp_is_water_name(name: str) -> bool {
+    name == "minecraft:water" || name == "minecraft:bubble_column"
+}
+
+priv fn smp_player_is_riding(srv: ServerState, peid: i32) -> bool {
+    if srv.stage8.rider_vehicle.contains(peid) {
+        return true
+    }
+    if !srv.stage8.vehicle_passengers.is_empty() {
+        let ks = srv.stage8.vehicle_passengers.keys_view()
+        for i in 0..ks.len() {
+            if srv.stage8.vehicle_passengers.get_view(ks[i]) is .Some(plist) {
+                for j in 0..plist.len() {
+                    if plist[j] == peid {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn smp_armadillo_undead_kind(kind: xb_mobs.MobKind) -> bool {
+    match kind {
+        .Zombie | .Husk | .Drowned | .ZombieVillager | .ZombifiedPiglin | .Zoglin
+        | .Skeleton | .Stray | .WitherSkeleton | .Bogged | .Parched
+        | .SkeletonHorse | .ZombieHorse | .ZombieNautilus | .CamelHusk
+        | .Phantom | .Wither | .Frostbite => true,
+        _ => false,
+    }
+}
+
+pub fn smp_frog_variant(srv: ServerState, dim: u8, pos: xb_math.BlockPos) -> xb_mobs.FrogVariant {
+    let bname = ns_biome_name(srv, dim, pos)
+    // Full synced biome registries line up with vanilla tag ids; minimal
+    // fallbacks use the name table so arbitrary column biome indices stay sane.
+    if srv.biome_names.len() >= 64u64 {
+        if sf_biome_has_tag(srv, bname, "minecraft:spawns_warm_variant_frogs") {
+            return .Warm
+        }
+        if sf_biome_has_tag(srv, bname, "minecraft:spawns_cold_variant_frogs") {
+            return .Cold
+        }
+    }
+    xb_mobs.frog_variant_for_biome(bname)
+}
+
+priv fn smp_frog_variant_extra_name(var: xb_mobs.FrogVariant) -> str {
+    match var {
+        .Temperate => "minecraft:temperate",
+        .Warm => "minecraft:warm",
+        .Cold => "minecraft:cold",
+    }
+}
+
+priv fn smp_set_frog_variant(mut srv: ServerState, eid: u32, var: xb_mobs.FrogVariant) {
+    let full = smp_frog_variant_extra_name(var)
+    let bare = match var {
+        .Temperate => "temperate",
+        .Warm => "warm",
+        .Cold => "cold",
+    }
+    s8_extra_set_str(mut srv, eid, "variant", full)
+    s8_extra_set_str(mut srv, eid, "FrogVariant", bare)
+    if srv.stage8.ambient_store.frogs.contains(eid) {
+        if srv.stage8.ambient_store.frogs.remove(eid) is .Some(f0) {
+            let f = f0
+            f.variant = var
+            srv.stage8.ambient_store.frogs.insert(eid, f)
+        }
+    } else {
+        srv.stage8.ambient_store.frogs.insert(eid, xb_mobs.FrogState.new(var))
+    }
+}
+
+priv fn smp_creaking_send_state(mut srv: ServerState, eid: u32, cs: xb_mobs.CreakingState) needs { xb_net.NetTransport } {
+    if srv.play_conns.is_empty() {
+        return
+    }
+    let b = xb_proto.EntityDataBuilder.new()
+    b.push_bool(16u8, cs.can_move)
+    b.push_bool(17u8, cs.is_active)
+    b.push_bool(18u8, cs.tearing_down)
+    srv.writer.clear()
+    b.finish(eid.cast_signed()).encode(mut srv.writer)
+    tr_broadcast_to_trackers(mut srv, eid.cast_signed(), xb_proto.PLAY_CB_SET_ENTITY_DATA)
+}
+
+priv fn smp_armadillo_roll_id(state: xb_mobs.ArmadilloRollState) -> i32 {
+    match state {
+        .Idle => 0i32,
+        .Rolling => 1i32,
+        .Scared => 2i32,
+        .Unrolling => 3i32,
+    }
+}
+
+priv fn smp_bee_send_flags(
+    mut srv: ServerState,
+    eid: u32,
+    has_nectar: bool,
+    has_stung: bool,
+) needs { xb_net.NetTransport } {
+    if srv.play_conns.is_empty() {
+        return
+    }
+    let bits: u8 = (if has_nectar { 8u8 } else { 0u8 }) | (if has_stung { 4u8 } else { 0u8 })
+    let b = xb_proto.EntityDataBuilder.new()
+    b.push_byte(18u8, bits)
+    srv.writer.clear()
+    b.finish(eid.cast_signed()).encode(mut srv.writer)
+    tr_broadcast_to_trackers(mut srv, eid.cast_signed(), xb_proto.PLAY_CB_SET_ENTITY_DATA)
+}
+
+priv fn smp_armadillo_send_state(mut srv: ServerState, eid: u32, state: xb_mobs.ArmadilloRollState) needs { xb_net.NetTransport } {
+    if srv.play_conns.is_empty() {
+        return
+    }
+    let b = xb_proto.EntityDataBuilder.new()
+    b.w.write_u8(18u8)
+    b.w.write_varint(36i32)
+    b.w.write_varint(smp_armadillo_roll_id(state))
+    srv.writer.clear()
+    b.finish(eid.cast_signed()).encode(mut srv.writer)
+    tr_broadcast_to_trackers(mut srv, eid.cast_signed(), xb_proto.PLAY_CB_SET_ENTITY_DATA)
+}
+
+priv fn smp_creaking_spread_resin(
+    mut srv: ServerState,
+    dim: u8,
+    heart: xb_math.BlockPos,
+) -> u32 needs { xb_net.NetTransport } {
+    let .Some((_, resin_base)) = s6_resolve_block_state(srv, "minecraft:resin_clump") else { return 0u32 }
+    let placed: u32 = 0u32
+    let dirs: [(i32, i32, i32, str); 6] = [
+        (1, 0, 0, "east"), (-1, 0, 0, "west"),
+        (0, 1, 0, "up"), (0, -1, 0, "down"),
+        (0, 0, 1, "south"), (0, 0, -1, "north"),
+    ]
+    let radius = 4i32
+    for dx in -radius..=radius {
+        if placed >= 2u32 { break }
+        for dy in -radius..=radius {
+            if placed >= 2u32 { break }
+            for dz in -radius..=radius {
+                if placed >= 2u32 { break }
+                if dx * dx + dy * dy + dz * dz > radius * radius { continue }
+                let lp = xb_math.BlockPos.new(heart.x + dx, heart.y + dy, heart.z + dz)
+                let lname = smp_dim_block_name(srv, dim, lp)
+                if lname != "minecraft:pale_oak_log" && lname != "minecraft:pale_oak_wood"
+                    && lname != "minecraft:stripped_pale_oak_log" && lname != "minecraft:stripped_pale_oak_wood" {
+                    continue
+                }
+                for di in 0..6u64 {
+                    let d = dirs[di]
+                    let np = xb_math.BlockPos.new(lp.x + d.0, lp.y + d.1, lp.z + d.2)
+                    let nname = smp_dim_block_name(srv, dim, np)
+                    if !smp_is_air_name(nname) && !smp_is_water_name(nname) {
+                        continue
+                    }
+                    let mut_state = if smp_is_water_name(nname) {
+                        match s6_state_with_prop(srv, resin_base, "waterlogged", "true") {
+                            .Some(st) => st,
+                            .None => resin_base,
+                        }
+                    } else {
+                        resin_base
+                    }
+                    let face = match (d.0, d.1, d.2) {
+                        (1, _, _) => "west",
+                        (-1, _, _) => "east",
+                        (_, 1, _) => "down",
+                        (_, -1, _) => "up",
+                        (_, _, 1) => "north",
+                        _ => "south",
+                    }
+                    let final_state = match s6_state_with_prop(srv, mut_state, face, "true") {
+                        .Some(st) => st,
+                        .None => mut_state,
+                    }
+                    if smp_set_block_dim(mut srv, dim, np, final_state) {
+                        placed += 1u32
+                        break
+                    }
+                }
+            }
+        }
+    }
+    placed
+}
+
+priv fn smp_find_survival_player(
+    srv: ServerState,
+    dim: u8,
+    x: f64, y: f64, z: f64,
+    max_dist: f64,
+    need_los: bool,
+) -> Option<(u32, f64, f64, f64, f64)> {
+    let best: Option<(u32, f64, f64, f64, f64)> = .None
+    let best_d2 = max_dist * max_dist
+    let pconns = srv.play_conns.items_view()
+    for i in 0..pconns.len() {
+        if srv.sessions.get_view(pconns[i]) is .Some(ps) {
+            if ps.vitals.dead || (ps.vitals.gamemode != .Survival && ps.vitals.gamemode != .Adventure) {
+                continue
+            }
+            let pdim = s8_dim_to_u8(stage10_player_dim(srv.stage10, pconns[i]))
+            if pdim != dim { continue }
+            let tx = ps.x
+            let ty = ps.y + 0.9
+            let tz = ps.z
+            let dx = tx - x
+            let dy = ty - y
+            let dz = tz - z
+            let d2 = dx * dx + dy * dy + dz * dz
+            if d2 > best_d2 { continue }
+            if need_los && !smp_dim_los(srv, dim, x, y, z, ps.x, ps.y + 1.62, ps.z) {
+                continue
+            }
+            if best is .None || d2 < best_d2 {
+                best_d2 = d2
+                best = .Some((ps.entity_id.cast_unsigned(), tx, ty, tz, d2))
+            }
+        }
+    }
+    best
+}
+
+priv fn smp_bee_scan_flower(
+    srv: ServerState,
+    dim: u8,
+    x: f64, y: f64, z: f64,
+) -> Option<xb_math.BlockPos> {
+    let bx = floor_to_i32(x)
+    let by = floor_to_i32(y)
+    let bz = floor_to_i32(z)
+    let best: Option<xb_math.BlockPos> = .None
+    let best_d2 = 1000000i32
+    for dx in -5i32..=5i32 {
+        for dz in -5i32..=5i32 {
+            if dx.abs() + dz.abs() > 5i32 { continue }
+            for dy in -2i32..=2i32 {
+                let bp = xb_math.BlockPos.new(bx + dx, by + dy, bz + dz)
+                let st = s8_dim_block(srv, dim, bp)
+                if st == 0u32 { continue }
+                let name = smp_state_block_name(srv, st)
+                if !xb_mobs.bee_is_flower_block(name) { continue }
+                let d2 = dx * dx + dy * dy * 4 + dz * dz
+                if best is .None || d2 < best_d2 {
+                    best_d2 = d2
+                    best = .Some(bp)
+                }
+            }
+        }
+    }
+    best
+}
+
+priv fn smp_bee_find_crop(
+    srv: ServerState,
+    dim: u8,
+    bx: i32, by: i32, bz: i32,
+) -> (bool, xb_math.BlockPos, str) {
+    let dirs: [(i32, i32, i32); 6] = [
+        (0, -1, 0), (0, -2, 0),
+        (1, -1, 0), (-1, -1, 0), (0, -1, 1), (0, -1, -1),
+    ]
+    for i in 0..6u64 {
+        let d = dirs[i]
+        let mut_bp = xb_math.BlockPos.new(bx + d.0, by + d.1, bz + d.2)
+        let mut_st = s8_dim_block(srv, dim, mut_bp)
+        if mut_st == 0u32 { continue }
+        let mut_name = smp_state_block_name(srv, mut_st)
+        // Pitcher crops are a two-block plant: a bee hitting the upper half
+        // resolves the lower half (age lives there).
+        if mut_name == "minecraft:pitcher_crop" && smp_state_prop_is(srv, mut_st, "half", "upper") {
+            let lower = xb_math.BlockPos.new(mut_bp.x, mut_bp.y - 1, mut_bp.z)
+            let lst = s8_dim_block(srv, dim, lower)
+            let lname = smp_state_block_name(srv, lst)
+            if lname != "minecraft:pitcher_crop" || !smp_state_prop_is(srv, lst, "half", "lower") {
+                continue
+            }
+            mut_bp = lower
+            mut_st = lst
+            mut_name = lname
+        }
+        if !xb_mobs.bee_is_fertilizable_crop(mut_name) { continue }
+        let age = s6_prop_i32(srv, mut_st, "age")
+        let mut_eligible = false
+        if xb_mobs.bee_crop_next_age(mut_name, age) is .Some(_) {
+            mut_eligible = true
+        } else if mut_name == "minecraft:torchflower_crop" && age >= 1i32 {
+            // TorchflowerCropBlock at AGE_1 grows into the torchflower block.
+            mut_eligible = true
+        }
+        if !mut_eligible { continue }
+        return (true, mut_bp, mut_name)
+    }
+    (false, xb_math.BlockPos.new(bx, by, bz), "")
+}
+
+priv fn smp_bee_find_hive(
+    srv: ServerState,
+    dim: u8,
+    x: f64, y: f64, z: f64,
+) -> Option<xb_math.BlockPos> {
+    if dim != srv.active_dim || srv.stage6.block_entities.entries.is_empty() {
+        return .None
+    }
+    let bx = floor_to_i32(x)
+    let by = floor_to_i32(y)
+    let bz = floor_to_i32(z)
+    let best: Option<xb_math.BlockPos> = .None
+    let best_d2 = 33i32 * 33i32
+    let kv = srv.stage6.block_entities.entries.keys_view()
+    for i in 0..kv.len() {
+        let pos = xb_math.BlockPos.unpack_long(kv[i])
+        let dx = pos.x - bx
+        let dy = pos.y - by
+        let dz = pos.z - bz
+        let d2 = dx * dx + dy * dy + dz * dz
+        if d2 > best_d2 { continue }
+        let name = smp_dim_block_name(srv, dim, pos)
+        if !xb_mobs.bee_is_hive_block(name) { continue }
+        if best is .None || d2 < best_d2 {
+            best_d2 = d2
+            best = .Some(pos)
+        }
+    }
+    best
+}
+
+priv fn smp_tick_live_breezes(mut srv: ServerState) needs { xb_net.NetTransport } {
+    if srv.stage8.hostile_store.breezes.is_empty() {
+        return
+    }
+    let ids: Vec<u32> = []
+    {
+        let ks = srv.stage8.hostile_store.breezes.keys_view()
+        for i in 0..ks.len() {
+            ids.push(ks[i])
+        }
+    }
+    for i in 0..ids.len() {
+        let eid = ids[i]
+        if !srv.stage8.mobs.contains(eid) {
+            let _ = srv.stage8.hostile_store.breezes.remove(eid)
+            continue
+        }
+        let .Some(row) = srv.stage8.mobs.row_of(eid) else { continue }
+        let row_len = srv.stage8.mobs.hot.len()
+        if row >= row_len { continue }
+        let bx: f64 = 0.0
+        let by: f64 = 0.0
+        let bz: f64 = 0.0
+        let on_ground: bool = false
+        let vy: f64 = 0.0
+        {
+            let v = srv.stage8.mobs.hot.view_of()
+            bx = v.x[row]
+            by = v.y[row]
+            bz = v.z[row]
+            on_ground = v.on_ground[row]
+            vy = v.vy[row]
+        }
+        let dim = srv.stage8.entity_dims.lookup(eid.cast_signed()) ?? 0u8
+        let mut_grounded = on_ground
+        if !mut_grounded && vy.abs() < 0.05 {
+            let below = xb_math.BlockPos.new(floor_to_i32(bx), floor_to_i32(by) - 1, floor_to_i32(bz))
+            if s8_state_is_solid(srv, s8_dim_block(srv, dim, below)) {
+                mut_grounded = true
+            }
+        }
+        let spec = xb_mobs.mob_spec(.Breeze)
+        let in_water = smp_mob_in_waterlike(srv, dim, bx, by, bz, spec.width, spec.height)
+        let cy = by + spec.height * 0.5
+        let target_opt = smp_find_survival_player(srv, dim, bx, cy, bz, xb_mobs.BREEZE_TARGET_RANGE, true)
+        let has_target = target_opt.is_some()
+        let tx: f64 = match target_opt { .Some(t) => t.1, .None => 0.0 }
+        let ty: f64 = match target_opt { .Some(t) => t.2, .None => 0.0 }
+        let tz: f64 = match target_opt { .Some(t) => t.3, .None => 0.0 }
+        if target_opt is .Some(t) {
+            let v = srv.stage8.mobs.hot.view_of_mut()
+            v.target_entity_id[row] = t.0
+        } else {
+            let v = srv.stage8.mobs.hot.view_of_mut()
+            v.target_entity_id[row] = 0u32
+        }
+        let .Some(st0) = srv.stage8.hostile_store.breezes.remove(eid) else { continue }
+        let bs = st0
+        let act = xb_mobs.breeze_tick(mut bs, bx, by, bz, has_target, tx, ty, tz, mut_grounded, in_water, mut srv.stage8.nat_rng)
+        srv.stage8.hostile_store.breezes.insert(eid, bs)
+        match act {
+            .BreezeJump { vx, vy, vz } => {
+                if srv.stage8.mobs.row_of(eid) is .Some(r) {
+                    if r < srv.stage8.mobs.hot.len() {
+                        let v = srv.stage8.mobs.hot.view_of_mut()
+                        v.vx[r] = vx
+                        v.vy[r] = vy
+                        v.vz[r] = vz
+                    }
+                }
+            },
+            .BreezeShootWindCharge { vx, vy, vz } => {
+                let nbt = xb_nbt.NbtCompound.new()
+                let mot = xb_nbt.NbtList.new()
+                mot.push(.Double(vx))
+                mot.push(.Double(vy))
+                mot.push(.Double(vz))
+                nbt.put_list("Motion", move mot)
+                let spawn_y = by + spec.height * 0.5 + 0.3 + 0.15625
+                let peid = et_spawn_announced(mut srv, "minecraft:breeze_wind_charge", dim, bx, spawn_y, bz, .Some(move nbt))
+                if peid >= 0 {
+                    let m = s8_extra_meta_of(srv, peid, S8_EXTRA_BREEZE_WIND_CHARGE)
+                    m.owner_eid = eid.cast_signed()
+                    m.accel_power = 0.0
+                    s8_extra_meta_put(mut srv, peid, m)
+                }
+                broadcast_dimension_sound(mut srv, .Some(dim), "minecraft:entity.breeze.shoot", xb_proto.SOUND_SRC_HOSTILE, bx, cy, bz, 1.5f32, 1.0f32, .None)
+            },
+            .BreezeSlide { dir_x, dir_z } => {
+                if srv.stage8.mobs.row_of(eid) is .Some(r) {
+                    if r < srv.stage8.mobs.hot.len() {
+                        let v = srv.stage8.mobs.hot.view_of_mut()
+                        if mut_grounded {
+                            v.vx[r] += dir_x * 0.15
+                            v.vz[r] += dir_z * 0.15
+                        }
+                    }
+                }
+            },
+            _ => {},
+        }
+        // Deflect non-wind-charge projectiles overlapping the breeze.
+        if !srv.stage8.extras.is_empty() {
+            let hw = spec.width * 0.5 + 0.45
+            let n = srv.stage8.extras.len()
+            let defl: Vec<u64> = []
+            for xi in 0..n {
+                let e = srv.stage8.extras[xi]
+                if !e.alive || e.dim != dim { continue }
+                if e.kind == S8_EXTRA_WIND_CHARGE || e.kind == S8_EXTRA_BREEZE_WIND_CHARGE { continue }
+                if e.x < bx - hw || e.x > bx + hw || e.z < bz - hw || e.z > bz + hw { continue }
+                if e.y < by - 0.4 || e.y > by + spec.height + 0.6 { continue }
+                let pk: u8 = if e.kind == S8_EXTRA_TRIDENT { xb_mobs.BREEZE_PROJ_TRIDENT }
+                    else if e.kind == S8_EXTRA_SNOWBALL { xb_mobs.BREEZE_PROJ_SNOWBALL }
+                    else if e.kind == S8_EXTRA_EGG { xb_mobs.BREEZE_PROJ_EGG }
+                    else if e.kind == S8_EXTRA_FIREBALL || e.kind == S8_EXTRA_SMALL_FIREBALL { xb_mobs.BREEZE_PROJ_FIREBALL }
+                    else if e.kind == S8_EXTRA_SHULKER_BULLET { xb_mobs.BREEZE_PROJ_SHULKER_BULLET }
+                    else if e.kind == S8_EXTRA_LLAMA_SPIT { xb_mobs.BREEZE_PROJ_LLAMA_SPIT }
+                    else if e.kind == S8_EXTRA_FIREWORK { xb_mobs.BREEZE_PROJ_FIREWORK }
+                    else if s8_is_arrow(e.kind) { xb_mobs.BREEZE_PROJ_ARROW }
+                    else { 0u8 }
+                if pk == 0u8 || !xb_mobs.breeze_should_deflect_projectile(pk) { continue }
+                defl.push(xi)
+            }
+            for k in 0..defl.len() {
+                let xi = defl[k]
+                let e0 = srv.stage8.extras[xi]
+                let (vx, vy, vz) = xb_mobs.breeze_deflect_velocity(e0.vx, e0.vy, e0.vz, mut srv.stage8.nat_rng)
+                let ne = e0
+                ne.vx = vx
+                ne.vy = vy
+                ne.vz = vz
+                ne.in_ground = false
+                srv.stage8.extras[xi] = ne
+                let m0 = s8_extra_meta_of(srv, e0.entity_id, e0.kind)
+                let m = m0
+                m.owner_eid = eid.cast_signed()
+                s8_extra_meta_put(mut srv, e0.entity_id, m)
+                srv.writer.clear()
+                xb_proto.SetEntityMotion { id: e0.entity_id, vx, vy, vz }.encode(mut srv.writer)
+                tr_broadcast_to_trackers(mut srv, e0.entity_id, xb_proto.PLAY_CB_SET_ENTITY_MOTION)
+                broadcast_dimension_sound(mut srv, .Some(dim), "minecraft:entity.breeze.deflect", xb_proto.SOUND_SRC_HOSTILE, e0.x, e0.y, e0.z, 1.0f32, 1.0f32, .None)
+            }
+        }
+    }
+}
+
+priv fn smp_tick_live_bees(mut srv: ServerState, is_night: bool, is_raining: bool) needs { xb_net.NetTransport } {
+    if srv.stage8.ambient_store.bees.is_empty() {
+        return
+    }
+    let ids: Vec<u32> = []
+    {
+        let ks = srv.stage8.ambient_store.bees.keys_view()
+        for i in 0..ks.len() {
+            ids.push(ks[i])
+        }
+    }
+    for i in 0..ids.len() {
+        let eid = ids[i]
+        if !srv.stage8.mobs.contains(eid) {
+            let _ = srv.stage8.ambient_store.bees.remove(eid)
+            continue
+        }
+        let .Some((bx, by, bz)) = srv.stage8.mobs.pos_of(eid) else { continue }
+        let dim = srv.stage8.entity_dims.lookup(eid.cast_signed()) ?? 0u8
+        let .Some(b0) = srv.stage8.ambient_store.bees.remove(eid) else { continue }
+        let b = b0
+        let .Some(row) = srv.stage8.mobs.row_of(eid) else { continue }
+        if row < srv.stage8.mobs.hot.len() {
+            let hv = srv.stage8.mobs.hot.view_of()
+            if hv.target_entity_id[row] != 0u32 && b.angry_target_id == 0u32 {
+                b.angry_target_id = hv.target_entity_id[row]
+                if b.anger_ticks == 0u16 {
+                    b.anger_ticks = 400u16
+                }
+            }
+            if hv.anger_ticks[row] > b.anger_ticks && b.angry_target_id != 0u32 {
+                b.anger_ticks = hv.anger_ticks[row]
+            }
+        }
+        let stay_out_extra = cf_extra_i32(srv, eid, "StayOutOfHive", 0)
+        if stay_out_extra > 0i32 {
+            let capped = if stay_out_extra > 65535i32 { 65535u16 } else { stay_out_extra.to_u16() }
+            if capped > b.stay_out_of_hive_countdown {
+                b.stay_out_of_hive_countdown = capped
+            }
+        }
+        let stung_now = srv.stage8.mobs.bee_has_stung.lookup(eid) ?? false
+        if stung_now {
+            b.has_stung = true
+            if !srv.stage8.mobs.bee_sting_ticks.is_empty() {
+                let st = srv.stage8.mobs.bee_sting_ticks.lookup(eid) ?? 0u16
+                if st > b.ticks_since_sting {
+                    b.ticks_since_sting = st
+                }
+            }
+        }
+        let bx_i = floor_to_i32(bx)
+        let by_i = floor_to_i32(by)
+        let bz_i = floor_to_i32(bz)
+        let mut_flower_ok = false
+        if b.flower_pos is .Some(fp) {
+            let name = smp_dim_block_name(srv, dim, fp)
+            if xb_mobs.bee_is_flower_block(name) {
+                let dx = bx - (fp.x.to_f64() + 0.5)
+                let dy = by - (fp.y.to_f64() + 0.5)
+                let dz = bz - (fp.z.to_f64() + 0.5)
+                if dx * dx + dy * dy + dz * dz <= 36.0 {
+                    mut_flower_ok = true
+                }
+            }
+        }
+        if !mut_flower_ok {
+            let scan_due = (srv.tick + eid.to_u64()) % 20u64 == 0u64
+            if scan_due {
+                let found = smp_bee_scan_flower(srv, dim, bx, by, bz)
+                b.flower_pos = found
+                mut_flower_ok = found.is_some()
+            } else {
+                b.flower_pos = .None
+            }
+        }
+        let hovering_flower = mut_flower_ok
+        let (near_crop, crop_pos, crop_name) = if b.has_nectar {
+            smp_bee_find_crop(srv, dim, bx_i, by_i, bz_i)
+        } else {
+            (false, xb_math.BlockPos.new(bx_i, by_i, bz_i), "")
+        }
+        let res = xb_mobs.bee_tick_state(mut b, hovering_flower, near_crop, crop_name, is_night, is_raining, mut srv.stage8.nat_rng)
+        if stay_out_extra > 0i32 && b.stay_out_of_hive_countdown.to_i32() < stay_out_extra {
+            smp_extra_set_i32(mut srv, eid, "StayOutOfHive", b.stay_out_of_hive_countdown.to_i32())
+        }
+        if res.pollinated {
+            cf_set_extra_bool(mut srv, eid, "HasNectar", true)
+            s8_sync_mob_metadata(mut srv, eid)
+            smp_bee_send_flags(mut srv, eid, true, b.has_stung)
+        }
+        if res.fertilized_crop {
+            let mut_crop_pos = crop_pos
+            let mut_st = s8_dim_block(srv, dim, mut_crop_pos)
+            let mut_name = smp_state_block_name(srv, mut_st)
+            let mut_have_crop = true
+            if mut_name == "minecraft:pitcher_crop" && smp_state_prop_is(srv, mut_st, "half", "upper") {
+                let lower = xb_math.BlockPos.new(mut_crop_pos.x, mut_crop_pos.y - 1, mut_crop_pos.z)
+                let lst = s8_dim_block(srv, dim, lower)
+                let lname = smp_state_block_name(srv, lst)
+                if lname == "minecraft:pitcher_crop" && smp_state_prop_is(srv, lst, "half", "lower") {
+                    mut_crop_pos = lower
+                    mut_st = lst
+                    mut_name = lname
+                } else {
+                    mut_have_crop = false
+                }
+            }
+            if mut_have_crop {
+                let age = s6_prop_i32(srv, mut_st, "age")
+                if mut_name == "minecraft:torchflower_crop" && age >= 1i32 {
+                    if s6_resolve_block_state(srv, "minecraft:torchflower") is .Some((_, fl)) {
+                        let _ = smp_set_block_dim(mut srv, dim, mut_crop_pos, fl)
+                    }
+                } else if xb_mobs.bee_crop_next_age(mut_name, age) is .Some(next_age) {
+                    if mut_name == "minecraft:pitcher_crop" && (next_age == 3i32 || next_age == 4i32) {
+                        let above = xb_math.BlockPos.new(mut_crop_pos.x, mut_crop_pos.y + 1, mut_crop_pos.z)
+                        let above_name = smp_dim_block_name(srv, dim, above)
+                        let mut_above_ok = smp_is_air_name(above_name)
+                        if !mut_above_ok && above_name == "minecraft:pitcher_crop" {
+                            let ast = s8_dim_block(srv, dim, above)
+                            if smp_state_prop_is(srv, ast, "half", "upper") {
+                                mut_above_ok = true
+                            }
+                        }
+                        if mut_above_ok {
+                            let lower_ns = s6_state_with_prop(srv, mut_st, "age", "$next_age")
+                            let mut_upper_ns: Option<u32> = .None
+                            if s6_resolve_block_state(srv, "minecraft:pitcher_crop") is .Some((_, pbase)) {
+                                if s6_state_with_prop(srv, pbase, "half", "upper") is .Some(us0) {
+                                    if s6_state_with_prop(srv, us0, "age", "$next_age") is .Some(us) {
+                                        mut_upper_ns = .Some(us)
+                                    }
+                                }
+                            }
+                            if lower_ns is .Some(lns) && mut_upper_ns is .Some(uns) {
+                                let _ = smp_set_block_dim(mut srv, dim, mut_crop_pos, lns)
+                                let _ = smp_set_block_dim(mut srv, dim, above, uns)
+                            }
+                        }
+                    } else {
+                        if s6_state_with_prop(srv, mut_st, "age", "$next_age") is .Some(ns) {
+                            let _ = smp_set_block_dim(mut srv, dim, mut_crop_pos, ns)
+                        }
+                    }
+                }
+            }
+        }
+        if res.sting_died {
+            let hp = srv.stage8.mobs.hp_of(eid) ?? 0.0f32
+            if hp > 0.0f32 {
+                let _ = smp_hurt_mob(mut srv, eid, hp, .Generic)
+            }
+        }
+        // Carry the live anger/sting state back to the hot table.
+        if srv.stage8.mobs.row_of(eid) is .Some(r) {
+            if r < srv.stage8.mobs.hot.len() {
+                if b.angry_target_id != 0u32 {
+                    let v = srv.stage8.mobs.hot.view_of_mut()
+                    if v.target_entity_id[r] == 0u32 || v.target_entity_id[r] != b.angry_target_id {
+                        v.target_entity_id[r] = b.angry_target_id
+                    }
+                    if b.anger_ticks > 0u16 {
+                        v.anger_ticks[r] = b.anger_ticks
+                    }
+                } else if b.anger_ticks == 0u16 {
+                    let v = srv.stage8.mobs.hot.view_of_mut()
+                    if v.target_entity_id[r] != 0u32 && v.anger_ticks[r] == 0u16 {
+                        v.target_entity_id[r] = 0u32
+                    }
+                }
+            }
+        }
+        if b.has_stung {
+            let _ = srv.stage8.mobs.bee_has_stung.insert(eid, true)
+            let _ = srv.stage8.mobs.bee_sting_ticks.insert(eid, b.ticks_since_sting)
+            if b.ticks_since_sting <= 1u16 {
+                smp_bee_send_flags(mut srv, eid, b.has_nectar, true)
+            }
+        }
+        // Hives live in the active dimension's block-entity table. A bee in
+        // any other dimension must forget its hive so it can never mutate the
+        // Overworld table or be teleported into another dimension.
+        if b.hive_pos is .Some(_) && dim != srv.active_dim {
+            b.hive_pos = .None
+        }
+        // Hive homing/entry.
+        let mut_entered = false
+        if res.wants_hive && dim == srv.active_dim && cf_extra_i32(srv, eid, "StayOutOfHive", 0) <= 0 {
+            if b.hive_pos is .None {
+                if (srv.tick + eid.to_u64()) % 20u64 == 0u64 {
+                    let found = smp_bee_find_hive(srv, dim, bx, by, bz)
+                    if found is .Some(hp) {
+                        b.hive_pos = .Some(hp)
+                    }
+                }
+            }
+            if b.hive_pos is .Some(hp) {
+                let hname = smp_dim_block_name(srv, dim, hp)
+                if !xb_mobs.bee_is_hive_block(hname) {
+                    b.hive_pos = .None
+                } else {
+                    let hcx = hp.x.to_f64() + 0.5
+                    let hcy = hp.y.to_f64() + 0.5
+                    let hcz = hp.z.to_f64() + 0.5
+                    let dx = bx - hcx
+                    let dy = by - hcy
+                    let dz = bz - hcz
+                    let d2 = dx * dx + dy * dy + dz * dz
+                    if d2 <= 6.25 {
+                        if cf_extra_i32(srv, eid, "StayOutOfHive", 0) <= 0 {
+                            if b.has_nectar {
+                                cf_set_extra_bool(mut srv, eid, "HasNectar", true)
+                            }
+                            if !srv.stage6.block_entities.entries.contains(hp.pack_long()) {
+                                let hst = s8_dim_block(srv, dim, hp)
+                                let _ = s6_create_block_entity(mut srv, hp, hname, hst)
+                            }
+                            if cf_bee_enter_hive(mut srv, eid, hp) {
+                                mut_entered = true
+                            }
+                        }
+                    } else {
+                        let spd = xb_mobs.mob_spec(.Bee).movement_speed
+                        xb_mobs.mob_walk_to(mut srv.stage8.mobs, eid, hcx, hcy, hcz, spd)
+                    }
+                }
+            }
+        }
+        if mut_entered {
+            continue
+        }
+        // Reinsert unless the mob died/despawned during this tick.
+        if srv.stage8.mobs.contains(eid) {
+            srv.stage8.ambient_store.bees.insert(eid, b)
+        }
+    }
+}
+
+priv fn smp_tick_live_armadillos(mut srv: ServerState) needs { xb_net.NetTransport } {
+    if srv.stage8.ambient_store.armadillos.is_empty() {
+        return
+    }
+    let ids: Vec<u32> = []
+    {
+        let ks = srv.stage8.ambient_store.armadillos.keys_view()
+        for i in 0..ks.len() {
+            ids.push(ks[i])
+        }
+    }
+    let interval = xb_mobs.ARMADILLO_SCARE_CHECK_INTERVAL
+    let mut_any_due = false
+    for i in 0..ids.len() {
+        if ((srv.tick + ids[i].to_u64()) % interval) == 0u64 {
+            mut_any_due = true
+            break
+        }
+    }
+    let undead: Vec<(u8, f64, f64, f64)> = []
+    if mut_any_due && !srv.stage8.mobs.is_empty() {
+        let n = srv.stage8.mobs.hot.len()
+        let v = srv.stage8.mobs.hot.view_of()
+        for i in 0..n {
+            if !v.alive[i] { continue }
+            let .Some(k) = xb_mobs.MobKind.from_id(v.kind_id[i]) else { continue }
+            if !smp_armadillo_undead_kind(k) { continue }
+            let d = srv.stage8.entity_dims.lookup(v.entity_id[i].cast_signed()) ?? 0u8
+            undead.push((d, v.x[i], v.y[i], v.z[i]))
+        }
+    }
+    for i in 0..ids.len() {
+        let eid = ids[i]
+        if !srv.stage8.mobs.contains(eid) {
+            let _ = srv.stage8.ambient_store.armadillos.remove(eid)
+            continue
+        }
+        let .Some((ax, ay, az)) = srv.stage8.mobs.pos_of(eid) else { continue }
+        let dim = srv.stage8.entity_dims.lookup(eid.cast_signed()) ?? 0u8
+        let .Some(a0) = srv.stage8.ambient_store.armadillos.remove(eid) else { continue }
+        let a = a0
+        let mut_threat = false
+        let pconns = srv.play_conns.items_view()
+        for pi in 0..pconns.len() {
+            if mut_threat { break }
+            if srv.sessions.get_view(pconns[pi]) is .Some(ps) {
+                if ps.vitals.dead || (ps.vitals.gamemode != .Survival && ps.vitals.gamemode != .Adventure) {
+                    continue
+                }
+                let pdim = s8_dim_to_u8(stage10_player_dim(srv.stage10, pconns[pi]))
+                if pdim != dim { continue }
+                if xb_mobs.armadillo_is_threat(ps.sprinting, smp_player_is_riding(srv, ps.entity_id), false, ps.x - ax, ps.y - ay, ps.z - az) {
+                    mut_threat = true
+                    break
+                }
+            }
+        }
+        let scan_due = ((srv.tick + eid.to_u64()) % interval) == 0u64
+        if scan_due {
+            let mut_undead_threat = false
+            for ui in 0..undead.len() {
+                let u = undead[ui]
+                if u.0 == dim && xb_mobs.armadillo_is_threat(false, false, true, u.1 - ax, u.2 - ay, u.3 - az) {
+                    mut_undead_threat = true
+                    break
+                }
+            }
+            a.undead_threat = mut_undead_threat
+        }
+        if !mut_threat && a.undead_threat {
+            mut_threat = true
+        }
+        let mut_moving = false
+        if srv.stage8.mobs.row_of(eid) is .Some(r) {
+            if r < srv.stage8.mobs.hot.len() {
+                let v = srv.stage8.mobs.hot.view_of()
+                mut_moving = xb_mobs.armadillo_is_moving(v.vx[r], v.vz[r])
+            }
+        }
+        let is_baby = s8_mob_is_baby(srv, eid)
+        let prev = a.roll_state
+        let res = xb_mobs.armadillo_tick_world(mut a, mut_threat, is_baby, mut_moving, mut srv.stage8.nat_rng)
+        if res.shed_scute {
+            let _ = s8_drop_named_at_mob(mut srv, eid, "minecraft:armadillo_scute", 1u8, dim)
+            broadcast_dimension_sound(mut srv, .Some(dim), "minecraft:entity.armadillo.scute_drop", xb_proto.SOUND_SRC_NEUTRAL, ax, ay + 0.5, az, 1.0f32, 1.0f32, .None)
+        }
+        if res.roll_changed {
+            let rs = smp_armadillo_roll_id(a.roll_state)
+            smp_extra_set_i32(mut srv, eid, "RollState", rs)
+            smp_armadillo_send_state(mut srv, eid, a.roll_state)
+        }
+        let _ = prev
+        srv.stage8.ambient_store.armadillos.insert(eid, a)
+    }
+}
+
+priv fn smp_tick_live_sniffers(mut srv: ServerState) needs { xb_net.NetTransport } {
+    if srv.stage8.ambient_store.sniffers.is_empty() {
+        return
+    }
+    let ids: Vec<u32> = []
+    {
+        let ks = srv.stage8.ambient_store.sniffers.keys_view()
+        for i in 0..ks.len() {
+            ids.push(ks[i])
+        }
+    }
+    for i in 0..ids.len() {
+        let eid = ids[i]
+        if !srv.stage8.mobs.contains(eid) {
+            let _ = srv.stage8.ambient_store.sniffers.remove(eid)
+            continue
+        }
+        let .Some((sx, sy, sz)) = srv.stage8.mobs.pos_of(eid) else { continue }
+        let dim = srv.stage8.entity_dims.lookup(eid.cast_signed()) ?? 0u8
+        let .Some(sn) = srv.stage8.ambient_store.sniffers.remove(eid) else { continue }
+        let bx = floor_to_i32(sx)
+        let by = floor_to_i32(sy)
+        let bz = floor_to_i32(sz)
+        let spec = xb_mobs.mob_spec(.Sniffer)
+        let in_water = smp_mob_in_waterlike(srv, dim, sx, sy, sz, spec.width, spec.height)
+        let below = xb_math.BlockPos.new(bx, by - 1, bz)
+        let mut_dig_pos = below
+        let mut_ground_name = smp_dim_block_name(srv, dim, below)
+        if !xb_mobs.sniffer_is_diggable_block(mut_ground_name) {
+            let yaw = if srv.stage8.mobs.row_of(eid) is .Some(r) {
+                if r < srv.stage8.mobs.hot.len() { srv.stage8.mobs.hot.view_of().yaw[r] } else { 0.0f32 }
+            } else { 0.0f32 }
+            let yr = yaw.to_f64() * xb_math.DEG_TO_RAD.to_f64()
+            let fx = -std.f64.sin(yr)
+            let fz = std.f64.cos(yr)
+            let fbx = floor_to_i32(sx + fx * 1.5)
+            let fbz = floor_to_i32(sz + fz * 1.5)
+            let fwd = xb_math.BlockPos.new(fbx, by - 1, fbz)
+            let fname = smp_dim_block_name(srv, dim, fwd)
+            if xb_mobs.sniffer_is_diggable_block(fname) {
+                mut_dig_pos = fwd
+                mut_ground_name = fname
+            }
+        }
+        let above_cell = xb_math.BlockPos.new(mut_dig_pos.x, mut_dig_pos.y + 1, mut_dig_pos.z)
+        let above_name = smp_dim_block_name(srv, dim, above_cell)
+        let mut_above_clear = smp_is_air_name(above_name)
+        if !mut_above_clear && mut_dig_pos.x == bx && mut_dig_pos.y == by - 1 && mut_dig_pos.z == bz {
+            if !s8_state_is_solid(srv, s8_dim_block(srv, dim, above_cell)) {
+                mut_above_clear = true
+            }
+        }
+        let head_cell = xb_math.BlockPos.new(bx, by + 1, bz)
+        let head_clear = !s8_state_is_solid(srv, s8_dim_block(srv, dim, head_cell))
+        let has_space = mut_above_clear && head_clear
+        let is_baby = s8_mob_is_baby(srv, eid)
+        let mut_diggable = xb_mobs.sniffer_is_diggable_block(mut_ground_name)
+        let can_sniff = !in_water && has_space && !is_baby && mut_diggable
+        let arrived = has_space && !is_baby && mut_diggable
+        let pos_opt: Option<xb_math.BlockPos> = if has_space && !is_baby && mut_diggable {
+            .Some(mut_dig_pos)
+        } else {
+            .None
+        }
+        let dropped = xb_mobs.sniffer_tick(mut sn, dim, can_sniff, arrived, pos_opt, mut_ground_name, mut srv.stage8.nat_rng)
+        if dropped is .Some(item) {
+            let head_pos = if srv.stage8.mobs.pos_of(eid) is .Some((hx, hy, hz)) { (hx, hy + 1.2, hz) } else { (sx, sy + 1.0, sz) }
+            let _ = smp_drop_named_at_pos(mut srv, head_pos.0, head_pos.1, head_pos.2, item, 1u8, dim)
+            broadcast_dimension_sound(mut srv, .Some(dim), "minecraft:entity.sniffer.drop_seed", xb_proto.SOUND_SRC_NEUTRAL, sx, sy, sz, 1.0f32, 1.0f32, .None)
+        }
+        srv.stage8.ambient_store.sniffers.insert(eid, move sn)
+    }
+}
+
+priv fn smp_place_turtle_egg(
+    mut srv: ServerState,
+    dim: u8,
+    pos: xb_math.BlockPos,
+    count: u8,
+) -> bool needs { xb_net.NetTransport } {
+    let below = xb_math.BlockPos.new(pos.x, pos.y - 1, pos.z)
+    let below_name = smp_dim_block_name(srv, dim, below)
+    if !xb_mobs.turtle_is_sand_block(below_name) { return false }
+    let cur_name = smp_dim_block_name(srv, dim, pos)
+    if !smp_is_air_name(cur_name) { return false }
+    let .Some((_, base0)) = s6_resolve_block_state(srv, "minecraft:turtle_egg") else { return false }
+    let nstr = "$count"
+    let st1 = match s6_state_with_prop(srv, base0, "eggs", nstr) {
+        .Some(s) => s,
+        .None => base0,
+    }
+    let st2 = match s6_state_with_prop(srv, st1, "hatch", "0") {
+        .Some(s) => s,
+        .None => st1,
+    }
+    smp_set_block_dim(mut srv, dim, pos, st2)
+}
+
+priv fn smp_tick_live_turtles(mut srv: ServerState, is_night: bool, is_raining: bool) needs { xb_net.NetTransport } {
+    if srv.stage8.ambient_store.turtles.is_empty() {
+        return
+    }
+    let ids: Vec<u32> = []
+    {
+        let ks = srv.stage8.ambient_store.turtles.keys_view()
+        for i in 0..ks.len() {
+            ids.push(ks[i])
+        }
+    }
+    for i in 0..ids.len() {
+        let eid = ids[i]
+        if !srv.stage8.mobs.contains(eid) {
+            let _ = srv.stage8.ambient_store.turtles.remove(eid)
+            continue
+        }
+        let .Some((tx, ty, tz)) = srv.stage8.mobs.pos_of(eid) else { continue }
+        let dim = srv.stage8.entity_dims.lookup(eid.cast_signed()) ?? 0u8
+        let .Some(tu0) = srv.stage8.ambient_store.turtles.remove(eid) else { continue }
+        let tu = tu0
+        let is_baby = s8_mob_is_baby(srv, eid)
+        if is_baby {
+            tu.was_baby = true
+        } else if tu.was_baby {
+            tu.was_baby = false
+            let scute = xb_mobs.turtle_on_grow_up()
+            let _ = s8_drop_named_at_mob(mut srv, eid, scute, 1u8, dim)
+        }
+        let bx = floor_to_i32(tx)
+        let by = floor_to_i32(ty)
+        let bz = floor_to_i32(tz)
+        let below = xb_math.BlockPos.new(bx, by - 1, bz)
+        let below_name = smp_dim_block_name(srv, dim, below)
+        let on_sand = xb_mobs.turtle_is_sand_block(below_name)
+        let cell_pos = xb_math.BlockPos.new(bx, by, bz)
+        let cell_clear = smp_is_air_name(smp_dim_block_name(srv, dim, cell_pos))
+        let at_home = xb_mobs.turtle_is_near_home(tu.home_pos, tx, ty, tz)
+        let needs_home = xb_mobs.turtle_needs_home(tu.home_pos, tx, ty, tz, tu.has_egg)
+        if needs_home {
+            let hx = tu.home_pos.x.to_f64() + 0.5
+            let hy = tu.home_pos.y.to_f64()
+            let hz = tu.home_pos.z.to_f64() + 0.5
+            let spd = xb_mobs.mob_spec(.Turtle).movement_speed
+            xb_mobs.mob_walk_to(mut srv.stage8.mobs, eid, hx, hy, hz, spd)
+            let _ = srv.stage8.mobs.stroll_targets.remove(eid)
+        }
+        let recent_hurt = if srv.stage8.mobs.row_of(eid) is .Some(r) {
+            if r < srv.stage8.mobs.hot.len() { srv.stage8.mobs.hot.view_of().hurt_time[r] > 0u8 } else { false }
+        } else { false }
+        let eggs = xb_mobs.turtle_tick_world(mut tu, on_sand, at_home, cell_clear && !recent_hurt, mut srv.stage8.nat_rng)
+        if eggs > 0u8 {
+            if smp_place_turtle_egg(mut srv, dim, cell_pos, eggs) {
+                broadcast_dimension_sound(mut srv, .Some(dim), "minecraft:entity.turtle.lay_egg", xb_proto.SOUND_SRC_BLOCKS, tx, ty, tz, 0.3f32, 0.9f32, .None)
+            }
+        }
+        let _ = is_night
+        let _ = is_raining
+        srv.stage8.ambient_store.turtles.insert(eid, tu)
+    }
+}
+
+priv fn smp_frog_find_water(
+    srv: ServerState,
+    dim: u8,
+    x: f64, y: f64, z: f64,
+) -> Option<xb_math.BlockPos> {
+    let bx = floor_to_i32(x)
+    let by = floor_to_i32(y)
+    let bz = floor_to_i32(z)
+    let best: Option<xb_math.BlockPos> = .None
+    let best_d2 = 1000000i32
+    for dx in -4i32..=4i32 {
+        for dz in -4i32..=4i32 {
+            for dy in -2i32..=2i32 {
+                let bp = xb_math.BlockPos.new(bx + dx, by + dy, bz + dz)
+                let st = s8_dim_block(srv, dim, bp)
+                if st == 0u32 { continue }
+                let name = smp_state_block_name(srv, st)
+                if !smp_is_water_name(name) { continue }
+                if s6_prop_value(srv, st, "level") is .Some(lv) && lv != "0" { continue }
+                let above = xb_math.BlockPos.new(bp.x, bp.y + 1, bp.z)
+                if !smp_is_air_name(smp_dim_block_name(srv, dim, above)) { continue }
+                let d2 = dx * dx + dy * dy * 2 + dz * dz
+                if best is .None || d2 < best_d2 {
+                    best_d2 = d2
+                    best = .Some(bp)
+                }
+            }
+        }
+    }
+    best
+}
+
+priv fn smp_place_frogspawn(
+    mut srv: ServerState,
+    dim: u8,
+    water_pos: xb_math.BlockPos,
+) -> bool needs { xb_net.NetTransport } {
+    let cur = s8_dim_block(srv, dim, water_pos)
+    if !smp_is_water_name(smp_state_block_name(srv, cur)) { return false }
+    if s6_prop_value(srv, cur, "level") is .Some(lv) && lv != "0" { return false }
+    let spawn_pos = xb_math.BlockPos.new(water_pos.x, water_pos.y + 1, water_pos.z)
+    if !smp_is_air_name(smp_dim_block_name(srv, dim, spawn_pos)) { return false }
+    let .Some((_, st)) = s6_resolve_block_state(srv, "minecraft:frogspawn") else { return false }
+    smp_set_block_dim(mut srv, dim, spawn_pos, st)
+}
+
+priv fn smp_tick_live_frogs(mut srv: ServerState) needs { xb_net.NetTransport } {
+    if srv.stage8.ambient_store.frogs.is_empty() {
+        return
+    }
+    if srv.stage8.mobs.is_empty() {
+        return
+    }
+    // Frog breeding lays frogspawn on water instead of spawning a baby frog.
+    let n = srv.stage8.mobs.hot.len()
+    if n >= 2 {
+        let paired: Vec<bool> = Vec.with_capacity(n)
+        for _ in 0..n { paired.push(false) }
+        let frog_id = xb_mobs.MobKind.Frog.to_id()
+        for a in 0..n {
+            if paired[a] { continue }
+            let ea: u32 = 0u32
+            let ax: f64 = 0.0
+            let ay: f64 = 0.0
+            let az: f64 = 0.0
+            let age_a: i32 = 0
+            let love_a: u16 = 0u16
+            let cd_a: u16 = 0u16
+            let dim_a: u8 = 0u8
+            {
+                let v = srv.stage8.mobs.hot.view_of()
+                if !v.alive[a] || v.kind_id[a] != frog_id { continue }
+                ea = v.entity_id[a]
+                ax = v.x[a]; ay = v.y[a]; az = v.z[a]
+                age_a = v.age_ticks[a]
+                love_a = v.love_ticks[a]
+                cd_a = v.breed_cooldown[a]
+                dim_a = srv.stage8.entity_dims.lookup(ea.cast_signed()) ?? 0u8
+            }
+            if age_a < 0 || cd_a != 0u16 { continue }
+            let mut_preg = match srv.stage8.ambient_store.frogs.get_view(ea) { .Some(f) => f.pregnant, .None => false }
+            if love_a == 0u16 && !mut_preg { continue }
+            let best = n
+            let mut_best_d2 = 3.0 * 3.0
+            for b in (a + 1)..n {
+                if paired[b] { continue }
+                let v = srv.stage8.mobs.hot.view_of()
+                if !v.alive[b] || v.kind_id[b] != frog_id { continue }
+                let eb = v.entity_id[b]
+                let eb_dim = srv.stage8.entity_dims.lookup(eb.cast_signed()) ?? 0u8
+                if eb_dim != dim_a { continue }
+                let dx = v.x[b] - ax
+                let dy = v.y[b] - ay
+                let dz = v.z[b] - az
+                let d2 = dx * dx + dy * dy + dz * dz
+                if d2 <= mut_best_d2 {
+                    mut_best_d2 = d2
+                    best = b
+                }
+            }
+            if love_a > 0u16 && best < n {
+                paired[a] = true
+                paired[best] = true
+                let eb: u32 = srv.stage8.mobs.hot.view_of().entity_id[best]
+                let bx = srv.stage8.mobs.hot.view_of().x[best]
+                let by = srv.stage8.mobs.hot.view_of().y[best]
+                let bz = srv.stage8.mobs.hot.view_of().z[best]
+                {
+                    let v = srv.stage8.mobs.hot.view_of_mut()
+                    v.love_ticks[a] = 0u16
+                    v.love_ticks[best] = 0u16
+                    v.breed_cooldown[a] = 6000u16
+                    v.breed_cooldown[best] = 6000u16
+                }
+                let mid_x = (ax + bx) * 0.5
+                let mid_y = (ay + by) * 0.5
+                let mid_z = (az + bz) * 0.5
+                if smp_frog_find_water(srv, dim_a, mid_x, mid_y, mid_z) is .Some(wp) {
+                    let _ = smp_place_frogspawn(mut srv, dim_a, wp)
+                    mut_preg = false
+                } else {
+                    mut_preg = true
+                }
+                if srv.stage8.ambient_store.frogs.remove(ea) is .Some(f0) {
+                    let f = f0
+                    f.pregnant = mut_preg
+                    srv.stage8.ambient_store.frogs.insert(ea, f)
+                }
+            } else if mut_preg {
+                if smp_frog_find_water(srv, dim_a, ax, ay, az) is .Some(wp) {
+                    let _ = smp_place_frogspawn(mut srv, dim_a, wp)
+                    if srv.stage8.ambient_store.frogs.remove(ea) is .Some(f0) {
+                        let f = f0
+                        f.pregnant = false
+                        srv.stage8.ambient_store.frogs.insert(ea, f)
+                    }
+                }
+            }
+        }
+    }
+    // Frog predation of small slimes / magma cubes.
+    let fids: Vec<u32> = []
+    {
+        let ks = srv.stage8.ambient_store.frogs.keys_view()
+        for i in 0..ks.len() {
+            fids.push(ks[i])
+        }
+    }
+    for fi in 0..fids.len() {
+        let feid = fids[fi]
+        if !srv.stage8.mobs.contains(feid) { continue }
+        if ((srv.tick + feid.to_u64()) % 10u64) != 0u64 { continue }
+        let .Some((fx, fy, fz)) = srv.stage8.mobs.pos_of(feid) else { continue }
+        let fdim = srv.stage8.entity_dims.lookup(feid.cast_signed()) ?? 0u8
+        let fvar = match srv.stage8.ambient_store.frogs.get_view(feid) {
+            .Some(f) => f.variant,
+            .None => xb_mobs.FrogVariant.Temperate,
+        }
+        let mut_ate = false
+        // Extra cube mobs.
+        if !srv.stage8.extras.is_empty() {
+            let n = srv.stage8.extras.len()
+            for ei in 0..n {
+                if mut_ate { break }
+                let e = srv.stage8.extras[ei]
+                if !e.alive || e.dim != fdim { continue }
+                if e.kind != S8_EXTRA_SLIME && e.kind != S8_EXTRA_MAGMA_CUBE { continue }
+                if e.size != 1 { continue }
+                let dx = e.x - fx
+                let dy = e.y - fy
+                let dz = e.z - fz
+                if dx * dx + dy * dy + dz * dz > 36.0 { continue }
+                let pkind: xb_mobs.MobKind = if e.kind == S8_EXTRA_SLIME { .Slime } else { .MagmaCube }
+                if xb_mobs.frog_eat_prey(fvar, pkind, 1) is .Some(item) {
+                    let _ = smp_drop_named_at_pos(mut srv, e.x, e.y + 0.25, e.z, item, 1u8, fdim)
+                    srv.stage8.extras[ei].alive = false
+                    let _ = srv.stage8.last_sent_extra_pos.remove(e.entity_id)
+                    let _ = srv.stage8.extra_meta.remove(e.entity_id)
+                    s8_broadcast_extra_remove(mut srv, e.entity_id, e.dim, e.x, e.z)
+                    broadcast_dimension_sound(mut srv, .Some(fdim), "minecraft:entity.frog.eat", xb_proto.SOUND_SRC_NEUTRAL, fx, fy + 0.3, fz, 1.0f32, 1.0f32, .None)
+                    mut_ate = true
+                }
+            }
+        }
+        // Mob-row cubes (summoned tiny slimes / magma cubes).
+        let prey_mob = 0u32
+        let prey_x = 0.0
+        let prey_y = 0.0
+        let prey_z = 0.0
+        let prey_item = ""
+        if !mut_ate && !srv.stage8.mobs.is_empty() {
+            let n = srv.stage8.mobs.hot.len()
+            let v = srv.stage8.mobs.hot.view_of()
+            for mi in 0..n {
+                if !prey_item.is_empty() { break }
+                if !v.alive[mi] { continue }
+                let .Some(pk) = xb_mobs.MobKind.from_id(v.kind_id[mi]) else { continue }
+                let is_slime = pk == .Slime
+                let is_magma = pk == .MagmaCube
+                if !is_slime && !is_magma { continue }
+                let peid = v.entity_id[mi]
+                if peid == feid { continue }
+                let pdim = srv.stage8.entity_dims.lookup(peid.cast_signed()) ?? 0u8
+                if pdim != fdim { continue }
+                let mut_size = xb_mobs.cube_size(v.max_hp[mi])
+                if smp_extra_get_i32(srv, peid, "Size") is .Some(sz) {
+                    mut_size = sz + 1i32
+                }
+                if mut_size != 1 { continue }
+                let dx = v.x[mi] - fx
+                let dy = v.y[mi] - fy
+                let dz = v.z[mi] - fz
+                if dx * dx + dy * dy + dz * dz > 36.0 { continue }
+                let pkind: xb_mobs.MobKind = if is_slime { .Slime } else { .MagmaCube }
+                if xb_mobs.frog_eat_prey(fvar, pkind, 1) is .Some(item) {
+                    prey_mob = peid
+                    prey_x = v.x[mi]
+                    prey_y = v.y[mi]
+                    prey_z = v.z[mi]
+                    prey_item = item
+                }
+            }
+        }
+        if !prey_item.is_empty() {
+            let _ = smp_drop_named_at_pos(mut srv, prey_x, prey_y + 0.25, prey_z, prey_item, 1u8, fdim)
+            s8_remove_live_mob(mut srv, prey_mob, prey_x, prey_z)
+            broadcast_dimension_sound(mut srv, .Some(fdim), "minecraft:entity.frog.eat", xb_proto.SOUND_SRC_NEUTRAL, fx, fy + 0.3, fz, 1.0f32, 1.0f32, .None)
+            mut_ate = true
+        }
+        if mut_ate {
+            if srv.stage8.ambient_store.frogs.remove(feid) is .Some(f0) {
+                let f = f0
+                f.tongue_ticks = xb_mobs.FROG_TONGUE_TICKS
+                f.tongue_target_id = 0u32
+                srv.stage8.ambient_store.frogs.insert(feid, f)
+            }
+        }
+    }
 }
 
 priv fn s8_extra_set_str(mut srv: ServerState, ueid: u32, key: str, val: str) {
@@ -3099,7 +4395,24 @@ pub fn s8_register_species_state(
         },
         .Bee => {
             if !srv.stage8.ambient_store.bees.contains(ueid) {
-                srv.stage8.ambient_store.bees.insert(ueid, xb_mobs.BeeState.new())
+                let b = xb_mobs.BeeState.new()
+                if srv.stage8.mob_nbt_extra.get_view(ueid) is .Some(extra) {
+                    if extra.get_int_array("hive_pos") is .Some(ha) {
+                        if ha.len() >= 3u64 {
+                            b.hive_pos = .Some(xb_math.BlockPos.new(ha[0], ha[1], ha[2]))
+                        }
+                    }
+                    if (extra.get_bool("HasNectar") ?? false) || (extra.get_int("HasNectar") ?? 0i32) > 0i32 {
+                        b.has_nectar = true
+                    }
+                }
+                if dim != srv.active_dim {
+                    b.hive_pos = .None
+                }
+                if b.hive_pos is .None {
+                    b.hive_pos = smp_bee_find_hive(srv, dim, x, y, z)
+                }
+                srv.stage8.ambient_store.bees.insert(ueid, b)
             }
         },
         .Armadillo => {
@@ -3115,15 +4428,8 @@ pub fn s8_register_species_state(
         },
         .Frog => {
             if !srv.stage8.ambient_store.frogs.contains(ueid) {
-                let biome = ns_biome_name(srv, dim, bpos)
-                let fvar = xb_mobs.frog_variant_for_biome(biome)
-                srv.stage8.ambient_store.frogs.insert(ueid, xb_mobs.FrogState.new(fvar))
-                let fv_name = match fvar {
-                    .Temperate => "temperate",
-                    .Warm => "warm",
-                    .Cold => "cold",
-                }
-                s8_extra_set_str(mut srv, ueid, "FrogVariant", fv_name)
+                let fvar = smp_frog_variant(srv, dim, bpos)
+                smp_set_frog_variant(mut srv, ueid, fvar)
             }
         },
         .Sniffer => {
@@ -3165,7 +4471,13 @@ pub fn s8_register_species_state(
         },
         .Turtle => {
             if !srv.stage8.ambient_store.turtles.contains(ueid) {
-                srv.stage8.ambient_store.turtles.insert(ueid, xb_mobs.TurtleState.new(bpos))
+                let tu = xb_mobs.TurtleState.new(bpos)
+                if srv.stage8.mobs.row_of(ueid) is .Some(r) {
+                    if r < srv.stage8.mobs.hot.len() {
+                        tu.was_baby = srv.stage8.mobs.hot.view_of().age_ticks[r] < 0
+                    }
+                }
+                srv.stage8.ambient_store.turtles.insert(ueid, tu)
             }
         },
         _ => {},
@@ -3270,6 +4582,9 @@ pub fn s8_creaking_tick_pre(
             .Some(r) => if r < srv.stage8.mobs.hot.len() { srv.stage8.mobs.hot.view_of().persistent[r] } else { false },
             .None => false,
         }
+        let prev_can_move0 = cs.can_move
+        let prev_active0 = cs.is_active
+        let prev_teardown0 = cs.tearing_down
         if cs.heart_pos is .Some(hpos) {
             let hst = s8_dim_block(srv, cdim, hpos)
             let hname = smp_state_block_name(srv, hst)
@@ -3292,18 +4607,16 @@ pub fn s8_creaking_tick_pre(
                 let eye = (ps.x, ps.y + 1.62, ps.z)
                 let target = (cx, cy + 1.35, cz)
                 if xb_mobs.creaking_is_observed_by_player(target, eye, ps.yaw, ps.pitch, carved_pumpkin, xb_mobs.CREAKING_WATCH_MAX_DIST) {
-                    let has_los = if cdim == 0u8 {
-                        xb_ai.has_line_of_sight(srv.world, srv.stage8.node_table, eye.0, eye.1, eye.2, target.0, target.1, target.2)
-                    } else {
-                        true
-                    }
-                    if has_los {
+                    if smp_dim_los(srv, cdim, eye.0, eye.1, eye.2, target.0, target.1, target.2) {
                         observed = true
                         break
                     }
                 }
             }
         }
+        let prev_can_move = prev_can_move0
+        let prev_active = prev_active0
+        let prev_teardown = prev_teardown0
         let outcome = xb_mobs.creaking_tick(mut cs, cx, cy, cz, observed, is_day, persistent)
         if outcome > 0u8 {
             s8_broadcast_mob_remove_at(mut srv, ueid, cx, cz)
@@ -3316,6 +4629,18 @@ pub fn s8_creaking_tick_pre(
         }
         if observed || cs.tearing_down {
             frozen_ids.push(ueid.cast_signed())
+            if srv.stage8.mobs.row_of(ueid) is .Some(row) {
+                if row < srv.stage8.mobs.hot.len() {
+                    let v = srv.stage8.mobs.hot.view_of_mut()
+                    v.vx[row] = 0.0
+                    v.vy[row] = 0.0
+                    v.vz[row] = 0.0
+                }
+            }
+            let _ = srv.stage8.mobs.move_intents.remove(ueid)
+        }
+        if prev_can_move != cs.can_move || prev_active != cs.is_active || prev_teardown != cs.tearing_down {
+            smp_creaking_send_state(mut srv, ueid, cs)
         }
         srv.stage8.hostile_store.creakings.insert(ueid, cs)
     }
@@ -3345,20 +4670,31 @@ pub fn s8_mob_damage_parity_adjust(
     if dmg_kind.is_fire() && (xb_mobs.mob_spec(kind).fire_immune || mob_effects_has(srv, ueid, .FireResistance)) {
         return (0.0f32, true)
     }
-    if raw_damage >= 1000.0f32 {
+    if dmg_kind == .Void || dmg_kind == .GenericKill {
         return (raw_damage, false)
     }
     if kind == .Creaking {
         if srv.stage8.hostile_store.creakings.remove(ueid) is .Some(cs0) {
             let cs = cs0
+            if cs.invuln_wobble_ticks > 0u8 {
+                srv.stage8.hostile_store.creakings.insert(ueid, cs)
+                return (0.0f32, true)
+            }
             let by_player = attacker >= 0 && find_conn_by_entity_id(srv, attacker).is_some()
+            let prev_active = cs.is_active
+            let prev_teardown = cs.tearing_down
             let res = xb_mobs.creaking_on_hurt(mut cs, raw_damage, false, by_player)
             if res.emit_resin_pulse {
                 let prev_resin = smp_extra_get_i32(srv, ueid, "ResinPulses") ?? 0i32
                 smp_extra_set_i32(mut srv, ueid, "ResinPulses", prev_resin + 1i32)
                 if cs.heart_pos is .Some(hp) {
-                    broadcast_sound(mut srv, "minecraft:entity.creaking.unfreeze", xb_proto.SOUND_SRC_HOSTILE, hp.x.to_f64() + 0.5, hp.y.to_f64() + 0.5, hp.z.to_f64() + 0.5, 1.0f32, 1.0f32, .None)
+                    let cdim = smp_mob_dim(srv, ueid)
+                    broadcast_dimension_sound(mut srv, .Some(cdim), "minecraft:entity.creaking.unfreeze", xb_proto.SOUND_SRC_HOSTILE, hp.x.to_f64() + 0.5, hp.y.to_f64() + 0.5, hp.z.to_f64() + 0.5, 1.0f32, 1.0f32, .None)
+                    let _ = smp_creaking_spread_resin(mut srv, cdim, hp)
                 }
+            }
+            if prev_active != cs.is_active || prev_teardown != cs.tearing_down {
+                smp_creaking_send_state(mut srv, ueid, cs)
             }
             srv.stage8.hostile_store.creakings.insert(ueid, cs)
             if res.absorbed {
@@ -3390,7 +4726,8 @@ pub fn s8_mob_damage_parity_adjust(
                 srv.stage8.passive_store.wolves.insert(ueid, w)
                 if broke {
                     if srv.stage8.mobs.pos_of(ueid) is .Some((wx, wy, wz)) {
-                        broadcast_sound(mut srv, "minecraft:item.wolf_armor.break", xb_proto.SOUND_SRC_NEUTRAL, wx, wy, wz, 1.0f32, 1.0f32, .None)
+                        let wdim = smp_mob_dim(srv, ueid)
+                        broadcast_dimension_sound(mut srv, .Some(wdim), "minecraft:item.wolf_armor.break", xb_proto.SOUND_SRC_NEUTRAL, wx, wy, wz, 1.0f32, 1.0f32, .None)
                     }
                 }
                 if left <= 0.0f32 {
@@ -3607,7 +4944,8 @@ pub fn s8_smp_tick_parity_stores(mut srv: ServerState) needs { xb_net.NetTranspo
         for i in 0..pevs.len() {
             match pevs[i] {
                 .PandaSneezeSlimeball { entity_id } => {
-                    let _ = s8_drop_named_at_mob(mut srv, entity_id, "minecraft:slime_ball", 1u8)
+                    let dim = smp_mob_dim(srv, entity_id)
+                    let _ = s8_drop_named_at_mob(mut srv, entity_id, "minecraft:slime_ball", 1u8, dim)
                 },
                 .SheepRegrowWool { entity_id, color: _ } => {
                     sheep_finish_grazing(mut srv, entity_id)
@@ -3625,15 +4963,13 @@ pub fn s8_smp_tick_parity_stores(mut srv: ServerState) needs { xb_net.NetTranspo
         if !srv.stage8.passive_store.sheep.is_empty() { sheep_start_grazing(mut srv) }
     }
 
-    // 2. Hostile store tick (swap creakings out because `s8_creaking_tick_pre` handles real pos/dim/gaze;
-    //    pass in_nether=true because `smp_tick_piglin_zombify` handles dim-aware zombification).
+    // 2. Hostile store tick. Creakings are handled once by `s8_creaking_tick_pre`
+    //    (real position/dimension/gaze/heart) and breezes are wired live below.
     if !srv.stage8.hostile_store.is_empty() {
-        let saved_creakings = std.mem.replace(mut srv.stage8.hostile_store.creakings, Map.new())
         let hevs = std.mem.replace(mut srv.stage8.hostile_events_buf, [])
         hevs.clear()
         let is_hard = srv.stage8.difficulty >= 3u8
-        srv.stage8.hostile_store.tick_all(true, !is_night, is_hard, mut srv.stage8.nat_rng, mut hevs)
-        srv.stage8.hostile_store.creakings = move saved_creakings
+        srv.stage8.hostile_store.tick_all_with(true, !is_night, is_hard, true, true, mut srv.stage8.nat_rng, mut hevs)
         for i in 0..hevs.len() {
             match hevs[i] {
                 .BreezeLongJump { entity_id, vx, vy, vz } => {
@@ -3647,7 +4983,8 @@ pub fn s8_smp_tick_parity_stores(mut srv: ServerState) needs { xb_net.NetTranspo
                     }
                 },
                 .PiglinBarterDrop { entity_id, item_id, count } => {
-                    let _ = s8_drop_named_at_mob(mut srv, entity_id, item_id, count)
+                    let dim = smp_mob_dim(srv, entity_id)
+                    let _ = s8_drop_named_at_mob(mut srv, entity_id, item_id, count, dim)
                 },
                 .PiglinZombify { entity_id } => {
                     s8_convert_mob_kind(mut srv, entity_id, .ZombifiedPiglin, false)
@@ -3661,16 +4998,21 @@ pub fn s8_smp_tick_parity_stores(mut srv: ServerState) needs { xb_net.NetTranspo
         hevs.clear()
         srv.stage8.hostile_events_buf = move hevs
     }
+    smp_tick_live_breezes(mut srv)
 
-    // 3. Ambient store tick + events.
+    // 3. Ambient store tick + events. Live species are skipped here and wired below.
     if !srv.stage8.ambient_store.is_empty() {
         let aevs = std.mem.replace(mut srv.stage8.ambient_events_buf, [])
         aevs.clear()
-        srv.stage8.ambient_store.tick_all(gt.to_i64(), is_night, is_raining, mut srv.stage8.nat_rng, mut aevs)
+        srv.stage8.ambient_store.tick_all_with(
+            gt.to_i64(), is_night, is_raining,
+            true, true, true, true,
+            mut srv.stage8.nat_rng, mut aevs,
+        )
         for i in 0..aevs.len() {
             match aevs[i] {
                 .BeePollinated { eid } => {
-                    smp_extra_set_i32(mut srv, eid, "HasNectar", 1i32)
+                    cf_set_extra_bool(mut srv, eid, "HasNectar", true)
                 },
                 .BeeStingDeath { eid } => {
                     let hp = srv.stage8.mobs.hp_of(eid) ?? 0.0f32
@@ -3679,7 +5021,8 @@ pub fn s8_smp_tick_parity_stores(mut srv: ServerState) needs { xb_net.NetTranspo
                     }
                 },
                 .ArmadilloShedScute { eid } => {
-                    let _ = s8_drop_named_at_mob(mut srv, eid, "minecraft:armadillo_scute", 1u8)
+                    let dim = smp_mob_dim(srv, eid)
+                    let _ = s8_drop_named_at_mob(mut srv, eid, "minecraft:armadillo_scute", 1u8, dim)
                 },
                 .ArmadilloRollChanged { eid, state } => {
                     let rs: i32 = match state {
@@ -3695,13 +5038,16 @@ pub fn s8_smp_tick_parity_stores(mut srv: ServerState) needs { xb_net.NetTranspo
                     s8_convert_mob_kind(mut srv, eid, .Frog, true)
                     if pos_opt is .Some((fx, fy, fz)) {
                         let dim = srv.stage8.entity_dims.lookup(eid.cast_signed()) ?? 0u8
-                        let bname = ns_biome_name(srv, dim, xb_math.BlockPos.new(floor_to_i32(fx), floor_to_i32(fy), floor_to_i32(fz)))
-                        let fvar = xb_mobs.frog_variant_for_biome(bname)
-                        srv.stage8.ambient_store.frogs.insert(eid, xb_mobs.FrogState.new(fvar))
+                        let fvar = smp_frog_variant(srv, dim, xb_math.BlockPos.new(floor_to_i32(fx), floor_to_i32(fy), floor_to_i32(fz)))
+                        smp_set_frog_variant(mut srv, eid, fvar)
+                        if !srv.play_conns.is_empty() {
+                            s8_sync_mob_metadata(mut srv, eid)
+                        }
                     }
                 },
                 .SnifferDigDrop { eid, item } => {
-                    let _ = s8_drop_named_at_mob(mut srv, eid, item, 1u8)
+                    let dim = smp_mob_dim(srv, eid)
+                    let _ = s8_drop_named_at_mob(mut srv, eid, item, 1u8, dim)
                 },
                 .CopperGolemOxidize { eid, oxidation } => {
                     smp_extra_set_i32(mut srv, eid, "Oxidation", oxidation.to_u8().to_i32())
@@ -3721,6 +5067,11 @@ pub fn s8_smp_tick_parity_stores(mut srv: ServerState) needs { xb_net.NetTranspo
         aevs.clear()
         srv.stage8.ambient_events_buf = move aevs
     }
+    smp_tick_live_bees(mut srv, is_night, is_raining)
+    smp_tick_live_armadillos(mut srv)
+    smp_tick_live_sniffers(mut srv)
+    smp_tick_live_turtles(mut srv, is_night, is_raining)
+    smp_tick_live_frogs(mut srv)
 }
 
 /// Species right-click interactions wired into `handle_stage8_mob_interact`.
@@ -3737,8 +5088,9 @@ pub fn s8_try_species_mob_interact(
 ) -> bool needs { xb_net.NetTransport } {
     if kind == .Armadillo && held_name == "minecraft:brush" {
         let is_baby = s8_mob_is_baby(srv, mob_eid)
+        let adim = smp_mob_dim(srv, mob_eid)
         if xb_mobs.armadillo_brush(is_baby) is .Some(scute) {
-            let _ = s8_drop_named_at_mob(mut srv, mob_eid, scute, 1u8)
+            let _ = s8_drop_named_at_mob(mut srv, mob_eid, scute, 1u8, adim)
             if s.vitals.gamemode != .Creative {
                 let broke = cf_damage_item_slot_session(mut srv, mut s, slot_idx, xb_mobs.ARMADILLO_BRUSH_DAMAGE)
                 if broke {
@@ -3748,7 +5100,7 @@ pub fn s8_try_species_mob_interact(
                 let _ = send_container_content(mut srv, s.conn_id, s.inventory)
                 broadcast_player_equipment(mut srv, s, false)
             }
-            broadcast_sound(mut srv, "minecraft:entity.armadillo.brush", xb_proto.SOUND_SRC_NEUTRAL, mx, my, mz, 1.0f32, 1.0f32, .None)
+            broadcast_dimension_sound(mut srv, .Some(adim), "minecraft:entity.armadillo.brush", xb_proto.SOUND_SRC_NEUTRAL, mx, my, mz, 1.0f32, 1.0f32, .None)
             return true
         }
     }
@@ -3760,8 +5112,9 @@ pub fn s8_try_species_mob_interact(
             if res is .Some(m) {
                 let m0 = if m.0 == xb_mobs.BOGGED_MUSHROOM_RED { "minecraft:red_mushroom" } else { "minecraft:brown_mushroom" }
                 let m1 = if m.1 == xb_mobs.BOGGED_MUSHROOM_RED { "minecraft:red_mushroom" } else { "minecraft:brown_mushroom" }
-                let _ = s8_drop_named_at_mob(mut srv, mob_eid, m0, 1u8)
-                let _ = s8_drop_named_at_mob(mut srv, mob_eid, m1, 1u8)
+                let bdim = smp_mob_dim(srv, mob_eid)
+                let _ = s8_drop_named_at_mob(mut srv, mob_eid, m0, 1u8, bdim)
+                let _ = s8_drop_named_at_mob(mut srv, mob_eid, m1, 1u8, bdim)
                 return true
             }
         }
@@ -4083,7 +5436,8 @@ pub fn s8_mob_action_exec(mut srv: ServerState, toks: [str]) -> str needs { xb_n
         let item_out = match gift {
             .Some(name) => {
                 let full = if name.starts_with("minecraft:") { name } else { "minecraft:$name" }
-                let _ = s8_drop_named_at_mob(mut srv, eid, full, 1u8)
+                let gdim = smp_mob_dim(srv, eid)
+                let _ = s8_drop_named_at_mob(mut srv, eid, full, 1u8, gdim)
                 full
             },
             .None => "none",
@@ -4179,13 +5533,15 @@ pub fn s8_mob_action_exec(mut srv: ServerState, toks: [str]) -> str needs { xb_n
         }
         let rs: i32 = if threat { 2i32 } else { 0i32 }
         smp_extra_set_i32(mut srv, eid, "RollState", rs)
+        smp_armadillo_send_state(mut srv, eid, a.roll_state)
         srv.stage8.ambient_store.armadillos.insert(eid, a)
         return "ok set_threat id=$eid roll_state=${a.roll_state}"
     }
     if act == "brush" {
         let drop = xb_mobs.armadillo_brush(s8_mob_is_baby(srv, eid))
         if drop is .Some(name) {
-            let _ = s8_drop_named_at_mob(mut srv, eid, name, 1u8)
+            let ddim = smp_mob_dim(srv, eid)
+            let _ = s8_drop_named_at_mob(mut srv, eid, name, 1u8, ddim)
             return "ok brush id=$eid item=$name"
         }
         return "ok brush id=$eid item=none"
@@ -4245,20 +5601,26 @@ pub fn s8_mob_action_exec(mut srv: ServerState, toks: [str]) -> str needs { xb_n
             return "No pos"
         }
         let dig_p = xb_math.BlockPos.new(floor_to_i32(sx), floor_to_i32(sy) - 1, floor_to_i32(sz))
-        let gname = smp_state_block_name(srv, srv.world.get_block(dig_p))
+        let sdim = srv.stage8.entity_dims.lookup(eid.cast_signed()) ?? 0u8
+        let gname = smp_dim_block_name(srv, sdim, dig_p)
         if !xb_mobs.sniffer_is_diggable_block(gname) {
             srv.stage8.ambient_store.sniffers.insert(eid, move sn)
             return "denied sniffer_dig id=$eid ground=$gname"
         }
+        if sn.dig_cooldown > 0u16 || xb_mobs.sniffer_has_explored(sn, sdim, dig_p) {
+            let cd0 = sn.dig_cooldown
+            srv.stage8.ambient_store.sniffers.insert(eid, move sn)
+            return "denied sniffer_dig id=$eid cooldown=$cd0"
+        }
         sn.phase = .Digging
         sn.phase_ticks = xb_mobs.SNIFFER_DIGGING_TICKS
         sn.target_pos = .Some(dig_p)
-        let dropped = xb_mobs.sniffer_tick(mut sn, false, true, .Some(dig_p), gname, mut srv.stage8.nat_rng)
+        let dropped = xb_mobs.sniffer_tick(mut sn, sdim, false, true, .Some(dig_p), gname, mut srv.stage8.nat_rng)
         sn.dig_cooldown = xb_mobs.SNIFFER_DIG_COOLDOWN
         let cd = sn.dig_cooldown
         srv.stage8.ambient_store.sniffers.insert(eid, move sn)
         if dropped is .Some(item) {
-            let _ = s8_drop_named_at_mob(mut srv, eid, item, 1u8)
+            let _ = s8_drop_named_at_mob(mut srv, eid, item, 1u8, sdim)
             return "ok sniffer_dig id=$eid item=$item cooldown=$cd"
         }
         return "ok sniffer_dig id=$eid item=none cooldown=$cd"
@@ -4270,9 +5632,11 @@ pub fn s8_mob_action_exec(mut srv: ServerState, toks: [str]) -> str needs { xb_n
         let fvar_name = "temperate"
         if pos_opt is .Some((fx, fy, fz)) {
             let dim = srv.stage8.entity_dims.lookup(eid.cast_signed()) ?? 0u8
-            let bname = ns_biome_name(srv, dim, xb_math.BlockPos.new(floor_to_i32(fx), floor_to_i32(fy), floor_to_i32(fz)))
-            let fvar = xb_mobs.frog_variant_for_biome(bname)
-            srv.stage8.ambient_store.frogs.insert(eid, xb_mobs.FrogState.new(fvar))
+            let fvar = smp_frog_variant(srv, dim, xb_math.BlockPos.new(floor_to_i32(fx), floor_to_i32(fy), floor_to_i32(fz)))
+            smp_set_frog_variant(mut srv, eid, fvar)
+            if !srv.play_conns.is_empty() {
+                s8_sync_mob_metadata(mut srv, eid)
+            }
             fvar_name = match fvar {
                 .Temperate => "temperate",
                 .Warm => "warm",
@@ -4300,8 +5664,11 @@ pub fn s8_mob_action_exec(mut srv: ServerState, toks: [str]) -> str needs { xb_n
                 let e = srv.stage8.extras[found_idx.to_u64()]
                 let drop = xb_mobs.frog_eat_prey(fvar, pkind, 1)
                 if drop is .Some(item) {
-                    let _ = s8_drop_named_at_mob(mut srv, eid, item, 1u8)
+                    let fdim = smp_mob_dim(srv, eid)
+                    let _ = s8_drop_named_at_mob(mut srv, eid, item, 1u8, fdim)
                     srv.stage8.extras[found_idx.to_u64()].alive = false
+                    let _ = srv.stage8.last_sent_extra_pos.remove(e.entity_id)
+                    let _ = srv.stage8.extra_meta.remove(e.entity_id)
                     s8_broadcast_extra_remove(mut srv, e.entity_id, e.dim, e.x, e.z)
                     return "ok frog_eat id=$eid item=$item"
                 }
@@ -4312,7 +5679,8 @@ pub fn s8_mob_action_exec(mut srv: ServerState, toks: [str]) -> str needs { xb_n
         let .Some(prey_kind) = srv.stage8.mobs.kind_of(prey_id) else { return "No prey $prey_id" }
         let drop = xb_mobs.frog_eat_prey(fvar, prey_kind, 1)
         if drop is .Some(item) {
-            let _ = s8_drop_named_at_mob(mut srv, eid, item, 1u8)
+            let fdim = smp_mob_dim(srv, eid)
+            let _ = s8_drop_named_at_mob(mut srv, eid, item, 1u8, fdim)
             if srv.stage8.mobs.pos_of(prey_id) is .Some((px, _, pz)) {
                 s8_remove_live_mob(mut srv, prey_id, px, pz)
             }
@@ -4327,7 +5695,7 @@ pub fn s8_mob_action_exec(mut srv: ServerState, toks: [str]) -> str needs { xb_n
         }
         b.has_nectar = true
         srv.stage8.ambient_store.bees.insert(eid, b)
-        smp_extra_set_i32(mut srv, eid, "HasNectar", 1i32)
+        cf_set_extra_bool(mut srv, eid, "HasNectar", true)
         return "ok bee_pollinate id=$eid has_nectar=true"
     }
     if act == "hive_harvest" && toks.len() >= 6 {
@@ -4355,7 +5723,7 @@ pub fn s8_mob_action_exec(mut srv: ServerState, toks: [str]) -> str needs { xb_n
         if s6_state_with_prop(srv, hst, "honey_level", "$next") is .Some(ns) {
             let _ = set_block_and_propagate(mut srv, hpos, ns)
         }
-        smp_extra_set_i32(mut srv, eid, "HasNectar", 0i32)
+        cf_set_extra_bool(mut srv, eid, "HasNectar", false)
         if srv.stage8.ambient_store.bees.remove(eid) is .Some(b0) {
             let b = b0
             b.has_nectar = false
@@ -4365,7 +5733,8 @@ pub fn s8_mob_action_exec(mut srv: ServerState, toks: [str]) -> str needs { xb_n
     }
     if act == "piglin_barter" {
         let rolled = xb_mobs.piglin_roll_barter_item(mut srv.stage8.nat_rng)
-        let _ = s8_drop_named_at_mob(mut srv, eid, rolled.0, rolled.1)
+        let pdim = smp_mob_dim(srv, eid)
+        let _ = s8_drop_named_at_mob(mut srv, eid, rolled.0, rolled.1, pdim)
         return "ok piglin_barter id=$eid item=${rolled.0} count=${rolled.1}"
     }
     if act == "piglin_zombify" {
