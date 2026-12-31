@@ -1,0 +1,448 @@
+/// Focused Wave 1B tests: disconnect/death item conservation and cross-dimension
+/// container close filtering.
+namespace xb_server
+
+priv fn p0c_ground_total(srv: ServerState) -> u64 {
+    let total: u64 = 0u64
+    for eid in srv.ground_stacks.keys_view() {
+        if srv.ground_stacks.get_view(eid) is .Some(st) {
+            if !xb_menu.is_empty(st) {
+                total += st.count.to_u64()
+            }
+        }
+    }
+    total
+}
+
+priv fn p0c_ground_count(srv: ServerState, item_id: u32) -> u64 {
+    let total: u64 = 0u64
+    for eid in srv.ground_stacks.keys_view() {
+        if srv.ground_stacks.get_view(eid) is .Some(st) {
+            if !xb_menu.is_empty(st) && st.item_id == item_id {
+                total += st.count.to_u64()
+            }
+        }
+    }
+    total
+}
+
+priv fn p0c_all_ground_in_dim(srv: ServerState, dim: u8) -> bool {
+    for eid in srv.ground_stacks.keys_view() {
+        if srv.ground_stacks.get_view(eid) is .Some(st) && !xb_menu.is_empty(st) {
+            if s8_entity_dim_u8(srv, eid) != dim {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn p0c_menu_reset(s: Session) -> bool {
+    s.open_container_id == 0
+        && s.open_container_content_hash == 0u64
+        && s.open_container_content_state_id == 0
+        && s.open_container_content_revision == 0u64
+        && s.open_container_kind == OPEN_CONT_NONE
+        && s.open_container_pos == 0i64
+}
+
+test "P0 container disconnect drops cursor and personal 2x2 grid while chest stays intact" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let conn = join_offline_player(mut srv, hub, "ChestGuest")
+        let _ = drain_s2c(hub, conn)
+
+        let chest_pos = xb_math.BlockPos.new(4, 64, 4)
+        let chest = xb_block_entities.ContainerBe.new()
+        chest.slots[0] = xb_menu.ItemStack.new(xb_menu.FALLBACK_DIAMOND, 7u8, 64u8)
+        srv.stage6.block_entities.insert(chest_pos, xb_block_entities.BlockEntity.Chest(move chest))
+        srv.stage10.player_dims.insert(conn.raw, .Nether)
+
+        let .Some(p) = srv.sessions.remove(conn.raw) else { assert false; return }
+        p.open_container_id = 7
+        p.open_container_kind = OPEN_CONT_CHEST
+        p.open_container_pos = chest_pos.pack_long()
+        p.inventory.cursor = xb_menu.ItemStack.new(xb_menu.FALLBACK_COAL, 6u8, 64u8)
+        p.inventory.slots[xb_menu.SLOT_CRAFT_START] = xb_menu.ItemStack.new(xb_menu.FALLBACK_OAK_LOG, 2u8, 64u8)
+        p.inventory.slots[xb_menu.SLOT_CRAFT_END] = xb_menu.ItemStack.new(xb_menu.FALLBACK_COBBLESTONE, 4u8, 64u8)
+        p.inventory.slots[xb_menu.SLOT_CRAFT_RESULT] = xb_menu.ItemStack.new(xb_menu.FALLBACK_STICK, 9u8, 64u8)
+        p.inventory.slots[xb_menu.SLOT_HOTBAR_START] = xb_menu.ItemStack.new(xb_menu.FALLBACK_IRON_INGOT, 3u8, 64u8)
+        p.inventory.open_aux_pos = 2048i64
+        p.inventory.bundle_selected.insert(xb_menu.BUNDLE_SELECTED_KEY_LOCAL_BASE + 2u64, 3i32)
+        p.inventory.bundle_sounds.push(xb_menu.BUNDLE_SOUND_INSERT)
+        srv.sessions.insert(conn.raw, move p)
+
+        remove_session(mut srv, conn.raw)
+
+        assert !srv.sessions.contains(conn.raw)
+        assert srv.departed_players.len() == 1u64
+        assert srv.ground_stacks.len() == 3u64
+        assert p0c_ground_total(srv) == 12u64
+        assert p0c_ground_count(srv, xb_menu.FALLBACK_COAL) == 6u64
+        assert p0c_ground_count(srv, xb_menu.FALLBACK_OAK_LOG) == 2u64
+        assert p0c_ground_count(srv, xb_menu.FALLBACK_COBBLESTONE) == 4u64
+        assert p0c_ground_count(srv, xb_menu.FALLBACK_STICK) == 0u64
+        assert p0c_all_ground_in_dim(srv, 1u8)
+
+        let .Some(.Chest(stored)) = srv.stage6.block_entities.get_view(chest_pos) else {
+            assert false
+            return
+        }
+        assert stored.slots[0].item_id == xb_menu.FALLBACK_DIAMOND && stored.slots[0].count == 7u8
+
+        let dep = srv.departed_players[0]
+        assert dep.dim == .Nether
+        assert xb_menu.is_empty(dep.session.inventory.cursor)
+        for slot in xb_menu.SLOT_CRAFT_START..=xb_menu.SLOT_CRAFT_END {
+            assert xb_menu.is_empty(dep.session.inventory.slots[slot])
+        }
+        assert xb_menu.is_empty(dep.session.inventory.slots[xb_menu.SLOT_CRAFT_RESULT])
+        assert xb_menu.total_item_count(dep.session.inventory) == 3u64
+        assert p0c_menu_reset(dep.session)
+        assert dep.session.inventory.open_aux_pos == 0i64
+        assert dep.session.inventory.bundle_sounds.is_empty()
+        assert !dep.session.inventory.bundle_selected.contains(xb_menu.BUNDLE_SELECTED_KEY_LOCAL_BASE + 2u64)
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn p0c_extra_disconnect_case(kind: u8) {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let conn = join_offline_player(mut srv, hub, "ExtraGuest")
+        let _ = drain_s2c(hub, conn)
+        srv.stage10.player_dims.insert(conn.raw, .Nether)
+
+        let .Some(p) = srv.sessions.remove(conn.raw) else { assert false; return }
+        p.open_container_id = 11
+        p.open_container_kind = kind
+        p.open_container_pos = xb_math.BlockPos.new(3, 64, 3).pack_long()
+        p.inventory.cursor = xb_menu.ItemStack.new(xb_menu.FALLBACK_COAL, 6u8, 64u8)
+        p.inventory.slots[xb_menu.SLOT_CRAFT_START] = xb_menu.ItemStack.new(xb_menu.FALLBACK_OAK_LOG, 2u8, 64u8)
+
+        let preview_id: u32 = 0u32
+        let expected_total: u64 = 0u64
+        let expected_stacks: u64 = 0u64
+        if kind == OPEN_CONT_SMITHING {
+            let sess = xb_menu.SmithingSession.new()
+            sess.template = xb_menu.ItemStack.new(xb_menu.FALLBACK_DIAMOND, 1u8, 64u8)
+            sess.base = xb_menu.ItemStack.new(xb_menu.FALLBACK_IRON_INGOT, 2u8, 64u8)
+            sess.addition = xb_menu.ItemStack.new(xb_menu.FALLBACK_GOLD_INGOT, 3u8, 64u8)
+            sess.result = xb_menu.ItemStack.new(xb_menu.FALLBACK_DIAMOND_SWORD, 1u8, 1u8)
+            p.inventory.smithing_sessions.insert(conn.raw, move sess)
+            preview_id = xb_menu.FALLBACK_DIAMOND_SWORD
+            expected_total = 6u64 + 2u64 + 1u64 + 2u64 + 3u64
+            expected_stacks = 5u64
+        } else if kind == OPEN_CONT_LOOM {
+            let sess = xb_menu.LoomSession.new()
+            sess.banner = xb_menu.ItemStack.new(xb_menu.FALLBACK_STRING, 2u8, 64u8)
+            sess.dye = xb_menu.ItemStack.new(xb_menu.FALLBACK_REDSTONE, 3u8, 64u8)
+            sess.pattern = xb_menu.ItemStack.new(xb_menu.FALLBACK_STICK, 4u8, 64u8)
+            sess.result = xb_menu.ItemStack.new(xb_menu.FALLBACK_APPLE, 1u8, 64u8)
+            p.inventory.loom_sessions.insert(conn.raw, move sess)
+            preview_id = xb_menu.FALLBACK_APPLE
+            expected_total = 6u64 + 2u64 + 2u64 + 3u64 + 4u64
+            expected_stacks = 5u64
+        } else if kind == OPEN_CONT_CARTOGRAPHY {
+            let sess = xb_menu.CartographySession.new()
+            sess.map = xb_menu.ItemStack.new(xb_menu.FALLBACK_SUGAR, 2u8, 64u8)
+            sess.additional = xb_menu.ItemStack.new(xb_menu.FALLBACK_REDSTONE, 3u8, 64u8)
+            sess.result = xb_menu.ItemStack.new(xb_menu.FALLBACK_GLASS_BOTTLE, 1u8, 64u8)
+            p.inventory.cartography_sessions.insert(conn.raw, move sess)
+            preview_id = xb_menu.FALLBACK_GLASS_BOTTLE
+            expected_total = 6u64 + 2u64 + 2u64 + 3u64
+            expected_stacks = 4u64
+        } else {
+            let sess = xb_menu.BeaconSession.new()
+            sess.payment = xb_menu.ItemStack.new(xb_menu.FALLBACK_DIAMOND, 1u8, 1u8)
+            p.inventory.beacon_sessions.insert(conn.raw, move sess)
+            preview_id = 0u32
+            expected_total = 6u64 + 2u64 + 1u64
+            expected_stacks = 3u64
+        }
+        srv.sessions.insert(conn.raw, move p)
+
+        remove_session(mut srv, conn.raw)
+
+        assert srv.departed_players.len() == 1u64
+        assert srv.ground_stacks.len() == expected_stacks
+        assert p0c_ground_total(srv) == expected_total
+        assert p0c_all_ground_in_dim(srv, 1u8)
+        assert p0c_ground_count(srv, xb_menu.FALLBACK_COAL) == 6u64
+        assert p0c_ground_count(srv, xb_menu.FALLBACK_OAK_LOG) == 2u64
+        if preview_id != 0u32 {
+            assert p0c_ground_count(srv, preview_id) == 0u64
+        }
+        let dep = srv.departed_players[0]
+        assert xb_menu.is_empty(dep.session.inventory.cursor)
+        for slot in xb_menu.SLOT_CRAFT_START..=xb_menu.SLOT_CRAFT_END {
+            assert xb_menu.is_empty(dep.session.inventory.slots[slot])
+        }
+        assert xb_menu.total_item_count(dep.session.inventory) == 0u64
+        assert dep.session.inventory.smithing_sessions.is_empty()
+        assert dep.session.inventory.loom_sessions.is_empty()
+        assert dep.session.inventory.cartography_sessions.is_empty()
+        assert dep.session.inventory.beacon_sessions.is_empty()
+        assert p0c_menu_reset(dep.session)
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 container disconnect drops smithing loom cartography and beacon inputs exactly once" {
+    p0c_extra_disconnect_case(OPEN_CONT_SMITHING)
+    p0c_extra_disconnect_case(OPEN_CONT_LOOM)
+    p0c_extra_disconnect_case(OPEN_CONT_CARTOGRAPHY)
+    p0c_extra_disconnect_case(OPEN_CONT_BEACON)
+}
+
+test "P0 container duplicate login while menu is open drops the old session items" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let old_conn = join_offline_player(mut srv, hub, "DupGuest")
+        let _ = drain_s2c(hub, old_conn)
+
+        let .Some(old) = srv.sessions.remove(old_conn.raw) else { assert false; return }
+        old.open_container_id = 9
+        old.open_container_kind = OPEN_CONT_SMITHING
+        old.open_container_pos = xb_math.BlockPos.new(5, 64, 5).pack_long()
+        old.inventory.cursor = xb_menu.ItemStack.new(xb_menu.FALLBACK_COAL, 6u8, 64u8)
+        old.inventory.slots[xb_menu.SLOT_CRAFT_START] = xb_menu.ItemStack.new(xb_menu.FALLBACK_OAK_LOG, 2u8, 64u8)
+        let sess = xb_menu.SmithingSession.new()
+        sess.template = xb_menu.ItemStack.new(xb_menu.FALLBACK_DIAMOND, 1u8, 64u8)
+        sess.base = xb_menu.ItemStack.new(xb_menu.FALLBACK_IRON_INGOT, 2u8, 64u8)
+        sess.addition = xb_menu.ItemStack.new(xb_menu.FALLBACK_GOLD_INGOT, 3u8, 64u8)
+        sess.result = xb_menu.ItemStack.new(xb_menu.FALLBACK_DIAMOND_SWORD, 1u8, 1u8)
+        old.inventory.smithing_sessions.insert(old_conn.raw, move sess)
+        old.inventory.slots[xb_menu.SLOT_HOTBAR_END] = xb_menu.ItemStack.new(xb_menu.FALLBACK_APPLE, 4u8, 64u8)
+        srv.sessions.insert(old_conn.raw, move old)
+        srv.stage10.player_dims.insert(old_conn.raw, .Nether)
+
+        let new_conn = join_offline_player(mut srv, hub, "DupGuest")
+        assert new_conn.raw != old_conn.raw
+        assert !srv.sessions.contains(old_conn.raw)
+        assert !srv.play_conns.contains(old_conn.raw)
+        assert srv.sessions.contains(new_conn.raw)
+
+        assert srv.ground_stacks.len() == 5u64
+        assert p0c_ground_total(srv) == 14u64
+        assert p0c_ground_count(srv, xb_menu.FALLBACK_COAL) == 6u64
+        assert p0c_ground_count(srv, xb_menu.FALLBACK_OAK_LOG) == 2u64
+        assert p0c_ground_count(srv, xb_menu.FALLBACK_DIAMOND) == 1u64
+        assert p0c_ground_count(srv, xb_menu.FALLBACK_IRON_INGOT) == 2u64
+        assert p0c_ground_count(srv, xb_menu.FALLBACK_GOLD_INGOT) == 3u64
+        assert p0c_ground_count(srv, xb_menu.FALLBACK_DIAMOND_SWORD) == 0u64
+        assert p0c_all_ground_in_dim(srv, 1u8)
+
+        let .Some(new_s) = srv.sessions.get_view(new_conn.raw) else { assert false; return }
+        assert p0c_menu_reset(new_s)
+        assert xb_menu.is_empty(new_s.inventory.cursor)
+        assert new_s.inventory.smithing_sessions.is_empty()
+        assert p0c_ground_count(srv, xb_menu.FALLBACK_APPLE) == 0u64
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn p0c_death_workstation_case(kind: u8) {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.keep_inventory = false
+        let conn = join_offline_player(mut srv, hub, "Fallen")
+        let _ = drain_s2c(hub, conn)
+
+        let .Some(p) = srv.sessions.remove(conn.raw) else { assert false; return }
+        p.open_container_id = 5
+        p.open_container_kind = kind
+        p.open_container_pos = xb_math.BlockPos.new(2, 64, 2).pack_long()
+        p.inventory.cursor = xb_menu.ItemStack.new(xb_menu.FALLBACK_COAL, 6u8, 64u8)
+        p.inventory.slots[xb_menu.SLOT_HOTBAR_START] = xb_menu.ItemStack.new(xb_menu.FALLBACK_DIAMOND, 4u8, 64u8)
+        p.inventory.slots[xb_menu.SLOT_CRAFT_START] = xb_menu.ItemStack.new(xb_menu.FALLBACK_APPLE, 2u8, 64u8)
+        let cursed = xb_menu.ItemStack.new(xb_menu.FALLBACK_FEATHER, 5u8, 64u8)
+        xb_menu.set_enchant_named(mut cursed, "minecraft:vanishing_curse", 1u8)
+        p.inventory.slots[xb_menu.SLOT_CRAFT_END] = move cursed
+        p.inventory.slots[xb_menu.SLOT_CRAFT_RESULT] = xb_menu.ItemStack.new(xb_menu.FALLBACK_STICK, 8u8, 64u8)
+
+        let preview_id: u32 = 0u32
+        let session_total: u64 = 0u64
+        let expected_total: u64 = 0u64
+        let expected_stacks: u64 = 0u64
+        if kind == OPEN_CONT_CRAFTING {
+            let ct = xb_menu.CraftingTableSession.new()
+            ct.grid[0] = xb_menu.ItemStack.new(xb_menu.FALLBACK_OAK_LOG, 2u8, 64u8)
+            ct.grid[4] = xb_menu.ItemStack.new(xb_menu.FALLBACK_COBBLESTONE, 4u8, 64u8)
+            let cursed_grid = xb_menu.ItemStack.new(xb_menu.FALLBACK_STRING, 3u8, 64u8)
+            xb_menu.set_enchant_named(mut cursed_grid, "minecraft:vanishing_curse", 1u8)
+            ct.grid[8] = move cursed_grid
+            ct.result = xb_menu.ItemStack.new(xb_menu.FALLBACK_OAK_PLANKS, 4u8, 64u8)
+            srv.craft_tables.insert(conn.raw, move ct)
+            preview_id = xb_menu.FALLBACK_OAK_PLANKS
+            session_total = 6u64
+            expected_total = 6u64 + 4u64 + 2u64 + session_total
+            expected_stacks = 5u64
+        } else if kind == OPEN_CONT_ANVIL {
+            let an = xb_menu.AnvilSession.new()
+            an.left = xb_menu.ItemStack.new(xb_menu.FALLBACK_IRON_SWORD, 1u8, 1u8)
+            an.right = xb_menu.ItemStack.new(xb_menu.FALLBACK_IRON_INGOT, 3u8, 64u8)
+            an.result = xb_menu.ItemStack.new(xb_menu.FALLBACK_DIAMOND_SWORD, 1u8, 1u8)
+            srv.anvils.insert(conn.raw, move an)
+            preview_id = xb_menu.FALLBACK_DIAMOND_SWORD
+            session_total = 4u64
+            expected_total = 6u64 + 4u64 + 2u64 + session_total
+            expected_stacks = 5u64
+        } else {
+            let sess = xb_menu.SmithingSession.new()
+            sess.template = xb_menu.ItemStack.new(xb_menu.FALLBACK_DIAMOND, 1u8, 64u8)
+            sess.base = xb_menu.ItemStack.new(xb_menu.FALLBACK_IRON_INGOT, 2u8, 64u8)
+            sess.addition = xb_menu.ItemStack.new(xb_menu.FALLBACK_GOLD_INGOT, 3u8, 64u8)
+            sess.result = xb_menu.ItemStack.new(xb_menu.FALLBACK_STONE_SWORD, 1u8, 1u8)
+            p.inventory.smithing_sessions.insert(conn.raw, move sess)
+            preview_id = xb_menu.FALLBACK_STONE_SWORD
+            session_total = 6u64
+            expected_total = 6u64 + 4u64 + 2u64 + session_total
+            expected_stacks = 6u64
+        }
+        srv.sessions.insert(conn.raw, move p)
+
+        let .Some(dead) = srv.sessions.remove(conn.raw) else { assert false; return }
+        handle_player_death(mut srv, mut dead, "P0 death")
+        assert dead.vitals.dead
+        assert p0c_menu_reset(dead)
+        assert xb_menu.total_item_count(dead.inventory) == 0u64
+        assert !srv.craft_tables.contains(conn.raw)
+        assert !srv.anvils.contains(conn.raw)
+        assert dead.inventory.smithing_sessions.is_empty()
+        assert srv.ground_stacks.len() == expected_stacks
+        assert p0c_ground_total(srv) == expected_total
+        assert p0c_ground_count(srv, xb_menu.FALLBACK_STICK) == 0u64
+        assert p0c_ground_count(srv, xb_menu.FALLBACK_FEATHER) == 0u64
+        assert p0c_ground_count(srv, xb_menu.FALLBACK_STRING) == 0u64
+        assert p0c_ground_count(srv, preview_id) == 0u64
+        let death_frames = drain_s2c(hub, conn)
+        assert has_packet_id(death_frames.view_of(), xb_proto.PLAY_CB_CONTAINER_CLOSE)
+        assert has_packet_id(death_frames.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_KILL)
+        srv.sessions.insert(conn.raw, move dead)
+
+        let .Some(ready) = srv.sessions.remove(conn.raw) else { assert false; return }
+        let ground_before = p0c_ground_total(srv)
+        handle_player_respawn(mut srv, mut ready)
+        assert !ready.vitals.dead
+        assert p0c_menu_reset(ready)
+        assert xb_menu.total_item_count(ready.inventory) == 0u64
+        assert p0c_ground_total(srv) == ground_before
+        srv.sessions.insert(conn.raw, move ready)
+        let .Some(after) = srv.sessions.get_view(conn.raw) else { assert false; return }
+        assert p0c_menu_reset(after)
+        assert xb_menu.total_item_count(after.inventory) == 0u64
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 container death with keep_inventory false drops crafting anvil and smithing inputs" {
+    p0c_death_workstation_case(OPEN_CONT_CRAFTING)
+    p0c_death_workstation_case(OPEN_CONT_ANVIL)
+    p0c_death_workstation_case(OPEN_CONT_SMITHING)
+}
+
+test "P0 container death with keep_inventory true returns inputs and closes the menu" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.keep_inventory = true
+        let conn = join_offline_player(mut srv, hub, "Keeper")
+        let _ = drain_s2c(hub, conn)
+
+        let .Some(p) = srv.sessions.remove(conn.raw) else { assert false; return }
+        p.open_container_id = 8
+        p.open_container_kind = OPEN_CONT_SMITHING
+        p.open_container_pos = xb_math.BlockPos.new(3, 64, 3).pack_long()
+        p.inventory.cursor = xb_menu.ItemStack.new(xb_menu.FALLBACK_COAL, 6u8, 64u8)
+        p.inventory.slots[xb_menu.SLOT_HOTBAR_START] = xb_menu.ItemStack.new(xb_menu.FALLBACK_DIAMOND, 4u8, 64u8)
+        p.inventory.slots[xb_menu.SLOT_CRAFT_START] = xb_menu.ItemStack.new(xb_menu.FALLBACK_APPLE, 2u8, 64u8)
+        let sess = xb_menu.SmithingSession.new()
+        sess.template = xb_menu.ItemStack.new(xb_menu.FALLBACK_DIAMOND, 1u8, 64u8)
+        sess.base = xb_menu.ItemStack.new(xb_menu.FALLBACK_IRON_INGOT, 2u8, 64u8)
+        sess.addition = xb_menu.ItemStack.new(xb_menu.FALLBACK_GOLD_INGOT, 3u8, 64u8)
+        sess.result = xb_menu.ItemStack.new(xb_menu.FALLBACK_DIAMOND_SWORD, 1u8, 1u8)
+        p.inventory.smithing_sessions.insert(conn.raw, move sess)
+        srv.sessions.insert(conn.raw, move p)
+
+        let .Some(dead) = srv.sessions.remove(conn.raw) else { assert false; return }
+        handle_player_death(mut srv, mut dead, "P0 keep death")
+        assert p0c_menu_reset(dead)
+        assert dead.inventory.smithing_sessions.is_empty()
+        assert srv.ground_stacks.is_empty()
+        assert xb_menu.total_item_count(dead.inventory) == 18u64
+        assert p0c_ground_count(srv, xb_menu.FALLBACK_DIAMOND_SWORD) == 0u64
+        let death_frames = drain_s2c(hub, conn)
+        assert has_packet_id(death_frames.view_of(), xb_proto.PLAY_CB_CONTAINER_CLOSE)
+        srv.sessions.insert(conn.raw, move dead)
+
+        let .Some(ready) = srv.sessions.remove(conn.raw) else { assert false; return }
+        handle_player_respawn(mut srv, mut ready)
+        assert !ready.vitals.dead
+        assert p0c_menu_reset(ready)
+        assert xb_menu.total_item_count(ready.inventory) == 18u64
+        assert p0c_ground_count(srv, xb_menu.FALLBACK_DIAMOND_SWORD) == 0u64
+        srv.sessions.insert(conn.raw, move ready)
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 container cross-dimension block break does not close another dimension viewer" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let ow = join_offline_player(mut srv, hub, "OpenOW")
+        let nether = join_offline_player(mut srv, hub, "OpenNether")
+        let _ = drain_s2c(hub, ow)
+        let _ = drain_s2c(hub, nether)
+
+        let pos = xb_math.BlockPos.new(6, 64, 6)
+        let pkey = pos.pack_long()
+        srv.stage10.player_dims.insert(nether.raw, .Nether)
+
+        let .Some(ow_s) = srv.sessions.remove(ow.raw) else { assert false; return }
+        ow_s.open_container_id = 12
+        ow_s.open_container_kind = OPEN_CONT_CHEST
+        ow_s.open_container_pos = pkey
+        srv.sessions.insert(ow.raw, move ow_s)
+
+        let .Some(n_s) = srv.sessions.remove(nether.raw) else { assert false; return }
+        n_s.open_container_id = 13
+        n_s.open_container_kind = OPEN_CONT_CHEST
+        n_s.open_container_pos = pkey
+        n_s.inventory.cursor = xb_menu.ItemStack.new(xb_menu.FALLBACK_COAL, 6u8, 64u8)
+        n_s.inventory.slots[xb_menu.SLOT_CRAFT_START] = xb_menu.ItemStack.new(xb_menu.FALLBACK_OAK_LOG, 2u8, 64u8)
+        srv.sessions.insert(nether.raw, move n_s)
+
+        wi_on_block_broken(mut srv, pos, "minecraft:chest")
+
+        assert srv.ground_stacks.is_empty()
+        let .Some(ow_after) = srv.sessions.get_view(ow.raw) else { assert false; return }
+        assert ow_after.open_container_id == 0 && ow_after.open_container_kind == OPEN_CONT_NONE
+        let .Some(n_after) = srv.sessions.get_view(nether.raw) else { assert false; return }
+        assert n_after.open_container_id == 13
+        assert n_after.open_container_kind == OPEN_CONT_CHEST
+        assert n_after.open_container_pos == pkey
+        assert n_after.inventory.cursor.item_id == xb_menu.FALLBACK_COAL
+        assert n_after.inventory.cursor.count == 6u8
+        assert n_after.inventory.slots[xb_menu.SLOT_CRAFT_START].item_id == xb_menu.FALLBACK_OAK_LOG
+        assert n_after.inventory.slots[xb_menu.SLOT_CRAFT_START].count == 2u8
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}

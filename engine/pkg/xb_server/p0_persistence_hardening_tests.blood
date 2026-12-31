@@ -1,0 +1,496 @@
+namespace xb_server
+
+priv fn p0_attr_get(list: xb_nbt.NbtList, want: str) -> Option<xb_nbt.NbtCompound> {
+    let target = s7_normalize_attr(want)
+    for i in 0..list.len() {
+        if list.get_compound(i) is .Some(c) {
+            if c.get_str("id") is .Some(id) {
+                if s7_normalize_attr(id) == target {
+                    return .Some(move c)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn p0_modifier_amount(entry: xb_nbt.NbtCompound, want: str) -> Option<f64> {
+    let .Some(mods) = entry.get_list("modifiers") else { return .None }
+    let target = s7_norm_id(want)
+    for i in 0..mods.len() {
+        if mods.get_compound(i) is .Some(m) {
+            if m.get_str("id") is .Some(id) {
+                if s7_norm_id(id) == target {
+                    return m.get_double("amount")
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn p0_modifier_count(entry: xb_nbt.NbtCompound, want: str) -> u64 {
+    let .Some(mods) = entry.get_list("modifiers") else { return 0u64 }
+    let target = s7_norm_id(want)
+    let count = 0u64
+    for i in 0..mods.len() {
+        if mods.get_compound(i) is .Some(m) {
+            if m.get_str("id") is .Some(id) {
+                if s7_norm_id(id) == target {
+                    count += 1u64
+                }
+            }
+        }
+    }
+    count
+}
+
+test "P0 persistence preserves custom player attributes and overlays live changes" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let s = Session.new(xb_net.ConnId { raw: 1u64 }, "P0Attr")
+    s.entity_id = 42
+    s.uuid = xb_proto.Uuid.offline_player("P0Attr")
+    let root = xb_nbt.NbtCompound.new()
+    let initial = xb_nbt.NbtList.new()
+
+    let luck = xb_nbt.NbtCompound.new()
+    luck.put_str("id", "minecraft:luck")
+    luck.put_double("base", 7.5)
+    let luck_mods = xb_nbt.NbtList.new()
+    let luck_mod = xb_nbt.NbtCompound.new()
+    luck_mod.put_str("id", "minecraft:p0_luck")
+    luck_mod.put_double("amount", 2.5)
+    luck_mod.put_str("operation", "add_value")
+    luck_mods.push(.Compound(move luck_mod))
+    luck.put_list("modifiers", move luck_mods)
+    initial.push(.Compound(move luck))
+
+    let speed = xb_nbt.NbtCompound.new()
+    speed.put_str("id", "minecraft:movement_speed")
+    speed.put_double("base", 0.25)
+    let speed_mods = xb_nbt.NbtList.new()
+    let boots = xb_nbt.NbtCompound.new()
+    boots.put_str("id", "minecraft:boots")
+    boots.put_double("amount", 0.1)
+    boots.put_str("operation", "add_multiplied_base")
+    speed_mods.push(.Compound(move boots))
+    speed.put_list("modifiers", move speed_mods)
+    initial.push(.Compound(move speed))
+
+    let custom = xb_nbt.NbtCompound.new()
+    custom.put_str("id", "custom:power")
+    custom.put_double("base", 9.0)
+    initial.push(.Compound(move custom))
+    root.put_list("attributes", move initial)
+
+    pb_build_player_root(srv, s, mut root)
+    let .Some(first_list) = root.get_list("attributes") else { assert false; return }
+    assert first_list.len() == 6u64
+    let .Some(custom_after) = p0_attr_get(first_list, "custom:power") else { assert false; return }
+    assert custom_after.get_double("base") == .Some(9.0)
+    let .Some(luck_after) = p0_attr_get(first_list, "minecraft:luck") else { assert false; return }
+    assert luck_after.get_double("base") == .Some(7.5)
+    assert p0_modifier_amount(luck_after, "minecraft:p0_luck") == .Some(2.5)
+    let .Some(speed_after) = p0_attr_get(first_list, "minecraft:movement_speed") else { assert false; return }
+    assert speed_after.get_double("base") == .Some(0.25)
+    assert p0_modifier_amount(speed_after, "minecraft:boots") == .Some(0.1)
+    let .Some(entity_range) = p0_attr_get(first_list, "minecraft:entity_interaction_range") else { assert false; return }
+    assert entity_range.get_double("base") == .Some(3.0)
+    let .Some(waypoint_range) = p0_attr_get(first_list, "minecraft:waypoint_transmit_range") else {
+        assert false
+        return
+    }
+    assert waypoint_range.get_double("base") == .Some(6.0e7)
+    let .Some(block_range) = p0_attr_get(first_list, "minecraft:block_interaction_range") else {
+        assert false
+        return
+    }
+    assert block_range.get_double("base") == .Some(4.5)
+
+    let speed_key = s7_attr_key(s.entity_id, "movement_speed")
+    srv.stage7.player_attributes.insert(speed_key.clone(), 0.4)
+    srv.stage7.player_attributes.insert(s7_attr_key(s.entity_id, "max_health"), 30.0)
+    srv.stage7.attr_modifiers.insert("${speed_key}|minecraft:boots", ("add_multiplied_base", 0.5))
+    srv.stage7.attr_modifiers.insert("${speed_key}|minecraft:sprint_bonus", ("add_value", 0.05))
+
+    pb_build_player_root(srv, s, mut root)
+    let .Some(second_list) = root.get_list("attributes") else { assert false; return }
+    assert second_list.len() == 7u64
+    let .Some(custom_live) = p0_attr_get(second_list, "custom:power") else { assert false; return }
+    assert custom_live.get_double("base") == .Some(9.0)
+    let .Some(luck_live) = p0_attr_get(second_list, "minecraft:luck") else { assert false; return }
+    assert p0_modifier_amount(luck_live, "minecraft:p0_luck") == .Some(2.5)
+    let .Some(speed_live) = p0_attr_get(second_list, "minecraft:movement_speed") else { assert false; return }
+    assert speed_live.get_double("base") == .Some(0.4)
+    assert p0_modifier_amount(speed_live, "minecraft:boots") == .Some(0.5)
+    assert p0_modifier_count(speed_live, "minecraft:boots") == 1u64
+    assert p0_modifier_amount(speed_live, "minecraft:sprint_bonus") == .Some(0.05)
+    let .Some(health_live) = p0_attr_get(second_list, "minecraft:max_health") else { assert false; return }
+    assert health_live.get_double("base") == .Some(30.0)
+}
+
+test "P0 persistence dispatch on a closed save channel falls back to dirty tickets" {
+    provide { std.sys.MemFs } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let store = xb_anvil.AnvilWorldStore.open("/p0_closed_dispatch")?
+        srv.anvil = .Some(move store)
+        let pos = xb_math.ChunkPos.new(1, 1)
+        let col = xb_world_core.ChunkColumn.empty(pos, -64, 24, 0u32)
+        srv.world.insert_chunk(move col)
+        srv.tickets.mark_loaded(pos, true)
+        srv.tickets.mark_dirty(pos)
+        assert srv.tickets.begin_flush(pos)
+        srv.save_work.pending.push(pos)
+        srv.save_work.async_enabled = true
+        srv.save_work.outstanding_seq = .Some(5u64)
+        srv.save_work.active_seq = 5u64
+        let pool = SavePool.new(srv)
+        SavePool.close(pool)
+        dispatch_save_job(mut srv, pool)
+        assert !srv.save_work.async_enabled
+        assert srv.save_work.outstanding_seq.is_none() && srv.save_work.active_seq == 0u64
+        assert srv.save_work.pending.is_empty()
+        assert srv.tickets.phase_of(pos) == .LoadedDirty
+        if srv.world.chunks.get_view(pos.pack_long()) is .Some(chunk) {
+            assert chunk.dirty
+        } else {
+            assert false
+        }
+        SavePool.release(move pool)
+    }
+}
+
+test "P0 persistence save worker waits on full output and close wakes blocked delivery" {
+    provide { std.tasks.PoolTasks, std.sys.MemFs } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let pool = SavePool.new(srv)
+        let empty: Vec<SaveJobResultItem> = []
+        let dummy = SaveJobResult { seq: 99u64, staged: [], items: move empty }
+        assert pool.output.try_send(move dummy).is_ok()
+        let job = SaveJob {
+            seq: 7u64,
+            epoch: 0i64,
+            region_dir: .None,
+            items: [],
+            barrier: .None,
+        }
+        assert pool.input.try_send(move job).is_ok()
+        scope {
+            let worker = fork { pool.run() }
+            let spins = 0u64
+            while pool.input.len() > 0u64 && spins < 10_000_000u64 {
+                spins += 1u64
+            }
+            assert pool.input.len() == 0u64
+            std.tasks.fiber_sleep(5_000_000u64)
+            let .Ok(first) = pool.output.try_recv() else { assert false; return }
+            assert first.seq == 99u64
+            let waits = 0u64
+            while pool.output.len() == 0u64 && waits < 10_000_000u64 {
+                waits += 1u64
+            }
+            assert pool.output.len() == 1u64
+            let .Ok(second) = pool.output.try_recv() else { assert false; return }
+            assert second.seq == 7u64
+
+            // Fill the output again and close the pool while the worker blocks sending the next result.
+            let empty2: Vec<SaveJobResultItem> = []
+            let dummy2 = SaveJobResult { seq: 100u64, staged: [], items: move empty2 }
+            assert pool.output.try_send(move dummy2).is_ok()
+            let job2 = SaveJob {
+                seq: 8u64,
+                epoch: 0i64,
+                region_dir: .None,
+                items: [],
+                barrier: .None,
+            }
+            assert pool.input.try_send(move job2).is_ok()
+            let spins2 = 0u64
+            while pool.input.len() > 0u64 && spins2 < 10_000_000u64 {
+                spins2 += 1u64
+            }
+            assert pool.input.len() == 0u64
+            std.tasks.fiber_sleep(5_000_000u64)
+            pool.close()
+            std.tasks.Task.join_ok(move worker)
+        }
+        SavePool.release(move pool)
+    }
+}
+
+test "P0 persistence retains departed player state until save succeeds" {
+    provide { std.sys.MemFs } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let root = "/p0_departed"
+        let store = xb_anvil.AnvilWorldStore.open(root)?
+        srv.anvil = .Some(move store)
+        std.sys.Fs.remove_tree("$root/players/data")?
+        std.sys.Fs.write("$root/players/data", std.bytes.of_str("not a directory"))?
+        let uuid = xb_proto.Uuid.offline_player("P0Departed")
+        let s = Session.new(xb_net.ConnId { raw: 77u64 }, "P0Departed")
+        s.uuid = uuid
+        s.name = "P0Departed"
+        s.x = 12.5
+        s.y = 64.0
+        s.z = -3.5
+        let conn = 77u64
+        srv.ender_chests.insert(conn, xb_menu.EnderChestContainer.new())
+        srv.stage7.respawn_points.insert(conn, (xb_survival.SurvivalDim.Nether, 1, 65, 2, 0.0f32))
+        let _ = srv.stage7.respawn_forced.insert(conn)
+        srv.departed_players.push(DepartedPlayer { session: move s, dim: .Nether })
+
+        persistence_flush_departed(mut srv)
+        assert srv.departed_players.len() == 1u64
+        assert srv.ender_chests.contains(conn)
+        assert srv.stage7.respawn_points.lookup(conn).is_some()
+        assert srv.stage7.respawn_forced.contains(conn)
+        assert !srv.stage10.player_dims.contains(conn)
+        assert srv.player_data_memory.is_empty()
+
+        std.sys.Fs.remove_tree("$root/players/data")?
+        std.sys.Fs.make_dir_all("$root/players/data")?
+        persistence_flush_departed(mut srv)
+        assert srv.departed_players.is_empty()
+        assert !srv.ender_chests.contains(conn)
+        assert srv.stage7.respawn_points.lookup(conn).is_none()
+        assert !srv.stage7.respawn_forced.contains(conn)
+        let path = "$root/players/data/${uuid.to_dashed_str()}.dat"
+        assert xb_anvil.file_exists(path)?
+    }
+}
+
+test "P0 persistence memory-only departed flush releases state after persisting" {
+    provide { std.sys.MemFs } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let uuid = xb_proto.Uuid.offline_player("P0MemoryDeparted")
+        let s = Session.new(xb_net.ConnId { raw: 78u64 }, "P0MemoryDeparted")
+        s.uuid = uuid
+        s.name = "P0MemoryDeparted"
+        s.x = 4.5
+        s.y = 70.0
+        s.z = 8.5
+        let conn = 78u64
+        srv.ender_chests.insert(conn, xb_menu.EnderChestContainer.new())
+        srv.stage7.respawn_points.insert(conn, (xb_survival.SurvivalDim.Overworld, 4, 70, 8, 0.0f32))
+        let _ = srv.stage7.respawn_forced.insert(conn)
+        srv.departed_players.push(DepartedPlayer { session: move s, dim: .Overworld })
+
+        persistence_flush_departed(mut srv)
+        assert srv.departed_players.is_empty()
+        assert srv.player_data_memory.contains(uuid.to_dashed_str())
+        assert !srv.ender_chests.contains(conn)
+        assert srv.stage7.respawn_points.lookup(conn).is_none()
+        assert !srv.stage7.respawn_forced.contains(conn)
+        let .Some(root) = srv.player_data_memory.get_cloned(uuid.to_dashed_str()) else {
+            assert false
+            return
+        }
+        assert pb_read_vec3(root, "Pos") == .Some((4.5, 70.0, 8.5))
+    }
+}
+
+priv fn p0_entity_comp(hi: u64, lo: u64) -> xb_nbt.NbtCompound {
+    let c = xb_nbt.NbtCompound.new()
+    pb_put_uuid(mut c, xb_proto.Uuid { hi, lo })
+    pb_put_vec3(mut c, "Pos", 8.0, 64.0, 8.0)
+    pb_put_vec3(mut c, "Motion", 0.0, 0.0, 0.0)
+    pb_put_rotation(mut c, 0.0, 0.0)
+    c
+}
+
+test "P0 persistence duplicate entity UUIDs rejected across every loaded category" {
+    let srv = ServerState.minimal(ServerConfig.default())
+
+    let mob = p0_entity_comp(101u64, 201u64)
+    mob.put_str("id", "minecraft:pig")
+    assert pb_load_entity_compound(mut srv, "minecraft:pig", mob, 0u8).is_some()
+    assert pb_load_entity_compound(mut srv, "minecraft:pig", mob, 0u8).is_none()
+
+    let boat = p0_entity_comp(102u64, 202u64)
+    boat.put_str("id", "minecraft:oak_boat")
+    assert pb_load_entity_compound(mut srv, "minecraft:oak_boat", boat, 0u8).is_some()
+    assert pb_load_entity_compound(mut srv, "minecraft:oak_boat", boat, 0u8).is_none()
+
+    let item = p0_entity_comp(103u64, 203u64)
+    let stack = xb_nbt.NbtCompound.new()
+    stack.put_str("id", "minecraft:stick")
+    stack.put_int("count", 1)
+    item.put_str("id", "minecraft:item")
+    item.put_compound("Item", move stack)
+    assert pb_load_entity_compound(mut srv, "minecraft:item", item, 0u8).is_some()
+    assert pb_load_entity_compound(mut srv, "minecraft:item", item, 0u8).is_none()
+
+    let orb = p0_entity_comp(104u64, 204u64)
+    orb.put_str("id", "minecraft:experience_orb")
+    orb.put_int("Value", 5)
+    assert pb_load_entity_compound(mut srv, "minecraft:experience_orb", orb, 0u8).is_some()
+    assert pb_load_entity_compound(mut srv, "minecraft:experience_orb", orb, 0u8).is_none()
+
+    let falling = p0_entity_comp(105u64, 205u64)
+    falling.put_str("id", "minecraft:falling_block")
+    falling.put_str("BlockState", "minecraft:sand")
+    assert pb_load_entity_compound(mut srv, "minecraft:falling_block", falling, 0u8).is_some()
+    assert pb_load_entity_compound(mut srv, "minecraft:falling_block", falling, 0u8).is_none()
+
+    let extra = p0_entity_comp(106u64, 206u64)
+    extra.put_str("id", "minecraft:end_crystal")
+    assert pb_load_entity_compound(mut srv, "minecraft:end_crystal", extra, 0u8).is_some()
+    assert pb_load_entity_compound(mut srv, "minecraft:end_crystal", extra, 0u8).is_none()
+
+    // Cross-category collision: an item cannot reuse a live mob's UUID.
+    let cross = p0_entity_comp(101u64, 201u64)
+    cross.put_str("id", "minecraft:item")
+    let stack2 = xb_nbt.NbtCompound.new()
+    stack2.put_str("id", "minecraft:stick")
+    stack2.put_int("count", 1)
+    cross.put_compound("Item", move stack2)
+    assert pb_load_entity_compound(mut srv, "minecraft:item", cross, 0u8).is_none()
+}
+
+test "P0 persistence nested passenger duplicate UUIDs are skipped" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let parent = p0_entity_comp(301u64, 401u64)
+    parent.put_str("id", "minecraft:pig")
+    let child = p0_entity_comp(302u64, 402u64)
+    child.put_str("id", "minecraft:pig")
+    let child_again = p0_entity_comp(302u64, 402u64)
+    child_again.put_str("id", "minecraft:pig")
+    let same_as_parent = p0_entity_comp(301u64, 401u64)
+    same_as_parent.put_str("id", "minecraft:pig")
+    let passengers = xb_nbt.NbtList.new()
+    passengers.push(.Compound(xb_nbt.clone_compound(child)))
+    passengers.push(.Compound(xb_nbt.clone_compound(child_again)))
+    passengers.push(.Compound(xb_nbt.clone_compound(same_as_parent)))
+    parent.put_list("Passengers", move passengers)
+
+    let .Some(parent_eid) = pb_load_entity_compound(mut srv, "minecraft:pig", parent, 0u8) else {
+        assert false
+        return
+    }
+    pb_load_passengers(mut srv, parent_eid, parent, 0u8, 1u32)
+    assert srv.stage8.mobs.hot.len() == 2u64
+    let alive = 0u64
+    let hot = srv.stage8.mobs.hot.view_of()
+    for i in 0..srv.stage8.mobs.hot.len() {
+        if hot.alive[i] {
+            alive += 1u64
+        }
+    }
+    assert alive == 2u64
+}
+
+test "P0 persistence suspended entity UUIDs block duplicates on load" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let comp = p0_entity_comp(501u64, 601u64)
+    comp.put_str("id", "minecraft:pig")
+    let list: Vec<xb_nbt.NbtCompound> = [xb_nbt.clone_compound(comp)]
+    let key = xb_math.ChunkPos.new(2, 3).pack_long()
+    srv.stage8.suspended_entities[0u64].insert(key, move list)
+    assert pb_load_entity_compound(mut srv, "minecraft:pig", comp, 0u8).is_none()
+    assert srv.stage8.mobs.is_empty()
+}
+
+test "P0 persistence duplicate UUID records on disk collapse to one live and one saved record" {
+    provide { std.sys.MemFs } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let root = "/p0_dup_entities"
+        let store = xb_anvil.AnvilWorldStore.open(root)?
+        let layout = xb_anvil.WorldLayout.resolve(root)?
+        srv.anvil = .Some(move store)
+        let pos = xb_math.ChunkPos.new(-2, 3)
+        let entities = xb_nbt.NbtList.new()
+        let pig1 = p0_entity_comp(701u64, 801u64)
+        pb_put_vec3(mut pig1, "Pos", -24.0, 64.0, 56.0)
+        pig1.put_str("id", "minecraft:pig")
+        let pig2 = p0_entity_comp(701u64, 801u64)
+        pb_put_vec3(mut pig2, "Pos", -24.0, 64.0, 56.0)
+        pig2.put_str("id", "minecraft:pig")
+        entities.push(.Compound(move pig1))
+        entities.push(.Compound(move pig2))
+        let root_nbt = xb_nbt.NbtCompound.new()
+        root_nbt.put_int("DataVersion", PB_DATA_VERSION)
+        root_nbt.put_list("Entities", move entities)
+        let parr: Vec<i32> = [pos.x, pos.z]
+        root_nbt.put_int_array("Position", move parr)
+        let _ = xb_anvil.write_region_chunk_nbt(
+            layout.overworld.entities_dir,
+            pos,
+            "",
+            root_nbt,
+            1u32,
+            xb_anvil.CODEC_ZLIB,
+        )?
+        persistence_on_chunk_loaded(mut srv, .Overworld, pos)
+        assert srv.stage8.mobs.hot.len() == 1u64
+        assert persistence_save_entities(mut srv).is_ok()
+        let .Some(saved) = xb_anvil.read_region_chunk_nbt(layout.overworld.entities_dir, pos)? else {
+            assert false
+            return
+        }
+        let .Some(out) = saved.root.get_list("Entities") else { assert false; return }
+        assert out.len() == 1u64
+    }
+}
+
+priv fn p0_be_tag(pos: xb_math.BlockPos, id: str) -> xb_nbt.NbtCompound {
+    let c = xb_nbt.NbtCompound.new()
+    c.put_str("id", id.clone())
+    c.put_int("x", pos.x)
+    c.put_int("y", pos.y)
+    c.put_int("z", pos.z)
+    c
+}
+
+test "P0 persistence block replacement prunes only the raw BE at the changed position" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(lay) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let key = xb_math.ChunkPos.new(0, 0)
+        let changed = xb_math.BlockPos.new(2, 64, 3)
+        let kept = xb_math.BlockPos.new(4, 64, 5)
+        let tags: Vec<xb_nbt.NbtCompound> = [
+            p0_be_tag(changed, "minecraft:structure_block"),
+            p0_be_tag(kept, "minecraft:bell"),
+        ]
+        srv.chunk_meta.insert(key.pack_long(), PersistedChunkMeta {
+            block_entities: move tags,
+            extra_root: xb_nbt.NbtCompound.new(),
+            inhabited_time: 0i64,
+        })
+        srv.world.insert_chunk(xb_world_core.ChunkColumn.empty(key, -64, 24, 0u32))
+        // A no-op state update must not prune the preserved record.
+        stage6_on_block_mutated(mut srv, changed, DEFAULT_STONE_STATE_ID, DEFAULT_STONE_STATE_ID)
+        let .Some(before) = srv.chunk_meta.get_view(key.pack_long()) else { assert false; return }
+        assert before.block_entities.len() == 2u64
+
+        stage6_on_block_mutated(mut srv, changed, DEFAULT_STONE_STATE_ID, 0u32)
+        let .Some(after) = srv.chunk_meta.get_view(key.pack_long()) else { assert false; return }
+        assert after.block_entities.len() == 1u64
+        let .Some(entry) = after.block_entities.get_view(0u64) else { assert false; return }
+        assert entry.get_str("id") == .Some("minecraft:bell")
+        assert entry.get_int("x") == .Some(4) && entry.get_int("z") == .Some(5)
+
+        // Secondary dimensions keep their own retained list and prune it too.
+        srv.active_dim = 1u8
+        let dim_key = xb_math.ChunkPos.new(1, 0)
+        let dim_changed = xb_math.BlockPos.new(17, 64, 2)
+        let dim_tags: Vec<xb_nbt.NbtCompound> = [
+            p0_be_tag(dim_changed, "minecraft:ender_chest"),
+            p0_be_tag(kept, "minecraft:bell"),
+        ]
+        let dkey = S10DimKey { dim: 1u8, pos: dim_key.pack_long() }
+        srv.secondary_meta.insert(dkey, PersistedChunkMeta {
+            block_entities: move dim_tags,
+            extra_root: xb_nbt.NbtCompound.new(),
+            inhabited_time: 0i64,
+        })
+        s6_prune_retained_be(mut srv, dim_changed)
+        let .Some(dim_meta) = srv.secondary_meta.get_view(dkey) else { assert false; return }
+        assert dim_meta.block_entities.len() == 1u64
+        let .Some(dim_entry) = dim_meta.block_entities.get_view(0u64) else { assert false; return }
+        assert dim_entry.get_str("id") == .Some("minecraft:bell")
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

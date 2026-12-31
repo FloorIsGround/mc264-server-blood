@@ -108,6 +108,89 @@ priv fn pb_find_mob_by_uuid(srv: ServerState, u: xb_proto.Uuid) -> Option<i32> {
     .None
 }
 
+priv fn pb_uuid_eq(a: xb_proto.Uuid, b: xb_proto.Uuid) -> bool {
+    a.hi == b.hi && a.lo == b.lo
+}
+
+priv fn pb_nbt_entity_has_uuid(comp: xb_nbt.NbtCompound, u: xb_proto.Uuid, depth: u32) -> bool {
+    if depth > 64u32 {
+        return false
+    }
+    if pb_comp_uuid(comp) is .Some(cu) && pb_uuid_eq(cu, u) {
+        return true
+    }
+    if comp.get_list("Passengers") is .Some(plist) {
+        for i in 0..plist.len() {
+            if plist.get_compound(i) is .Some(child) {
+                if pb_nbt_entity_has_uuid(child, u, depth + 1u32) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// True when `u` already belongs to any live or suspended entity tree.
+priv fn pb_uuid_loaded(srv: ServerState, u: xb_proto.Uuid) -> bool {
+    let hot = srv.stage8.mobs.hot.view_of()
+    for i in 0..srv.stage8.mobs.hot.len() {
+        if !hot.alive[i] {
+            continue
+        }
+        if pb_uuid_eq(entity_uuid(srv, hot.entity_id[i]), u) {
+            return true
+        }
+    }
+    for i in 0..srv.stage8.xp_orbs.len() {
+        let o = srv.stage8.xp_orbs[i]
+        if o.alive && pb_uuid_eq(entity_uuid(srv, o.entity_id.cast_unsigned()), u) {
+            return true
+        }
+    }
+    for i in 0..srv.stage8.extras.len() {
+        let e = srv.stage8.extras[i]
+        if e.alive && pb_uuid_eq(entity_uuid(srv, e.entity_id.cast_unsigned()), u) {
+            return true
+        }
+    }
+    for i in 0..srv.stage7.falling_blocks.len() {
+        let fb = srv.stage7.falling_blocks[i]
+        if fb.alive && pb_uuid_eq(entity_uuid(srv, fb.entity_id.cast_unsigned()), u) {
+            return true
+        }
+    }
+    let gkeys = srv.ground_stacks.keys_view()
+    for i in 0..gkeys.len() {
+        let eid = gkeys[i]
+        let .Some(slot) = srv.entities.slot_by_entity_id(eid) else { continue }
+        let idx = slot.to_u64()
+        if idx >= srv.entities.rows.len() {
+            continue
+        }
+        let rows = srv.entities.rows.view_of()
+        if !rows.alive[idx] || rows.kind[idx] != xb_entity.EntityKind.DroppedItem {
+            continue
+        }
+        if pb_uuid_eq(entity_uuid(srv, eid.cast_unsigned()), u) {
+            return true
+        }
+    }
+    for d in 0..3u64 {
+        let keys = srv.stage8.suspended_entities[d].keys_view()
+        for i in 0..keys.len() {
+            if srv.stage8.suspended_entities[d].get_view(keys[i]) is .Some(list) {
+                for j in 0..list.len() {
+                    if pb_nbt_entity_has_uuid(list[j], u, 0u32) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Writes the vanilla `Entity` base save keys a new entity lacks, keeping any
 /// loaded values (UUID above all) intact.
 /// UUID of an entity that was not loaded with one. Entity numbers start over with every start of
@@ -2374,6 +2457,11 @@ priv fn pb_load_entity_compound(
     comp: xb_nbt.NbtCompound,
     dcode: u8,
 ) -> Option<i32> {
+    if pb_comp_uuid(comp) is .Some(u) {
+        if pb_uuid_loaded(srv, u) {
+            return .None
+        }
+    }
     if pb_entity_is_vehicle_id(norm) {
         return .Some(pb_load_vehicle_entity(mut srv, norm, comp, dcode))
     }
@@ -2509,25 +2597,23 @@ pub fn persistence_on_chunk_loaded(
     let .Some(named) = nbt_opt else { return }
     let .Some(list) = named.root.get_list("Entities") else { return }
     let loaded_any = false
+    let duplicate_seen = false
     let prev_dim = srv.stage8.pending_dim
     srv.stage8.pending_dim = dcode
     for i in 0..list.len() {
         let .Some(comp) = list.get_compound(i) else { continue }
         let .Some(id) = comp.get_str("id") else { continue }
         let norm = if id.contains(":") { id.clone() } else { "minecraft:$id" }
-        if pb_entity_is_vehicle_id(norm) || xb_mobs.mob_kind_from_name(norm).is_some() {
-            if pb_comp_uuid(comp) is .Some(u) {
-                if pb_find_mob_by_uuid(srv, u) is .Some(_) {
-                    continue
-                }
-            }
+        if pb_comp_uuid(comp) is .Some(u) && pb_uuid_loaded(srv, u) {
+            duplicate_seen = true
+            continue
         }
         let .Some(eid) = pb_load_entity_compound(mut srv, norm, comp, dcode) else { continue }
         pb_load_passengers(mut srv, eid, comp, dcode, 1u32)
         loaded_any = true
     }
     srv.stage8.pending_dim = prev_dim
-    if loaded_any {
+    if loaded_any || duplicate_seen {
         mark_entity_chunk_dirty(mut srv, dcode, key)
     }
 }
@@ -3916,6 +4002,159 @@ pub fn persistence_load_player(mut srv: ServerState, mut s: Session) needs { std
     s.time_since_rest = stats_get_custom(srv, s.name, "minecraft:time_since_rest")
 }
 
+priv fn pb_attr_full_id(norm: str) -> str {
+    if norm.contains(":") {
+        norm.clone()
+    } else {
+        "minecraft:$norm"
+    }
+}
+
+priv fn pb_attr_entry_index(entries: [xb_nbt.NbtCompound], attr_norm: str) -> Option<u64> {
+    let want = s7_normalize_attr(attr_norm)
+    for i in 0..entries.len() {
+        if entries[i].get_str("id") is .Some(id) {
+            if s7_normalize_attr(id) == want {
+                return .Some(i)
+            }
+        }
+    }
+    .None
+}
+
+priv fn pb_merge_attr_modifier(
+    mut entry: xb_nbt.NbtCompound,
+    mod_id: str,
+    operation: str,
+    amount: f64,
+) {
+    let existing = match entry.get_list("modifiers") {
+        .Some(l) => l,
+        .None => xb_nbt.NbtList.new(),
+    }
+    let out = xb_nbt.NbtList.with_capacity(existing.len() + 1u64)
+    let target = s7_norm_id(mod_id)
+    let found = false
+    for i in 0..existing.len() {
+        let .Some(tag) = existing.get_cloned(i) else { continue }
+        match move tag {
+            .Compound(mc) => {
+                let same = match mc.get_str("id") {
+                    .Some(id) => s7_norm_id(id) == target,
+                    .None => false,
+                }
+                if same {
+                    mc.put_double("amount", amount)
+                    mc.put_str("operation", operation.clone())
+                    found = true
+                }
+                out.push(.Compound(move mc))
+            },
+            other => out.push(move other),
+        }
+    }
+    if !found {
+        let mc = xb_nbt.NbtCompound.new()
+        mc.put_str("id", mod_id.clone())
+        mc.put_double("amount", amount)
+        mc.put_str("operation", operation.clone())
+        out.push(.Compound(move mc))
+    }
+    entry.put_list("modifiers", move out)
+}
+
+priv fn pb_build_player_attributes(
+    srv: ServerState,
+    s: Session,
+    root: xb_nbt.NbtCompound,
+) -> xb_nbt.NbtList {
+    let attrs: Vec<xb_nbt.NbtCompound> = []
+    if root.get_list("attributes") is .Some(existing) {
+        for i in 0..existing.len() {
+            if existing.get_compound(i) is .Some(c) {
+                attrs.push(move c)
+            }
+        }
+    }
+    let prefix = "${s.entity_id}:"
+    let base_keys = srv.stage7.player_attributes.keys_view()
+    for i in 0..base_keys.len() {
+        let k = base_keys[i]
+        if !k.starts_with(prefix) {
+            continue
+        }
+        let attr = k[prefix.len()..k.len()].clone()
+        let value = srv.stage7.player_attributes.lookup(k) ?? 0.0
+        let idx_opt = pb_attr_entry_index(attrs.view_of(), attr.clone())
+        if idx_opt is .Some(idx) {
+            let c = match attrs.get_view(idx) {
+                .Some(v) => xb_nbt.clone_compound(v),
+                .None => continue,
+            }
+            c.put_double("base", value)
+            let _ = attrs.set(idx, move c) catch { NotFound { .. } => () }
+        } else {
+            let c = xb_nbt.NbtCompound.new()
+            c.put_str("id", pb_attr_full_id(attr.clone()))
+            c.put_double("base", value)
+            attrs.push(move c)
+        }
+    }
+    let mod_keys = srv.stage7.attr_modifiers.keys_view()
+    for i in 0..mod_keys.len() {
+        let full_key = mod_keys[i]
+        if !full_key.starts_with(prefix) {
+            continue
+        }
+        let rest = full_key[prefix.len()..full_key.len()].clone()
+        let parts = rest.split("|")
+        if parts.len() < 2u64 {
+            continue
+        }
+        let attr = parts[0].clone()
+        let mod_id = parts[1].clone()
+        let .Some(pair) = srv.stage7.attr_modifiers.get_view(full_key) else { continue }
+        let idx_opt = pb_attr_entry_index(attrs.view_of(), attr.clone())
+        let idx = match idx_opt {
+            .Some(v) => v,
+            .None => {
+                let c = xb_nbt.NbtCompound.new()
+                c.put_str("id", pb_attr_full_id(attr.clone()))
+                c.put_double("base", s7_attr_default(srv, s.entity_id, attr.clone()))
+                attrs.push(move c)
+                attrs.len() - 1u64
+            },
+        }
+        let c = match attrs.get_view(idx) {
+            .Some(v) => xb_nbt.clone_compound(v),
+            .None => continue,
+        }
+        pb_merge_attr_modifier(mut c, mod_id, pair.0.clone(), pair.1)
+        let _ = attrs.set(idx, move c) catch { NotFound { .. } => () }
+    }
+    let default_names: [str; 4] = [
+        "entity_interaction_range",
+        "waypoint_transmit_range",
+        "block_interaction_range",
+        "movement_speed",
+    ]
+    let default_bases: [f64; 4] = [3.0, 6.0e7, 4.5, 0.1f32.to_f64()]
+    for i in 0..4u64 {
+        if pb_attr_entry_index(attrs.view_of(), default_names[i]) is .None {
+            let c = xb_nbt.NbtCompound.new()
+            c.put_str("id", pb_attr_full_id(default_names[i]))
+            c.put_double("base", default_bases[i])
+            attrs.push(move c)
+        }
+    }
+    let out = xb_nbt.NbtList.with_capacity(attrs.len())
+    while !attrs.is_empty() {
+        let .Some(c) = attrs.try_remove(0u64) else { break }
+        out.push(.Compound(move c))
+    }
+    out
+}
+
 priv fn pb_build_player_root(srv: ServerState, s: Session, mut root: xb_nbt.NbtCompound) {
     root.put_int("DataVersion", PB_DATA_VERSION)
     let ua: Vec<i32> = Vec.with_capacity(4)
@@ -3965,23 +4204,7 @@ priv fn pb_build_player_root(srv: ServerState, s: Session, mut root: xb_nbt.NbtC
     } else {
         let _ = root.remove("raid_omen_position")
     }
-    let pattrs = xb_nbt.NbtList.new()
-    let pa0 = xb_nbt.NbtCompound.new()
-    pa0.put_str("id", "minecraft:entity_interaction_range")
-    pa0.put_double("base", 3.0)
-    pattrs.push(.Compound(pa0))
-    let pa1 = xb_nbt.NbtCompound.new()
-    pa1.put_str("id", "minecraft:waypoint_transmit_range")
-    pa1.put_double("base", 6.0e7)
-    pattrs.push(.Compound(pa1))
-    let pa2 = xb_nbt.NbtCompound.new()
-    pa2.put_str("id", "minecraft:block_interaction_range")
-    pa2.put_double("base", 4.5)
-    pattrs.push(.Compound(pa2))
-    let pa3 = xb_nbt.NbtCompound.new()
-    pa3.put_str("id", "minecraft:movement_speed")
-    pa3.put_double("base", 0.1f32.to_f64())
-    pattrs.push(.Compound(pa3))
+    let pattrs = pb_build_player_attributes(srv, s, root)
     root.put_list("attributes", move pattrs)
     root.put_short("SleepTimer", s.inventory.sleep_timer.to_i16())
     let mode = s.vitals.gamemode
@@ -4174,39 +4397,72 @@ pub fn persistence_flush_departed(mut srv: ServerState) needs { std.sys.Fs } {
         return
     }
     let departed = std.mem.replace(mut srv.departed_players, [])
-    let layout_opt: Option<xb_anvil.WorldLayout> = .None
-    if srv.anvil is .Some(store) {
-        layout_opt = try {
-            .Some(xb_anvil.WorldLayout.resolve(store.root_dir)?)
-        } catch {
-            err => {
-                srv.log_line("player save error: cannot resolve world layout: ${std.text.show(err)}")
-                .None
-            },
-        }
-    }
-    for i in 0..departed.len() {
-        let conn_raw = departed[i].session.conn_id.raw
-        if layout_opt is .Some(layout) {
-            srv.stage10.player_dims.insert(conn_raw, departed[i].dim)
-            if pb_save_player_session(mut srv, departed[i].session, layout) is .Err(e) {
-                srv.log_line("player save error for ${departed[i].session.name}: $e")
+    let has_anvil = srv.anvil is .Some(_)
+    let layout_opt: Option<xb_anvil.WorldLayout> = if has_anvil {
+        if srv.anvil is .Some(store) {
+            try {
+                .Some(xb_anvil.WorldLayout.resolve(store.root_dir)?)
+            } catch {
+                err => {
+                    srv.log_line("player save error: cannot resolve world layout: ${std.text.show(err)}")
+                    .None
+                },
             }
-            let _ = srv.stage10.player_dims.remove(conn_raw)
         } else {
-            srv.stage10.player_dims.insert(conn_raw, departed[i].dim)
-            let uuid_str = departed[i].session.uuid.to_dashed_str()
+            .None
+        }
+    } else {
+        .None
+    }
+    if has_anvil && layout_opt is .None {
+        for dp in move departed {
+            srv.departed_players.push(move dp)
+        }
+        return
+    }
+    for dp in move departed {
+        let conn_raw = dp.session.conn_id.raw
+        let prev_dim = srv.stage10.player_dims.remove(conn_raw)
+        let saved_ok = false
+        if layout_opt is .Some(layout) {
+            srv.stage10.player_dims.insert(conn_raw, dp.dim)
+            match pb_save_player_session(mut srv, dp.session, layout) {
+                .Ok(_) => { saved_ok = true },
+                .Err(e) => srv.log_line("player save error for ${dp.session.name}: $e"),
+            }
+        } else {
+            srv.stage10.player_dims.insert(conn_raw, dp.dim)
+            let uuid_str = dp.session.uuid.to_dashed_str()
             let root = match srv.player_data_memory.remove(uuid_str.clone()) {
                 .Some(r) => r,
                 .None => xb_nbt.NbtCompound.new(),
             }
-            pb_build_player_root(srv, departed[i].session, mut root)
-            let _ = srv.stage8.root_vehicle_cache.remove(departed[i].session.entity_id)
+            pb_build_player_root(srv, dp.session, mut root)
+            let _ = srv.stage8.root_vehicle_cache.remove(dp.session.entity_id)
             srv.player_data_memory.insert(uuid_str, move root)
+            saved_ok = true
+        }
+        if prev_dim is .Some(pd) {
+            srv.stage10.player_dims.insert(conn_raw, pd)
+        } else {
             let _ = srv.stage10.player_dims.remove(conn_raw)
         }
-        let _ = srv.ender_chests.remove(conn_raw)
-        let _ = srv.stage7.respawn_points.remove(conn_raw)
-        let _ = srv.stage7.respawn_forced.remove(conn_raw)
+        if saved_ok {
+            let _ = srv.ender_chests.remove(conn_raw)
+            let _ = srv.stage7.respawn_points.remove(conn_raw)
+            let _ = srv.stage7.respawn_forced.remove(conn_raw)
+        } else {
+            srv.departed_players.push(move dp)
+        }
     }
+}
+
+/// True when a departed player's final save failed and is still queued for retry.
+pub fn persistence_has_pending_departed(srv: ServerState, uuid: xb_proto.Uuid) -> bool {
+    for i in 0..srv.departed_players.len() {
+        if srv.departed_players[i].session.uuid == uuid {
+            return true
+        }
+    }
+    false
 }

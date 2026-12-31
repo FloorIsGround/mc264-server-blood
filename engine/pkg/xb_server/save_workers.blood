@@ -144,6 +144,27 @@ priv fn prepare_save_entry_with_scratch(
     }
 }
 
+/// Waits for the main thread to make room instead of dropping a completed
+/// result. Only a closed output channel ends delivery (returning false).
+priv fn send_job_result(
+    output: std.sync.Channel<SaveJobResult>,
+    move result: SaveJobResult,
+) -> bool needs { std.sys.Fs } {
+    let cur = move result
+    loop {
+        match output.send(move cur) {
+            .Ok(_) => return true,
+            .Err(.Closed { item: back }) => {
+                xb_anvil.discard_pending_regions(back.staged.view_of())
+                return false
+            },
+            .Err(.Full { item: back }) => {
+                cur = move back
+            },
+        }
+    }
+}
+
 /// Borrows the immutable save config for the worker loop; matching `blocks`
 /// inside each arm keeps the registry view within the call that consumes it.
 priv fn run_save_jobs(
@@ -159,7 +180,7 @@ priv fn run_save_jobs(
         let job = input.recv() ?? { break }
         if job.barrier.is_some() {
             if complete_directory_barrier(move job) is .Some(completed) {
-                if output.try_send(move completed).is_err() { break }
+                if !send_job_result(output, move completed) { break }
             }
             continue
         }
@@ -255,17 +276,7 @@ priv fn run_save_jobs(
             }
         }
         let result = SaveJobResult { seq, items: move results, staged: move staged }
-        match output.try_send(move result) {
-            .Ok(_) => {},
-            .Err(.Closed { item: back }) => {
-                xb_anvil.discard_pending_regions(back.staged.view_of())
-                break
-            },
-            .Err(.Full { item: back }) => {
-                xb_anvil.discard_pending_regions(back.staged.view_of())
-                break
-            },
-        }
+        if !send_job_result(output, move result) { break }
     }
 }
 
@@ -407,17 +418,34 @@ priv fn dispatch_save_job(mut srv: ServerState, save_pool: SavePool) {
     for i in 0..job.items.len() {
         positions.push(job.items[i].pos)
     }
-    let sent = match save_pool.input.try_send(move job) {
-        .Ok(_) => true,
-        .Err(_) => false,
+    let sent: bool = false
+    let closed: bool = false
+    match save_pool.input.try_send(move job) {
+        .Ok(_) => { sent = true },
+        .Err(.Closed { item }) => {
+            let _ = item
+            closed = true
+        },
+        .Err(.Full { item }) => {
+            let _ = item
+        },
     }
     if sent {
         srv.save_work.next_seq = seq
         srv.save_work.outstanding_seq = .Some(seq)
         srv.save_work.active_seq = seq
         srv.save_work.inflight_positions = move positions
+    } else if closed {
+        // The worker pool is gone: fall back to synchronous saves and return
+        // every flushed ticket to dirty so the main thread cannot wedge.
+        srv.save_work.async_enabled = false
+        srv.save_work.outstanding_seq = .None
+        srv.save_work.active_seq = 0u64
+        for i in 0..positions.len() {
+            finish_saved_chunk(mut srv, positions[i], false)
+        }
     } else {
-        // Channel full/closed: keep tickets flushing and retry the same batch next pump.
+        // Channel full: keep tickets flushing and retry the same batch next pump.
         for i in 0..positions.len() {
             srv.save_work.pending.push(positions[i])
         }
