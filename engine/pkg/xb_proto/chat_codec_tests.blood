@@ -224,7 +224,7 @@ test "protocol_779_message_signature_last_seen_and_arguments" {
         full_signature: .Some(chat_pattern_bytes()),
     }
     let wf = PacketWriter.new()
-    packed_full.encode(mut wf)?
+    packed_full.encode(mut wf)??
     assert chat_hex_str(wf.view_of()) == GOLDEN_MSG_SIG_PACKED_FULL
     let rf = PacketReader.new(wf.view_of())
     assert MessageSignaturePacked.decode(mut rf)? == packed_full && rf.is_empty()
@@ -298,7 +298,7 @@ test "protocol_779_message_signature_last_seen_and_arguments" {
     // LastSeenMessages.Update golden `VarInt(3) || 23 00 00 || 07`.
     let lsu = LastSeenMessagesUpdate { offset: 3i32, acknowledged: [0x23u8, 0u8, 0u8], checksum: 7i8 }
     let wu = PacketWriter.new()
-    lsu.encode(mut wu)
+    lsu.encode(mut wu)?
     assert chat_hex_str(wu.view_of()) == GOLDEN_LAST_SEEN_UPDATE
     let ru = PacketReader.new(wu.view_of())
     assert LastSeenMessagesUpdate.decode(mut ru)? == lsu && ru.is_empty()
@@ -624,7 +624,7 @@ test "protocol_779_delete_chat_packed_golden" {
     let full_sig = chat_hex_bytes(PATTERN_256_HEX)
     let full = DeleteChatCb.full(move full_sig)
     let wf = PacketWriter.new()
-    full.encode(mut wf)
+    full.encode(mut wf)?
     assert chat_hex_str(wf.view_of()) == GOLDEN_DELETE_FULL
     let rf = PacketReader.new(wf.view_of())
     let full_rt = DeleteChatCb.decode(mut rf)?
@@ -633,12 +633,12 @@ test "protocol_779_delete_chat_packed_golden" {
     // Legacy literal without id still encodes as full packed signature.
     let legacy = DeleteChatCb { signature: chat_hex_bytes(PATTERN_256_HEX) }
     let wl = PacketWriter.new()
-    legacy.encode(mut wl)
+    legacy.encode(mut wl)?
     assert chat_hex_str(wl.view_of()) == GOLDEN_DELETE_FULL
 
     let id7 = DeleteChatCb.packed_id(7i32)
     let w7 = PacketWriter.new()
-    id7.encode(mut w7)
+    id7.encode(mut w7)?
     assert chat_hex_str(w7.view_of()) == "08"
     let r7 = PacketReader.new(w7.view_of())
     assert DeleteChatCb.decode(mut r7)? == id7 && r7.is_empty()
@@ -706,4 +706,153 @@ test "protocol_779_signed_message_and_profile_key_payload_golden" {
     assert epoch_second_floor(-1000i64) == -1i64
     assert epoch_second_floor(-1001i64) == -2i64
     assert epoch_second_floor(1734900000123i64) == 1734900000i64
+}
+
+test "protocol_779_checked_encoders_reject_malformed_fields" {
+    let uid = chat_uuid_sender()
+    let session = chat_uuid_session()
+    let ct = ChatBoundFieldCb {
+        type_id: 0i32,
+        name: xb_nbt.NbtTag.String("Steve"),
+        target_name: .None,
+    }
+    let valid = PlayerChatCb {
+        global_index: 1i32,
+        sender: uid,
+        index: 0i32,
+        content: "ok",
+        timestamp: 1734900000123i64,
+        salt: 42i64,
+        chat_type: ct.clone(),
+        signature: .Some(chat_pattern_bytes()),
+        last_seen: [MessageSignaturePacked { id: 0i32, full_signature: .None }],
+        unsigned_content: .None,
+        filter_mask_type: FILTER_MASK_PASS_THROUGH,
+        filter_mask_bits: [],
+    }
+    let w_old = PacketWriter.new()
+    valid.encode(mut w_old)
+    let w_chk = PacketWriter.new()
+    valid.encode_checked(mut w_chk)?
+    assert std.bytes.eq(w_old.view_of(), w_chk.view_of())
+
+    let short_sig_raw = chat_filled_byte(7u8, 255u64)
+    let bad_sig = PlayerChatCb {
+        global_index: 1i32,
+        sender: uid,
+        index: 0i32,
+        content: "ok",
+        timestamp: 1734900000123i64,
+        salt: 42i64,
+        chat_type: ct.clone(),
+        signature: .Some(bytes_copy(short_sig_raw.view_of())),
+    }
+    let bw_sig = PacketWriter.new()
+    let bad_sig_ok = try { bad_sig.encode_checked(mut bw_sig)?; true } catch { _ => false }
+    assert !bad_sig_ok
+
+    let long_buf = std.bytes.Bytes.with_capacity(257u64)
+    for _ in 0..257u64 { long_buf.push_byte(97u8) }
+    let bad_content = PlayerChatCb {
+        global_index: 1i32,
+        sender: uid,
+        index: 0i32,
+        content: long_buf.into_str_lossy(),
+        timestamp: 1734900000123i64,
+        salt: 42i64,
+        chat_type: ct.clone(),
+    }
+    let bw_content = PacketWriter.new()
+    let bad_content_ok = try { bad_content.encode_checked(mut bw_content)?; true } catch { _ => false }
+    assert !bad_content_ok
+
+    let many: Vec<MessageSignaturePacked> = []
+    for _ in 0..21u64 { many.push(MessageSignaturePacked { id: 0i32, full_signature: .None }) }
+    let bad_ls = PlayerChatCb {
+        global_index: 1i32,
+        sender: uid,
+        index: 0i32,
+        content: "ok",
+        timestamp: 1734900000123i64,
+        salt: 42i64,
+        chat_type: ct.clone(),
+        last_seen: move many,
+    }
+    let bw_ls = PacketWriter.new()
+    let bad_ls_ok = try { bad_ls.encode_checked(mut bw_ls)?; true } catch { _ => false }
+    assert !bad_ls_ok
+
+    let bad_mask = PlayerChatCb {
+        global_index: 1i32,
+        sender: uid,
+        index: 0i32,
+        content: "ok",
+        timestamp: 1734900000123i64,
+        salt: 42i64,
+        chat_type: ct,
+        filter_mask_type: 3i32,
+    }
+    let bw_mask = PacketWriter.new()
+    let bad_mask_ok = try { bad_mask.encode_checked(mut bw_mask)?; true } catch { _ => false }
+    assert !bad_mask_ok
+
+    // LastSeenMessages.Update rejects the 21st ack bit.
+    let bad_lsu = LastSeenMessagesUpdate {
+        offset: 0i32,
+        acknowledged: [0u8, 0u8, 0x10u8],
+        checksum: 0i8,
+    }
+    let bw_lsu = PacketWriter.new()
+    let bad_lsu_ok = try { bad_lsu.encode(mut bw_lsu)?; true } catch { _ => false }
+    assert !bad_lsu_ok
+    let ok_lsu = LastSeenMessagesUpdate {
+        offset: 0i32,
+        acknowledged: [0xFFu8, 0xFFu8, 0x0Fu8],
+        checksum: 0i8,
+    }
+    let bw_lsu2 = PacketWriter.new()
+    ok_lsu.encode(mut bw_lsu2)?
+
+    // signed_message_payload_checked bounds.
+    let one: Vec<std.bytes.Bytes> = [chat_pattern_bytes()]
+    let p1 = signed_message_payload_checked(uid, session, 0i32, 42i64, 1734900000123i64, "ok", one.view_of())?
+    let p2 = signed_message_payload(uid, session, 0i32, 42i64, 1734900000123i64, "ok", one.view_of())
+    assert std.bytes.eq(p1.view_of(), p2.view_of())
+    let too_many: Vec<std.bytes.Bytes> = []
+    for _ in 0..21u64 { too_many.push(chat_pattern_bytes()) }
+    let stm_ok = try {
+        let _ = signed_message_payload_checked(uid, session, 0i32, 42i64, 1734900000123i64, "ok", too_many.view_of())?
+        true
+    } catch { _ => false }
+    assert !stm_ok
+    let short_sig: Vec<u8> = chat_filled_byte(1u8, 255u64)
+    let short_bytes = bytes_copy(short_sig.view_of())
+    let short_list: Vec<std.bytes.Bytes> = [short_bytes]
+    let sshort_ok = try {
+        let _ = signed_message_payload_checked(uid, session, 0i32, 42i64, 1734900000123i64, "ok", short_list.view_of())?
+        true
+    } catch { _ => false }
+    assert !sshort_ok
+
+    // DeleteChatCb bounds via MessageSignaturePacked delegation.
+    let bad_id = DeleteChatCb { id: -2i32, signature: [] }
+    let bw_id = PacketWriter.new()
+    let bad_id_ok = try { bad_id.encode(mut bw_id)?; true } catch { _ => false }
+    assert !bad_id_ok
+    let max_id = DeleteChatCb { id: 2147483647i32, signature: [] }
+    let bw_max = PacketWriter.new()
+    let max_id_ok = try { max_id.encode(mut bw_max)?; true } catch { _ => false }
+    assert !max_id_ok
+    let short_full = DeleteChatCb.full(chat_filled_byte(2u8, 255u64))
+    let bw_sf = PacketWriter.new()
+    let sf_ok = try { short_full.encode(mut bw_sf)?; true } catch { _ => false }
+    assert !sf_ok
+    let packed_with_sig = DeleteChatCb { id: 3i32, signature: chat_filled_byte(3u8, 256u64) }
+    let bw_ps = PacketWriter.new()
+    let ps_ok = try { packed_with_sig.encode(mut bw_ps)?; true } catch { _ => false }
+    assert !ps_ok
+    let ok_zero = DeleteChatCb { id: 0i32, signature: [] }
+    let bw_oz = PacketWriter.new()
+    ok_zero.encode(mut bw_oz)?
+    assert chat_hex_str(bw_oz.view_of()) == "01"
 }

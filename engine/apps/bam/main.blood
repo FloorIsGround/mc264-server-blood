@@ -266,6 +266,7 @@ priv fn is_value_flag(name: str) -> bool {
         || name == "--gamemode"
         || name == "--pvp"
         || name == "--online-mode"
+        || name == "--enforce-secure-profile"
         || name == "--white-list"
         || name == "--spawn-protection"
         || name == "--paper-per-player-mob-spawns"
@@ -652,6 +653,10 @@ priv fn apply_cli_overrides(
         } else if flag == "--online-mode" {
             let (val, next_i) = take_non_empty_val(args, i, flag, inline_val)?
             out_cfg.online_mode = parse_bool_strict(flag, val)?
+            continue(next_i)
+        } else if flag == "--enforce-secure-profile" {
+            let (val, next_i) = take_non_empty_val(args, i, flag, inline_val)?
+            out_cfg.joining.require_signed_chat = parse_bool_strict(flag, val)?
             continue(next_i)
         } else if flag == "--white-list" {
             let (val, next_i) = take_non_empty_val(args, i, flag, inline_val)?
@@ -1136,13 +1141,35 @@ priv fn start_live_or_standby(
     move cfg_in: xb_server.ServerConfig,
     move synced: xb_synced_reg.SyncedRegistries,
     move vdata: Option<xb_data.VanillaData>,
-) -> u8 needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, xb_net.SessionWire, std.sys.Stdio, std.tasks.Tasks, xb_plugins.HotLoader, xb_native_host.NativeDl } {
+) -> u8 needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, xb_net.SessionWire, std.sys.Stdio, std.tasks.Tasks, xb_plugins.HotLoader, xb_native_host.NativeDl, xb_http_tls.Native } {
     let cfg = cfg_in
+    let mojang_public_keys: Vec<Vec<u8>> = []
+    let mojang_keys_warn = false
+    if cfg.online_mode {
+        let fetched = xb_http_tls.fetch_mojang_public_keys()
+        for i in 0..fetched.len() {
+            let raw = fetched[i].view_of()
+            let key_vec: Vec<u8> = Vec.with_capacity(raw.len())
+            if raw.len() > 0u64 {
+                key_vec.push_bytes(raw)
+            }
+            mojang_public_keys.push(move key_vec)
+        }
+        if mojang_public_keys.is_empty() {
+            mojang_keys_warn = true
+        }
+    }
     if hot_standby_fd >= 0 {
         // hot_restart_bridge.rebind_rcon uses srv.config.bind_ip; the inherited game listener
         // is already bound (adopt_handoff does not bind bind_ip).
         cfg.bind_ip = cfg.rcon_bind_ip
-        return xb_server.run_hot_standby(hot_standby_fd, move cfg, move synced, move vdata)
+        return xb_server.run_hot_standby(
+            hot_standby_fd,
+            move cfg,
+            move synced,
+            move vdata,
+            move mojang_public_keys,
+        )
     }
 
     // 4. Bind live TCP listener (and optional RCON listener).
@@ -1202,6 +1229,11 @@ priv fn start_live_or_standby(
     }
     let seed_val = cfg.world_seed
     let srv = xb_server.ServerState.new_live(move cfg, move synced, move vdata)
+    if mojang_keys_warn {
+        srv.log_line("warning: failed to fetch Mojang playerCertificateKeys; signed chat enforcement disabled")
+    } else if !mojang_public_keys.is_empty() {
+        srv.mojang_public_keys = move mojang_public_keys
+    }
     let session_lock: Option<xb_anvil.SessionLock> = match srv.config.world_dir {
         .Some(dir) => match try xb_anvil.SessionLock.acquire(dir) {
             .Ok(lock) => {
@@ -1369,6 +1401,7 @@ Core Options:
   --gamemode <0..=3|name>            Default gamemode
   --pvp <true|false>                 Enable or disable PvP
   --online-mode <true|false>         Verify identities directly or through a trusted proxy
+  --enforce-secure-profile <true|false> Enforce signed chat in online mode (default true)
   --white-list <true|false>          Override whitelist setting
   --spawn-protection <blocks>        Spawn protection radius
   --motd <text>                      Server MOTD
@@ -1573,10 +1606,6 @@ pub fn run_server(args: [str]) -> u8 needs { std.sys.Random, xb_hot_restart.HotR
                 return 1u8
             },
         }
-    }
-    if cfg.online_mode && cfg.joining.require_signed_chat {
-        write_err("error: signed chat enforcement is not available on this build")
-        return 2u8
     }
     if cfg.forwarding == .Modern && cfg.velocity_secret.trim().is_empty() {
         write_err("error: --forwarding modern requires --velocity-secret or --velocity-secret-file")

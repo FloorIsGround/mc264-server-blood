@@ -1,0 +1,979 @@
+/// Protocol 779 signed chat and signed commands: Java 26.4.1
+/// `SignedMessageChain.Decoder`, `LastSeenMessagesValidator`,
+/// `LastSeenMessagesTracker`/`MessageSignatureCache` and chat-visibility rules.
+namespace xb_server
+
+pub const CHAT_VISIBILITY_FULL: u8 = 0u8
+pub const CHAT_VISIBILITY_SYSTEM: u8 = 1u8
+pub const CHAT_VISIBILITY_HIDDEN: u8 = 2u8
+pub const LAST_SEEN_MESSAGES_MAX_I64: i64 = 20i64
+pub const MESSAGE_EXPIRES_AFTER_SERVER_MS: i64 = 300_000i64
+pub const MAX_UNACKED_PENDING_CHATS: u64 = 4096u64
+
+/// `LastSeenTrackedEntry`; `present == false` models Java's null list slot.
+pub struct LastSeenTrackedEntry {
+    pub present: bool = false,
+    pub pending: bool = false,
+    pub signature: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+/// `LastSeenMessagesValidator` + pending-message identity dedupe.
+pub struct LastSeenValidatorState {
+    pub tracked: Vec<LastSeenTrackedEntry> = [],
+    pub last_pending: Option<std.bytes.Bytes> = .None,
+}
+
+/// One `MessageSignatureCache.entries` slot.
+pub struct SignatureCacheSlot {
+    pub present: bool = false,
+    pub signature: std.bytes.Bytes = std.bytes.Bytes.new(),
+}
+
+/// `MessageSignatureCache.createDefault()` (128 entries).
+pub struct MessageSignatureCacheState {
+    pub entries: Vec<SignatureCacheSlot> = [],
+}
+
+pub struct SessionChatState {
+    pub chat_session: Option<xb_proto.RemoteChatSessionData> = .None,
+    pub decoder_next_index: i32 = 0i32,
+    pub decoder_last_timestamp_ms: i64 = 0i64,
+    pub chain_broken: bool = false,
+    pub last_seen: LastSeenValidatorState = LastSeenValidatorState.new(),
+    pub sig_cache: MessageSignatureCacheState = MessageSignatureCacheState.new(),
+    pub chat_visibility: u8 = CHAT_VISIBILITY_FULL,
+}
+
+pub fn SessionChatState.new() -> SessionChatState {
+    SessionChatState {}
+}
+
+pub fn LastSeenValidatorState.new() -> LastSeenValidatorState {
+    let tracked: Vec<LastSeenTrackedEntry> = Vec.with_capacity(20u64)
+    for _ in 0..20u64 {
+        tracked.push(LastSeenTrackedEntry {})
+    }
+    LastSeenValidatorState { tracked: move tracked, last_pending: .None }
+}
+
+pub fn MessageSignatureCacheState.new() -> MessageSignatureCacheState {
+    let entries: Vec<SignatureCacheSlot> = Vec.with_capacity(128u64)
+    for _ in 0..128u64 {
+        entries.push(SignatureCacheSlot {})
+    }
+    MessageSignatureCacheState { entries: move entries }
+}
+
+pub struct ChatSignedArg {
+    pub name: str,
+    pub value: str,
+}
+
+pub enum ChatMessageCheck {
+    Allow {
+        signed: bool,
+        sender_index: i32,
+        signature: Option<std.bytes.Bytes>,
+        last_seen: Vec<std.bytes.Bytes>,
+    }
+    Ignored
+    Disconnected
+}
+
+@overflow(wrap)
+fn chat_wrap_inc_i32(x: i32) -> i32 {
+    x + 1i32
+}
+
+pub fn chat_copy_bytes(raw: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    if raw.len() > 0u64 {
+        out.push_bytes(raw)
+    }
+    out
+}
+
+fn chat_bytes_equal(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn chat_clone_profile_key(src: xb_proto.ProfilePublicKeyData) -> xb_proto.ProfilePublicKeyData {
+    xb_proto.ProfilePublicKeyData {
+        expires_at_ms: src.expires_at_ms,
+        key_der: chat_copy_bytes(src.key_der.view_of()),
+        key_signature: chat_copy_bytes(src.key_signature.view_of()),
+    }
+}
+
+pub fn chat_clone_remote_session(src: xb_proto.RemoteChatSessionData) -> xb_proto.RemoteChatSessionData {
+    xb_proto.RemoteChatSessionData {
+        session_id: src.session_id,
+        profile_public_key: chat_clone_profile_key(src.profile_public_key),
+    }
+}
+
+pub fn chat_clone_chat_session_opt(
+    src: Option<xb_proto.RemoteChatSessionData>,
+) -> Option<xb_proto.RemoteChatSessionData> {
+    match src {
+        .Some(s) => .Some(chat_clone_remote_session(s)),
+        .None => .None,
+    }
+}
+
+/// Java 26.4.1 `DedicatedServer.enforceSecureProfile()`: enforcement needs
+/// online mode, the `enforce-secure-profile` option, and fetched Mojang keys.
+pub fn effective_enforce_secure_profile(srv: ServerState) -> bool {
+    srv.config.joining.require_signed_chat
+        && srv.config.online_mode
+        && !srv.mojang_public_keys.is_empty()
+}
+
+@overflow(wrap)
+pub fn chat_signature_checksum(raw: [u8]) -> i32 {
+    let h: i32 = 1i32
+    for i in 0..raw.len() {
+        let u = raw[i].to_i32()
+        let signed = if u >= 128i32 { u - 256i32 } else { u }
+        h = 31i32 * h + signed
+    }
+    h
+}
+
+/// Java `LastSeenMessages.computeChecksum()` over signature bytes.
+@overflow(wrap)
+pub fn chat_last_seen_checksum(sigs: [std.bytes.Bytes]) -> i8 {
+    let acc: i32 = 1i32
+    for i in 0..sigs.len() {
+        acc = 31i32 * acc + chat_signature_checksum(sigs[i].view_of())
+    }
+    let low = acc & 255i32
+    let signed = if low >= 128i32 { low - 256i32 } else { low }
+    let b = signed.to_i8()
+    if b == 0i8 { 1i8 } else { b }
+}
+
+/// Java `StringUtil.isAllowedChatCharacter` (`c != 167 && c >= 32 && c != 127`).
+pub fn chat_message_illegal(msg: str) -> bool {
+    let i = 0u64
+    let n = msg.len()
+    while i < n {
+        let b0 = msg.byte(i)
+        let cp: u32 = b0.to_u32()
+        let used: u64 = 1u64
+        if b0 >= 0xF0u8 && i + 3u64 < n {
+            cp = ((b0 & 0x07u8).to_u32() << 18)
+                | ((msg.byte(i + 1u64) & 0x3Fu8).to_u32() << 12)
+                | ((msg.byte(i + 2u64) & 0x3Fu8).to_u32() << 6)
+                | (msg.byte(i + 3u64) & 0x3Fu8).to_u32()
+            used = 4u64
+        } else if b0 >= 0xE0u8 && i + 2u64 < n {
+            cp = ((b0 & 0x0Fu8).to_u32() << 12)
+                | ((msg.byte(i + 1u64) & 0x3Fu8).to_u32() << 6)
+                | (msg.byte(i + 2u64) & 0x3Fu8).to_u32()
+            used = 3u64
+        } else if b0 >= 0xC0u8 && i + 1u64 < n {
+            cp = ((b0 & 0x1Fu8).to_u32() << 6)
+                | (msg.byte(i + 1u64) & 0x3Fu8).to_u32()
+            used = 2u64
+        }
+        if cp < 0x20u32 || cp == 0x7Fu32 || cp == 0xA7u32 {
+            return true
+        }
+        i += used
+    }
+    false
+}
+
+pub fn LastSeenValidatorState.add_pending(mut st: LastSeenValidatorState, signature: [u8]) -> bool {
+    if signature.len() != 256u64 {
+        return false
+    }
+    if st.last_pending is .Some(last) {
+        if chat_bytes_equal(last.view_of(), signature) {
+            return false
+        }
+    }
+    let stored = chat_copy_bytes(signature)
+    st.tracked.push(LastSeenTrackedEntry {
+        present: true,
+        pending: true,
+        signature: move stored,
+    })
+    st.last_pending = .Some(chat_copy_bytes(signature))
+    true
+}
+
+pub fn LastSeenValidatorState.apply_offset(mut st: LastSeenValidatorState, offset: i32) -> bool {
+    let size = st.tracked.len()
+    if size < 20u64 {
+        return false
+    }
+    let max_offset = size - 20u64
+    if offset < 0i32 || offset.to_u64() > max_offset {
+        return false
+    }
+    let n = offset.to_u64()
+    if n > 0u64 {
+        let old = std.mem.replace(mut st.tracked, [])
+        let keep: Vec<LastSeenTrackedEntry> = Vec.with_capacity(old.len() - n)
+        let idx: u64 = 0u64
+        for entry in move old {
+            if idx >= n {
+                keep.push(move entry)
+            }
+            idx += 1u64
+        }
+        st.tracked = move keep
+    }
+    true
+}
+
+/// Java `LastSeenMessagesValidator.applyUpdate`.
+pub fn LastSeenValidatorState.apply_update(
+    mut st: LastSeenValidatorState,
+    offset: i32,
+    ack: [u8; 3],
+    checksum: i8,
+) -> Option<Vec<std.bytes.Bytes>> {
+    if (ack[2] & 0xF0u8) != 0u8 {
+        return .None
+    }
+    if !st.apply_offset(offset) {
+        return .None
+    }
+    let out: Vec<std.bytes.Bytes> = Vec.with_capacity(20u64)
+    let next: Vec<LastSeenTrackedEntry> = Vec.with_capacity(st.tracked.len())
+    for i in 0..20u64 {
+        let present = i < st.tracked.len() && st.tracked[i].present
+        let pending = i < st.tracked.len() && st.tracked[i].pending
+        let bit_idx = (i % 8u64).to_u8()
+        let mask = 1u8 << bit_idx
+        let acked = (ack[i / 8u64] & mask) != 0u8
+        if acked {
+            if !present {
+                return .None
+            }
+            next.push(LastSeenTrackedEntry {
+                present: true,
+                pending: false,
+                signature: chat_copy_bytes(st.tracked[i].signature.view_of()),
+            })
+            out.push(chat_copy_bytes(st.tracked[i].signature.view_of()))
+        } else {
+            if present && !pending {
+                return .None
+            }
+            next.push(LastSeenTrackedEntry {})
+        }
+    }
+    let old_tail = std.mem.replace(mut st.tracked, [])
+    let idx: u64 = 0u64
+    for entry in move old_tail {
+        if idx >= 20u64 {
+            next.push(move entry)
+        }
+        idx += 1u64
+    }
+    st.tracked = move next
+    if checksum != 0i8 && checksum != chat_last_seen_checksum(out.view_of()) {
+        return .None
+    }
+    .Some(move out)
+}
+
+/// Java `MessageSignatureCache.pack`.
+pub fn MessageSignatureCacheState.pack(st: MessageSignatureCacheState, signature: [u8]) -> i32 {
+    for i in 0..st.entries.len() {
+        if st.entries[i].present && chat_bytes_equal(st.entries[i].signature.view_of(), signature) {
+            return i.to_i32()
+        }
+    }
+    -1i32
+}
+
+/// Java `MessageSignatureCache.push(SignedMessageBody, MessageSignature)`.
+pub fn MessageSignatureCacheState.push(
+    mut st: MessageSignatureCacheState,
+    last_seen_sigs: [std.bytes.Bytes],
+    signature: Option<std.bytes.Bytes>,
+) {
+    let initial: Vec<std.bytes.Bytes> = Vec.with_capacity(last_seen_sigs.len() + 1u64)
+    let pending: Vec<std.bytes.Bytes> = Vec.with_capacity(last_seen_sigs.len() + 1u64)
+    for i in 0..last_seen_sigs.len() {
+        initial.push(chat_copy_bytes(last_seen_sigs[i].view_of()))
+        pending.push(chat_copy_bytes(last_seen_sigs[i].view_of()))
+    }
+    if signature is .Some(sig) {
+        let raw = sig.view_of()
+        initial.push(chat_copy_bytes(raw))
+        pending.push(chat_copy_bytes(raw))
+    }
+    let i = 0u64
+    while !pending.is_empty() && i < st.entries.len() {
+        let old_present = st.entries[i].present
+        let old_sig = if old_present {
+            chat_copy_bytes(st.entries[i].signature.view_of())
+        } else {
+            std.bytes.Bytes.new()
+        }
+        let popped: Option<std.bytes.Bytes> = try {
+            .Some(pending.pop()?)
+        } catch {
+            _ => .None,
+        }
+        let .Some(new_sig) = popped else {
+            break
+        }
+        st.entries[i].present = true
+        st.entries[i].signature = new_sig
+        if old_present {
+            let seen = false
+            for k in 0..initial.len() {
+                if chat_bytes_equal(initial[k].view_of(), old_sig.view_of()) {
+                    seen = true
+                    break
+                }
+            }
+            if !seen {
+                let _ = try {
+                    pending.insert(0u64, old_sig)?
+                } catch {
+                    _ => (),
+                }
+            }
+        }
+        i += 1u64
+    }
+}
+
+pub fn chat_pack_signature(
+    cache: MessageSignatureCacheState,
+    signature: std.bytes.Bytes,
+) -> xb_proto.MessageSignaturePacked {
+    let raw = signature.view_of()
+    let id = cache.pack(raw)
+    if id >= 0i32 {
+        xb_proto.MessageSignaturePacked { id, full_signature: .None }
+    } else {
+        xb_proto.MessageSignaturePacked {
+            id: xb_proto.MESSAGE_SIGNATURE_FULL_ID,
+            full_signature: .Some(chat_copy_bytes(raw)),
+        }
+    }
+}
+
+fn chat_send_system_key(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    key: str,
+    red: bool,
+) needs { xb_net.NetTransport } {
+    let cargs: Vec<xb_proto.TextComponent> = []
+    let comp = xb_proto.TextComponent.translatable(key, cargs)
+    if red {
+        comp.color = .Some("red")
+    }
+    srv.writer.clear()
+    let ok = try {
+        xb_proto.SystemChat { content: comp, overlay: false }.encode(mut srv.writer)?
+        true
+    } catch {
+        _ => false,
+    }
+    if ok {
+        let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_SYSTEM_CHAT)
+    }
+}
+
+/// Validates the last-seen update, illegal characters, visibility and (when a
+/// chat session exists) the signed message chain for `ServerboundChatPacket`.
+pub fn chat_validate_player_chat(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    ch: xb_proto.Chat,
+) -> ChatMessageCheck needs { xb_net.NetTransport } {
+    let .Some(s) = srv.sessions.remove(conn_id.raw) else {
+        return .Disconnected
+    }
+    let applied = s.chat.last_seen.apply_update(
+        ch.last_seen_offset,
+        ch.last_seen_acknowledged,
+        ch.last_seen_checksum,
+    )
+    let last_seen = match applied {
+        .Some(v) => v,
+        .None => {
+            srv.sessions.insert(conn_id.raw, move s)
+            play_disconnect_key(mut srv, conn_id, "multiplayer.disconnect.chat_validation_failed")
+            return .Disconnected
+        },
+    }
+
+    if chat_message_illegal(ch.message) {
+        srv.sessions.insert(conn_id.raw, move s)
+        play_disconnect_key(mut srv, conn_id, "multiplayer.disconnect.illegal_characters")
+        return .Disconnected
+    }
+    if s.chat.chat_visibility == CHAT_VISIBILITY_HIDDEN {
+        chat_send_system_key(mut srv, conn_id, "chat.disabled.options", true)
+        srv.sessions.insert(conn_id.raw, move s)
+        return .Ignored
+    }
+
+    match s.chat.chat_session {
+        .Some(cs) => {
+            let .Some(sig_vec) = ch.signature else {
+                srv.sessions.insert(conn_id.raw, move s)
+                play_disconnect_key(mut srv, conn_id, "multiplayer.disconnect.unsigned_chat")
+                return .Disconnected
+            }
+            if s.chat.chain_broken {
+                srv.sessions.insert(conn_id.raw, move s)
+                play_disconnect_key(mut srv, conn_id, "multiplayer.disconnect.chat_validation_failed")
+                return .Disconnected
+            }
+            if cs.profile_public_key.expires_at_ms < srv.unix_millis {
+                srv.sessions.insert(conn_id.raw, move s)
+                play_disconnect_key(mut srv, conn_id, "multiplayer.disconnect.expired_public_key")
+                return .Disconnected
+            }
+            if ch.timestamp < s.chat.decoder_last_timestamp_ms {
+                s.chat.chain_broken = true
+                srv.sessions.insert(conn_id.raw, move s)
+                play_disconnect_key(mut srv, conn_id, "multiplayer.disconnect.chat_validation_failed")
+                return .Disconnected
+            }
+            let payload_opt: Option<std.bytes.Bytes> = try {
+                .Some(xb_proto.signed_message_payload_checked(
+                    s.uuid,
+                    cs.session_id,
+                    s.chat.decoder_next_index,
+                    ch.salt,
+                    ch.timestamp,
+                    ch.message.clone(),
+                    last_seen.view_of(),
+                )?)
+            } catch {
+                _ => .None,
+            }
+            let .Some(payload) = payload_opt else {
+                s.chat.chain_broken = true
+                srv.sessions.insert(conn_id.raw, move s)
+                play_disconnect_key(mut srv, conn_id, "multiplayer.disconnect.chat_validation_failed")
+                return .Disconnected
+            }
+            let sig_bytes = chat_copy_bytes(sig_vec.view_of())
+            let valid = xb_net.NetTransport.rsa_verify_sha256(
+                cs.profile_public_key.key_der.view_of(),
+                payload.view_of(),
+                sig_bytes.view_of(),
+            )
+            if valid != 1i32 {
+                s.chat.chain_broken = true
+                srv.sessions.insert(conn_id.raw, move s)
+                play_disconnect_key(mut srv, conn_id, "multiplayer.disconnect.chat_validation_failed")
+                return .Disconnected
+            }
+            let sender_index = s.chat.decoder_next_index
+            s.chat.decoder_last_timestamp_ms = ch.timestamp
+            if s.chat.decoder_next_index == 2147483647i32 {
+                s.chat.chain_broken = true
+            } else {
+                s.chat.decoder_next_index = s.chat.decoder_next_index + 1i32
+            }
+            srv.sessions.insert(conn_id.raw, move s)
+            .Allow {
+                signed: true,
+                sender_index,
+                signature: .Some(sig_bytes),
+                last_seen,
+            }
+        },
+        .None => {
+            if effective_enforce_secure_profile(srv) {
+                srv.sessions.insert(conn_id.raw, move s)
+                play_disconnect_key(mut srv, conn_id, "multiplayer.disconnect.unsigned_chat")
+                return .Disconnected
+            }
+            srv.sessions.insert(conn_id.raw, move s)
+            .Allow {
+                signed: false,
+                sender_index: 0i32,
+                signature: .None,
+                last_seen,
+            }
+        },
+    }
+}
+
+fn chat_broadcast_session_update(
+    mut srv: ServerState,
+    sender_conn_raw: u64,
+) needs { xb_net.NetTransport } {
+    let conns = snapshot_play_conns(srv)
+    for i in 0..conns.len() {
+        let entry_opt: Option<xb_proto.PlayerInfoEntry> = match srv.sessions.get_view(sender_conn_raw) {
+            .Some(sender_s) => .Some(make_player_info_entry_for_viewer(srv, conns[i], sender_s)),
+            .None => .None,
+        }
+        let .Some(entry) = entry_opt else { return }
+        srv.writer.clear()
+        let ok = try {
+            xb_proto.PlayerInfoUpdate {
+                actions_mask: xb_proto.PI_INITIALIZE_CHAT,
+                entries: [move entry],
+            }.encode(mut srv.writer)?
+            true
+        } catch {
+            err => {
+                srv.log_line("chat session player info encode error: ${std.text.show(err)}")
+                false
+            },
+        }
+        if ok {
+            let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: conns[i] }, xb_proto.PLAY_CB_PLAYER_INFO_UPDATE)
+        }
+    }
+}
+
+/// Java `ServerGamePacketListenerImpl.handleChatSessionUpdate`.
+pub fn chat_handle_session_update(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    update: xb_proto.SbChatSessionUpdate,
+) needs { xb_net.NetTransport } {
+    let .Some(s) = srv.sessions.remove(conn_id.raw) else { return }
+    let new_data = update.session
+    if s.chat.chat_session is .Some(old) {
+        if old.profile_public_key == new_data.profile_public_key {
+            srv.sessions.insert(conn_id.raw, move s)
+            return
+        }
+        if new_data.profile_public_key.expires_at_ms < old.profile_public_key.expires_at_ms {
+            srv.sessions.insert(conn_id.raw, move s)
+            play_disconnect_key(mut srv, conn_id, "multiplayer.disconnect.expired_public_key")
+            return
+        }
+    }
+    if srv.mojang_public_keys.is_empty() {
+        srv.log_line("Ignoring chat session from ${s.name} due to missing Services public key")
+        srv.sessions.insert(conn_id.raw, move s)
+        return
+    }
+    let payload = xb_proto.profile_key_signed_payload(
+        s.uuid,
+        new_data.profile_public_key.expires_at_ms,
+        new_data.profile_public_key.key_der.view_of(),
+    )
+    let sig_raw = new_data.profile_public_key.key_signature.view_of()
+    let verified = false
+    for i in 0..srv.mojang_public_keys.len() {
+        let key = srv.mojang_public_keys[i].view_of()
+        if xb_net.NetTransport.rsa_verify_sha1(key, payload.view_of(), sig_raw) == 1i32 {
+            verified = true
+            break
+        }
+    }
+    if !verified {
+        srv.sessions.insert(conn_id.raw, move s)
+        play_disconnect_key(mut srv, conn_id, "multiplayer.disconnect.invalid_public_key_signature")
+        return
+    }
+    if new_data.profile_public_key.expires_at_ms < srv.unix_millis {
+        srv.sessions.insert(conn_id.raw, move s)
+        play_disconnect_key(mut srv, conn_id, "multiplayer.disconnect.expired_public_key")
+        return
+    }
+    let stored = chat_clone_remote_session(new_data)
+    s.chat.chat_session = .Some(stored)
+    s.chat.decoder_next_index = 0i32
+    s.chat.decoder_last_timestamp_ms = 0i64
+    s.chat.chain_broken = false
+    srv.sessions.insert(conn_id.raw, move s)
+    chat_broadcast_session_update(mut srv, conn_id.raw)
+}
+
+/// Java `ServerGamePacketListenerImpl.handleChatAck`.
+pub fn chat_handle_chat_ack(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    ack: xb_proto.SbChatAck,
+) needs { xb_net.NetTransport } {
+    let .Some(s) = srv.sessions.remove(conn_id.raw) else { return }
+    if !s.chat.last_seen.apply_offset(ack.offset) {
+        srv.sessions.insert(conn_id.raw, move s)
+        play_disconnect_key(mut srv, conn_id, "multiplayer.disconnect.chat_validation_failed")
+        return
+    }
+    srv.sessions.insert(conn_id.raw, move s)
+}
+
+/// Broadcasts a verified signed `PlayerChatCb`, applying per-recipient
+/// signature packing, cache pushes, last-seen tracking and visibility gating.
+pub fn chat_broadcast_signed_player_chat(
+    mut srv: ServerState,
+    sender_uuid: xb_proto.Uuid,
+    sender_name: str,
+    sender_index: i32,
+    signature: std.bytes.Bytes,
+    signed_content: str,
+    delivered_text: str,
+    timestamp: i64,
+    salt: i64,
+    last_seen_sigs: Vec<std.bytes.Bytes>,
+) needs { xb_net.NetTransport } {
+    let name_tag = chat_player_display_tag(srv, sender_name, sender_uuid)
+    let unsigned_tag: Option<xb_nbt.NbtTag> = if delivered_text != signed_content {
+        .Some(xb_nbt.NbtTag.String(delivered_text.clone()))
+    } else {
+        .None
+    }
+    let conns = snapshot_play_conns(srv)
+    for i in 0..conns.len() {
+        let cid = conns[i]
+        let .Some(rs) = srv.sessions.remove(cid) else { continue }
+        if rs.chat.chat_visibility != CHAT_VISIBILITY_FULL {
+            srv.sessions.insert(cid, move rs)
+            continue
+        }
+        let gi = rs.next_chat_index
+        let packed_last_seen: Vec<xb_proto.MessageSignaturePacked> = Vec.with_capacity(last_seen_sigs.len())
+        for j in 0..last_seen_sigs.len() {
+            packed_last_seen.push(chat_pack_signature(rs.chat.sig_cache, last_seen_sigs[j]))
+        }
+        let unsigned_content: Option<xb_nbt.NbtTag> = match unsigned_tag {
+            .Some(tag) => .Some(xb_nbt.clone_tag(tag)),
+            .None => .None,
+        }
+        srv.writer.clear()
+        let ok = try {
+            xb_proto.PlayerChatCb {
+                global_index: gi,
+                sender: sender_uuid,
+                index: sender_index,
+                content: signed_content.clone(),
+                timestamp,
+                salt,
+                chat_type: xb_proto.ChatBoundFieldCb {
+                    type_id: 0i32,
+                    name: xb_nbt.clone_tag(name_tag),
+                    target_name: .None,
+                },
+                signature: .Some(chat_copy_bytes(signature.view_of())),
+                last_seen: move packed_last_seen,
+                unsigned_content,
+                filter_mask_type: xb_proto.FILTER_MASK_PASS_THROUGH,
+                filter_mask_bits: [],
+            }.encode_checked(mut srv.writer)?
+            true
+        } catch {
+            err => {
+                srv.log_line("signed player chat encode error: ${std.text.show(err)}")
+                false
+            },
+        }
+        let sent = if ok {
+            send_packet_from_writer(mut srv, xb_net.ConnId { raw: cid }, xb_proto.PLAY_CB_PLAYER_CHAT)
+        } else {
+            false
+        }
+        if sent {
+            rs.next_chat_index = chat_wrap_inc_i32(rs.next_chat_index)
+            rs.chat.sig_cache.push(last_seen_sigs.view_of(), .Some(chat_copy_bytes(signature.view_of())))
+            let _ = rs.chat.last_seen.add_pending(signature.view_of())
+        }
+        if sent && rs.chat.last_seen.tracked.len() > MAX_UNACKED_PENDING_CHATS {
+            srv.sessions.insert(cid, move rs)
+            play_disconnect_key(mut srv, xb_net.ConnId { raw: cid }, "multiplayer.disconnect.too_many_pending_chats")
+        } else {
+            srv.sessions.insert(cid, move rs)
+        }
+    }
+}
+
+fn chat_scan_entity_target_end(s: str, start: u64) -> u64 {
+    let n = s.len()
+    let i = start
+    let bracket_depth: i32 = 0
+    let brace_depth: i32 = 0
+    let in_quote: u8 = 0u8
+    let escaped = false
+    while i < n {
+        let b = s.byte(i)
+        if in_quote != 0u8 {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == in_quote {
+                in_quote = 0u8
+            }
+            i += 1u64
+            continue
+        }
+        if b == 34u8 || b == 39u8 {
+            in_quote = b
+        } else if b == 91u8 {
+            bracket_depth += 1
+        } else if b == 93u8 && bracket_depth > 0 {
+            bracket_depth -= 1
+        } else if b == 123u8 {
+            brace_depth += 1
+        } else if b == 125u8 && brace_depth > 0 {
+            brace_depth -= 1
+        } else if b == 32u8 && bracket_depth == 0 && brace_depth == 0 {
+            break
+        }
+        i += 1u64
+    }
+    i
+}
+
+/// Extracts Java `MessageArgument` (SignedArgument) names and raw values for
+/// the vanilla signed-chat command roots without altering trailing whitespace.
+pub fn chat_command_signable_args(command: str) -> Vec<ChatSignedArg> {
+    let args: Vec<ChatSignedArg> = []
+    let n = command.len()
+    let i = 0u64
+    let root_start = i
+    while i < n && command.byte(i) != 32u8 {
+        i += 1u64
+    }
+    if i == root_start || i >= n {
+        return args
+    }
+    let root = command[root_start..i]
+    // Brigadier separates command literals and arguments by a single space.
+    i += 1u64
+    if root == "say" || root == "teammsg" || root == "tm" || root == "me" {
+        if i < n {
+            let name = if root == "me" { "action" } else { "message" }
+            args.push(ChatSignedArg { name, value: command[i..n].clone() })
+        }
+    } else if root == "msg" || root == "tell" || root == "w" {
+        let target_start = i
+        i = chat_scan_entity_target_end(command, target_start)
+        if i > target_start && i < n && command.byte(i) == 32u8 {
+            i += 1u64
+            if i < n {
+                args.push(ChatSignedArg { name: "message", value: command[i..n].clone() })
+            }
+        }
+    }
+    args
+}
+
+/// Java `ServerGamePacketListenerImpl.handleChatCommand` / `performUnsignedChatCommand`:
+/// rejects illegal characters with disconnect, and refuses unsigned commands with
+/// signable arguments when `enforce-secure-profile` is active.
+pub fn chat_check_unsigned_command(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    command: str,
+) -> bool needs { xb_net.NetTransport } {
+    if chat_message_illegal(command) {
+        play_disconnect_key(mut srv, conn_id, "multiplayer.disconnect.illegal_characters")
+        return false
+    }
+    if effective_enforce_secure_profile(srv) && !chat_command_signable_args(command).is_empty() {
+        chat_send_system_key(mut srv, conn_id, "chat.disabled.invalid_command_signature", true)
+        return false
+    }
+    true
+}
+
+fn chat_names_contains(names: [str], needle: str) -> bool {
+    for i in 0..names.len() {
+        if names[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates and applies `ServerboundChatCommandSignedPacket`, then dispatches
+/// the command through the shared plugin/native/builtin path.
+pub fn chat_handle_signed_command(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    cc: xb_proto.SbChatCommandSigned,
+) -> bool needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let .Some(s) = srv.sessions.remove(conn_id.raw) else { return false }
+    let ack_raw = cc.last_seen_ack.view_of()
+    if ack_raw.len() != 3u64 {
+        srv.sessions.insert(conn_id.raw, move s)
+        play_disconnect_key(mut srv, conn_id, "multiplayer.disconnect.chat_validation_failed")
+        return false
+    }
+    let ack: [u8; 3] = [ack_raw[0], ack_raw[1], ack_raw[2]]
+    let applied = s.chat.last_seen.apply_update(
+        cc.last_seen_offset,
+        ack,
+        cc.last_seen_checksum,
+    )
+    let last_seen = match applied {
+        .Some(v) => v,
+        .None => {
+            srv.sessions.insert(conn_id.raw, move s)
+            play_disconnect_key(mut srv, conn_id, "multiplayer.disconnect.chat_validation_failed")
+            return false
+        },
+    }
+    let command = cc.command.clone()
+    if chat_message_illegal(command) {
+        srv.sessions.insert(conn_id.raw, move s)
+        play_disconnect_key(mut srv, conn_id, "multiplayer.disconnect.illegal_characters")
+        return false
+    }
+    let args = chat_command_signable_args(command)
+    let entries = cc.argument_signatures
+    if entries.len() > 0u64 {
+        if s.chat.chat_session is .Some(cs) {
+            if s.chat.chain_broken {
+                srv.sessions.insert(conn_id.raw, move s)
+                play_disconnect_key(mut srv, conn_id, "multiplayer.disconnect.chat_validation_failed")
+                return false
+            }
+            if cs.profile_public_key.expires_at_ms < srv.unix_millis {
+                srv.sessions.insert(conn_id.raw, move s)
+                play_disconnect_key(mut srv, conn_id, "multiplayer.disconnect.expired_public_key")
+                return false
+            }
+            if cc.timestamp < s.chat.decoder_last_timestamp_ms {
+                s.chat.chain_broken = true
+                srv.sessions.insert(conn_id.raw, move s)
+                play_disconnect_key(mut srv, conn_id, "multiplayer.disconnect.chat_validation_failed")
+                return false
+            }
+            let verified_names: Vec<str> = []
+            for ei in 0..entries.len() {
+                let entry = entries[ei]
+                if chat_names_contains(verified_names.view_of(), entry.name) || s.chat.chain_broken {
+                    s.chat.chain_broken = true
+                    srv.sessions.insert(conn_id.raw, move s)
+                    play_disconnect_key(mut srv, conn_id, "multiplayer.disconnect.chat_validation_failed")
+                    return false
+                }
+                let arg_opt: Option<ChatSignedArg> = .None
+                for ai in 0..args.len() {
+                    if args[ai].name == entry.name {
+                        arg_opt = .Some(ChatSignedArg {
+                            name: args[ai].name.clone(),
+                            value: args[ai].value.clone(),
+                        })
+                        break
+                    }
+                }
+                let .Some(arg) = arg_opt else {
+                    s.chat.chain_broken = true
+                    srv.sessions.insert(conn_id.raw, move s)
+                    play_disconnect_key(mut srv, conn_id, "multiplayer.disconnect.chat_validation_failed")
+                    return false
+                }
+                let payload_opt: Option<std.bytes.Bytes> = try {
+                    .Some(xb_proto.signed_message_payload_checked(
+                        s.uuid,
+                        cs.session_id,
+                        s.chat.decoder_next_index,
+                        cc.salt,
+                        cc.timestamp,
+                        arg.value.clone(),
+                        last_seen.view_of(),
+                    )?)
+                } catch {
+                    _ => .None,
+                }
+                let .Some(payload) = payload_opt else {
+                    s.chat.chain_broken = true
+                    srv.sessions.insert(conn_id.raw, move s)
+                    play_disconnect_key(mut srv, conn_id, "multiplayer.disconnect.chat_validation_failed")
+                    return false
+                }
+                let valid = xb_net.NetTransport.rsa_verify_sha256(
+                    cs.profile_public_key.key_der.view_of(),
+                    payload.view_of(),
+                    entry.signature.view_of(),
+                )
+                if valid != 1i32 {
+                    s.chat.chain_broken = true
+                    srv.sessions.insert(conn_id.raw, move s)
+                    play_disconnect_key(mut srv, conn_id, "multiplayer.disconnect.chat_validation_failed")
+                    return false
+                }
+                if s.chat.decoder_next_index == 2147483647i32 {
+                    s.chat.chain_broken = true
+                } else {
+                    s.chat.decoder_next_index = s.chat.decoder_next_index + 1i32
+                }
+                verified_names.push(entry.name.clone())
+            }
+            for ai in 0..args.len() {
+                if !chat_names_contains(verified_names.view_of(), args[ai].name) {
+                    srv.sessions.insert(conn_id.raw, move s)
+                    play_disconnect_key(mut srv, conn_id, "multiplayer.disconnect.chat_validation_failed")
+                    return false
+                }
+            }
+            s.chat.decoder_last_timestamp_ms = cc.timestamp
+        } else if effective_enforce_secure_profile(srv) {
+            srv.sessions.insert(conn_id.raw, move s)
+            play_disconnect_key(mut srv, conn_id, "multiplayer.disconnect.unsigned_chat")
+            return false
+        } else {
+            // Unsigned decoder ignores signatures but still enforces argument
+            // names/coverage when the packet carries argument signatures.
+            let verified_names: Vec<str> = []
+            for ei in 0..entries.len() {
+                let entry = entries[ei]
+                if chat_names_contains(verified_names.view_of(), entry.name) {
+                    srv.sessions.insert(conn_id.raw, move s)
+                    play_disconnect_key(mut srv, conn_id, "multiplayer.disconnect.chat_validation_failed")
+                    return false
+                }
+                let found = false
+                for ai in 0..args.len() {
+                    if args[ai].name == entry.name {
+                        found = true
+                        verified_names.push(entry.name.clone())
+                        break
+                    }
+                }
+                if !found {
+                    srv.sessions.insert(conn_id.raw, move s)
+                    play_disconnect_key(mut srv, conn_id, "multiplayer.disconnect.chat_validation_failed")
+                    return false
+                }
+            }
+            for ai in 0..args.len() {
+                if !chat_names_contains(verified_names.view_of(), args[ai].name) {
+                    srv.sessions.insert(conn_id.raw, move s)
+                    play_disconnect_key(mut srv, conn_id, "multiplayer.disconnect.chat_validation_failed")
+                    return false
+                }
+            }
+        }
+    } else if args.len() > 0u64 {
+        if s.chat.chat_session is .Some(_) {
+            srv.sessions.insert(conn_id.raw, move s)
+            play_disconnect_key(mut srv, conn_id, "multiplayer.disconnect.chat_validation_failed")
+            return false
+        }
+        if effective_enforce_secure_profile(srv) {
+            srv.sessions.insert(conn_id.raw, move s)
+            play_disconnect_key(mut srv, conn_id, "multiplayer.disconnect.unsigned_chat")
+            return false
+        }
+    }
+    srv.sessions.insert(conn_id.raw, move s)
+    play_dispatch_signed_command(mut srv, conn_id, command)
+    true
+}

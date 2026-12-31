@@ -192,6 +192,8 @@ pub struct Session {
     pub item_cooldowns: Vec<(str, u16)>,
     /// Per-connection `nextChatIndex` for `ClientboundPlayerChatPacket`.
     pub next_chat_index: i32,
+    /// Protocol-779 signed chat session, chain and last-seen state.
+    pub chat: SessionChatState = SessionChatState.new(),
     pub criteria_recorded: bool,
     pub criteria_health: f32,
     pub criteria_food: i32,
@@ -317,6 +319,7 @@ pub fn Session.new(conn_id: xb_net.ConnId, peer: str) -> Session {
         last_equip_off: 0,
         item_cooldowns: [],
         next_chat_index: 0,
+        chat: SessionChatState.new(),
         criteria_recorded: false,
         criteria_health: 0.0f32,
         criteria_food: 0,
@@ -386,6 +389,8 @@ pub struct ServerState {
     pub dropped_item_entity_type_id: i32,
     pub sessions: Map<u64, Session>,
     pub play_conns: Set<u64>,
+    /// Mojang Services `playerCertificateKeys` DER public keys (online mode).
+    pub mojang_public_keys: Vec<Vec<u8>>,
     pub ops: Set<str>,
     /// Access-control JSON stores (see `access_control.blood`).
     pub access: AccessState,
@@ -918,6 +923,7 @@ priv fn new_server_state(
         dropped_item_entity_type_id,
         sessions: Map.new(),
         play_conns: Set.new(),
+        mojang_public_keys: [],
         ops: Set.new(),
         access: move access,
         extra: move extra,
@@ -1338,6 +1344,13 @@ priv fn send_system_chat(
     color: Option<str>,
     overlay: bool,
 ) -> bool needs { xb_net.NetTransport } {
+    if !overlay {
+        if srv.sessions.get_view(conn_id.raw) is .Some(vs) {
+            if vs.chat.chat_visibility == CHAT_VISIBILITY_HIDDEN {
+                return true
+            }
+        }
+    }
     let comp = match color {
         .Some(c) => xb_proto.TextComponent.colored(text, c),
         .None => xb_proto.TextComponent.plain(text),
@@ -1393,6 +1406,11 @@ priv fn send_system_chat_styled(
     color: Option<str>,
     italic: Option<bool>,
 ) -> bool needs { xb_net.NetTransport } {
+    if srv.sessions.get_view(conn_id.raw) is .Some(s) {
+        if s.chat.chat_visibility == CHAT_VISIBILITY_HIDDEN {
+            return false
+        }
+    }
     let comp = xb_proto.TextComponent.styled(text, color, .None, italic)
     srv.writer.clear()
     let enc_ok = try {
@@ -1436,6 +1454,11 @@ priv fn broadcast_system_chat(
     buf.push_bytes(srv.writer.view_of())
     let targets = snapshot_play_conns(srv)
     for i in 0..targets.len() {
+        if !overlay && srv.sessions.get_view(targets[i]) is .Some(vs) {
+            if vs.chat.chat_visibility == CHAT_VISIBILITY_HIDDEN {
+                continue
+            }
+        }
         let _ = send_raw_packet(mut srv, xb_net.ConnId { raw: targets[i] }, buf.view_of())
     }
     srv.tx_buf = move buf

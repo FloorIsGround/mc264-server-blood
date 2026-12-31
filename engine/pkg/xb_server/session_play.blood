@@ -137,6 +137,7 @@ priv fn make_player_info_entry(s: Session) -> xb_proto.PlayerInfoEntry {
         display_name: .None,
         list_order: 0,
         show_hat: true,
+        chat_session: chat_clone_chat_session_opt(s.chat.chat_session),
     }
 }
 
@@ -325,7 +326,7 @@ priv fn enter_play(
             sea_level: s10_dim_sea_level(srv, pdim),
         },
         online_mode: srv.config.online_mode,
-        enforces_secure_chat: false,
+        enforces_secure_chat: effective_enforce_secure_profile(srv),
     }
     srv.writer.clear()
     login_pkt.encode(mut srv.writer)
@@ -1370,6 +1371,7 @@ priv fn handle_frame(
                     s.allows_listing = ci.allows_listing
                     s.skin_parts = ci.model_customisation
                     s.main_hand = ci.main_hand.to_u8()
+                    s.chat.chat_visibility = ci.chat_visibility.to_u8()
                 }
                 keep_session = true
             } else if pkt_id == xb_proto.CONFIG_SB_ACCEPT_CODE_OF_CONDUCT {
@@ -1426,6 +1428,7 @@ priv fn handle_frame(
                     let before = player_view_distance(srv, s)
                     s.locale = ac_lower(ci.information.language)
                     s.allows_listing = ci.information.allows_listing
+                    s.chat.chat_visibility = ci.information.chat_visibility.to_u8()
                     s.client_view_distance = requested_view_distance(ci.information)
                     if player_view_distance(srv, s) != before {
                         srv.pending_view_changes.push(conn_id.raw)
@@ -1665,30 +1668,78 @@ priv fn handle_frame(
                     },
                 }
                 if chat_opt is .Some(ch) {
-                    let sender_name = s.name.clone()
-                    let sender_uuid = s.uuid
-                    let snap = player_snapshot_from_session(s)
+                    let signed_content = ch.message.clone()
+                    let msg_timestamp = ch.timestamp
+                    let msg_salt = ch.salt
                     srv.sessions.insert(conn_id.raw, move s)
-                    let decision = dispatch_plugin_player_chat(mut srv, snap, ch.message)
-                    if srv.sessions.contains(conn_id.raw) {
-                        let plain_path = srv.hot_plugins.is_empty()
-                            && srv.plugin_prefixes.is_empty()
-                            && srv.plugin_suffixes.is_empty()
-                            && srv.plugin_chat_colors.is_empty()
-                        match decision {
-                            .Cancel { reason: _ } => (),
-                            .ModifyChat { message: m } => {
-                                let (nat_cancel, final_msg) = dispatch_native_player_chat(mut srv, conn_id.raw, m)
-                                if !nat_cancel {
+                    let outcome = chat_validate_player_chat(mut srv, conn_id, ch)
+                    match outcome {
+                        .Disconnected => return,
+                        .Ignored => return,
+                        .Allow { signed, sender_index, signature, last_seen } => {
+                            let .Some(view_s) = srv.sessions.get_view(conn_id.raw) else { return }
+                            let sender_name = view_s.name.clone()
+                            let sender_uuid = view_s.uuid
+                            let snap = player_snapshot_from_session(view_s)
+                            let decision = dispatch_plugin_player_chat(mut srv, snap, signed_content.clone())
+                            if srv.sessions.contains(conn_id.raw) {
+                                let plain_path = srv.hot_plugins.is_empty()
+                                    && srv.plugin_prefixes.is_empty()
+                                    && srv.plugin_suffixes.is_empty()
+                                    && srv.plugin_chat_colors.is_empty()
+                                let final_msg = signed_content.clone()
+                                let deliver = true
+                                match decision {
+                                    .Cancel { reason: _ } => {
+                                        deliver = false
+                                    },
+                                    .ModifyChat { message: m } => {
+                                        let (nat_cancel, fm) = dispatch_native_player_chat(mut srv, conn_id.raw, m)
+                                        if nat_cancel {
+                                            deliver = false
+                                        } else {
+                                            final_msg = fm
+                                        }
+                                    },
+                                    .Allow => {
+                                        let (nat_cancel, fm) = dispatch_native_player_chat(mut srv, conn_id.raw, signed_content.clone())
+                                        if nat_cancel {
+                                            deliver = false
+                                        } else {
+                                            final_msg = fm
+                                        }
+                                    },
+                                }
+                                if deliver {
                                     if plain_path {
-                                        chat_broadcast_player_chat(
-                                            mut srv,
-                                            sender_uuid,
-                                            sender_name,
-                                            final_msg,
-                                            ch.timestamp,
-                                            ch.salt,
-                                        )
+                                        if signed {
+                                            match signature {
+                                                .Some(sig) => {
+                                                    chat_broadcast_signed_player_chat(
+                                                        mut srv,
+                                                        sender_uuid,
+                                                        sender_name.clone(),
+                                                        sender_index,
+                                                        sig,
+                                                        signed_content.clone(),
+                                                        final_msg.clone(),
+                                                        msg_timestamp,
+                                                        msg_salt,
+                                                        last_seen,
+                                                    )
+                                                },
+                                                .None => (),
+                                            }
+                                        } else {
+                                            chat_broadcast_player_chat(
+                                                mut srv,
+                                                sender_uuid,
+                                                sender_name.clone(),
+                                                final_msg.clone(),
+                                                msg_timestamp,
+                                                msg_salt,
+                                            )
+                                        }
                                         srv.log_line("<${sender_name}> $final_msg")
                                     } else {
                                         let formatted = format_chat_with_plugins(mut srv, conn_id.raw, sender_name, final_msg)
@@ -1698,33 +1749,11 @@ priv fn handle_frame(
                                         }
                                     }
                                 }
-                            },
-                            .Allow => {
-                                let (nat_cancel, final_msg) = dispatch_native_player_chat(mut srv, conn_id.raw, ch.message)
-                                if !nat_cancel {
-                                    if plain_path {
-                                        chat_broadcast_player_chat(
-                                            mut srv,
-                                            sender_uuid,
-                                            sender_name,
-                                            final_msg,
-                                            ch.timestamp,
-                                            ch.salt,
-                                        )
-                                        srv.log_line("<${sender_name}> $final_msg")
-                                    } else {
-                                        let formatted = format_chat_with_plugins(mut srv, conn_id.raw, sender_name, final_msg)
-                                        if formatted is .Some(line) {
-                                            broadcast_system_chat(mut srv, line, .None, false)
-                                            srv.log_line(line)
-                                        }
-                                    }
-                                }
-                            },
-                        }
+                            }
+                            flush_pending_console_cmds(mut srv)
+                            return
+                        },
                     }
-                    flush_pending_console_cmds(mut srv)
-                    return
                 }
             } else if pkt_id == xb_proto.PLAY_SB_CHAT_COMMAND {
                 // Commands name their dimension themselves.
@@ -1746,6 +1775,10 @@ priv fn handle_frame(
                     let cmd_pitch = s.pitch
                     let snap = player_snapshot_from_session(s)
                     srv.sessions.insert(conn_id.raw, move s)
+                    if !chat_check_unsigned_command(mut srv, conn_id, cc.command) {
+                        flush_pending_console_cmds(mut srv)
+                        return
+                    }
                     let handled = dispatch_plugin_command(mut srv, snap, cc.command)
                     if !handled && srv.sessions.contains(conn_id.raw) {
                         let (nat_handled, nat_out) = dispatch_native_command(mut srv, .Some(conn_id.raw), cc.command)
