@@ -133,6 +133,9 @@ pub fn is_piston_pushable(tbl: RedstoneTable, state_id: u32) -> bool {
     if state_id == 0u32 {
         return false
     }
+    if is_piston_destroyable(tbl, state_id) {
+        return false
+    }
     let info = tbl.info(state_id)
     if info.has_block_entity {
         return false
@@ -149,6 +152,54 @@ pub fn is_piston_pushable(tbl: RedstoneTable, state_id: u32) -> bool {
         .StickyPiston => !info.extended,
         _ => true,
     }
+}
+
+/// Exact `PistonBaseBlock.isPushable` reaction check for one state.
+/// `push_dir` is the piston push direction; `entry_dir` is the direction the
+/// block line entered from (used for `PushReaction.PUSH` / glazed terracotta).
+priv fn piston_can_push_state(
+    tbl: RedstoneTable,
+    state_id: u32,
+    push_dir: xb_math.Direction,
+    allow_destroy: bool,
+    entry_dir: xb_math.Direction,
+) -> bool {
+    if state_id == 0u32 {
+        return true
+    }
+    let info = tbl.info(state_id)
+    if info.kind == RedstoneKind.Immovable {
+        return false
+    }
+    if is_piston_destroyable(tbl, state_id) {
+        return allow_destroy
+    }
+    match info.kind {
+        .Piston => {
+            if info.extended {
+                return false
+            }
+        },
+        .StickyPiston => {
+            if info.extended {
+                return false
+            }
+        },
+        .PistonHead => return false,
+        .MovingPiston => return false,
+        .Dispenser => return false,
+        .Dropper => return false,
+        .Comparator => return false,
+        .Container => return false,
+        _ => {},
+    }
+    if info.has_block_entity {
+        return false
+    }
+    if info.push_only {
+        return push_dir == entry_dir
+    }
+    true
 }
 
 priv fn blocked_plan(push_dir: xb_math.Direction) -> PistonPlan {
@@ -184,11 +235,11 @@ priv fn dir_at(idx: u64) -> xb_math.Direction {
     }
 }
 
-/// Rotates the newly appended slice of `to_push` so blocks moved by branching glue keep
-/// valid non-overlapping push order (mirrors vanilla `reorderListAtCollision`).
+/// Reorders `to_push` exactly like `PistonStructureResolver.reorderListAtCollision`:
+/// `[0..collision] + [last added..] + [collision..last added)`.
 priv fn reorder_at_collision(mut to_push: Vec<xb_math.BlockPos>, count: u64, insert_idx: u64) -> bool {
     let n = to_push.len()
-    if count == 0 || n <= count || insert_idx >= (n - count) {
+    if count == 0 || n < count || insert_idx > (n - count) {
         return false
     }
     let head: Vec<xb_math.BlockPos> = Vec.with_capacity(insert_idx)
@@ -221,134 +272,117 @@ priv fn add_block_line(
     tbl: RedstoneTable,
     world: xb_world_core.WorldMap,
     origin: xb_math.BlockPos,
-    _entry_dir: xb_math.Direction,
+    entry_dir: xb_math.Direction,
 ) -> bool {
     let origin_state = world.get_block(origin)
     if origin_state == 0u32 {
         return true
     }
-    if is_ignored_piston_part(ctx, origin) {
+    if !piston_can_push_state(tbl, origin_state, ctx.push_dir, false, entry_dir) {
+        // Non-pushable branch neighbors are ignored by vanilla, not fatal.
         return true
     }
-    if is_piston_destroyable(tbl, origin_state) {
-        if !pos_list_contains(ctx.to_destroy.view_of(), origin) {
-            ctx.to_destroy.push(origin)
-        }
-        return true
-    }
-    if !is_piston_pushable(tbl, origin_state) {
-        return false
-    }
-    if tbl.info(origin_state).push_only && _entry_dir != ctx.push_dir {
+    if origin == ctx.piston_pos {
         return true
     }
     if pos_list_contains(ctx.to_push.view_of(), origin) {
         return true
     }
+    if ctx.to_push.len() + 1u64 > PISTON_PUSH_LIMIT {
+        return false
+    }
 
     let push_dir = ctx.push_dir
     let opp = push_dir.opposite()
-    let added: u64 = 0u64
-
-    // 1. Walk backward along `push_dir.opposite()` gathering glued blocks pulled behind `origin`.
-    let back_chain: Vec<xb_math.BlockPos> = Vec.with_capacity(PISTON_PUSH_LIMIT)
-    let prev_pos = origin
-    let prev_state = origin_state
-    loop {
-        if !is_sticky_block(tbl, prev_state) {
-            break
-        }
-        let next_pos = prev_pos.offset_dir(opp, 1)
-        if is_ignored_piston_part(ctx, next_pos) {
-            break
-        }
-        let next_state = world.get_block(next_pos)
-        if next_state == 0u32 || is_piston_destroyable(tbl, next_state) {
-            break
-        }
-        if !can_stick_together(tbl, prev_state, next_state) {
-            break
-        }
-        if !is_piston_pushable(tbl, next_state) || tbl.info(next_state).push_only {
-            break
-        }
-        if pos_list_contains(ctx.to_push.view_of(), next_pos) {
-            break
-        }
-        if !piston_push_fits_limit(back_chain.len() + ctx.to_push.len(), 1u64) {
-            return false
-        }
-        back_chain.push(next_pos)
-        prev_pos = next_pos
-        prev_state = next_state
-    }
-
-    // Add backward chain furthest-back first.
-    loop (i: u64 = back_chain.len()) {
-        if i == 0 {
-            break
-        }
-        let idx = i - 1
-        ctx.to_push.push(back_chain[idx])
-        added += 1u64
-        continue(idx)
-    }
-
-    // 2. Walk forward along `push_dir` from `origin`.
-    let fwd_pos = origin
-    let reordered_start: Option<u64> = .None
-    loop {
-        if is_ignored_piston_part(ctx, fwd_pos) {
-            // During retraction the head occupies `piston_pos + facing` and is cleared by the retract.
-            if ctx.ignore_head && fwd_pos == ctx.head_pos {
+    let sticky = is_sticky_block(tbl, origin_state)
+    let chain_len: u64 = 1u64
+    if sticky {
+        let cur_state = origin_state
+        loop {
+            if !is_sticky_block(tbl, cur_state) {
                 break
             }
-            return false
+            let back_pos = origin.offset_dir(opp, chain_len.to_i32())
+            if back_pos == ctx.piston_pos || (ctx.ignore_head && back_pos == ctx.head_pos) {
+                break
+            }
+            let back_state = world.get_block(back_pos)
+            if back_state == 0u32 {
+                break
+            }
+            if !can_stick_together(tbl, cur_state, back_state) {
+                break
+            }
+            if !piston_can_push_state(tbl, back_state, push_dir, false, opp) {
+                break
+            }
+            chain_len += 1u64
+            if chain_len + ctx.to_push.len() > PISTON_PUSH_LIMIT {
+                return false
+            }
+            cur_state = back_state
         }
-        let st = world.get_block(fwd_pos)
-        if st == 0u32 {
+    }
+
+    let added: u64 = 0u64
+    // Add backwards chain furthest first, ending with `origin` (mirrors vanilla).
+    loop (j: u64 = chain_len) {
+        if j == 0u64 {
             break
         }
-        if is_piston_destroyable(tbl, st) {
+        let k = j - 1u64
+        ctx.to_push.push(origin.offset_dir(opp, k.to_i32()))
+        added += 1u64
+        continue(k)
+    }
+
+    let step: u64 = 1u64
+    loop {
+        let fwd_pos = origin.offset_dir(push_dir, step.to_i32())
+        if pos_list_index_of(ctx.to_push.view_of(), fwd_pos) is .Some(existing_idx) {
+            if !reorder_at_collision(mut ctx.to_push, added, existing_idx) {
+                return false
+            }
+            let branch_end = existing_idx + added
+            for k in 0..=branch_end {
+                let bp = ctx.to_push[k]
+                let bstate = world.get_block(bp)
+                if is_sticky_block(tbl, bstate) {
+                    if !add_branching_blocks(mut ctx, tbl, world, bp, bstate) {
+                        return false
+                    }
+                }
+            }
+            return true
+        }
+
+        let fwd_state = if ctx.ignore_head && fwd_pos == ctx.head_pos {
+            0u32
+        } else {
+            world.get_block(fwd_pos)
+        }
+        if fwd_state == 0u32 {
+            // Vanilla treats the already-cleared retraction head cell as air.
+            return true
+        }
+        if fwd_pos == ctx.piston_pos
+            || !piston_can_push_state(tbl, fwd_state, push_dir, true, push_dir)
+        {
+            return false
+        }
+        if is_piston_destroyable(tbl, fwd_state) {
             if !pos_list_contains(ctx.to_destroy.view_of(), fwd_pos) {
                 ctx.to_destroy.push(fwd_pos)
             }
-            break
+            return true
         }
-        if pos_list_index_of(ctx.to_push.view_of(), fwd_pos) is .Some(existing_idx) {
-            if reorder_at_collision(mut ctx.to_push, added, existing_idx) {
-                reordered_start = .Some(existing_idx)
-            }
-            break
-        }
-        if !is_piston_pushable(tbl, st) {
-            return false
-        }
-        if !piston_push_fits_limit(ctx.to_push.len(), 1u64) {
+        if ctx.to_push.len() >= PISTON_PUSH_LIMIT {
             return false
         }
         ctx.to_push.push(fwd_pos)
         added += 1u64
-        fwd_pos = fwd_pos.offset_dir(push_dir, 1)
+        step += 1u64
     }
-
-    // 3. Branch perpendicular to `push_dir` from every sticky block we just appended.
-    // When `reorder_at_collision` moved the newly added slice, branch over that moved range.
-    let start_branch = match reordered_start {
-        .Some(ei) => ei,
-        .None => ctx.to_push.len() - added,
-    }
-    let end_branch = start_branch + added
-    for i in start_branch..end_branch {
-        let p = ctx.to_push[i]
-        let st = world.get_block(p)
-        if is_sticky_block(tbl, st) {
-            if !add_branching_blocks(mut ctx, tbl, world, p, st) {
-                return false
-            }
-        }
-    }
-    true
 }
 
 priv fn add_branching_blocks(
@@ -366,21 +400,12 @@ priv fn add_branching_blocks(
             continue
         }
         let neighbor = from_pos.offset_dir(d, 1)
-        if is_ignored_piston_part(ctx, neighbor) {
+        if ctx.ignore_head && neighbor == ctx.head_pos {
             continue
         }
         let n_state = world.get_block(neighbor)
-        if n_state == 0u32 {
+        if !can_stick_together(tbl, n_state, from_state) {
             continue
-        }
-        if !can_stick_together(tbl, from_state, n_state) {
-            continue
-        }
-        if is_piston_destroyable(tbl, n_state) {
-            continue
-        }
-        if !is_piston_pushable(tbl, n_state) {
-            return false
         }
         if !add_block_line(mut ctx, tbl, world, neighbor, d) {
             return false
@@ -415,8 +440,8 @@ pub fn resolve_piston_structure(
             to_destroy: [],
         }
     }
-    if is_piston_destroyable(tbl, start_state) {
-        if extending {
+    if !piston_can_push_state(tbl, start_state, push_dir, false, piston_facing) {
+        if extending && is_piston_destroyable(tbl, start_state) {
             let td: Vec<xb_math.BlockPos> = Vec.with_capacity(1)
             td.push(start_pos)
             return PistonPlan {
@@ -426,14 +451,6 @@ pub fn resolve_piston_structure(
                 to_destroy: td,
             }
         }
-        return PistonPlan {
-            status: PistonStatus.Ok,
-            push_dir,
-            to_push: [],
-            to_destroy: [],
-        }
-    }
-    if !is_piston_pushable(tbl, start_state) || (!extending && tbl.info(start_state).push_only) {
         return blocked_plan(push_dir)
     }
 
@@ -447,6 +464,18 @@ pub fn resolve_piston_structure(
     }
     if !add_block_line(mut ctx, tbl, world, start_pos, push_dir) {
         return blocked_plan(push_dir)
+    }
+    // Resolve phase branch scan: visits entries appended by earlier branches too.
+    let i: u64 = 0u64
+    while i < ctx.to_push.len() {
+        let p = ctx.to_push[i]
+        let st = world.get_block(p)
+        if is_sticky_block(tbl, st) {
+            if !add_branching_blocks(mut ctx, tbl, world, p, st) {
+                return blocked_plan(push_dir)
+            }
+        }
+        i += 1u64
     }
     if !piston_push_fits_limit(ctx.to_push.len(), 0u64) {
         return blocked_plan(push_dir)
@@ -545,8 +574,9 @@ pub fn check_if_extend(
     } else if !extend && is_extended {
         let pushed = pos.offset_dir(d, 2)
         let pushed_state = world.get_block(pushed)
+        let pushed_info = eng.table.info(pushed_state)
         let event: u8 = 1u8
-        if eng.table.info(pushed_state).kind == RedstoneKind.MovingPiston {
+        if pushed_info.kind == RedstoneKind.MovingPiston && pushed_info.facing == d {
             if moving_piston_at(eng, pushed) is .Some(m) {
                 if piston_should_spit_on_retract(m.extending, m.progress_o, m.last_ticked, current_tick, eng.handling_tick) {
                     event = 2u8
@@ -982,7 +1012,7 @@ pub fn tick_moving_piston(
         }
     }
     if new_state == 0u32 {
-        let _ = world.set_block(pos, m.moved)
+        let _ = world.set_block(pos, 0u32)
         out_events.push(RedstoneEvent.PistonBlockDestroyed { pos, state: m.moved })
         notify_block_and_quasi(mut eng, mut world, pos, current_tick, mut out_events)
     } else {
@@ -1167,7 +1197,8 @@ pub fn moving_supported_by(p: MovingPush, entity: xb_math.Aabb) -> bool {
     let b = moving_related_box(p)
     let overlap = b.min_x < entity.max_x && b.max_x > entity.min_x
         && b.min_z < entity.max_z && b.max_z > entity.min_z
-    overlap && b.max_y >= entity.min_y - 1.0e-6 && b.max_y <= entity.min_y
+    let top_diff = b.max_y - entity.min_y
+    overlap && top_diff >= -1.0e-6 && top_diff <= 1.0e-6
 }
 
 // ---------------------------------------------------------------------------
