@@ -1,0 +1,322 @@
+/// Bounded, strict RFC 6455 WebSocket frame codec and fragment reassembler.
+/// Client-to-server frames must be masked; server-to-client frames are unmasked.
+namespace xb_mgmt
+
+pub const WS_OPCODE_CONTINUATION: u8 = 0u8
+pub const WS_OPCODE_TEXT: u8 = 1u8
+pub const WS_OPCODE_BINARY: u8 = 2u8
+pub const WS_OPCODE_CLOSE: u8 = 8u8
+pub const WS_OPCODE_PING: u8 = 9u8
+pub const WS_OPCODE_PONG: u8 = 10u8
+
+pub const WS_MAX_MESSAGE_BYTES: u64 = 262144u64
+pub const WS_MAX_CONTROL_PAYLOAD: u64 = 125u64
+
+@derive(Eq, Show)
+pub enum WsError {
+    Protocol { reason: str }
+    TooLarge { size: u64 }
+}
+
+pub struct WsFrame {
+    pub fin: bool,
+    pub opcode: u8,
+    pub payload: std.bytes.Bytes,
+}
+
+pub struct DecodedWsFrame {
+    pub frame: WsFrame,
+    pub next: u64,
+}
+
+pub enum WsFeed {
+    Fragment
+    Message { text: str }
+    Control { opcode: u8, payload: std.bytes.Bytes }
+    ProtocolError { code: u16, reason: str }
+}
+
+pub struct WsAssembler {
+    priv active: bool,
+    priv opcode: u8,
+    priv buf: std.bytes.Bytes,
+    priv max_message: u64,
+}
+
+pub fn WsAssembler.new(max_message: u64) -> WsAssembler {
+    WsAssembler {
+        active: false,
+        opcode: 0u8,
+        buf: std.bytes.Bytes.with_capacity(256u64),
+        max_message: max_message,
+    }
+}
+
+pub fn WsAssembler.is_active(a: WsAssembler) -> bool {
+    a.active
+}
+
+pub fn WsAssembler.buffered_len(a: WsAssembler) -> u64 {
+    a.buf.len()
+}
+
+fn is_valid_opcode(opcode: u8) -> bool {
+    opcode == WS_OPCODE_CONTINUATION ||
+        opcode == WS_OPCODE_TEXT ||
+        opcode == WS_OPCODE_CLOSE ||
+        opcode == WS_OPCODE_PING ||
+        opcode == WS_OPCODE_PONG
+}
+
+priv fn parse_frame(buf: [u8], expect_mask: bool) -> Result<Option<DecodedWsFrame>, WsError> {
+    let avail = buf.len()
+    if avail < 2u64 {
+        return .Ok(.None)
+    }
+    let b0 = buf[0u64]
+    let b1 = buf[1u64]
+    let fin = (b0 & 0x80u8) != 0u8
+    if (b0 & 0x70u8) != 0u8 {
+        return .Err(.Protocol { reason: "reserved RSV bits must be zero" })
+    }
+    let opcode = b0 & 0x0Fu8
+    if !is_valid_opcode(opcode) {
+        return .Err(.Protocol { reason: "unsupported opcode" })
+    }
+    let masked = (b1 & 0x80u8) != 0u8
+    if expect_mask && !masked {
+        return .Err(.Protocol { reason: "client frame must be masked" })
+    }
+    if !expect_mask && masked {
+        return .Err(.Protocol { reason: "server frame must not be masked" })
+    }
+    let len7 = b1 & 0x7Fu8
+    let at: u64 = 2u64
+    let payload_len: u64 = 0u64
+    if len7 == 126u8 {
+        if avail < 4u64 {
+            return .Ok(.None)
+        }
+        payload_len = std.bytes.load_u16_be(buf, 2u64).to_u64()
+        at = 4u64
+        if payload_len < 126u64 {
+            return .Err(.Protocol { reason: "non-minimal 16-bit length" })
+        }
+    } else if len7 == 127u8 {
+        if avail < 10u64 {
+            return .Ok(.None)
+        }
+        payload_len = std.bytes.load_u64_be(buf, 2u64)
+        at = 10u64
+        if (payload_len & 0x8000000000000000u64) != 0u64 {
+            return .Err(.Protocol { reason: "64-bit length high bit set" })
+        }
+        if payload_len <= 65535u64 {
+            return .Err(.Protocol { reason: "non-minimal 64-bit length" })
+        }
+    } else {
+        payload_len = len7.to_u64()
+    }
+    let is_control = (opcode & 0x08u8) != 0u8
+    if is_control {
+        if !fin {
+            return .Err(.Protocol { reason: "control frame must not be fragmented" })
+        }
+        if payload_len > WS_MAX_CONTROL_PAYLOAD {
+            return .Err(.Protocol { reason: "control frame payload too large" })
+        }
+    } else if payload_len > WS_MAX_MESSAGE_BYTES {
+        return .Err(.TooLarge { size: payload_len })
+    }
+    let mask = [0u8; 4]
+    if masked {
+        if avail < at + 4u64 {
+            return .Ok(.None)
+        }
+        for i in 0u64..4u64 {
+            mask[i] = buf[at + i]
+        }
+        at = at + 4u64
+    }
+    let total = at + payload_len
+    if avail < total {
+        return .Ok(.None)
+    }
+    let payload = std.bytes.Bytes.with_capacity(payload_len)
+    for i in 0u64..payload_len {
+        let raw = buf[at + i]
+        let b = if masked { raw ^ mask[i % 4u64] } else { raw }
+        payload.push_byte(b)
+    }
+    .Ok(.Some(DecodedWsFrame {
+        frame: WsFrame { fin: fin, opcode: opcode, payload: payload },
+        next: total,
+    }))
+}
+
+/// Decode one client-to-server frame. Enforces MASK=1 and RFC 6455 limits.
+pub fn decode_client_frame(buf: [u8]) -> Result<Option<DecodedWsFrame>, WsError> {
+    parse_frame(buf, true)
+}
+
+/// Decode one server-to-client frame (for loopback clients/tests). Enforces MASK=0.
+pub fn decode_server_frame(buf: [u8]) -> Result<Option<DecodedWsFrame>, WsError> {
+    parse_frame(buf, false)
+}
+
+/// Encode an unmasked server-to-client frame.
+pub fn encode_frame(fin: bool, opcode: u8, payload: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 10u64)
+    let b0 = if fin { 0x80u8 | opcode } else { opcode }
+    out.push_byte(b0)
+    let n = payload.len()
+    if n <= 125u64 {
+        out.push_byte(n.to_u8())
+    } else if n <= 65535u64 {
+        out.push_byte(126u8)
+        out.push_u16_be(n.to_u16())
+    } else {
+        out.push_byte(127u8)
+        out.push_u64_be(n)
+    }
+    out.push_bytes(payload)
+    out
+}
+
+/// Encode a masked client-to-server frame (used by tests and clients).
+pub fn encode_client_frame(fin: bool, opcode: u8, payload: [u8], mask: [u8; 4]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(payload.len() + 14u64)
+    let b0 = if fin { 0x80u8 | opcode } else { opcode }
+    out.push_byte(b0)
+    let n = payload.len()
+    if n <= 125u64 {
+        out.push_byte(0x80u8 | n.to_u8())
+    } else if n <= 65535u64 {
+        out.push_byte(0x80u8 | 126u8)
+        out.push_u16_be(n.to_u16())
+    } else {
+        out.push_byte(0x80u8 | 127u8)
+        out.push_u64_be(n)
+    }
+    for i in 0u64..4u64 {
+        out.push_byte(mask[i])
+    }
+    for i in 0u64..n {
+        out.push_byte(payload[i] ^ mask[i % 4u64])
+    }
+    out
+}
+
+pub fn encode_text_frame(text: str) -> std.bytes.Bytes {
+    let b = std.bytes.of_str(text)
+    encode_frame(true, WS_OPCODE_TEXT, b.view_of())
+}
+
+pub fn encode_pong_for_ping(frame: WsFrame) -> std.bytes.Bytes {
+    encode_frame(true, WS_OPCODE_PONG, frame.payload.view_of())
+}
+
+pub fn encode_pong_frame(payload: [u8]) -> std.bytes.Bytes {
+    encode_frame(true, WS_OPCODE_PONG, payload)
+}
+
+pub fn encode_close_frame(code: u16, reason: str) -> std.bytes.Bytes {
+    let rb = std.bytes.of_str(reason)
+    let reason_len = rb.len()
+    if reason_len > 123u64 {
+        reason_len = 123u64
+        while reason_len > 0u64 && !std.bytes.is_valid_utf8_range(rb.view_of(), 0u64, reason_len) {
+            reason_len = reason_len - 1u64
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(2u64 + reason_len)
+    out.push_u16_be(code)
+    for i in 0u64..reason_len {
+        out.push_byte(rb.byte(i))
+    }
+    encode_frame(true, WS_OPCODE_CLOSE, out.view_of())
+}
+
+/// RFC 6455 §7.4.1 close status codes that may legally appear on the wire.
+pub fn is_valid_close_code(code: u16) -> bool {
+    (code >= 1000u16 && code <= 1003u16) ||
+        (code >= 1007u16 && code <= 1011u16) ||
+        (code >= 1012u16 && code <= 1014u16) ||
+        (code >= 3000u16 && code <= 4999u16)
+}
+
+/// Validates and echoes an incoming Close frame per RFC 6455 §5.5.1/§7.4.1.
+pub fn encode_close_echo(frame: WsFrame) -> std.bytes.Bytes {
+    let len = frame.payload.len()
+    if len == 1u64 {
+        return encode_close_frame(1002u16, "invalid close frame")
+    }
+    if len == 0u64 {
+        return encode_close_frame(1000u16, "")
+    }
+    let raw = frame.payload.view_of()
+    let code = std.bytes.load_u16_be(raw, 0u64)
+    if !is_valid_close_code(code) {
+        return encode_close_frame(1002u16, "invalid close code")
+    }
+    if !std.bytes.is_valid_utf8(raw[2u64..len]) {
+        return encode_close_frame(1007u16, "invalid close reason")
+    }
+    encode_frame(true, WS_OPCODE_CLOSE, raw)
+}
+
+pub fn WsAssembler.feed(mut a: WsAssembler, frame: WsFrame) -> WsFeed {
+    let op = frame.opcode
+    if (op & 0x08u8) != 0u8 {
+        let payload = std.bytes.Bytes.with_capacity(frame.payload.len())
+        payload.push_bytes(frame.payload.view_of())
+        return .Control { opcode: op, payload: payload }
+    }
+    if op == WS_OPCODE_TEXT {
+        if a.active {
+            return .ProtocolError { code: 1002u16, reason: "new data frame during fragmented message" }
+        }
+        if frame.payload.len() > a.max_message {
+            return .ProtocolError { code: 1009u16, reason: "message too large" }
+        }
+        if frame.fin {
+            if !std.bytes.is_valid_utf8(frame.payload.view_of()) {
+                return .ProtocolError { code: 1007u16, reason: "invalid UTF-8 text frame" }
+            }
+            let text = try {
+                std.bytes.to_str(frame.payload.view_of())?
+            } catch {
+                std.Malformed { .. } => return .ProtocolError { code: 1007u16, reason: "invalid UTF-8 text frame" },
+            }
+            return .Message { text: text }
+        }
+        a.active = true
+        a.opcode = WS_OPCODE_TEXT
+        a.buf.clear()
+        a.buf.push_bytes(frame.payload.view_of())
+        return .Fragment
+    }
+    if op == WS_OPCODE_CONTINUATION {
+        if !a.active {
+            return .ProtocolError { code: 1002u16, reason: "unexpected continuation frame" }
+        }
+        if a.buf.len() + frame.payload.len() > a.max_message {
+            return .ProtocolError { code: 1009u16, reason: "message too large" }
+        }
+        a.buf.push_bytes(frame.payload.view_of())
+        if !frame.fin {
+            return .Fragment
+        }
+        a.active = false
+        if !std.bytes.is_valid_utf8(a.buf.view_of()) {
+            return .ProtocolError { code: 1007u16, reason: "invalid UTF-8 text frame" }
+        }
+        let text = try {
+            std.bytes.to_str(a.buf.view_of())?
+        } catch {
+            std.Malformed { .. } => return .ProtocolError { code: 1007u16, reason: "invalid UTF-8 text frame" },
+        }
+        return .Message { text: text }
+    }
+    .ProtocolError { code: 1002u16, reason: "unexpected data opcode" }
+}

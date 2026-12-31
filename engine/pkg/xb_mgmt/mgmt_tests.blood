@@ -1,0 +1,1434 @@
+/// Unit and loopback integration tests for MC 26.4.1 `xb_mgmt`.
+namespace xb_mgmt
+
+const TEST_SECRET: str = "0123456789abcdefghijklmnopqrstuvwxyzABCD"
+
+const EXPECTED_INCOMING: [str; 69] = [
+    "rpc.discover", "allowlist", "allowlist/set", "allowlist/add", "allowlist/remove", "allowlist/clear", "bans", "bans/set", "bans/add", "bans/remove", "bans/clear", "ip_bans", "ip_bans/set", "ip_bans/add", "ip_bans/remove", "ip_bans/clear", "players", "players/kick", "operators", "operators/set", "operators/add", "operators/remove", "operators/clear", "server/status", "server/save", "server/stop", "server/system_message", "serversettings/autosave", "serversettings/autosave/set", "serversettings/difficulty", "serversettings/difficulty/set", "serversettings/enforce_allowlist", "serversettings/enforce_allowlist/set", "serversettings/use_allowlist", "serversettings/use_allowlist/set", "serversettings/max_players", "serversettings/max_players/set", "serversettings/pause_when_empty_seconds", "serversettings/pause_when_empty_seconds/set", "serversettings/player_idle_timeout", "serversettings/player_idle_timeout/set", "serversettings/allow_flight", "serversettings/allow_flight/set", "serversettings/motd", "serversettings/motd/set", "serversettings/spawn_protection_radius", "serversettings/spawn_protection_radius/set", "serversettings/force_game_mode", "serversettings/force_game_mode/set", "serversettings/game_mode", "serversettings/game_mode/set", "serversettings/view_distance", "serversettings/view_distance/set", "serversettings/simulation_distance", "serversettings/simulation_distance/set", "serversettings/accept_transfers", "serversettings/accept_transfers/set", "serversettings/status_heartbeat_interval", "serversettings/status_heartbeat_interval/set", "serversettings/operator_user_permission_level", "serversettings/operator_user_permission_level/set", "serversettings/hide_online_players", "serversettings/hide_online_players/set", "serversettings/status_replies", "serversettings/status_replies/set", "serversettings/entity_broadcast_range", "serversettings/entity_broadcast_range/set", "gamerules", "gamerules/update",
+]
+
+const EXPECTED_OUTGOING: [str; 21] = [
+    "server/started", "server/stopping", "server/saving", "server/saved", "server/activity", "world/upgrade_started", "world/upgrade_progress", "world/upgrade_finished", "world/upgrade_failed", "players/joined", "players/left", "operators/added", "operators/removed", "allowlist/added", "allowlist/removed", "ip_bans/added", "ip_bans/removed", "bans/added", "bans/removed", "gamerules/updated", "server/status",
+]
+
+priv fn concat3(a: str, b: str, c: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(a.len() + b.len() + c.len())
+    out.push_str(a)
+    out.push_str(b)
+    out.push_str(c)
+    out.into_str_lossy()
+}
+
+priv fn canon_name(bare: str) -> str {
+    concat3("minecraft:", bare, "")
+}
+
+priv fn base_http_req() -> HttpRequest {
+    HttpRequest {
+        method: "GET",
+        target: "/",
+        version: "HTTP/1.1",
+        authorization: .None,
+        sec_websocket_protocol: .None,
+        origin: .None,
+        upgrade: .Some("websocket"),
+        connection: .Some("Upgrade"),
+        sec_websocket_key: .Some("dGhlIHNhbXBsZSBub25jZQ=="),
+        sec_websocket_version: .Some("13"),
+    }
+}
+
+priv fn header_line(prefix: str, value: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(prefix.len() + value.len())
+    out.push_str(prefix)
+    out.push_str(value)
+    out.into_str_lossy()
+}
+
+priv fn build_http_handshake(auth_line: str, proto_line: str, origin_line: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(320u64)
+    out.push_str("GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n")
+    if auth_line.len() > 0u64 {
+        out.push_str(auth_line)
+        out.push_str("\r\n")
+    }
+    if proto_line.len() > 0u64 {
+        out.push_str(proto_line)
+        out.push_str("\r\n")
+    }
+    if origin_line.len() > 0u64 {
+        out.push_str(origin_line)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    out.into_str_lossy()
+}
+
+priv fn wait_http_header(
+    mut srv: MgmtServer,
+    client_fd: std.os.Fd,
+    mut rx: std.bytes.Bytes,
+) -> Option<str> needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    loop (iters: u64 = 0u64) {
+        if iters >= 5000u64 {
+            break .None
+        }
+        let reqs: Vec<MgmtRequest> = Vec.new()
+        poll_requests(mut srv, mut reqs)
+        let _ = try {
+            std.sys.Net.recv_upto(client_fd, mut rx, 8192u64)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        let end_opt = http_header_end(rx.view_of())
+        match end_opt {
+            .Some(end) => {
+                let header = std.text.from_utf8_lossy(rx.view_of()[0u64..end])
+                rx.consume(end)
+                break .Some(header)
+            },
+            .None => (),
+        }
+        continue(iters + 1u64)
+    }
+}
+
+priv fn wait_contains(
+    mut srv: MgmtServer,
+    client_fd: std.os.Fd,
+    mut rx: std.bytes.Bytes,
+    needle: str,
+) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    loop (iters: u64 = 0u64) {
+        if iters >= 5000u64 {
+            break false
+        }
+        let reqs: Vec<MgmtRequest> = Vec.new()
+        poll_requests(mut srv, mut reqs)
+        let _ = try {
+            std.sys.Net.recv_upto(client_fd, mut rx, 8192u64)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if std.text.from_utf8_lossy(rx.view_of()).contains(needle) {
+            break true
+        }
+        continue(iters + 1u64)
+    }
+}
+
+priv fn wait_ws_request(
+    mut srv: MgmtServer,
+    mut reqs: Vec<MgmtRequest>,
+) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    loop (iters: u64 = 0u64) {
+        if iters >= 5000u64 {
+            break false
+        }
+        poll_requests(mut srv, mut reqs)
+        if reqs.len() > 0u64 {
+            break true
+        }
+        continue(iters + 1u64)
+    }
+}
+
+priv fn wait_server_frame(
+    mut srv: MgmtServer,
+    client_fd: std.os.Fd,
+    mut rx: std.bytes.Bytes,
+) -> Option<DecodedWsFrame> needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    loop (iters: u64 = 0u64) {
+        if iters >= 5000u64 {
+            break .None
+        }
+        let reqs: Vec<MgmtRequest> = Vec.new()
+        poll_requests(mut srv, mut reqs)
+        let _ = try {
+            std.sys.Net.recv_upto(client_fd, mut rx, 8192u64)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        match decode_server_frame(rx.view_of()) {
+            .Ok(.Some(decoded)) => {
+                let d = decoded
+                rx.consume(d.next)
+                break .Some(d)
+            },
+            .Ok(.None) => (),
+            .Err(_) => break .None,
+        }
+        continue(iters + 1u64)
+    }
+}
+
+priv fn send_client_bytes(fd: std.os.Fd, data: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let _ = std.sys.Net.send(fd, data)?
+}
+
+priv fn send_ok(fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net } {
+    try {
+        let _ = std.sys.Net.send(fd, data)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn opt_text(o: Option<str>) -> str {
+    match o {
+        .Some(s) => s.clone(),
+        .None => "",
+    }
+}
+
+test "catalog matches exact 69 incoming and 21 outgoing MC 26.4.1 methods" {
+    let incoming = incoming_specs()
+    assert incoming.len() == 69u64
+    assert INCOMING_METHOD_COUNT == 69u64
+    assert incoming.len() == EXPECTED_INCOMING.len()
+    for i in 0u64..69u64 {
+        assert incoming[i].name == EXPECTED_INCOMING[i]
+        assert incoming[i].discoverable == (incoming[i].name != "rpc.discover")
+        assert is_known_incoming(incoming[i].name)
+        assert is_known_incoming(canon_name(incoming[i].name))
+        let .Some(found) = incoming_lookup(incoming[i].name) else {
+            assert false
+            continue
+        }
+        assert found.name == EXPECTED_INCOMING[i]
+        let .Some(prefixed_found) = incoming_lookup(canon_name(incoming[i].name)) else {
+            assert false
+            continue
+        }
+        assert prefixed_found.name == EXPECTED_INCOMING[i]
+        assert incoming_canonical_name(incoming[i].name) == .Some(canon_name(incoming[i].name))
+    }
+    let outgoing = outgoing_specs()
+    assert outgoing.len() == 21u64
+    assert OUTGOING_METHOD_COUNT == 21u64
+    assert outgoing.len() == EXPECTED_OUTGOING.len()
+    for i in 0u64..21u64 {
+        assert outgoing[i].name == EXPECTED_OUTGOING[i]
+        assert is_known_outgoing(outgoing[i].name)
+        assert is_known_outgoing(canon_name(outgoing[i].name))
+        let .Some(found) = outgoing_lookup(outgoing[i].name) else {
+            assert false
+            continue
+        }
+        assert found.name == EXPECTED_OUTGOING[i]
+    }
+    assert !is_known_incoming("allowlist/unknown")
+    assert !is_known_incoming("Allowlist")
+    assert !is_known_incoming("")
+    assert !is_known_incoming(":allowlist")
+    assert !is_known_outgoing("server/unknown")
+    // Spot-check verbatim parameter/result metadata from server-26.4.1.jar.
+    let .Some(discover) = incoming_lookup("rpc.discover") else { assert false; return }
+    assert discover.result_name == "result"
+    assert !discover.discoverable
+    assert discover.description == ""
+    assert INCOMING_METHOD_COUNT == 69u64
+    assert DISCOVERABLE_INCOMING_METHOD_COUNT == 68u64
+    assert DISCOVERABLE_METHOD_COUNT == 89u64
+    let .Some(allow_set) = incoming_lookup("allowlist/set") else { assert false; return }
+    assert allow_set.param_name == "players"
+    assert allow_set.param_schema == "PLAYER_SCHEMA[]"
+    assert allow_set.result_name == "allowlist"
+    let .Some(save) = incoming_lookup("server/save") else { assert false; return }
+    assert save.param_name == "flush"
+    assert save.param_schema == "BOOL_SCHEMA"
+    assert save.result_schema == "BOOL_SCHEMA"
+    let .Some(progress) = outgoing_lookup("world/upgrade_progress") else { assert false; return }
+    assert progress.param_name == "progress"
+    assert progress.param_schema == "NUMBER_SCHEMA"
+}
+
+test "jsonrpc request parser, response builders, and exact MC error codes" {
+    let req_bytes = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"allowlist/set\",\"params\":[{\"id\":1}]}")
+    let parsed = parse_request(req_bytes.view_of())
+    let req = match parsed {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert req.has_id
+    assert req.id_json == "7"
+    assert req.method == "allowlist/set"
+    assert req.params_kind == .Array
+    assert req.params_json == "[{\"id\":1}]"
+
+    let obj_bytes = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":\"abc\",\"method\":\"players\",\"params\":{\"x\":1}}")
+    let obj_req = match parse_request(obj_bytes.view_of()) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert obj_req.id_json == "\"abc\""
+    assert obj_req.params_kind == .Object
+
+    let no_params_bytes = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"rpc.discover\"}")
+    let no_params = match parse_request(no_params_bytes.view_of()) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert no_params.id_json == "null"
+    assert no_params.params_kind == .None
+    assert no_params.params_json == "[]"
+
+    // -32700 parse error
+    let bad_syntax = match parse_request(std.bytes.of_str("{nope").view_of()) {
+        .Ok(_) => { assert false; return },
+        .Err(e) => e,
+    }
+    assert bad_syntax.code == -32700i32
+    assert bad_syntax.message == "Parse error"
+    assert bad_syntax.id_json == "null"
+    assert parse_error_response("") == "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}"
+
+    // -32600 invalid request (wrong version / missing method / bad id / non-object)
+    let bad_version = match parse_request(std.bytes.of_str("{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"players\"}").view_of()) {
+        .Ok(_) => { assert false; return },
+        .Err(e) => e,
+    }
+    assert bad_version.code == -32600i32
+    assert bad_version.message == "Invalid Request"
+    assert bad_version.id_json == "1"
+    let bad_method = match parse_request(std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":2}").view_of()) {
+        .Ok(_) => { assert false; return },
+        .Err(e) => e,
+    }
+    assert bad_method.code == -32600i32
+    let bad_id = match parse_request(std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"players\"}").view_of()) {
+        .Ok(_) => { assert false; return },
+        .Err(e) => e,
+    }
+    assert bad_id.code == -32600i32
+    assert bad_id.data == "Invalid request id - only String, Number and NULL supported"
+    let non_obj = match parse_request(std.bytes.of_str("[1,2,3]").view_of()) {
+        .Ok(_) => { assert false; return },
+        .Err(e) => e,
+    }
+    assert non_obj.code == -32600i32
+
+    // -32602 invalid params
+    let bad_params = match parse_request(std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"players\",\"params\":7}").view_of()) {
+        .Ok(_) => { assert false; return },
+        .Err(e) => e,
+    }
+    assert bad_params.code == -32602i32
+    assert bad_params.message == "Invalid params"
+    assert bad_params.id_json == "3"
+
+    assert RPC_ERR_PARSE_ERROR == -32700i32
+    assert RPC_ERR_INVALID_REQUEST == -32600i32
+    assert RPC_ERR_METHOD_NOT_FOUND == -32601i32
+    assert RPC_ERR_INVALID_PARAMS == -32602i32
+    assert RPC_ERR_INTERNAL_ERROR == -32603i32
+    assert error_code(.ParseError) == -32700i32
+    assert error_code(.InvalidRequest) == -32600i32
+    assert error_code(.MethodNotFound) == -32601i32
+    assert error_code(.InvalidParams) == -32602i32
+    assert error_code(.InternalError) == -32603i32
+    assert error_message(.ParseError) == "Parse error"
+    assert error_message(.InvalidRequest) == "Invalid Request"
+    assert error_message(.MethodNotFound) == "Method not found"
+    assert error_message(.InvalidParams) == "Invalid params"
+    assert error_message(.InternalError) == "Internal error"
+    assert success_response("1", "[1,2]") == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":[1,2]}"
+    assert method_not_found_response("1", "") == "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}"
+    assert invalid_params_response("1", "bad") == "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32602,\"message\":\"Invalid params\",\"data\":\"bad\"}}"
+    assert internal_error_response("2", "") == "{\"jsonrpc\":\"2.0\",\"id\":2,\"error\":{\"code\":-32603,\"message\":\"Internal error\"}}"
+}
+
+test "rpc.discover OpenRPC 1.3.2 document lists 89 discoverable methods and exact schemas" {
+    let doc = discovery_document()
+    let bytes = std.bytes.of_str(doc)
+    let root = std.json.Cursor.new(bytes.view_of())
+    assert root.field("openrpc")?.as_str()? == "1.3.2"
+    assert root.field("info")?.field("title")?.as_str()? == "Minecraft Server JSON-RPC"
+    assert root.field("info")?.field("version")?.as_str()? == "3.1.0"
+    let methods = root.field("methods")?
+    assert methods.kind()? == .Array
+    let count: u64 = 0u64
+    let scan = std.json.Cursor.new(bytes.view_of())
+    let it = scan.field("methods")?
+    loop {
+        let next_opt = it.next_elem()?
+        let .Some(elem) = next_opt else { break }
+        let _ = elem
+        count = count + 1u64
+    }
+    assert count == DISCOVERABLE_METHOD_COUNT
+    assert count == 89u64
+    for i in 1u64..69u64 {
+        let name = canon_name(EXPECTED_INCOMING[i])
+        assert doc.contains(name)
+    }
+    for i in 0u64..21u64 {
+        let name = canon_name(EXPECTED_OUTGOING[i])
+        assert doc.contains(name)
+    }
+    // rpc.discover itself is undiscoverable (MC 26.4.1 marks it undiscoverable).
+    assert !doc.contains("\"name\":\"minecraft:rpc.discover\"")
+    // Components use exact snake_case MC 26.4.1 Schema components.
+    assert doc.contains("\"$$ref\":\"#/components/schemas/player\"")
+    assert doc.contains("\"difficulty\":{\"type\":\"string\",\"enum\":[\"peaceful\",\"easy\",\"normal\",\"hard\"]}")
+    assert doc.contains("\"game_type\":{\"type\":\"string\",\"enum\":[\"survival\",\"creative\",\"adventure\",\"spectator\"]}")
+    assert doc.contains("\"player\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"}}}")
+    assert doc.contains("\"version\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"protocol\":{\"type\":\"integer\"}}}")
+    assert doc.contains("\"server_state\":{\"type\":\"object\",\"properties\":{\"started\":{\"type\":\"boolean\"}")
+    assert doc.contains("\"typed_game_rule\":{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"value\":{\"type\":[\"boolean\",\"integer\"]},\"type\":{\"type\":\"string\",\"enum\":[\"integer\",\"boolean\"]}}}")
+    assert doc.contains("\"untyped_game_rule\":{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"value\":{\"type\":[\"boolean\",\"integer\"]}}}")
+    assert doc.contains("\"message\":{\"type\":\"object\",\"properties\":{\"literal\":{\"type\":\"string\"},\"translatable\":{\"type\":\"string\"},\"translatableParams\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}")
+    assert doc.contains("\"system_message\":{\"type\":\"object\",\"properties\":{\"message\":{\"$$ref\":\"#/components/schemas/message\"}")
+    assert doc.contains("\"kick_player\":{\"type\":\"object\",\"properties\":{\"message\":{\"$$ref\":\"#/components/schemas/message\"},\"player\":{\"$$ref\":\"#/components/schemas/player\"}}}")
+    assert doc.contains("\"operator\":{\"type\":\"object\",\"properties\":{\"player\":{\"$$ref\":\"#/components/schemas/player\"},\"bypassesPlayerLimit\":{\"type\":\"boolean\"},\"permissionLevel\":{\"type\":\"integer\"}}}")
+    assert doc.contains("\"incoming_ip_ban\":{\"type\":\"object\",\"properties\":{\"player\":{\"$$ref\":\"#/components/schemas/player\"}")
+    assert doc.contains("\"ip_ban\":{\"type\":\"object\",\"properties\":{\"ip\":{\"type\":\"string\"}")
+    assert doc.contains("\"user_ban\":{\"type\":\"object\",\"properties\":{\"player\":{\"$$ref\":\"#/components/schemas/player\"}")
+    assert !doc.contains("DiscoveryResponse")
+    assert !doc.contains("\"$$$$ref\"")
+    // Verify parsed method entry shape (rpc.discover omitted, allowlist first).
+    let first = methods.index(0u64)?
+    assert first.field("name")?.as_str()? == "minecraft:allowlist"
+    assert first.field("description")?.as_str()? == "Get the allowlist"
+    assert first.field("result")?.field("name")?.as_str()? == "allowlist"
+    let allow_set_scan = std.json.Cursor.new(bytes.view_of())
+    let methods2 = allow_set_scan.field("methods")?
+    let second = methods2.index(1u64)?
+    assert second.field("name")?.as_str()? == "minecraft:allowlist/set"
+    assert second.field("result")?.field("schema")?.field("type")?.as_str()? == "array"
+    // Discover schema helper mappings.
+    assert schema_json("DISCOVERY_SCHEMA") == "{\"type\":\"string\"}"
+    assert schema_json("PERMISSION_LEVEL_SCHEMA") == "{\"type\":\"integer\"}"
+    assert schema_json("DIFFICULTY_SCHEMA") == "{\"$$ref\":\"#/components/schemas/difficulty\"}"
+    assert schema_json("GAME_TYPE_SCHEMA") == "{\"$$ref\":\"#/components/schemas/game_type\"}"
+}
+
+test "secret validation generation and authentication precedence" {
+    assert is_valid_secret(TEST_SECRET)
+    assert !is_valid_secret("")
+    assert !is_valid_secret("tooshort")
+    assert !is_valid_secret("0123456789abcdefghijklmnopqrstuvwxyzABC!")
+    assert !is_valid_secret("0123456789abcdefghijklmnopqrstuvwxyzABCDE")
+    let g1 = generate_secret_from_seed(42u64)
+    let g2 = generate_secret_from_seed(42u64)
+    let g3 = generate_secret_from_seed(43u64)
+    assert g1 == g2
+    assert g1 != g3
+    assert is_valid_secret(g1)
+    assert is_valid_secret(g3)
+    assert opt_text(parse_authorization_token("Bearer abc")) == "abc"
+    assert opt_text(parse_authorization_token("Bearer   abc  ")) == "abc"
+    assert parse_authorization_token("bearer abc").is_none()
+    assert parse_authorization_token("Basic abc").is_none()
+    assert opt_text(parse_subprotocol_token("minecraft-v1, abc")) == "abc"
+    assert opt_text(parse_subprotocol_token("minecraft-v1,abc")) == "abc"
+    assert parse_subprotocol_token("minecraft-v1 , abc").is_none()
+    assert parse_subprotocol_token("minecraft-v2, abc").is_none()
+
+    let cfg = AuthConfig.new(TEST_SECRET, "http://localhost:3000,https://example.com")
+    // Authorization Bearer succeeds even without Origin allowlist match.
+    let req = base_http_req()
+    req.authorization = .Some(concat3("Bearer ", TEST_SECRET, ""))
+    let d1 = authenticate(cfg, req)
+    assert d1 == .Allowed { token_in_subprotocol: false }
+    // Wrong Bearer -> 401 Invalid API key.
+    let req2 = base_http_req()
+    req2.authorization = .Some(concat3("Bearer ", TEST_SECRET, "x"))
+    let d2 = authenticate(cfg, req2)
+    assert d2 == .Denied { status: 401u16, reason: "Invalid API key" }
+    // Missing token -> 401 Missing API key.
+    let d3 = authenticate(cfg, base_http_req())
+    assert d3 == .Denied { status: 401u16, reason: "Missing API key" }
+    // Subprotocol token requires allowed Origin.
+    let req4 = base_http_req()
+    req4.sec_websocket_protocol = .Some(concat3("minecraft-v1, ", TEST_SECRET, ""))
+    req4.origin = .Some("http://localhost:3000")
+    let d4 = authenticate(cfg, req4)
+    assert d4 == .Allowed { token_in_subprotocol: true }
+    // Disallowed Origin -> 403 Origin Not Allowed.
+    let req5 = base_http_req()
+    req5.sec_websocket_protocol = .Some(concat3("minecraft-v1, ", TEST_SECRET, ""))
+    req5.origin = .Some("http://evil.example")
+    let d5 = authenticate(cfg, req5)
+    assert d5 == .Denied { status: 403u16, reason: "Origin Not Allowed" }
+    // Missing Origin with subprotocol token -> 403.
+    let req6 = base_http_req()
+    req6.sec_websocket_protocol = .Some(concat3("minecraft-v1, ", TEST_SECRET, ""))
+    let d6 = authenticate(cfg, req6)
+    assert d6 == .Denied { status: 403u16, reason: "Origin Not Allowed" }
+    // Allowed Origin + bad token -> 401 Invalid API key.
+    let req7 = base_http_req()
+    req7.sec_websocket_protocol = .Some("minecraft-v1, wrong")
+    req7.origin = .Some("https://example.com")
+    let d7 = authenticate(cfg, req7)
+    assert d7 == .Denied { status: 401u16, reason: "Invalid API key" }
+    // Empty candidate never matches even an empty configured secret.
+    assert !is_valid_api_key("", "")
+    assert !is_valid_api_key(TEST_SECRET, "")
+    assert is_valid_api_key(TEST_SECRET, TEST_SECRET)
+
+    provide { std.sys.Random.Live } {
+        let generated = match generate_secret() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        assert generated.len() == SECRET_LEN
+        assert is_valid_secret(generated)
+        let resolved = match resolve_secret("") {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        assert resolved.len() == SECRET_LEN
+        assert is_valid_secret(resolved)
+        assert resolve_secret(TEST_SECRET).is_ok()
+        assert resolve_secret("short").is_err()
+    }
+}
+
+test "http request parser and RFC 6455 handshake auth outcomes" {
+    assert websocket_accept("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    assert is_valid_websocket_key("dGhlIHNhbXBsZSBub25jZQ==")
+    assert !is_valid_websocket_key("not-base64")
+    assert !is_valid_websocket_key("")
+
+    // Case-insensitive header name with exact Bearer value accepted.
+    let raw = build_http_handshake(
+        header_line("aUtHoRiZaTiOn: Bearer ", TEST_SECRET),
+        "",
+        "",
+    )
+    let raw_bad = build_http_handshake(
+        header_line("Authorization: Bearer wrong", ""),
+        "",
+        "",
+    )
+    let rb = std.bytes.of_str(raw_bad)
+    let req = match parse_http_request(rb.view_of()) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert req.method == "GET"
+    let cfg = AuthConfig.new(TEST_SECRET, "http://localhost:3000")
+    let rejected = upgrade_websocket(cfg, req)
+    match rejected {
+        .Reject { response } => {
+            assert response.starts_with("HTTP/1.1 401 Unauthorized")
+            assert response.contains("Invalid API key")
+            assert response.contains("Connection: close")
+        },
+        .Accept { .. } => assert false,
+    }
+    let rb_ok = std.bytes.of_str(raw)
+    let req_ok = match parse_http_request(rb_ok.view_of()) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    assert req_ok.authorization == .Some(concat3("Bearer ", TEST_SECRET, ""))
+    assert req_ok.upgrade == .Some("websocket")
+    let accepted = upgrade_websocket(cfg, req_ok)
+    match accepted {
+        .Accept { response, token_in_subprotocol } => {
+            assert !token_in_subprotocol
+            assert response.starts_with("HTTP/1.1 101 Switching Protocols\r\n")
+            assert response.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+            assert !response.contains("Sec-WebSocket-Protocol:")
+        },
+        .Reject { .. } => assert false,
+    }
+    let rb2 = std.bytes.of_str(raw)
+    let req2 = match parse_http_request(rb2.view_of()) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    match upgrade_websocket(cfg, req2) {
+        .Accept { response, .. } => {
+            assert response.starts_with("HTTP/1.1 101 Switching Protocols")
+        },
+        .Reject { .. } => assert false,
+    }
+
+    // Subprotocol + allowed Origin -> 101 with Sec-WebSocket-Protocol: minecraft-v1.
+    let proto_raw = build_http_handshake(
+        "",
+        header_line("Sec-WebSocket-Protocol: minecraft-v1, ", TEST_SECRET),
+        "Origin: http://localhost:3000",
+    )
+    let pb = std.bytes.of_str(proto_raw)
+    let preq = match parse_http_request(pb.view_of()) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    match upgrade_websocket(cfg, preq) {
+        .Accept { response, token_in_subprotocol } => {
+            assert token_in_subprotocol
+            assert response.starts_with("HTTP/1.1 101 Switching Protocols")
+            assert response.contains("Sec-WebSocket-Protocol: minecraft-v1\r\n")
+        },
+        .Reject { .. } => assert false,
+    }
+    // Disallowed Origin -> 403 JSON response.
+    let bad_origin_raw = build_http_handshake(
+        "",
+        header_line("Sec-WebSocket-Protocol: minecraft-v1, ", TEST_SECRET),
+        "Origin: https://evil.example",
+    )
+    let ob = std.bytes.of_str(bad_origin_raw)
+    let oreq = match parse_http_request(ob.view_of()) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    match upgrade_websocket(cfg, oreq) {
+        .Reject { response } => {
+            assert response.starts_with("HTTP/1.1 403 Forbidden")
+            assert response.contains("\"message\":\"Origin Not Allowed\"")
+            assert response.contains("Connection: close")
+        },
+        .Accept { .. } => assert false,
+    }
+    // Missing token -> 401 Missing API key.
+    let missing_raw = build_http_handshake("", "", "")
+    let mb = std.bytes.of_str(missing_raw)
+    let mreq = match parse_http_request(mb.view_of()) {
+        .Ok(r) => r,
+        .Err(_) => { assert false; return },
+    }
+    match upgrade_websocket(cfg, mreq) {
+        .Reject { response } => {
+            assert response.starts_with("HTTP/1.1 401 Unauthorized")
+            assert response.contains("\"message\":\"Missing API key\"")
+        },
+        .Accept { .. } => assert false,
+    }
+    // Auth ok but missing websocket headers -> 400.
+    let hreq = base_http_req()
+    hreq.authorization = .Some(concat3("Bearer ", TEST_SECRET, ""))
+    hreq.upgrade = .None
+    match upgrade_websocket(cfg, hreq) {
+        .Reject { response } => assert response.starts_with("HTTP/1.1 400 Bad Request"),
+        .Accept { .. } => assert false,
+    }
+    // Malformed HTTP header request rejected.
+    let bad_http = std.bytes.of_str("GET / HTTP/1.1\r\nBadHeader\r\n\r\n")
+    let bad_res = parse_http_request(bad_http.view_of())
+    assert bad_res.is_err()
+}
+
+test "websocket frame codec enforces masking, sizes, and round-trips" {
+    let key = [0x37u8, 0xFAu8, 0x21u8, 0x3Du8]
+    let payload = std.bytes.of_str("hello 世界")
+    let frame_bytes = encode_client_frame(true, WS_OPCODE_TEXT, payload.view_of(), key)
+    // Split reads return NeedMore until complete.
+    for cut in 0u64..frame_bytes.len() {
+        let partial = frame_bytes.view_of()[0u64..cut]
+        match decode_client_frame(partial) {
+            .Ok(.None) => (),
+            _ => { assert false; return },
+        }
+    }
+    let dec_res = decode_client_frame(frame_bytes.view_of())
+    let dec = match dec_res {
+        .Ok(.Some(d)) => d,
+        .Ok(.None) => { assert false; return },
+        .Err(_) => { assert false; return },
+    }
+    assert dec.next == frame_bytes.len()
+    assert dec.frame.fin
+    assert dec.frame.opcode == WS_OPCODE_TEXT
+    assert std.text.from_utf8_lossy(dec.frame.payload.view_of()) == "hello 世界"
+
+    // Coalesced masked text + ping frames.
+    let ping_payload = std.bytes.of_str("hb")
+    let ping_frame = encode_client_frame(true, WS_OPCODE_PING, ping_payload.view_of(), key)
+    let coalesced = std.bytes.Bytes.with_capacity(frame_bytes.len() + ping_frame.len())
+    coalesced.push_bytes(frame_bytes.view_of())
+    coalesced.push_bytes(ping_frame.view_of())
+    let d1 = match decode_client_frame(coalesced.view_of()) {
+        .Ok(.Some(d)) => d,
+        .Ok(.None) => { assert false; return },
+        .Err(_) => { assert false; return },
+    }
+    assert d1.next == frame_bytes.len()
+    let d2 = match decode_client_frame(coalesced.view_of()[d1.next..]) {
+        .Ok(.Some(d)) => d,
+        .Ok(.None) => { assert false; return },
+        .Err(_) => { assert false; return },
+    }
+    assert d2.frame.opcode == WS_OPCODE_PING
+    assert std.text.from_utf8_lossy(d2.frame.payload.view_of()) == "hb"
+
+    // Unmasked client frame rejected.
+    let unmasked = encode_frame(true, WS_OPCODE_TEXT, std.bytes.of_str("x").view_of())
+    let un_res = decode_client_frame(unmasked.view_of())
+    assert un_res.is_err()
+
+    // Reserved RSV bit / reserved opcode rejected.
+    let mut_rsv = std.bytes.Bytes.with_capacity(8u64)
+    mut_rsv.push_byte(0xC1u8)
+    mut_rsv.push_byte(0x80u8)
+    mut_rsv.push_byte(0u8)
+    mut_rsv.push_byte(0u8)
+    mut_rsv.push_byte(0u8)
+    mut_rsv.push_byte(0u8)
+    assert decode_client_frame(mut_rsv.view_of()).is_err()
+    let bad_op = encode_client_frame(true, 0x03u8, std.bytes.of_str("x").view_of(), key)
+    assert decode_client_frame(bad_op.view_of()).is_err()
+    let mut_bin = encode_client_frame(true, WS_OPCODE_BINARY, std.bytes.of_str("x").view_of(), key)
+    assert decode_client_frame(mut_bin.view_of()).is_err()
+
+    // Fragmented control frame rejected.
+    let frag_ping = encode_client_frame(false, WS_OPCODE_PING, ping_payload.view_of(), key)
+    assert decode_client_frame(frag_ping.view_of()).is_err()
+
+    // Extended length 126 and 127 round-trip.
+    let medium = std.text.repeat("m", 200u64)
+    let mb = std.bytes.of_str(medium)
+    let mframe = encode_client_frame(true, WS_OPCODE_TEXT, mb.view_of(), key)
+    let mres = match decode_client_frame(mframe.view_of()) {
+        .Ok(.Some(d)) => d,
+        .Ok(.None) => { assert false; return },
+        .Err(_) => { assert false; return },
+    }
+    assert mres.frame.payload.len() == 200u64
+    let large = std.bytes.Bytes.zeroed(70000u64)
+    let lframe = encode_client_frame(true, WS_OPCODE_TEXT, large.view_of(), key)
+    let lres = match decode_client_frame(lframe.view_of()) {
+        .Ok(.Some(d)) => d,
+        .Ok(.None) => { assert false; return },
+        .Err(_) => { assert false; return },
+    }
+    assert lres.frame.payload.len() == 70000u64
+    assert lres.next == lframe.len()
+
+    // Declared oversized payload rejected before full frame arrives.
+    let huge = std.bytes.Bytes.with_capacity(16u64)
+    huge.push_byte(0x81u8)
+    huge.push_byte(0x80u8 | 126u8)
+    huge.push_u16_be(60000u16)
+    huge.push_byte(1u8)
+    huge.push_byte(2u8)
+    huge.push_byte(3u8)
+    huge.push_byte(4u8)
+    let huge_res = decode_client_frame(huge.view_of())
+    match huge_res {
+        .Ok(.None) => (),
+        _ => assert false,
+    }
+    let huge2 = std.bytes.Bytes.with_capacity(16u64)
+    huge2.push_byte(0x81u8)
+    huge2.push_byte(0x80u8 | 127u8)
+    huge2.push_u64_be(WS_MAX_MESSAGE_BYTES + 1u64)
+    huge2.push_byte(1u8)
+    huge2.push_byte(2u8)
+    huge2.push_byte(3u8)
+    huge2.push_byte(4u8)
+    assert decode_client_frame(huge2.view_of()).is_err()
+
+    // Server frames are unmasked and round-trip.
+    let server_text = encode_text_frame("server")
+    let sres = match decode_server_frame(server_text.view_of()) {
+        .Ok(.Some(d)) => d,
+        .Ok(.None) => { assert false; return },
+        .Err(_) => { assert false; return },
+    }
+    assert sres.frame.opcode == WS_OPCODE_TEXT
+    assert std.text.from_utf8_lossy(sres.frame.payload.view_of()) == "server"
+    // Masked server frame rejected.
+    assert decode_server_frame(frame_bytes.view_of()).is_err()
+    // Ping -> pong builder echoes payload.
+    let pong = encode_pong_for_ping(d2.frame)
+    let pong_dec = match decode_server_frame(pong.view_of()) {
+        .Ok(.Some(d)) => d,
+        .Ok(.None) => { assert false; return },
+        .Err(_) => { assert false; return },
+    }
+    assert pong_dec.frame.opcode == WS_OPCODE_PONG
+    assert std.text.from_utf8_lossy(pong_dec.frame.payload.view_of()) == "hb"
+    // Close frame encodes status code.
+    let close = encode_close_frame(1000u16, "bye")
+    let close_dec = match decode_server_frame(close.view_of()) {
+        .Ok(.Some(d)) => d,
+        .Ok(.None) => { assert false; return },
+        .Err(_) => { assert false; return },
+    }
+    assert close_dec.frame.opcode == WS_OPCODE_CLOSE
+    assert close_dec.frame.payload.len() == 5u64
+}
+
+test "websocket assembler fragments, control frames, and limits" {
+    let a = WsAssembler.new(16u64)
+    let key = [1u8, 2u8, 3u8, 4u8]
+    let part1 = encode_client_frame(false, WS_OPCODE_TEXT, std.bytes.of_str("hel").view_of(), key)
+    let p1 = match decode_client_frame(part1.view_of()) {
+        .Ok(.Some(d)) => d,
+        .Ok(.None) => { assert false; return },
+        .Err(_) => { assert false; return },
+    }
+    match a.feed(p1.frame) {
+        .Fragment => (),
+        _ => { assert false; return },
+    }
+    assert a.is_active()
+    assert a.buffered_len() == 3u64
+    let ping_f = encode_client_frame(true, WS_OPCODE_PING, std.bytes.of_str("p").view_of(), key)
+    let pf = match decode_client_frame(ping_f.view_of()) {
+        .Ok(.Some(d)) => d,
+        .Ok(.None) => { assert false; return },
+        .Err(_) => { assert false; return },
+    }
+    match a.feed(pf.frame) {
+        .Control { opcode, payload } => {
+            assert opcode == WS_OPCODE_PING
+            assert std.text.from_utf8_lossy(payload.view_of()) == "p"
+        },
+        _ => assert false,
+    }
+    let part2 = encode_client_frame(true, WS_OPCODE_CONTINUATION, std.bytes.of_str("lo!").view_of(), key)
+    let p2 = match decode_client_frame(part2.view_of()) {
+        .Ok(.Some(d)) => d,
+        .Ok(.None) => { assert false; return },
+        .Err(_) => { assert false; return },
+    }
+    match a.feed(p2.frame) {
+        .Message { text } => assert text == "hello!",
+        _ => assert false,
+    }
+    assert !a.is_active()
+    // Unexpected continuation.
+    let rogue = encode_client_frame(true, WS_OPCODE_CONTINUATION, std.bytes.of_str("x").view_of(), key)
+    let rf = match decode_client_frame(rogue.view_of()) {
+        .Ok(.Some(d)) => d,
+        .Ok(.None) => { assert false; return },
+        .Err(_) => { assert false; return },
+    }
+    match a.feed(rf.frame) {
+        .ProtocolError { code, .. } => assert code == 1002u16,
+        _ => assert false,
+    }
+    // New text frame during fragmented message rejected.
+    let start = encode_client_frame(false, WS_OPCODE_TEXT, std.bytes.of_str("ab").view_of(), key)
+    let sf = match decode_client_frame(start.view_of()) {
+        .Ok(.Some(d)) => d,
+        .Ok(.None) => { assert false; return },
+        .Err(_) => { assert false; return },
+    }
+    match a.feed(sf.frame) {
+        .Fragment => (),
+        _ => assert false,
+    }
+    let second_text = encode_client_frame(true, WS_OPCODE_TEXT, std.bytes.of_str("c").view_of(), key)
+    let stf = match decode_client_frame(second_text.view_of()) {
+        .Ok(.Some(d)) => d,
+        .Ok(.None) => { assert false; return },
+        .Err(_) => { assert false; return },
+    }
+    match a.feed(stf.frame) {
+        .ProtocolError { code, .. } => assert code == 1002u16,
+        _ => assert false,
+    }
+    // Oversized fragmented total -> 1009.
+    let a2 = WsAssembler.new(4u64)
+    let big = encode_client_frame(false, WS_OPCODE_TEXT, std.bytes.of_str("12345").view_of(), key)
+    let bf = match decode_client_frame(big.view_of()) {
+        .Ok(.Some(d)) => d,
+        .Ok(.None) => { assert false; return },
+        .Err(_) => { assert false; return },
+    }
+    match a2.feed(bf.frame) {
+        .ProtocolError { code, .. } => assert code == 1009u16,
+        _ => assert false,
+    }
+    // Invalid UTF-8 text -> 1007.
+    let bad_utf8 = std.bytes.Bytes.with_capacity(2u64)
+    bad_utf8.push_byte(0xFFu8)
+    bad_utf8.push_byte(0xFEu8)
+    let bf2 = encode_client_frame(true, WS_OPCODE_TEXT, bad_utf8.view_of(), key)
+    let bfd = match decode_client_frame(bf2.view_of()) {
+        .Ok(.Some(d)) => d,
+        .Ok(.None) => { assert false; return },
+        .Err(_) => { assert false; return },
+    }
+    match a2.feed(bfd.frame) {
+        .ProtocolError { code, .. } => assert code == 1007u16,
+        _ => assert false,
+    }
+}
+
+test "notification frames and builders match MC outgoing catalog" {
+    assert notification_frame_0("server/started") == "{\"jsonrpc\":\"2.0\",\"method\":\"minecraft:server/started\"}"
+    assert notification_frame_0("minecraft:server/stopping") == "{\"jsonrpc\":\"2.0\",\"method\":\"minecraft:server/stopping\"}"
+    assert notification_frame_1("players/joined", "{\"id\":1}") == "{\"jsonrpc\":\"2.0\",\"method\":\"minecraft:players/joined\",\"params\":[{\"id\":1}]}"
+    assert notification_frame("server/status", "[{\"status\":1}]") == "{\"jsonrpc\":\"2.0\",\"method\":\"minecraft:server/status\",\"params\":[{\"status\":1}]}"
+    for i in 0u64..21u64 {
+        let name = EXPECTED_OUTGOING[i]
+        let f = notification_frame_0(name)
+        assert f.contains(canon_name(name))
+        assert f.starts_with("{\"jsonrpc\":\"2.0\",\"method\":\"minecraft:")
+    }
+}
+
+test "TLS config fails closed and handshake timeout closes idle client" {
+    provide { std.sys.Poll.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let tls_empty = MgmtConfig.loopback(0u16, TEST_SECRET)
+        tls_empty.tls_enabled = true
+        let r1 = try {
+            let _ = MgmtServer.bind(tls_empty)?
+            false
+        } catch {
+            MgmtError.TlsKeystoreMissing {} => true,
+            MgmtError.TlsUnsupported {} | MgmtError.BindFailed {} | MgmtError.PollFailed {} | MgmtError.InvalidSecret {} | MgmtError.SecretRandomFailed {} => false,
+        }
+        assert r1
+        let tls_path = MgmtConfig.loopback(0u16, TEST_SECRET)
+        tls_path.tls_enabled = true
+        tls_path.tls_keystore = "server.p12"
+        let r2 = try {
+            let _ = MgmtServer.bind(tls_path)?
+            false
+        } catch {
+            MgmtError.TlsUnsupported {} => true,
+            MgmtError.TlsKeystoreMissing {} | MgmtError.BindFailed {} | MgmtError.PollFailed {} | MgmtError.InvalidSecret {} | MgmtError.SecretRandomFailed {} => false,
+        }
+        assert r2
+        let bad_secret = MgmtConfig.loopback(0u16, "short")
+        let r3 = try {
+            let _ = MgmtServer.bind(bad_secret)?
+            false
+        } catch {
+            MgmtError.InvalidSecret {} => true,
+            MgmtError.TlsKeystoreMissing {} | MgmtError.TlsUnsupported {} | MgmtError.BindFailed {} | MgmtError.PollFailed {} | MgmtError.SecretRandomFailed {} => false,
+        }
+        assert r3
+
+        let cfg = MgmtConfig.loopback(0u16, TEST_SECRET)
+        cfg.handshake_timeout_ms = 0u64
+        let srv = MgmtServer.bind(cfg)?
+        defer close(mut srv)
+        let port = local_port(srv)
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(DEFAULT_BIND_IP), port)
+        let cli = std.sys.Net.connect(addr, .None)?
+        std.sys.Net.set_nonblocking(cli, true) ?? ()
+        let reqs: Vec<MgmtRequest> = Vec.new()
+        poll_requests(mut srv, mut reqs)
+        poll_requests(mut srv, mut reqs)
+        assert client_count(srv) == 0u64
+        std.sys.Net.close_quiet(move cli)
+        close(mut srv)
+    }
+}
+
+test "mgmt server loopback handshake request response broadcast ping and close" {
+    provide { std.sys.Poll.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let srv = MgmtServer.bind(MgmtConfig.loopback(0u16, TEST_SECRET))?
+        defer close(mut srv)
+        let port = local_port(srv)
+        assert port > 0u16
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(DEFAULT_BIND_IP), port)
+        let cli = std.sys.Net.connect(addr, .None)?
+        let nr = try {
+            std.sys.Net.set_nonblocking(cli, true)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert nr
+        let tx = std.bytes.Bytes.with_capacity(1024u64)
+        let rx = std.bytes.Bytes.with_capacity(8192u64)
+        let handshake_req = build_http_handshake(
+            header_line("Authorization: Bearer ", TEST_SECRET),
+            "",
+            "",
+        )
+        tx.push_str(handshake_req)
+        let sent1 = try {
+            std.sys.Net.send(cli, tx.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert sent1
+        let header_opt = wait_http_header(mut srv, cli, mut rx)
+        let .Some(header) = header_opt else {
+            assert false
+            std.sys.Net.close_quiet(move cli)
+            return
+        }
+        assert header.starts_with("HTTP/1.1 101 Switching Protocols")
+        assert header.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+        assert !header.contains("Sec-WebSocket-Protocol:")
+        assert client_count(srv) == 1u64
+
+        // Send a masked JSON-RPC request and receive it via poll_requests.
+        let json_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"rpc.discover\",\"params\":[]}"
+        let jb = std.bytes.of_str(json_req)
+        let frame = encode_client_frame(true, WS_OPCODE_TEXT, jb.view_of(), [0x11u8, 0x22u8, 0x33u8, 0x44u8])
+        tx.clear()
+        tx.push_bytes(frame.view_of())
+        let send_req = try {
+            std.sys.Net.send(cli, tx.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert send_req
+        let reqs: Vec<MgmtRequest> = Vec.with_capacity(4u64)
+        assert wait_ws_request(mut srv, mut reqs)
+        assert reqs.len() == 1u64
+        assert reqs[0].message == json_req
+        let conn_id = reqs[0].conn_id
+        let parsed_req = match parse_request(std.bytes.of_str(reqs[0].message).view_of()) {
+            .Ok(r) => r,
+            .Err(_) => { assert false; return },
+        }
+        assert parsed_req.method == "rpc.discover"
+        assert incoming_lookup(parsed_req.method).is_some()
+        send_response(mut srv, conn_id, success_response(parsed_req.id_json, "{\"ok\":true}"))
+        let resp_opt = wait_server_frame(mut srv, cli, mut rx)
+        let .Some(resp) = resp_opt else {
+            assert false
+            return
+        }
+        assert resp.frame.fin
+        assert resp.frame.opcode == WS_OPCODE_TEXT
+        assert std.text.from_utf8_lossy(resp.frame.payload.view_of()) == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}"
+
+        // Broadcast outgoing notification.
+        assert broadcast_notification(mut srv, "server/started", "[]") == 1u64
+        let notif_opt = wait_server_frame(mut srv, cli, mut rx)
+        let .Some(notif) = notif_opt else {
+            assert false
+            return
+        }
+        assert notif.frame.opcode == WS_OPCODE_TEXT
+        assert std.text.from_utf8_lossy(notif.frame.payload.view_of()) == "{\"jsonrpc\":\"2.0\",\"method\":\"minecraft:server/started\"}"
+        assert broadcast_notification(mut srv, "not/a-method", "[]") == 0u64
+
+        // Broadcast with parameter.
+        assert broadcast_notification(mut srv, "server/status", "[{\"started\":true}]") == 1u64
+        let param_notif_opt = wait_server_frame(mut srv, cli, mut rx)
+        let .Some(param_notif) = param_notif_opt else {
+            assert false
+            return
+        }
+        assert std.text.from_utf8_lossy(param_notif.frame.payload.view_of()) == "{\"jsonrpc\":\"2.0\",\"method\":\"minecraft:server/status\",\"params\":[{\"started\":true}]}"
+
+        // Ping automatic pong.
+        let ping_payload = std.bytes.of_str("hb")
+        let ping_frame = encode_client_frame(true, WS_OPCODE_PING, ping_payload.view_of(), [5u8, 6u8, 7u8, 8u8])
+        tx.clear()
+        tx.push_bytes(ping_frame.view_of())
+        let send_ping = try {
+            std.sys.Net.send(cli, tx.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert send_ping
+        let pong_opt = wait_server_frame(mut srv, cli, mut rx)
+        let .Some(pong) = pong_opt else {
+            assert false
+            return
+        }
+        assert pong.frame.opcode == WS_OPCODE_PONG
+        assert std.text.from_utf8_lossy(pong.frame.payload.view_of()) == "hb"
+
+        // Close handshake.
+        let close_payload = [0x03u8, 0xE8u8]
+        let close_frame = encode_client_frame(true, WS_OPCODE_CLOSE, close_payload, [9u8, 10u8, 11u8, 12u8])
+        tx.clear()
+        tx.push_bytes(close_frame.view_of())
+        let send_close = try {
+            std.sys.Net.send(cli, tx.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert send_close
+        let close_echo_opt = wait_server_frame(mut srv, cli, mut rx)
+        let .Some(close_echo) = close_echo_opt else {
+            assert false
+            return
+        }
+        assert close_echo.frame.opcode == WS_OPCODE_CLOSE
+        std.sys.Net.close_quiet(move cli)
+        close(mut srv)
+    }
+}
+
+test "mgmt server loopback origin and token rejections and subprotocol success" {
+    provide { std.sys.Poll.Live, std.sys.Net.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let cfg = MgmtConfig.loopback(0u16, TEST_SECRET)
+        cfg.allowed_origins = "http://localhost:3000,https://example.com"
+        let srv = MgmtServer.bind(cfg)?
+        defer close(mut srv)
+        let port = local_port(srv)
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(DEFAULT_BIND_IP), port)
+
+        // 1. Allowed Origin + subprotocol token -> 101 with Sec-WebSocket-Protocol.
+        let ok_cli = std.sys.Net.connect(addr, .None)?
+        std.sys.Net.set_nonblocking(ok_cli, true) ?? ()
+        let ok_tx = std.bytes.Bytes.with_capacity(512u64)
+        let ok_rx = std.bytes.Bytes.with_capacity(1024u64)
+        let ok_req = build_http_handshake(
+            "",
+            header_line("Sec-WebSocket-Protocol: minecraft-v1, ", TEST_SECRET),
+            "Origin: http://localhost:3000",
+        )
+        ok_tx.push_str(ok_req)
+        assert send_ok(ok_cli, ok_tx.view_of())
+        let ok_header_opt = wait_http_header(mut srv, ok_cli, mut ok_rx)
+        let .Some(ok_header) = ok_header_opt else {
+            assert false
+            std.sys.Net.close_quiet(move ok_cli)
+            return
+        }
+        assert ok_header.starts_with("HTTP/1.1 101 Switching Protocols")
+        assert ok_header.contains("Sec-WebSocket-Protocol: minecraft-v1")
+        std.sys.Net.close_quiet(move ok_cli)
+
+        // 2. Disallowed Origin -> 403 Origin Not Allowed.
+        let bad_cli = std.sys.Net.connect(addr, .None)?
+        std.sys.Net.set_nonblocking(bad_cli, true) ?? ()
+        let bad_tx = std.bytes.Bytes.with_capacity(512u64)
+        let bad_rx = std.bytes.Bytes.with_capacity(1024u64)
+        let bad_req = build_http_handshake(
+            "",
+            header_line("Sec-WebSocket-Protocol: minecraft-v1, ", TEST_SECRET),
+            "Origin: http://evil.example",
+        )
+        bad_tx.push_str(bad_req)
+        assert send_ok(bad_cli, bad_tx.view_of())
+        assert wait_contains(mut srv, bad_cli, mut bad_rx, "Origin Not Allowed")
+        assert std.text.from_utf8_lossy(bad_rx.view_of()).contains("HTTP/1.1 403 Forbidden")
+        std.sys.Net.close_quiet(move bad_cli)
+
+        // 3. Missing token -> 401 Missing API key.
+        let miss_cli = std.sys.Net.connect(addr, .None)?
+        std.sys.Net.set_nonblocking(miss_cli, true) ?? ()
+        let miss_tx = std.bytes.Bytes.with_capacity(512u64)
+        let miss_rx = std.bytes.Bytes.with_capacity(1024u64)
+        miss_tx.push_str(build_http_handshake("", "", ""))
+        assert send_ok(miss_cli, miss_tx.view_of())
+        assert wait_contains(mut srv, miss_cli, mut miss_rx, "Missing API key")
+        assert std.text.from_utf8_lossy(miss_rx.view_of()).contains("HTTP/1.1 401 Unauthorized")
+        std.sys.Net.close_quiet(move miss_cli)
+
+        // 4. Invalid bearer token -> 401 Invalid API key.
+        let badtok_cli = std.sys.Net.connect(addr, .None)?
+        std.sys.Net.set_nonblocking(badtok_cli, true) ?? ()
+        let bid_tx = std.bytes.Bytes.with_capacity(512u64)
+        let bid_rx = std.bytes.Bytes.with_capacity(1024u64)
+        bid_tx.push_str(build_http_handshake(
+            header_line("Authorization: Bearer ", concat3(TEST_SECRET, "ZZ", "")),
+            "",
+            "",
+        ))
+        assert send_ok(badtok_cli, bid_tx.view_of())
+        assert wait_contains(mut srv, badtok_cli, mut bid_rx, "Invalid API key")
+        assert std.text.from_utf8_lossy(bid_rx.view_of()).contains("HTTP/1.1 401 Unauthorized")
+        std.sys.Net.close_quiet(move badtok_cli)
+        close(mut srv)
+    }
+}
+
+test "CSPRNG secret generation is non-deterministic and 40 alphanumeric chars" {
+    provide { std.sys.Random.Live } {
+        let a = match generate_secret() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        let b = match generate_secret() {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        assert a.len() == SECRET_LEN
+        assert b.len() == SECRET_LEN
+        assert is_valid_secret(a)
+        assert is_valid_secret(b)
+        assert a != b
+        let resolved = match resolve_secret("") {
+            .Ok(s) => s,
+            .Err(_) => { assert false; return },
+        }
+        assert resolved.len() == SECRET_LEN
+        assert is_valid_secret(resolved)
+        assert resolve_secret(TEST_SECRET).is_ok()
+        assert resolve_secret("short").is_err()
+    }
+}
+
+test "http strict CRLF framing rejects bare CR controls and missing websocket version" {
+    let lf = std.bytes.of_str("GET / HTTP/1.1\n\n")
+    assert http_header_end(lf.view_of()).is_none()
+    let crlf = std.bytes.of_str("GET / HTTP/1.1\r\n\r\n")
+    assert http_header_end(crlf.view_of()) == .Some(18u64)
+    assert parse_http_request(lf.view_of()).is_err()
+    let bare_cr = std.bytes.of_str("GET / HTTP/1.1\r\nHost: x\rY\r\n\r\n")
+    assert parse_http_request(bare_cr.view_of()).is_err()
+    let bare_lf = std.bytes.of_str("GET / HTTP/1.1\r\nHost: x\nY\r\n\r\n")
+    assert parse_http_request(bare_lf.view_of()).is_err()
+    let bad_req = std.bytes.of_str("GET /\r HTTP/1.1\r\nHost: x\r\n\r\n")
+    assert parse_http_request(bad_req.view_of()).is_err()
+    let del = std.bytes.Bytes.with_capacity(64u64)
+    del.push_str("GET / HTTP/1.1\r\nHost: x")
+    del.push_byte(127u8)
+    del.push_str("\r\n\r\n")
+    assert parse_http_request(del.view_of()).is_err()
+    let tabbed = std.bytes.of_str("GET / HTTP/1.1\r\nHost: x\r\nX-Test: a\tb\r\n\r\n")
+    assert parse_http_request(tabbed.view_of()).is_ok()
+
+    let cfg = AuthConfig.new(TEST_SECRET, "")
+    let req = base_http_req()
+    req.authorization = .Some(concat3("Bearer ", TEST_SECRET, ""))
+    req.sec_websocket_version = .None
+    match upgrade_websocket(cfg, req) {
+        .Reject { response } => {
+            assert response.starts_with("HTTP/1.1 426 Upgrade Required")
+            assert response.contains("\r\nSec-WebSocket-Version: 13\r\n")
+            assert response.contains("\"error\":\"Upgrade Required\"")
+        },
+        .Accept { .. } => assert false,
+    }
+    let bad403 = json_error_response(403u16, "Origin Not Allowed")
+    assert bad403.starts_with("HTTP/1.1 403 Forbidden")
+    assert bad403.contains("\"error\":\"Forbidden\"")
+    let bad400 = json_error_response(400u16, "bad")
+    assert bad400.contains("\"error\":\"Bad Request\"")
+    let bad426 = json_error_response(426u16, "ver")
+    assert bad426.contains("Sec-WebSocket-Version: 13")
+    assert bad426.contains("\"error\":\"Upgrade Required\"")
+}
+
+test "websocket close validation enforces payload length code and UTF-8" {
+    assert is_valid_close_code(1000u16)
+    assert is_valid_close_code(1003u16)
+    assert !is_valid_close_code(1004u16)
+    assert !is_valid_close_code(1005u16)
+    assert !is_valid_close_code(1006u16)
+    assert is_valid_close_code(1007u16)
+    assert is_valid_close_code(1011u16)
+    assert is_valid_close_code(1012u16)
+    assert is_valid_close_code(1014u16)
+    assert !is_valid_close_code(1015u16)
+    assert !is_valid_close_code(2999u16)
+    assert is_valid_close_code(3000u16)
+    assert is_valid_close_code(4999u16)
+    assert !is_valid_close_code(5000u16)
+    assert !is_valid_close_code(0u16)
+
+    // Length 1 close payload -> 1002.
+    let one = std.bytes.Bytes.with_capacity(1u64)
+    one.push_byte(0u8)
+    let echo1 = encode_close_echo(WsFrame { fin: true, opcode: WS_OPCODE_CLOSE, payload: one })
+    let d1 = match decode_server_frame(echo1.view_of()) {
+        .Ok(.Some(d)) => d,
+        .Ok(.None) => { assert false; return },
+        .Err(_) => { assert false; return },
+    }
+    assert d1.frame.opcode == WS_OPCODE_CLOSE
+    assert std.bytes.load_u16_be(d1.frame.payload.view_of(), 0u64) == 1002u16
+
+    // Wire-illegal close code 1004 -> 1002.
+    let bad_code = std.bytes.Bytes.with_capacity(2u64)
+    bad_code.push_u16_be(1004u16)
+    let echo2 = encode_close_echo(WsFrame { fin: true, opcode: WS_OPCODE_CLOSE, payload: bad_code })
+    let d2 = match decode_server_frame(echo2.view_of()) {
+        .Ok(.Some(d)) => d,
+        .Ok(.None) => { assert false; return },
+        .Err(_) => { assert false; return },
+    }
+    assert std.bytes.load_u16_be(d2.frame.payload.view_of(), 0u64) == 1002u16
+
+    // Invalid UTF-8 close reason -> 1007.
+    let bad_utf8 = std.bytes.Bytes.with_capacity(4u64)
+    bad_utf8.push_u16_be(1000u16)
+    bad_utf8.push_byte(0xFFu8)
+    bad_utf8.push_byte(0xFEu8)
+    let echo3 = encode_close_echo(WsFrame { fin: true, opcode: WS_OPCODE_CLOSE, payload: bad_utf8 })
+    let d3 = match decode_server_frame(echo3.view_of()) {
+        .Ok(.Some(d)) => d,
+        .Ok(.None) => { assert false; return },
+        .Err(_) => { assert false; return },
+    }
+    assert std.bytes.load_u16_be(d3.frame.payload.view_of(), 0u64) == 1007u16
+
+    // Valid empty payload and valid code/reason echo.
+    let empty = std.bytes.Bytes.with_capacity(0u64)
+    let echo4 = encode_close_echo(WsFrame { fin: true, opcode: WS_OPCODE_CLOSE, payload: empty })
+    let d4 = match decode_server_frame(echo4.view_of()) {
+        .Ok(.Some(d)) => d,
+        .Ok(.None) => { assert false; return },
+        .Err(_) => { assert false; return },
+    }
+    assert std.bytes.load_u16_be(d4.frame.payload.view_of(), 0u64) == 1000u16
+    let good = std.bytes.Bytes.with_capacity(4u64)
+    good.push_u16_be(3000u16)
+    good.push_str("ok")
+    let echo5 = encode_close_echo(WsFrame { fin: true, opcode: WS_OPCODE_CLOSE, payload: good })
+    let d5 = match decode_server_frame(echo5.view_of()) {
+        .Ok(.Some(d)) => d,
+        .Ok(.None) => { assert false; return },
+        .Err(_) => { assert false; return },
+    }
+    assert std.bytes.load_u16_be(d5.frame.payload.view_of(), 0u64) == 3000u16
+    assert d5.frame.payload.len() == 4u64
+}
+
+test "jsonrpc batch parsing bounds and notification error suppression" {
+    let single = std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"players\"}")
+    let msg = match parse_message(single.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert msg.len() == 1u64
+    match msg[0] {
+        .Ok(r) => { assert r.id_json == "1"; assert r.method == "players" },
+        .Err(_) => assert false,
+    }
+    let batch = std.bytes.of_str("[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"players\"},{\"jsonrpc\":\"2.0\",\"id\":2}]")
+    let parsed = match parse_batch(batch.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert parsed.len() == 2u64
+    match parsed[0] {
+        .Ok(r) => assert r.method == "players",
+        .Err(_) => assert false,
+    }
+    match parsed[1] {
+        .Err(e) => {
+            assert e.code == RPC_ERR_INVALID_REQUEST
+            assert e.id_json == "2"
+            assert e.has_id
+        },
+        .Ok(_) => assert false,
+    }
+    let parsed_msg = match parse_message(batch.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert parsed_msg.len() == 2u64
+
+    // Empty batch and oversized batches are Invalid Request with an error response.
+    let empty = std.bytes.of_str("[]")
+    let eempty = match parse_batch(empty.view_of()) {
+        .Err(e) => e,
+        .Ok(_) => { assert false; return },
+    }
+    assert eempty.code == RPC_ERR_INVALID_REQUEST
+    assert eempty.has_id
+    assert maybe_error_response(eempty).is_some()
+    let emsg = match parse_message(empty.view_of()) {
+        .Err(e) => e,
+        .Ok(_) => { assert false; return },
+    }
+    assert emsg.code == RPC_ERR_INVALID_REQUEST
+
+    let big = std.bytes.Bytes.with_capacity(4096u64)
+    big.push_byte(91u8)
+    for i in 0u64..65u64 {
+        if i > 0u64 {
+            big.push_byte(44u8)
+        }
+        big.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"players\"}")
+    }
+    big.push_byte(93u8)
+    let ebig = match parse_batch(big.view_of()) {
+        .Err(e) => e,
+        .Ok(_) => { assert false; return },
+    }
+    assert ebig.code == RPC_ERR_INVALID_REQUEST
+    assert ebig.has_id
+
+    // Exactly 64 items is accepted.
+    let limit = std.bytes.Bytes.with_capacity(4096u64)
+    limit.push_byte(91u8)
+    for i in 0u64..64u64 {
+        if i > 0u64 {
+            limit.push_byte(44u8)
+        }
+        limit.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"players\"}")
+    }
+    limit.push_byte(93u8)
+    let parsed_limit = match parse_batch(limit.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => { assert false; return },
+    }
+    assert parsed_limit.len() == 64u64
+
+    // Parse errors and invalid-id envelopes always answer (has_id true).
+    let syn = match parse_request(std.bytes.of_str("{nope").view_of()) {
+        .Err(e) => e,
+        .Ok(_) => { assert false; return },
+    }
+    assert syn.has_id
+    assert maybe_error_response(syn).is_some()
+    let bad_syntax_batch = match parse_batch(std.bytes.of_str("[{").view_of()) {
+        .Err(e) => e,
+        .Ok(_) => { assert false; return },
+    }
+    assert bad_syntax_batch.code == RPC_ERR_PARSE_ERROR
+    assert bad_syntax_batch.has_id
+    let bad_id = match parse_request(std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"players\"}").view_of()) {
+        .Err(e) => e,
+        .Ok(_) => { assert false; return },
+    }
+    assert bad_id.has_id
+    assert maybe_error_response(bad_id).is_some()
+
+    // Notification errors (no id) are suppressed per JSON-RPC 2.0 §4.1.
+    let notif_bad = match parse_request(std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"method\":\"players\",\"params\":7}").view_of()) {
+        .Err(e) => e,
+        .Ok(_) => { assert false; return },
+    }
+    assert !notif_bad.has_id
+    assert maybe_error_response(notif_bad).is_none()
+    let req_bad = match parse_request(std.bytes.of_str("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"players\",\"params\":7}").view_of()) {
+        .Err(e) => e,
+        .Ok(_) => { assert false; return },
+    }
+    assert req_bad.has_id
+    assert maybe_error_response(req_bad).is_some()
+}
+
+test "stalled closing client is evicted after bounded drain timeout" {
+    provide { std.sys.Poll.Live, std.sys.Net.Live, std.sys.Clock.Test, std.sys.Random.Live } {
+        std.sys.Clock.Test.reset()
+        let srv = MgmtServer.bind(MgmtConfig.loopback(0u16, TEST_SECRET))?
+        defer close(mut srv)
+        let port = local_port(srv)
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(DEFAULT_BIND_IP), port)
+        let cli = std.sys.Net.connect(addr, .None)?
+        std.sys.Net.set_nonblocking(cli, true) ?? ()
+        let reqs: Vec<MgmtRequest> = Vec.new()
+        poll_requests(mut srv, mut reqs)
+        poll_requests(mut srv, mut reqs)
+        assert client_count(srv) == 1u64
+
+        let kv = srv.clients.keys_view()
+        let fd = kv[0]
+        let held = srv.clients.remove(fd)
+        let .Some(c) = held else { assert false; return }
+        let now = std.sys.Clock.now() / 1000000u64
+        c.closing = true
+        c.closing_since_ms = now
+        c.outbox.push_bytes(std.bytes.of_str("pending").view_of())
+        srv.clients.insert(fd, move c)
+
+        // Before the bounded drain timeout the closing client remains even
+        // with a non-empty outbox.
+        std.sys.Clock.Test.advance(std.time.millis(1000i64))
+        expire_handshakes(mut srv)
+        assert client_count(srv) == 1u64
+
+        // Past the drain timeout it is dropped despite pending outbox data.
+        std.sys.Clock.Test.advance(std.time.millis(1001i64))
+        expire_handshakes(mut srv)
+        assert client_count(srv) == 0u64
+        std.sys.Net.close_quiet(move cli)
+        close(mut srv)
+    }
+}

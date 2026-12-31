@@ -1,0 +1,522 @@
+/// MC 26.4.1 `net.minecraft.server.jsonrpc.security` auth, origin checks,
+/// HTTP error responses, and RFC 6455 WebSocket upgrade handshake.
+namespace xb_mgmt
+
+pub const BEARER_PREFIX: str = "Bearer"
+pub const WEBSOCKET_SUBPROTOCOL: str = "minecraft-v1"
+pub const SUBPROTOCOL_HEADER_PREFIX: str = "minecraft-v1,"
+pub const WEBSOCKET_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+pub const SECRET_LEN: u64 = 40u64
+pub const MAX_HTTP_HEADER_BYTES: u64 = 65536u64
+
+@derive(Eq, Show)
+pub enum AuthDecision {
+    Allowed { token_in_subprotocol: bool }
+    Denied { status: u16, reason: str }
+}
+
+@derive(Eq, Show)
+pub struct AuthConfig {
+    pub secret: str,
+    pub allowed_origins: str,
+}
+
+pub fn AuthConfig.new(secret: str, allowed_origins: str) -> AuthConfig {
+    AuthConfig { secret: secret.clone(), allowed_origins: allowed_origins.clone() }
+}
+
+@derive(Eq, Show)
+pub struct HttpRequest {
+    pub method: str,
+    pub target: str,
+    pub version: str,
+    pub authorization: Option<str>,
+    pub sec_websocket_protocol: Option<str>,
+    pub origin: Option<str>,
+    pub upgrade: Option<str>,
+    pub connection: Option<str>,
+    pub sec_websocket_key: Option<str>,
+    pub sec_websocket_version: Option<str>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum HttpParseError {
+    Incomplete
+    BadRequest
+}
+
+pub fn is_valid_secret(secret: str) -> bool {
+    if secret.len() != SECRET_LEN {
+        return false
+    }
+    for i in 0u64..SECRET_LEN {
+        let b = secret.byte(i)
+        let digit = b >= 48u8 && b <= 57u8
+        let upper = b >= 65u8 && b <= 90u8
+        let lower = b >= 97u8 && b <= 122u8
+        if !digit && !upper && !lower {
+            return false
+        }
+    }
+    true
+}
+
+/// Deterministic 40-char alphanumeric secret generator (same alphabet/format as
+/// MC `SecurityConfig.generateSecretKey`), seeded via SHA-256 counter stream.
+pub fn generate_secret_from_seed(seed: u64) -> str {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    let out = std.bytes.Bytes.with_capacity(SECRET_LEN)
+    let state = seed
+    let counter: u64 = 0u64
+    loop {
+        if out.len() >= SECRET_LEN {
+            break
+        }
+        let input = std.bytes.Bytes.with_capacity(32u64)
+        input.push_u64_le(state)
+        input.push_u64_le(counter)
+        input.push_str("bam-xb-mgmt-secret-v1")
+        let digest: [u8; 32] = std.crypto.sha256(input.view_of())
+        let used = false
+        for i in 0u64..32u64 {
+            if out.len() >= SECRET_LEN {
+                break
+            }
+            let v = digest[i]
+            // 62 * 4 = 248, rejection sampling keeps modulo unbiased.
+            if v < 248u8 {
+                let idx = (v % 62u8).to_u64()
+                out.push_byte(alphabet.byte(idx))
+                used = true
+            }
+        }
+        counter = counter + 1u64
+        // Mix the state forward even when the whole digest was consumed.
+        state = state ^ digest[0].to_u64() ^ (digest[7].to_u64() << 8u64)
+        if !used {
+            continue
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// CSPRNG secret source for enabled server configs. Fails closed on RNG error;
+/// never falls back to a predictable clock-derived seed.
+pub fn generate_secret() -> Result<str, MgmtError> needs { std.sys.Random } {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    let out = std.bytes.Bytes.with_capacity(SECRET_LEN)
+    while out.len() < SECRET_LEN {
+        let batch: Vec<u8> = try {
+            std.sys.Random.bytes(64u64)?
+        } catch {
+            std.os.Errno { .. } => return .Err(.SecretRandomFailed),
+        }
+        let data = batch.view_of()
+        for i in 0u64..data.len() {
+            if out.len() >= SECRET_LEN {
+                break
+            }
+            let v = data[i]
+            // 62 * 4 = 248, rejection sampling keeps modulo unbiased.
+            if v < 248u8 {
+                let idx = (v % 62u8).to_u64()
+                out.push_byte(alphabet.byte(idx))
+            }
+        }
+    }
+    .Ok(out.into_str_lossy())
+}
+
+/// Mirrors MC `SecurityConfig.isValid`: empty configs auto-generate; non-empty
+/// secrets must be exactly 40 ASCII alphanumeric characters.
+pub fn resolve_secret(configured: str) -> Result<str, MgmtError> needs { std.sys.Random } {
+    if configured.len() == 0u64 {
+        return generate_secret()
+    }
+    if !is_valid_secret(configured) {
+        return .Err(.InvalidSecret)
+    }
+    .Ok(configured.clone())
+}
+
+pub fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        let nx = if x >= 65u8 && x <= 90u8 { x + 32u8 } else { x }
+        let ny = if y >= 65u8 && y <= 90u8 { y + 32u8 } else { y }
+        if nx != ny {
+            return false
+        }
+    }
+    true
+}
+
+pub fn contains_header_token(value: str, want: str) -> bool {
+    let parts = value.split(",")
+    for i in 0u64..parts.len() {
+        let part = parts[i].trim()
+        if eq_ignore_ascii_case(part, want) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn parse_authorization_token(value: str) -> Option<str> {
+    if !value.starts_with(BEARER_PREFIX) {
+        return .None
+    }
+    let rest = value[BEARER_PREFIX.len()..].trim()
+    .Some(rest.clone())
+}
+
+pub fn parse_subprotocol_token(value: str) -> Option<str> {
+    if !value.starts_with(SUBPROTOCOL_HEADER_PREFIX) {
+        return .None
+    }
+    let rest = value[SUBPROTOCOL_HEADER_PREFIX.len()..].trim()
+    .Some(rest.clone())
+}
+
+pub fn is_allowed_origin(allowed_csv: str, origin_opt: Option<str>) -> bool {
+    let .Some(origin) = origin_opt else {
+        return false
+    }
+    if origin.len() == 0u64 {
+        return false
+    }
+    let allowed = allowed_csv.split(",")
+    for i in 0u64..allowed.len() {
+        if allowed[i] == origin {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_valid_api_key(configured_secret: str, candidate: str) -> bool {
+    if candidate.len() == 0u64 || configured_secret.len() == 0u64 {
+        return false
+    }
+    let expected = std.bytes.of_str(configured_secret)
+    let got = std.bytes.of_str(candidate)
+    std.crypto.ct_eq(expected.view_of(), got.view_of())
+}
+
+/// Exact MC `AuthenticationHandler.performSecurityChecks` precedence:
+/// Authorization first; then Sec-WebSocket-Protocol + Origin allowlist.
+pub fn authenticate(cfg: AuthConfig, req: HttpRequest) -> AuthDecision {
+    match req.authorization {
+        .Some(auth_value) => {
+            match parse_authorization_token(auth_value) {
+                .Some(token) => {
+                    if is_valid_api_key(cfg.secret, token) {
+                        return .Allowed { token_in_subprotocol: false }
+                    }
+                    return .Denied { status: 401u16, reason: "Invalid API key" }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    match req.sec_websocket_protocol {
+        .Some(proto_value) => {
+            match parse_subprotocol_token(proto_value) {
+                .Some(token) => {
+                    if !is_allowed_origin(cfg.allowed_origins, req.origin) {
+                        return .Denied { status: 403u16, reason: "Origin Not Allowed" }
+                    }
+                    if is_valid_api_key(cfg.secret, token) {
+                        return .Allowed { token_in_subprotocol: true }
+                    }
+                    return .Denied { status: 401u16, reason: "Invalid API key" }
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    .Denied { status: 401u16, reason: "Missing API key" }
+}
+
+/// Returns the byte offset immediately after the HTTP header terminator, if present.
+pub fn http_header_end(buf: [u8]) -> Option<u64> {
+    let n = buf.len()
+    if n >= 4u64 {
+        for i in 0u64..(n - 3u64) {
+            if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+                return .Some(i + 4u64)
+            }
+        }
+    }
+    .None
+}
+
+priv fn is_forbidden_ctl(b: u8, allow_tab: bool) -> bool {
+    if allow_tab && b == 9u8 {
+        return false
+    }
+    b < 32u8 || b == 127u8
+}
+
+priv fn has_forbidden_ctl(s: str, allow_tab: bool) -> bool {
+    for i in 0u64..s.len() {
+        if is_forbidden_ctl(s.byte(i), allow_tab) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn parse_http_request(buf: [u8]) -> Result<HttpRequest, HttpParseError> {
+    let header_end_opt = http_header_end(buf)
+    let .Some(header_end) = header_end_opt else {
+        return .Err(.Incomplete)
+    }
+    if header_end > MAX_HTTP_HEADER_BYTES {
+        return .Err(.BadRequest)
+    }
+    let text = try {
+        std.text.from_utf8_slice(buf[0u64..header_end])?
+    } catch {
+        std.Malformed { .. } => return .Err(.BadRequest),
+    }
+    // Split strictly on CRLF; bare CR or LF stays inside a line and is rejected
+    // by the control-character checks below (RFC 9112 request-line framing).
+    let lines = text.split("\r\n")
+    if lines.len() == 0u64 {
+        return .Err(.BadRequest)
+    }
+    let request_line = lines[0]
+    if request_line.len() == 0u64 || has_forbidden_ctl(request_line, false) {
+        return .Err(.BadRequest)
+    }
+    let first_parts = request_line.split(" ")
+    if first_parts.len() != 3u64 {
+        return .Err(.BadRequest)
+    }
+    let method = first_parts[0].clone()
+    let target = first_parts[1].clone()
+    let version = first_parts[2].clone()
+    if method.len() == 0u64 || target.len() == 0u64 || version != "HTTP/1.1" {
+        return .Err(.BadRequest)
+    }
+    let authorization: Option<str> = .None
+    let protocol: Option<str> = .None
+    let origin: Option<str> = .None
+    let upgrade: Option<str> = .None
+    let connection: Option<str> = .None
+    let ws_key: Option<str> = .None
+    let ws_version: Option<str> = .None
+    let i: u64 = 1u64
+    while i < lines.len() {
+        let line = lines[i]
+        if line.len() == 0u64 {
+            i += 1u64
+            continue
+        }
+        if line.byte(0u64) == 32u8 || line.byte(0u64) == 9u8 {
+            return .Err(.BadRequest)
+        }
+        let colon: u64 = line.len()
+        for j in 0u64..line.len() {
+            if line.byte(j) == 58u8 {
+                colon = j
+                break
+            }
+        }
+        if colon == 0u64 || colon == line.len() {
+            return .Err(.BadRequest)
+        }
+        let name = line[0u64..colon]
+        let raw_value = line[colon + 1u64..line.len()]
+        if has_forbidden_ctl(raw_value, true) {
+            return .Err(.BadRequest)
+        }
+        let value = raw_value.trim().clone()
+        if name.len() == 0u64 {
+            return .Err(.BadRequest)
+        }
+        for k in 0u64..name.len() {
+            let b = name.byte(k)
+            if b <= 32u8 || b >= 127u8 || b == 58u8 {
+                return .Err(.BadRequest)
+            }
+        }
+        if eq_ignore_ascii_case(name, "Authorization") {
+            if authorization.is_none() {
+                authorization = .Some(value.clone())
+            }
+        } else if eq_ignore_ascii_case(name, "Sec-WebSocket-Protocol") {
+            if protocol.is_none() {
+                protocol = .Some(value.clone())
+            }
+        } else if eq_ignore_ascii_case(name, "Origin") {
+            if origin.is_none() {
+                origin = .Some(value.clone())
+            }
+        } else if eq_ignore_ascii_case(name, "Upgrade") {
+            if upgrade.is_none() {
+                upgrade = .Some(value.clone())
+            }
+        } else if eq_ignore_ascii_case(name, "Connection") {
+            if connection.is_none() {
+                connection = .Some(value.clone())
+            }
+        } else if eq_ignore_ascii_case(name, "Sec-WebSocket-Key") {
+            if ws_key.is_none() {
+                ws_key = .Some(value.clone())
+            }
+        } else if eq_ignore_ascii_case(name, "Sec-WebSocket-Version") {
+            if ws_version.is_none() {
+                ws_version = .Some(value.clone())
+            }
+        }
+        i += 1u64
+    }
+    .Ok(HttpRequest {
+        method: method,
+        target: target,
+        version: version,
+        authorization: authorization,
+        sec_websocket_protocol: protocol,
+        origin: origin,
+        upgrade: upgrade,
+        connection: connection,
+        sec_websocket_key: ws_key,
+        sec_websocket_version: ws_version,
+    })
+}
+
+pub fn websocket_accept(key: str) -> str {
+    let input = std.bytes.Bytes.with_capacity(key.len() + WEBSOCKET_GUID.len())
+    input.push_str(key)
+    input.push_str(WEBSOCKET_GUID)
+    let digest: [u8; 20] = std.crypto.sha1(input.view_of())
+    std.enc.base64_str(digest, .Standard)
+}
+
+pub fn is_valid_websocket_key(key: str) -> bool {
+    let raw = std.bytes.of_str(key)
+    let decoded: Vec<u8> = try {
+        std.enc.base64_decode_vec_with(raw.view_of(), .Standard, .Strict)?
+    } catch {
+        std.Malformed { .. } => return false,
+    }
+    decoded.len() == 16u64
+}
+
+pub fn json_error_response(status: u16, reason: str) -> str {
+    let phrase = if status == 403u16 {
+        "Forbidden"
+    } else if status == 400u16 {
+        "Bad Request"
+    } else if status == 426u16 {
+        "Upgrade Required"
+    } else {
+        "Unauthorized"
+    }
+    let body = std.bytes.Bytes.with_capacity(96u64 + reason.len() + phrase.len())
+    body.push_str("{\"error\":")
+    std.json.push_str(mut body, phrase)
+    body.push_str(",\"message\":")
+    std.json.push_str(mut body, reason)
+    body.push_byte(125u8)
+    let body_str = body.into_str_lossy()
+    let out = std.bytes.Bytes.with_capacity(256u64 + body_str.len())
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(status.to_u64())
+    out.push_str(" ")
+    out.push_str(phrase)
+    if status == 426u16 {
+        out.push_str("\r\nSec-WebSocket-Version: 13")
+    }
+    out.push_str("\r\nContent-Type: application/json\r\nContent-Length: ")
+    out.push_u64(body_str.len())
+    out.push_str("\r\nConnection: close\r\n\r\n")
+    out.push_str(body_str)
+    out.into_str_lossy()
+}
+
+pub fn bad_request_response(reason: str) -> str {
+    let body = std.bytes.Bytes.with_capacity(64u64 + reason.len())
+    body.push_str("{\"error\":\"Bad Request\",\"message\":")
+    std.json.push_str(mut body, reason)
+    body.push_byte(125u8)
+    let body_str = body.into_str_lossy()
+    let out = std.bytes.Bytes.with_capacity(256u64 + body_str.len())
+    out.push_str("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: ")
+    out.push_u64(body_str.len())
+    out.push_str("\r\nConnection: close\r\n\r\n")
+    out.push_str(body_str)
+    out.into_str_lossy()
+}
+
+@derive(Eq, Show)
+pub enum HandshakeOutcome {
+    Accept { response: str, token_in_subprotocol: bool }
+    Reject { response: str }
+}
+
+pub fn upgrade_websocket(cfg: AuthConfig, req: HttpRequest) -> HandshakeOutcome {
+    let decision = authenticate(cfg, req)
+    let used_subprotocol = match decision {
+        .Allowed { token_in_subprotocol } => token_in_subprotocol,
+        .Denied { status, reason } => {
+            return .Reject { response: json_error_response(status, reason) }
+        },
+    }
+    if req.method != "GET" {
+        return .Reject { response: bad_request_response("Method must be GET") }
+    }
+    match req.upgrade {
+        .Some(upgrade) => {
+            if !contains_header_token(upgrade, "websocket") {
+                return .Reject { response: bad_request_response("Upgrade header must be websocket") }
+            }
+        },
+        .None => return .Reject { response: bad_request_response("Missing Upgrade header") },
+    }
+    match req.connection {
+        .Some(connection) => {
+            if !contains_header_token(connection, "Upgrade") {
+                return .Reject { response: bad_request_response("Missing Connection Upgrade") }
+            }
+        },
+        .None => return .Reject { response: bad_request_response("Missing Connection header") },
+    }
+    match req.sec_websocket_version {
+        .Some(version) => {
+            if version.trim() != "13" {
+                return .Reject { response: json_error_response(426u16, "Unsupported WebSocket version") }
+            }
+        },
+        .None => {
+            return .Reject { response: json_error_response(426u16, "Missing Sec-WebSocket-Version") }
+        },
+    }
+    let key = match req.sec_websocket_key {
+        .Some(k) => k,
+        .None => return .Reject { response: bad_request_response("Missing Sec-WebSocket-Key") },
+    }
+    if !is_valid_websocket_key(key) {
+        return .Reject { response: bad_request_response("Invalid Sec-WebSocket-Key") }
+    }
+    let accept = websocket_accept(key)
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ")
+    out.push_str(accept)
+    out.push_str("\r\n")
+    if used_subprotocol {
+        out.push_str("Sec-WebSocket-Protocol: ")
+        out.push_str(WEBSOCKET_SUBPROTOCOL)
+        out.push_str("\r\n")
+    }
+    out.push_str("\r\n")
+    .Accept { response: out.into_str_lossy(), token_in_subprotocol: used_subprotocol }
+}

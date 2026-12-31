@@ -1,0 +1,747 @@
+/// JSON-RPC 2.0 request parsing, error/response/notification serialization,
+/// MC 26.4.1 identifier lookup, and OpenRPC 1.3.2 `rpc.discover` document builder.
+namespace xb_mgmt
+
+@derive(Copy, Eq, Show)
+pub enum JsonRpcErrorKind {
+    ParseError
+    InvalidRequest
+    MethodNotFound
+    InvalidParams
+    InternalError
+}
+
+pub fn error_code(kind: JsonRpcErrorKind) -> i32 {
+    match kind {
+        .ParseError => RPC_ERR_PARSE_ERROR,
+        .InvalidRequest => RPC_ERR_INVALID_REQUEST,
+        .MethodNotFound => RPC_ERR_METHOD_NOT_FOUND,
+        .InvalidParams => RPC_ERR_INVALID_PARAMS,
+        .InternalError => RPC_ERR_INTERNAL_ERROR,
+    }
+}
+
+pub fn error_message(kind: JsonRpcErrorKind) -> str {
+    match kind {
+        .ParseError => "Parse error",
+        .InvalidRequest => "Invalid Request",
+        .MethodNotFound => "Method not found",
+        .InvalidParams => "Invalid params",
+        .InternalError => "Internal error",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum RpcParamsKind {
+    None
+    Array
+    Object
+}
+
+@derive(Eq, Show)
+pub struct RpcRequest {
+    pub id_json: str,
+    pub has_id: bool,
+    pub method: str,
+    pub params_kind: RpcParamsKind,
+    pub params_json: str,
+}
+
+@derive(Eq, Show)
+pub struct RpcError {
+    pub code: i32,
+    pub message: str,
+    pub data: str,
+    pub id_json: str,
+    pub has_id: bool,
+}
+
+pub fn RpcError.kind(e: RpcError) -> JsonRpcErrorKind {
+    if e.code == RPC_ERR_PARSE_ERROR {
+        .ParseError
+    } else if e.code == RPC_ERR_INVALID_REQUEST {
+        .InvalidRequest
+    } else if e.code == RPC_ERR_METHOD_NOT_FOUND {
+        .MethodNotFound
+    } else if e.code == RPC_ERR_INVALID_PARAMS {
+        .InvalidParams
+    } else {
+        .InternalError
+    }
+}
+
+priv fn jget(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try { c.get_field(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn jkind(c: std.json.Cursor) -> Option<std.json.Kind> {
+    try { .Some(c.kind()?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn jstr(c: std.json.Cursor) -> Option<str> {
+    try { .Some(c.as_str()?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn jraw(c: std.json.Cursor) -> str {
+    try {
+        let raw = c.raw()?
+        std.text.from_utf8_lossy(raw)
+    } catch {
+        std.json.Bad { .. } => "",
+    }
+}
+
+/// Strict JSON-RPC 2.0 request parser. Returns exact MC `JsonRPCErrors` codes:
+/// parse syntax failures `-32700`, structural failures `-32600`, bad params `-32602`.
+pub fn parse_request(bytes: [u8]) -> Result<RpcRequest, RpcError> {
+    let checker = std.json.Cursor.new(bytes)
+    let valid = try {
+        checker.skip_value()?
+        checker.at_end()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !valid {
+        return .Err(RpcError {
+            code: RPC_ERR_PARSE_ERROR,
+            message: "Parse error",
+            data: "",
+            id_json: "null",
+            has_id: true,
+        })
+    }
+    let root = std.json.Cursor.new(bytes)
+    let root_kind = match jkind(root) {
+        .Some(k) => k,
+        .None => {
+            return .Err(RpcError {
+                code: RPC_ERR_PARSE_ERROR,
+                message: "Parse error",
+                data: "",
+                id_json: "null",
+                has_id: true,
+            })
+        },
+    }
+    if root_kind != .Object {
+        return .Err(RpcError {
+            code: RPC_ERR_INVALID_REQUEST,
+            message: "Invalid Request",
+            data: "",
+            id_json: "null",
+            has_id: true,
+        })
+    }
+    // Validate id early so error responses echo a structurally valid id.
+    let has_id = false
+    let id_json = "null"
+    match jget(root, "id") {
+        .Some(id_c) => {
+            match jkind(id_c) {
+                .Some(.Null) => {
+                    has_id = true
+                    id_json = "null"
+                },
+                .Some(.Str) | .Some(.Number) => {
+                    has_id = true
+                    id_json = jraw(id_c)
+                },
+                _ => {
+                    return .Err(RpcError {
+                        code: RPC_ERR_INVALID_REQUEST,
+                        message: "Invalid Request",
+                        data: "Invalid request id - only String, Number and NULL supported",
+                        id_json: "null",
+                        has_id: true,
+                    })
+                },
+            }
+        },
+        .None => (),
+    }
+    let jsonrpc_c = match jget(root, "jsonrpc") {
+        .Some(c) => c,
+        .None => {
+            return .Err(RpcError {
+                code: RPC_ERR_INVALID_REQUEST,
+                message: "Invalid Request",
+                data: "Missing jsonrpc version",
+                id_json: id_json,
+                has_id: has_id,
+            })
+        },
+    }
+    let version = match jstr(jsonrpc_c) {
+        .Some(v) => v,
+        .None => {
+            return .Err(RpcError {
+                code: RPC_ERR_INVALID_REQUEST,
+                message: "Invalid Request",
+                data: "jsonrpc must be \"2.0\"",
+                id_json: id_json,
+                has_id: has_id,
+            })
+        },
+    }
+    if version != JSONRPC_VERSION {
+        return .Err(RpcError {
+            code: RPC_ERR_INVALID_REQUEST,
+            message: "Invalid Request",
+            data: "jsonrpc must be \"2.0\"",
+            id_json: id_json,
+            has_id: has_id,
+        })
+    }
+    let method_c = match jget(root, "method") {
+        .Some(c) => c,
+        .None => {
+            return .Err(RpcError {
+                code: RPC_ERR_INVALID_REQUEST,
+                message: "Invalid Request",
+                data: "Missing method",
+                id_json: id_json,
+                has_id: has_id,
+            })
+        },
+    }
+    if jkind(method_c) != .Some(.Str) {
+        return .Err(RpcError {
+            code: RPC_ERR_INVALID_REQUEST,
+            message: "Invalid Request",
+            data: "method must be a string",
+            id_json: id_json,
+            has_id: has_id,
+        })
+    }
+    let method = match jstr(method_c) {
+        .Some(m) => m,
+        .None => "",
+    }
+    if method.len() == 0u64 {
+        return .Err(RpcError {
+            code: RPC_ERR_INVALID_REQUEST,
+            message: "Invalid Request",
+            data: "method must not be empty",
+            id_json: id_json,
+            has_id: has_id,
+        })
+    }
+    let params_kind = RpcParamsKind.None
+    let params_json = "[]"
+    match jget(root, "params") {
+        .Some(pc) => {
+            match jkind(pc) {
+                .Some(.Null) => (),
+                .Some(.Array) => {
+                    params_kind = .Array
+                    params_json = jraw(pc)
+                },
+                .Some(.Object) => {
+                    params_kind = .Object
+                    params_json = jraw(pc)
+                },
+                _ => {
+                    return .Err(RpcError {
+                        code: RPC_ERR_INVALID_PARAMS,
+                        message: "Invalid params",
+                        data: "params must be an array or object",
+                        id_json: id_json,
+                        has_id: has_id,
+                    })
+                },
+            }
+        },
+        .None => (),
+    }
+    .Ok(RpcRequest {
+        id_json: id_json,
+        has_id: has_id,
+        method: method,
+        params_kind: params_kind,
+        params_json: params_json,
+    })
+}
+
+pub const MAX_BATCH_ITEMS: u64 = 64u64;
+
+fn make_parse_error(data: str) -> RpcError {
+    RpcError {
+        code: RPC_ERR_PARSE_ERROR,
+        message: "Parse error",
+        data: data.clone(),
+        id_json: "null",
+        has_id: true,
+    }
+}
+
+fn make_invalid_request(data: str) -> RpcError {
+    RpcError {
+        code: RPC_ERR_INVALID_REQUEST,
+        message: "Invalid Request",
+        data: data.clone(),
+        id_json: "null",
+        has_id: true,
+    }
+}
+
+/// Parse a JSON-RPC 2.0 batch array with bounded element count. Per-element
+/// failures are preserved so invalid items can be answered independently;
+/// empty and oversized batches fail as `-32600 Invalid Request`.
+pub fn parse_batch(bytes: [u8]) -> Result<Vec<Result<RpcRequest, RpcError>>, RpcError> {
+    let checker = std.json.Cursor.new(bytes)
+    let valid = try {
+        checker.skip_value()?
+        checker.at_end()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !valid {
+        return .Err(make_parse_error(""))
+    }
+    let root = std.json.Cursor.new(bytes)
+    let root_kind = match jkind(root) {
+        .Some(k) => k,
+        .None => return .Err(make_parse_error("")),
+    }
+    if root_kind != .Array {
+        return .Err(make_invalid_request("batch must be a JSON array"))
+    }
+    let it = root
+    let items: Vec<Result<RpcRequest, RpcError>> = Vec.new()
+    let count: u64 = 0u64
+    loop {
+        let next_opt = try {
+            it.next_elem()?
+        } catch {
+            std.json.Bad { .. } => return .Err(make_parse_error("")),
+        }
+        let .Some(elem) = next_opt else {
+            break
+        }
+        count = count + 1u64
+        if count > MAX_BATCH_ITEMS {
+            return .Err(make_invalid_request("batch too large"))
+        }
+        let raw = try {
+            elem.raw()?
+        } catch {
+            std.json.Bad { .. } => return .Err(make_parse_error("")),
+        }
+        items.push(parse_request(raw))
+    }
+    if count == 0u64 {
+        return .Err(make_invalid_request("empty batch"))
+    }
+    .Ok(items)
+}
+
+/// Parse either a single JSON-RPC request object or a bounded batch array.
+/// Single objects are normalized to a one-item vector.
+pub fn parse_message(bytes: [u8]) -> Result<Vec<Result<RpcRequest, RpcError>>, RpcError> {
+    let checker = std.json.Cursor.new(bytes)
+    let valid = try {
+        checker.skip_value()?
+        checker.at_end()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !valid {
+        return .Err(make_parse_error(""))
+    }
+    let root = std.json.Cursor.new(bytes)
+    let root_kind = match jkind(root) {
+        .Some(k) => k,
+        .None => return .Err(make_parse_error("")),
+    }
+    if root_kind == .Array {
+        return parse_batch(bytes)
+    }
+    if root_kind != .Object {
+        return .Err(make_invalid_request("request must be an object or array"))
+    }
+    let items: Vec<Result<RpcRequest, RpcError>> = Vec.with_capacity(1u64)
+    items.push(parse_request(bytes))
+    .Ok(items)
+}
+
+pub fn success_response(id_json: str, result_json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64 + id_json.len() + result_json.len())
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id_json)
+    out.push_str(",\"result\":")
+    out.push_str(result_json)
+    out.push_byte(125u8)
+    out.into_str_lossy()
+}
+
+pub fn error_response(id_json: str, code: i32, message: str, data: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64 + id_json.len() + message.len() + data.len())
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id_json)
+    out.push_str(",\"error\":{\"code\":")
+    out.push_i64(code.to_i64())
+    out.push_str(",\"message\":")
+    std.json.push_str(mut out, message)
+    if data.len() > 0u64 {
+        out.push_str(",\"data\":")
+        std.json.push_str(mut out, data)
+    }
+    out.push_str("}}")
+    out.into_str_lossy()
+}
+
+pub fn kind_error_response(id_json: str, kind: JsonRpcErrorKind, data: str) -> str {
+    error_response(id_json, error_code(kind), error_message(kind), data)
+}
+
+pub fn parse_error_response(data: str) -> str {
+    error_response("null", RPC_ERR_PARSE_ERROR, "Parse error", data)
+}
+
+pub fn invalid_request_response(id_json: str, data: str) -> str {
+    error_response(id_json, RPC_ERR_INVALID_REQUEST, "Invalid Request", data)
+}
+
+pub fn method_not_found_response(id_json: str, data: str) -> str {
+    error_response(id_json, RPC_ERR_METHOD_NOT_FOUND, "Method not found", data)
+}
+
+pub fn invalid_params_response(id_json: str, data: str) -> str {
+    error_response(id_json, RPC_ERR_INVALID_PARAMS, "Invalid params", data)
+}
+
+pub fn internal_error_response(id_json: str, data: str) -> str {
+    error_response(id_json, RPC_ERR_INTERNAL_ERROR, "Internal error", data)
+}
+
+pub fn error_from_rpc_error(e: RpcError) -> str {
+    error_response(e.id_json, e.code, e.message, e.data)
+}
+
+/// JSON-RPC 2.0 §4.1: notifications (requests without an id) never produce
+/// error responses; early envelope errors keep `has_id = true` and still answer.
+pub fn maybe_error_response(e: RpcError) -> Option<str> {
+    if !e.has_id {
+        return .None
+    }
+    .Some(error_from_rpc_error(e))
+}
+
+priv fn prefixed_minecraft(bare: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(10u64 + bare.len())
+    out.push_str("minecraft:")
+    out.push_str(bare)
+    out.into_str_lossy()
+}
+
+priv fn is_valid_namespace(s: str) -> bool {
+    if s.len() == 0u64 {
+        return false
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let digit = b >= 48u8 && b <= 57u8
+        let lower = b >= 97u8 && b <= 122u8
+        let sep = b == 95u8 || b == 45u8 || b == 46u8
+        if !digit && !lower && !sep {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_valid_path(s: str) -> bool {
+    if s.len() == 0u64 {
+        return false
+    }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        let digit = b >= 48u8 && b <= 57u8
+        let lower = b >= 97u8 && b <= 122u8
+        let sep = b == 95u8 || b == 45u8 || b == 46u8 || b == 47u8
+        if !digit && !lower && !sep {
+            return false
+        }
+    }
+    true
+}
+
+/// Mirrors `Identifier.tryParse`: bare names default to `minecraft:`.
+pub fn canonicalize_resource_id(name: str) -> Option<str> {
+    let colon: i64 = -1i64
+    for i in 0u64..name.len() {
+        if name.byte(i) == 58u8 {
+            if colon >= 0i64 {
+                return .None
+            }
+            colon = i.to_i64()
+        }
+    }
+    if colon < 0i64 {
+        if !is_valid_path(name) {
+            return .None
+        }
+        return .Some(prefixed_minecraft(name))
+    }
+    let ci = colon.to_u64()
+    if ci == 0u64 {
+        return .None
+    }
+    let ns = name[0u64..ci]
+    let path = name[ci + 1u64..name.len()]
+    if !is_valid_namespace(ns) || !is_valid_path(path) {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    out.push_str(ns)
+    out.push_byte(58u8)
+    out.push_str(path)
+    .Some(out.into_str_lossy())
+}
+
+pub fn incoming_canonical_name(name: str) -> Option<str> {
+    let .Some(spec) = incoming_lookup(name) else {
+        return .None
+    }
+    .Some(prefixed_minecraft(spec.name))
+}
+
+pub fn outgoing_canonical_name(name: str) -> Option<str> {
+    let .Some(spec) = outgoing_lookup(name) else {
+        return .None
+    }
+    .Some(prefixed_minecraft(spec.name))
+}
+
+pub fn incoming_lookup(name: str) -> Option<IncomingSpec> {
+    let .Some(canonical) = canonicalize_resource_id(name) else {
+        return .None
+    }
+    let specs = incoming_specs()
+    for i in 0u64..specs.len() {
+        if prefixed_minecraft(specs[i].name) == canonical {
+            let sp = specs[i]
+            return .Some(IncomingSpec {
+                name: sp.name.clone(),
+                description: sp.description.clone(),
+                param_name: sp.param_name.clone(),
+                param_schema: sp.param_schema.clone(),
+                result_name: sp.result_name.clone(),
+                result_schema: sp.result_schema.clone(),
+                discoverable: sp.discoverable,
+            })
+        }
+    }
+    .None
+}
+
+pub fn outgoing_lookup(name: str) -> Option<OutgoingSpec> {
+    let .Some(canonical) = canonicalize_resource_id(name) else {
+        return .None
+    }
+    let specs = outgoing_specs()
+    for i in 0u64..specs.len() {
+        if prefixed_minecraft(specs[i].name) == canonical {
+            let sp = specs[i]
+            return .Some(OutgoingSpec {
+                name: sp.name.clone(),
+                description: sp.description.clone(),
+                param_name: sp.param_name.clone(),
+                param_schema: sp.param_schema.clone(),
+            })
+        }
+    }
+    .None
+}
+
+pub fn is_known_incoming(name: str) -> bool {
+    incoming_lookup(name).is_some()
+}
+
+pub fn is_known_outgoing(name: str) -> bool {
+    outgoing_lookup(name).is_some()
+}
+
+/// Builds a JSON-RPC 2.0 notification frame. Empty params are omitted, matching
+/// MC `JsonRPCUtils.createRequest` / outgoing notifications.
+pub fn notification_frame(method: str, params_json: str) -> str {
+    let canonical = match outgoing_canonical_name(method) {
+        .Some(c) => c,
+        .None => {
+            if method.contains(":") {
+                method.clone()
+            } else {
+                prefixed_minecraft(method)
+            }
+        },
+    }
+    let out = std.bytes.Bytes.with_capacity(96u64 + canonical.len() + params_json.len())
+    out.push_str("{\"jsonrpc\":\"2.0\",\"method\":")
+    std.json.push_str(mut out, canonical)
+    if params_json.len() > 0u64 && params_json != "[]" && params_json != "null" {
+        out.push_str(",\"params\":")
+        out.push_str(params_json)
+    }
+    out.push_byte(125u8)
+    out.into_str_lossy()
+}
+
+pub fn notification_frame_0(method: str) -> str {
+    notification_frame(method, "[]")
+}
+
+pub fn notification_frame_1(method: str, param_json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(param_json.len() + 4u64)
+    out.push_byte(91u8)
+    out.push_str(param_json)
+    out.push_byte(93u8)
+    notification_frame(method, out.into_str_lossy())
+}
+
+pub fn schema_json(schema_id: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    push_schema_json(mut out, schema_id)
+    out.into_str_lossy()
+}
+
+priv fn push_schema_json(mut out: std.bytes.Bytes, schema_id: str) {
+    if schema_id.ends_with("[]") {
+        let inner_end = schema_id.len() - 2u64
+        let inner = schema_id[0u64..inner_end]
+        out.push_str("{\"type\":\"array\",\"items\":")
+        push_base_schema_json(mut out, inner)
+        out.push_byte(125u8)
+    } else {
+        push_base_schema_json(mut out, schema_id)
+    }
+}
+
+priv fn push_base_schema_json(mut out: std.bytes.Bytes, schema_id: str) {
+    if schema_id == "BOOL_SCHEMA" {
+        out.push_str("{\"type\":\"boolean\"}")
+    } else if schema_id == "INT_SCHEMA" {
+        out.push_str("{\"type\":\"integer\"}")
+    } else if schema_id == "NUMBER_SCHEMA" {
+        out.push_str("{\"type\":\"number\"}")
+    } else if schema_id == "STRING_SCHEMA" {
+        out.push_str("{\"type\":\"string\"}")
+    } else if schema_id == "DISCOVERY_SCHEMA" {
+        out.push_str("{\"type\":\"string\"}")
+    } else if schema_id == "PERMISSION_LEVEL_SCHEMA" {
+        out.push_str("{\"type\":\"integer\"}")
+    } else if schema_id == "BOOL_OR_INT_SCHEMA" {
+        out.push_str("{\"type\":[\"boolean\",\"integer\"]}")
+    } else if schema_id == "DIFFICULTY_SCHEMA" {
+        out.push_str("{\"$$ref\":\"#/components/schemas/difficulty\"}")
+    } else if schema_id == "GAME_TYPE_SCHEMA" {
+        out.push_str("{\"$$ref\":\"#/components/schemas/game_type\"}")
+    } else if schema_id == "PLAYER_SCHEMA" {
+        out.push_str("{\"$$ref\":\"#/components/schemas/player\"}")
+    } else if schema_id == "PLAYER_BAN_SCHEMA" {
+        out.push_str("{\"$$ref\":\"#/components/schemas/user_ban\"}")
+    } else if schema_id == "IP_BAN_SCHEMA" {
+        out.push_str("{\"$$ref\":\"#/components/schemas/ip_ban\"}")
+    } else if schema_id == "INCOMING_IP_BAN_SCHEMA" {
+        out.push_str("{\"$$ref\":\"#/components/schemas/incoming_ip_ban\"}")
+    } else if schema_id == "OPERATOR_SCHEMA" {
+        out.push_str("{\"$$ref\":\"#/components/schemas/operator\"}")
+    } else if schema_id == "KICK_PLAYER_SCHEMA" {
+        out.push_str("{\"$$ref\":\"#/components/schemas/kick_player\"}")
+    } else if schema_id == "SYSTEM_MESSAGE_SCHEMA" {
+        out.push_str("{\"$$ref\":\"#/components/schemas/system_message\"}")
+    } else if schema_id == "MESSAGE_SCHEMA" {
+        out.push_str("{\"$$ref\":\"#/components/schemas/message\"}")
+    } else if schema_id == "VERSION_SCHEMA" {
+        out.push_str("{\"$$ref\":\"#/components/schemas/version\"}")
+    } else if schema_id == "SERVER_STATE_SCHEMA" {
+        out.push_str("{\"$$ref\":\"#/components/schemas/server_state\"}")
+    } else if schema_id == "TYPED_GAME_RULE_SCHEMA" {
+        out.push_str("{\"$$ref\":\"#/components/schemas/typed_game_rule\"}")
+    } else if schema_id == "UNTYPED_GAME_RULE_SCHEMA" {
+        out.push_str("{\"$$ref\":\"#/components/schemas/untyped_game_rule\"}")
+    } else {
+        out.push_str("{}")
+    }
+}
+
+priv fn push_component_schemas(mut out: std.bytes.Bytes) {
+    out.push_str("{\"difficulty\":{\"type\":\"string\",\"enum\":[\"peaceful\",\"easy\",\"normal\",\"hard\"]},")
+    out.push_str("\"game_type\":{\"type\":\"string\",\"enum\":[\"survival\",\"creative\",\"adventure\",\"spectator\"]},")
+    out.push_str("\"player\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"}}},")
+    out.push_str("\"version\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"protocol\":{\"type\":\"integer\"}}},")
+    out.push_str("\"server_state\":{\"type\":\"object\",\"properties\":{\"started\":{\"type\":\"boolean\"},\"players\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/player\"}},\"version\":{\"$$ref\":\"#/components/schemas/version\"}}},")
+    out.push_str("\"typed_game_rule\":{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"value\":{\"type\":[\"boolean\",\"integer\"]},\"type\":{\"type\":\"string\",\"enum\":[\"integer\",\"boolean\"]}}},")
+    out.push_str("\"untyped_game_rule\":{\"type\":\"object\",\"properties\":{\"key\":{\"type\":\"string\"},\"value\":{\"type\":[\"boolean\",\"integer\"]}}},")
+    out.push_str("\"message\":{\"type\":\"object\",\"properties\":{\"literal\":{\"type\":\"string\"},\"translatable\":{\"type\":\"string\"},\"translatableParams\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}},")
+    out.push_str("\"system_message\":{\"type\":\"object\",\"properties\":{\"message\":{\"$$ref\":\"#/components/schemas/message\"},\"overlay\":{\"type\":\"boolean\"},\"receivingPlayers\":{\"type\":\"array\",\"items\":{\"$$ref\":\"#/components/schemas/player\"}}}},")
+    out.push_str("\"kick_player\":{\"type\":\"object\",\"properties\":{\"message\":{\"$$ref\":\"#/components/schemas/message\"},\"player\":{\"$$ref\":\"#/components/schemas/player\"}}},")
+    out.push_str("\"operator\":{\"type\":\"object\",\"properties\":{\"player\":{\"$$ref\":\"#/components/schemas/player\"},\"bypassesPlayerLimit\":{\"type\":\"boolean\"},\"permissionLevel\":{\"type\":\"integer\"}}},")
+    out.push_str("\"incoming_ip_ban\":{\"type\":\"object\",\"properties\":{\"player\":{\"$$ref\":\"#/components/schemas/player\"},\"ip\":{\"type\":\"string\"},\"reason\":{\"type\":\"string\"},\"source\":{\"type\":\"string\"},\"expires\":{\"type\":\"string\"}}},")
+    out.push_str("\"ip_ban\":{\"type\":\"object\",\"properties\":{\"ip\":{\"type\":\"string\"},\"reason\":{\"type\":\"string\"},\"source\":{\"type\":\"string\"},\"expires\":{\"type\":\"string\"}}},")
+    out.push_str("\"user_ban\":{\"type\":\"object\",\"properties\":{\"player\":{\"$$ref\":\"#/components/schemas/player\"},\"reason\":{\"type\":\"string\"},\"source\":{\"type\":\"string\"},\"expires\":{\"type\":\"string\"}}}")
+    out.push_str("}")
+}
+
+/// OpenRPC 1.3.2 document matching MC `DiscoveryService` shape, listing the
+/// 68 discoverable incoming methods plus all 21 outgoing notifications (89).
+pub fn discovery_document() -> str {
+    let out = std.bytes.Bytes.with_capacity(24576u64)
+    out.push_str("{\"openrpc\":\"1.3.2\",\"info\":{\"title\":")
+    std.json.push_str(mut out, DISCOVERY_TITLE)
+    out.push_str(",\"version\":\"3.1.0\"},\"methods\":[")
+    let incoming = incoming_specs()
+    let emitted: u64 = 0u64
+    for i in 0u64..incoming.len() {
+        let spec = incoming[i]
+        if !spec.discoverable {
+            continue
+        }
+        if emitted > 0u64 {
+            out.push_byte(44u8)
+        }
+        emitted = emitted + 1u64
+        out.push_str("{\"name\":")
+        std.json.push_str(mut out, prefixed_minecraft(spec.name))
+        out.push_str(",\"description\":")
+        std.json.push_str(mut out, spec.description)
+        out.push_str(",\"params\":[")
+        if spec.param_name.len() > 0u64 {
+            out.push_str("{\"name\":")
+            std.json.push_str(mut out, spec.param_name)
+            out.push_str(",\"schema\":")
+            push_schema_json(mut out, spec.param_schema)
+            out.push_str(",\"required\":true}")
+        }
+        out.push_str("],\"result\":{\"name\":")
+        std.json.push_str(mut out, spec.result_name)
+        out.push_str(",\"schema\":")
+        push_schema_json(mut out, spec.result_schema)
+        out.push_str("}}")
+    }
+    let outgoing = outgoing_specs()
+    for i in 0u64..outgoing.len() {
+        out.push_byte(44u8)
+        let spec = outgoing[i]
+        out.push_str("{\"name\":")
+        std.json.push_str(mut out, prefixed_minecraft(spec.name))
+        out.push_str(",\"description\":")
+        std.json.push_str(mut out, spec.description)
+        out.push_str(",\"params\":[")
+        if spec.param_name.len() > 0u64 {
+            out.push_str("{\"name\":")
+            std.json.push_str(mut out, spec.param_name)
+            out.push_str(",\"schema\":")
+            push_schema_json(mut out, spec.param_schema)
+            out.push_str(",\"required\":true}")
+        }
+        out.push_str("]}")
+    }
+    out.push_str("],\"components\":{\"schemas\":")
+    push_component_schemas(mut out)
+    out.push_str("}}")
+    out.into_str_lossy()
+}
+
+pub fn discovery_response(id_json: str) -> str {
+    success_response(id_json, discovery_document())
+}
