@@ -68,17 +68,29 @@ pub fn WorldgenProfile.parse(raw: str) -> Result<WorldgenProfile, str> {
 pub struct WorldgenConfig {
     pub profile: WorldgenProfile,
     pub seed_salt: u64,
+    pub preset: xb_config.WorldPreset,
+    pub single_biome_id: u32,
+    pub generate_structures: bool,
 }
 
 pub fn WorldgenConfig.vanilla() -> WorldgenConfig {
     WorldgenConfig {
         profile: WorldgenProfile.Vanilla,
         seed_salt: 0u64,
+        preset: .Normal,
+        single_biome_id: 0u32,
+        generate_structures: true,
     }
 }
 
 pub fn WorldgenConfig.new(profile: WorldgenProfile, seed_salt: u64) -> WorldgenConfig {
-    WorldgenConfig { profile, seed_salt }
+    WorldgenConfig {
+        profile,
+        seed_salt,
+        preset: .Normal,
+        single_biome_id: 0u32,
+        generate_structures: true,
+    }
 }
 
 pub fn WorldgenConfig.is_salted(config: WorldgenConfig) -> bool {
@@ -462,9 +474,13 @@ pub struct VanillaPipelineData {
     pub blocks: WorldgenBlocks,
     pub vein_blocks: OreVeinBlocks,
     pub state_masks: Vec<u8> = [],
+    pub connect_kinds: Vec<u8> = [],
     pub default_block: u32,
     pub default_fluid: u32,
     pub settings_id: str,
+    pub preset: xb_config.WorldPreset,
+    pub single_biome_id: u32,
+    pub generate_structures: bool,
 }
 
 priv fn pg_dim_settings_id(dim: DimensionKind) -> str {
@@ -492,7 +508,14 @@ pub fn VanillaPipelineData.load(
     move resolver: BlockStateResolver,
 ) -> VanillaPipelineData needs { std.sys.Fs } fails { xb_worldgen_noise.WorldgenDataError } {
     let eff_seed = worldgen.effective_seed(seed)
-    let settings_id = pg_dim_settings_id(dim)
+    let preset = if dim == .Overworld { worldgen.preset } else { xb_config.WorldPreset.Normal }
+    let settings_id = if dim == .Overworld && preset is .LargeBiomes {
+        "minecraft:large_biomes"
+    } else if dim == .Overworld && preset is .Amplified {
+        "minecraft:amplified"
+    } else {
+        pg_dim_settings_id(dim)
+    }
     let dim_name = pg_dim_name(dim)
 
     let noise_pack = xb_worldgen_noise.NoisePack264.load_from_vanilla_data(vanilla_root)?
@@ -563,6 +586,7 @@ pub fn VanillaPipelineData.load(
         .Some(reg) => xb_world_core.build_state_masks(reg),
         .None => Vec.new<u8>(),
     }
+    let connect_kinds = build_connect_kinds(resolver)
 
     VanillaPipelineData {
         fort: move fort, fossils: move fossils, bastions: move bastions, villages: move villages,
@@ -570,6 +594,7 @@ pub fn VanillaPipelineData.load(
         rings: stronghold_rings(structure_pack,dim,eff_seed),
         shapes: sh_rooms(vanilla_root, dim, resolver)?,
         state_masks: move state_masks,
+        connect_kinds: move connect_kinds,
         rs,
         biome_source,
         compiled_rule,
@@ -584,6 +609,11 @@ pub fn VanillaPipelineData.load(
         default_block,
         default_fluid,
         settings_id,
+        preset,
+        single_biome_id: if preset is .SingleBiome && worldgen.single_biome_id != 0u32 {
+            worldgen.single_biome_id
+        } else { 0u32 },
+        generate_structures: worldgen.generate_structures,
     }
 }
 
@@ -792,7 +822,16 @@ priv fn pg_populate_vanilla_biomes_cached(
     rs: xb_worldgen_noise.RandomState264,
     mut chunk: xb_world_core.ChunkColumn,
     mut cache: xb_worldgen_noise.DfEvalCache264,
+    single_biome: u32,
 ) -> u32 {
+    if single_biome != 0u32 {
+        let tile = ClimateTile {
+            samples: Vec.filled<u8>(chunk.sections.len() * 64, single_biome.to_u8()),
+            primary: single_biome,
+        }
+        pg_store_climate(tile, mut chunk)
+        return single_biome
+    }
     let tile = pg_climate_tile(mut bsrc, rs, chunk.pos.x, chunk.pos.z, chunk.min_y,
         chunk.sections.len(), mut cache)
     pg_store_climate(tile, mut chunk)
@@ -1187,7 +1226,9 @@ pub fn pregen_rect_vanilla_parallel(
 
     // Stage 1: StructureStarts across rect.grow(8) via Vanilla StructureState264.
     let t1 = std.time.Timer.start()
-    let all_starts = pg_build_stage1_vanilla_starts(data.structure_state, rect, threads)
+    let all_starts = if data.generate_structures {
+        pg_build_stage1_vanilla_starts(data.structure_state, rect, threads)
+    } else { Vec.new<PipelineStructureStart>() }
     timings.structure_starts_ns = t1.elapsed_ns()
 
     // Stage 2: StructureReferences (parallel 8-chunk radius lookup into immutable starts).
@@ -1278,7 +1319,7 @@ pub fn pregen_rect_vanilla_parallel(
             noise_cpu_ns_acc += tn.elapsed_ns()
 
             let tb = std.time.Timer.start()
-            let prim = pg_populate_vanilla_biomes_cached(mut bsrc, data.rs, mut ch, mut sc.df_cache)
+            let prim = pg_populate_vanilla_biomes_cached(mut bsrc, data.rs, mut ch, mut sc.df_cache, data.single_biome_id)
             biome_cpu_ns_acc += tb.elapsed_ns()
 
             let ts = std.time.Timer.start()
@@ -1336,7 +1377,7 @@ pub fn pregen_rect_vanilla_parallel(
                             loc_noise_ns += tn.elapsed_ns()
 
                             let tb = std.time.Timer.start()
-                            let prim = pg_populate_vanilla_biomes_cached(mut local_bsrc, rs, mut ch, mut sc.df_cache)
+                            let prim = pg_populate_vanilla_biomes_cached(mut local_bsrc, rs, mut ch, mut sc.df_cache, data.single_biome_id)
                             loc_biome_ns += tb.elapsed_ns()
 
                             let ts = std.time.Timer.start()
@@ -1834,9 +1875,11 @@ pub fn generate_chunk_vanilla_with_scratch(
 priv fn generate_bare_column(data: VanillaPipelineData, eff_seed: i64, dim: DimensionKind,
     mut scratch: VanillaChunkScratch, cache: view std.sync.Mutex<TerrainMemo>, cx: i32, cz: i32) -> BareColumn {
     let blocks = data.blocks
-    let roots = if dim == .Nether { fossil_neighbors(data, mut scratch, cache, cx, cz) } else { Vec.new<FossilStart>() }
+    let roots = if dim == .Nether && data.generate_structures { fossil_neighbors(data, mut scratch, cache, cx, cz) } else { Vec.new<FossilStart>() }
     let village_mobs: Vec<VillageMob> = []
-    let beard = if dim == .Overworld && (!data.villages.variants.is_empty() || !data.underground.variants.is_empty() || !data.rings.queries.is_empty()) {
+    let beard = if !data.generate_structures {
+        BeardifierGrid264.none()
+    } else if dim == .Overworld && (!data.villages.variants.is_empty() || !data.underground.variants.is_empty() || !data.rings.queries.is_empty()) {
         village_density(data, mut scratch, cache, cx, cz, mut village_mobs)
     } else { fossil_density(data, roots.view_of(), cx, cz) }
     let ch = fill_chunk_vanilla_264(
@@ -1979,6 +2022,9 @@ pub struct WorldGenerator {
     pub sampler: xb_worldgen_noise.MultiNoiseSampler,
     pub blocks: WorldgenBlocks,
     pub vanilla: Option<VanillaPipelineData>,
+    pub preset: xb_config.WorldPreset,
+    pub single_biome_id: u32,
+    pub generate_structures: bool,
 }
 
 pub fn WorldGenerator.new(
@@ -1996,7 +2042,10 @@ pub fn WorldGenerator.new(
         .Nether => xb_worldgen_noise.MultiNoiseSampler.nether(),
         .TheEnd => xb_worldgen_noise.MultiNoiseSampler.the_end(),
     }
-    WorldGenerator { seed, dim, router, sampler, blocks, vanilla: .None }
+    WorldGenerator {
+        seed, dim, router, sampler, blocks, vanilla: .None,
+        preset: .Normal, single_biome_id: 0u32, generate_structures: true,
+    }
 }
 
 /// Wraps a loaded `VanillaWorldGenerator` as a `WorldGenerator` so callers dispatch
@@ -2020,6 +2069,9 @@ pub fn WorldGenerator.from_vanilla(move vgen: VanillaWorldGenerator) -> WorldGen
         sampler,
         blocks,
         vanilla: .Some(vgen.data),
+        preset: vgen.config.preset,
+        single_biome_id: vgen.config.single_biome_id,
+        generate_structures: vgen.config.generate_structures,
     }
 }
 
@@ -2260,6 +2312,8 @@ priv fn pg_generate_pure_fallback_chunk(
     blocks: WorldgenBlocks,
     cx: i32,
     cz: i32,
+    single_biome_id: u32,
+    generate_structures: bool,
 ) -> GeneratedChunk {
     let min_y = dim.min_y()
     let section_count = dim.section_count()
@@ -2412,8 +2466,12 @@ priv fn pg_generate_pure_fallback_chunk(
         for qx in 0..4u64 {
             let bqx = (min_bx >> 2) + qx.to_i32()
             let bqz = (min_bz >> 2) + qz.to_i32()
-            let raw_b = biome_id_from_name(xb_worldgen_noise.sample_biome(sampler, router, bqx, qy_surf, bqz))
-            let sbid = if is_ow { pg_fb_surface_biome(raw_b) } else { raw_b }
+            let raw_b = if is_ow && single_biome_id != 0u32 {
+                single_biome_id
+            } else {
+                biome_id_from_name(xb_worldgen_noise.sample_biome(sampler, router, bqx, qy_surf, bqz))
+            }
+            let sbid = if is_ow && single_biome_id == 0u32 { pg_fb_surface_biome(raw_b) } else { raw_b }
             surface_biomes[qz * 4u64 + qx] = sbid
             for si in 0..section_count {
                 for qy in 0..4u64 {
@@ -2482,7 +2540,13 @@ priv fn pg_generate_pure_fallback_chunk(
     }
 
     let surface_pre = compute_surface_and_heightmaps(mut chunk, blocks)
-    let (structures, chest_markers) = pg_fb_stamp_all_structures(seed, dim, mut chunk, surface_pre, blocks)
+    let structures: Vec<StructureKind> = []
+    let chest_markers: Vec<StructureChestMarker> = []
+    if generate_structures {
+        let (placed, markers) = pg_fb_stamp_all_structures(seed, dim, mut chunk, surface_pre, blocks)
+        structures = move placed
+        chest_markers = move markers
+    }
     let surface_y = if structures.len() > 0 {
         compute_surface_and_heightmaps(mut chunk, blocks)
     } else {
@@ -2538,9 +2602,14 @@ priv fn pg_generate_flat_chunk(
 /// `gen.vanilla` is `.Some`, otherwise runs the compact pure-math Vanilla-router fallback.
 pub fn generate_chunk(gen: WorldGenerator, cx: i32, cz: i32) -> GeneratedChunk {
     if gen.vanilla is .Some(vdata) {
-        generate_chunk_vanilla(vdata, gen.seed, gen.dim, WorldgenConfig.vanilla(), cx, cz)
+        let wg = WorldgenConfig.vanilla()
+        wg.preset = gen.preset
+        wg.single_biome_id = gen.single_biome_id
+        wg.generate_structures = gen.generate_structures
+        generate_chunk_vanilla(vdata, gen.seed, gen.dim, wg, cx, cz)
     } else {
-        pg_generate_pure_fallback_chunk(gen.seed, gen.dim, gen.router, gen.sampler, gen.blocks, cx, cz)
+        pg_generate_pure_fallback_chunk(gen.seed, gen.dim, gen.router, gen.sampler, gen.blocks, cx, cz,
+            gen.single_biome_id, gen.generate_structures)
     }
 }
 
@@ -2721,7 +2790,7 @@ pub fn pregen_rect_parallel(
     let is_flat = config.worldgen.profile is .Flat
 
     let t1 = std.time.Timer.start()
-    let all_starts: Vec<PipelineStructureStart> = if is_flat {
+    let all_starts: Vec<PipelineStructureStart> = if is_flat || !config.worldgen.generate_structures {
         Vec.new()
     } else {
         pg_build_starts_padded(eff_seed, dim, rect, threads)
@@ -2730,7 +2799,7 @@ pub fn pregen_rect_parallel(
 
     let t2 = std.time.Timer.start()
     let shared_starts = std.sync.Shared.new(move all_starts)
-    let refs_per_chunk: Vec<Vec<PipelineStructureStart>> = if is_flat {
+    let refs_per_chunk: Vec<Vec<PipelineStructureStart>> = if is_flat || !config.worldgen.generate_structures {
         let out: Vec<Vec<PipelineStructureStart>> = Vec.with_capacity(n)
         for _ in 0..n { out.push(Vec.new()) }
         out
@@ -2780,7 +2849,8 @@ pub fn pregen_rect_parallel(
                     let gc = if is_flat {
                         pg_generate_flat_chunk(dim, blocks, cx, cz)
                     } else {
-                        pg_generate_pure_fallback_chunk(eff_seed, dim, router, sampler, blocks, cx, cz)
+                        pg_generate_pure_fallback_chunk(eff_seed, dim, router, sampler, blocks, cx, cz,
+                            config.worldgen.single_biome_id, config.worldgen.generate_structures)
                     }
                     out.push(move gc)
                 }
@@ -2797,7 +2867,8 @@ pub fn pregen_rect_parallel(
             } else {
                 std.sync.Shared.with(shared_router) { router =>
                     std.sync.Shared.with(shared_sampler) { sampler =>
-                        pg_generate_pure_fallback_chunk(eff_seed, dim, router, sampler, blocks, cx, cz)
+                        pg_generate_pure_fallback_chunk(eff_seed, dim, router, sampler, blocks, cx, cz,
+                            config.worldgen.single_biome_id, config.worldgen.generate_structures)
                     }
                 }
             }

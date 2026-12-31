@@ -692,6 +692,48 @@ pub fn ServerState.new_live(
     new_server_state(move config, move synced_registries, move vanilla_data, false)
 }
 
+priv fn server_flat_block_state(reg: Option<view xb_data.BlockRegistry>, name: str) -> u32 {
+    if reg is .Some(r) {
+        if r.default_state_id(name) is .Some(id) {
+            return id
+        }
+        if !name.starts_with("minecraft:") {
+            let full = "minecraft:$name"
+            if r.default_state_id(full) is .Some(id) {
+                return id
+            }
+        }
+    }
+    match name {
+        "minecraft:air" | "air" => 0u32,
+        "minecraft:bedrock" | "bedrock" => DEFAULT_BEDROCK_STATE_ID,
+        "minecraft:dirt" | "dirt" => DEFAULT_DIRT_STATE_ID,
+        "minecraft:grass_block" | "grass_block" => DEFAULT_GRASS_STATE_ID,
+        "minecraft:stone" | "stone" => DEFAULT_STONE_STATE_ID,
+        _ => DEFAULT_STONE_STATE_ID,
+    }
+}
+
+priv fn server_build_flat_spec(
+    settings: xb_config.FlatGeneratorSettings,
+    reg: Option<view xb_data.BlockRegistry>,
+    synced_registries: xb_synced_reg.SyncedRegistries,
+    bedrock_id: u32, dirt_id: u32, grass_id: u32, plains_biome_id: u32,
+) -> xb_world_core.FlatSpec {
+    let layers: Vec<xb_world_core.FlatLayer> = Vec.with_capacity(settings.layers.len())
+    for i in 0..settings.layers.len() {
+        let spec = settings.layers[i]
+        let state = server_flat_block_state(reg, spec.block)
+        layers.push(xb_world_core.FlatLayer.new(state, spec.height))
+    }
+    let biome_id = synced_registries.entry_index("minecraft:worldgen/biome", settings.biome) ?? plains_biome_id
+    let fallback = xb_world_core.FlatSpec.classic_overworld(bedrock_id, dirt_id, grass_id, plains_biome_id)
+    if layers.is_empty() {
+        return fallback
+    }
+    xb_world_core.FlatSpec.custom(xb_world_core.OVERWORLD_MIN_Y, xb_world_core.OVERWORLD_SECTIONS, biome_id, move layers)
+}
+
 priv fn new_server_state(
     move config: ServerConfig,
     move synced_registries: xb_synced_reg.SyncedRegistries,
@@ -736,7 +778,16 @@ priv fn new_server_state(
     let gen_biome_ids = generated_biome_ids(biome_names.view_of())
     let overworld_dim_type_id = synced_registries.entry_index("minecraft:dimension_type", "minecraft:overworld") ?? 0u32
     let plains_biome_id = synced_registries.entry_index("minecraft:worldgen/biome", "minecraft:plains") ?? 0u32
-    let flat_spec = xb_world_core.FlatSpec.classic_overworld(bedrock_id, dirt_id, grass_id, plains_biome_id)
+    let block_reg_view: Option<view xb_data.BlockRegistry> = match block_registry {
+        .Some(reg) => .Some(reg),
+        .None => .None,
+    }
+    let flat_spec = if config.generator_mode == .Flat && config.flat_generator_settings is .Some(fs) {
+        server_build_flat_spec(fs.clone(), block_reg_view, synced_registries,
+            bedrock_id, dirt_id, grass_id, plains_biome_id)
+    } else {
+        xb_world_core.FlatSpec.classic_overworld(bedrock_id, dirt_id, grass_id, plains_biome_id)
+    }
     let spawn_y_i32 = flat_spec.surface_y()
     let spawn_x = 0.5
     let spawn_y = spawn_y_i32.to_f64()
@@ -745,10 +796,6 @@ priv fn new_server_state(
     let level_dat = xb_anvil.LevelDat.default_flat(config.level_name, config.world_seed)
     level_dat.spawn_y = spawn_y_i32
 
-    let block_reg_view: Option<view xb_data.BlockRegistry> = match block_registry {
-        .Some(reg) => .Some(reg),
-        .None => .None,
-    }
     let item_reg_view: Option<view xb_data.ItemRegistry> = match item_registry {
         .Some(ir) => .Some(ir),
         .None => .None,
@@ -781,6 +828,9 @@ priv fn new_server_state(
     let ops_state = OpsState.from_config(config)
     let stage7 = Stage7State.new_builtin(level_dat.seed)
     stage7.gamerules.pvp = config.pvp
+    stage7.gamerules.allow_entering_nether_using_portals = config.allow_nether
+    if !config.enable_command_block { stage7.gamerules.command_blocks_work = false }
+    if !config.spawn_monsters { stage7.gamerules.spawn_monsters = false }
     stage7.loot_reg.enchantments = xb_menu.EnchantmentRegistry.load_from(
         synced_registries,
         item_reg_view,

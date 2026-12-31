@@ -1,0 +1,297 @@
+/// Post-decoration finishing for fence, glass-pane and iron-bar connections
+/// (walls are left untouched). Recomputes horizontal connection states
+/// matching MC 26.4.1 `FenceBlock.connectsTo` and `IronBarsBlock.attachsTo`.
+namespace xb_worldgen
+
+// Palette classification: 1 = wooden fence, 2 = nether brick fence,
+// 3 = iron bars / glass pane (IronBarsBlock).
+priv fn pp_target_kind(name: str) -> u8 {
+    if name.ends_with("_fence_gate") {
+        return 0u8
+    }
+    if name.ends_with("_fence") {
+        if name == "minecraft:nether_brick_fence" {
+            return 2u8
+        }
+        return 1u8
+    }
+    if name.ends_with("_bars") || name.ends_with("_pane") {
+        return 3u8
+    }
+    0u8
+}
+
+priv fn pp_fence_kind(name: str) -> u8 {
+    if name.ends_with("_fence_gate") {
+        return 0u8
+    }
+    if name.ends_with("_fence") {
+        if name == "minecraft:nether_brick_fence" {
+            return 2u8
+        }
+        return 1u8
+    }
+    0u8
+}
+
+priv fn pp_is_wall(name: str) -> bool {
+    name.ends_with("_wall")
+}
+
+priv fn pp_is_gate(name: str) -> bool {
+    name.ends_with("_fence_gate")
+}
+
+priv fn pp_is_exception(name: str) -> bool {
+    name == "minecraft:barrier" || name == "minecraft:carved_pumpkin"
+        || name == "minecraft:jack_o_lantern" || name == "minecraft:melon"
+        || name == "minecraft:pumpkin" || name.ends_with("_leaves")
+        || name.ends_with("_shulker_box")
+}
+
+// Direction face bits in BlockStateRecord.sturdy_full:
+// 0 down, 1 up, 2 north(min_z), 3 south(max_z), 4 west(min_x), 5 east(max_x).
+priv fn pp_neighbor_face_bit(side: u64) -> u8 {
+    if side == 0u64 { 3u8 }       // north neighbor: its south face touches us
+    else if side == 1u64 { 4u8 }  // east neighbor: its west face
+    else if side == 2u64 { 2u8 }  // south neighbor: its north face
+    else { 5u8 }                  // west neighbor: its east face
+}
+
+priv fn pp_sturdy_face(reg: xb_data.BlockRegistry, state: u32, bit: u8) -> bool {
+    if state.to_u64() < reg.states.len() {
+        let st = reg.states[state.to_u64()]
+        if st.sturdy_full < 64u8 {
+            return (st.sturdy_full & (1u8 << bit)) != 0u8
+        }
+        return st.is_solid && !st.is_air && !st.liquid
+    }
+    false
+}
+
+priv fn pp_state_name(reg: xb_data.BlockRegistry, state: u32) -> str {
+    if state.to_u64() < reg.states.len() {
+        let bid = reg.states[state.to_u64()].block_id.to_u64()
+        if bid < reg.blocks.len() {
+            return reg.blocks[bid].name.clone()
+        }
+    }
+    ""
+}
+
+priv fn pp_gate_facing_axis(reg: xb_data.BlockRegistry, state: u32) -> u8 {
+    // 1 = X axis (east/west), 2 = Z axis (north/south), 0 = not a gate/unknown.
+    if state.to_u64() >= reg.states.len() {
+        return 0u8
+    }
+    let bid = reg.states[state.to_u64()].block_id.to_u64()
+    if bid >= reg.blocks.len() || !pp_is_gate(reg.blocks[bid].name) {
+        return 0u8
+    }
+    let .Some(props) = reg.state_props(state) else { return 0u8 }
+    for i in 0..props.len() {
+        if props[i].0 == "facing" {
+            if props[i].1 == "east" || props[i].1 == "west" {
+                return 1u8
+            }
+            if props[i].1 == "north" || props[i].1 == "south" {
+                return 2u8
+            }
+        }
+    }
+    0u8
+}
+
+priv fn pp_gate_aligned(reg: xb_data.BlockRegistry, state: u32, side: u64) -> bool {
+    let axis = pp_gate_facing_axis(reg, state)
+    if axis == 0u8 {
+        return false
+    }
+    // FenceGateBlock.connectsToDirection: facing axis == dir.clockwise axis,
+    // where dir is from the neighbor toward the fence (opposite of side).
+    // side north/south -> dir south/north -> clockwise west/east (X axis).
+    // side east/west -> dir west/east -> clockwise north/south (Z axis).
+    if side == 0u64 || side == 2u64 {
+        axis == 1u8
+    } else {
+        axis == 2u8
+    }
+}
+
+priv fn pp_section_may_hold(palette: xb_world_core.BlockPalette, kinds: [u8]) -> bool {
+    match palette {
+        .SingleValue { state } => {
+            if state.to_u64() < kinds.len() { kinds[state.to_u64()] != 0u8 } else { false }
+        },
+        .Indirect { palette: entries, .. } => {
+            for i in 0..entries.len() {
+                let s = entries[i]
+                if s.to_u64() < kinds.len() && kinds[s.to_u64()] != 0u8 {
+                    return true
+                }
+            }
+            false
+        },
+        .Direct { .. } => true,
+    }
+}
+
+priv fn pp_prop_bool(props: [str], values: [str], key: str) -> bool {
+    for i in 0..props.len() {
+        if props[i] == key {
+            return values[i] == "true"
+        }
+    }
+    false
+}
+
+priv fn pp_connect_side(
+    reg: xb_data.BlockRegistry,
+    self_kind: u8,
+    neighbor: u32,
+    side: u64,
+    blocks: [xb_data.BlockRecord],
+) -> bool {
+    if neighbor.to_u64() >= reg.states.len() {
+        return false
+    }
+    let nbid = reg.states[neighbor.to_u64()].block_id.to_u64()
+    if nbid >= blocks.len() {
+        return false
+    }
+    let name = blocks[nbid].name
+    let sturdy = pp_sturdy_face(reg, neighbor, pp_neighbor_face_bit(side))
+    let exception = pp_is_exception(name)
+    if self_kind == 1u8 || self_kind == 2u8 {
+        let same = pp_fence_kind(name) == self_kind
+        let gate = pp_is_gate(name) && pp_gate_aligned(reg, neighbor, side)
+        return (!exception && sturdy) || same || gate
+    }
+    // IronBarsBlock.attachsTo: solid face (not exception), or another
+    // IronBarsBlock (bars/pane), or any wall.
+    (!exception && sturdy) || self_kind == 3u8 && (pp_target_kind(name) == 3u8 || pp_is_wall(name))
+}
+
+/// Precomputes the per-state connection kind table once at pipeline load time
+/// so `finish_chunk_connections_with_kinds` allocates nothing per chunk.
+pub fn build_connect_kinds(resolver: BlockStateResolver) -> Vec<u8> {
+    let .Some(reg) = resolver.registry else { return Vec.new<u8>() }
+    let state_count = reg.states.len()
+    if state_count == 0u64 {
+        return Vec.new<u8>()
+    }
+    let kinds = Vec.filled<u8>(state_count, 0u8)
+    for bi in 0..reg.blocks.len() {
+        let b = reg.blocks[bi]
+        let kind = pp_target_kind(b.name)
+        if kind != 0u8 {
+            for s in b.min_state_id..=b.max_state_id {
+                if s.to_u64() < state_count {
+                    kinds[s.to_u64()] = kind
+                }
+            }
+        }
+    }
+    move kinds
+}
+
+/// Recomputes horizontal fence, iron-bar and glass-pane connections for
+/// newly assembled (not saved/player-edited) columns using a precomputed table.
+pub fn finish_chunk_connections_with_kinds(
+    mut chunk: xb_world_core.ChunkColumn,
+    resolver: BlockStateResolver,
+    kinds: [u8],
+) -> u64 {
+    let .Some(reg) = resolver.registry else { return 0u64 }
+    let state_count = kinds.len()
+    if state_count == 0u64 {
+        return 0u64
+    }
+    let blocks = reg.blocks
+    let changed = 0u64
+    for si in 0..chunk.sections.len() {
+        if !pp_section_may_hold(chunk.sections[si].blocks, kinds) {
+            continue
+        }
+        let y_base = chunk.min_y + (si * 16u64).to_i32()
+        for li in 0..4096u64 {
+            let state = chunk.sections[si].blocks.get_at(li)
+            let self_kind = if state.to_u64() < state_count { kinds[state.to_u64()] } else { 0u8 }
+            if self_kind == 0u8 {
+                continue
+            }
+            let x = li & 15u64
+            let z = (li >> 4) & 15u64
+            let y = y_base + ((li >> 8) & 15u64).to_i32()
+            let .Some(raw_props) = reg.state_props(state) else { continue }
+            let block_id = reg.states[state.to_u64()].block_id.to_u64()
+            let block_name = blocks[block_id].name
+            let old_n = false
+            let old_e = false
+            let old_s = false
+            let old_w = false
+            for i in 0..raw_props.len() {
+                match raw_props[i].0 {
+                    "north" => old_n = raw_props[i].1 == "true",
+                    "east" => old_e = raw_props[i].1 == "true",
+                    "south" => old_s = raw_props[i].1 == "true",
+                    "west" => old_w = raw_props[i].1 == "true",
+                    _ => {},
+                }
+            }
+            let new_n = if z == 0u64 {
+                old_n
+            } else {
+                pp_connect_side(reg, self_kind, chunk.sections[si].get_block(x, (li >> 8) & 15u64, z - 1u64), 0u64, blocks)
+            }
+            let new_e = if x == 15u64 {
+                old_e
+            } else {
+                pp_connect_side(reg, self_kind, chunk.sections[si].get_block(x + 1u64, (li >> 8) & 15u64, z), 1u64, blocks)
+            }
+            let new_s = if z == 15u64 {
+                old_s
+            } else {
+                pp_connect_side(reg, self_kind, chunk.sections[si].get_block(x, (li >> 8) & 15u64, z + 1u64), 2u64, blocks)
+            }
+            let new_w = if x == 0u64 {
+                old_w
+            } else {
+                pp_connect_side(reg, self_kind, chunk.sections[si].get_block(x - 1u64, (li >> 8) & 15u64, z), 3u64, blocks)
+            }
+            if new_n == old_n && new_e == old_e && new_s == old_s && new_w == old_w {
+                continue
+            }
+            let props: Map<str, str> = Map.new()
+            for i in 0..raw_props.len() {
+                let key = raw_props[i].0
+                let value = match key {
+                    "north" => if new_n { "true" } else { "false" },
+                    "east" => if new_e { "true" } else { "false" },
+                    "south" => if new_s { "true" } else { "false" },
+                    "west" => if new_w { "true" } else { "false" },
+                    _ => raw_props[i].1,
+                }
+                props.insert(key.clone(), value.clone())
+            }
+            let .Some(next_state) = reg.state_from_name_and_props(block_name, props) else {
+                continue
+            }
+            if next_state != state {
+                let _ = chunk.set_block(x, y, z, next_state)
+                changed += 1u64
+            }
+        }
+    }
+    changed
+}
+
+/// Recomputes horizontal fence, iron-bar and glass-pane connections for
+/// newly assembled (not saved/player-edited) columns. Returns changed cells.
+pub fn finish_chunk_connections(
+    mut chunk: xb_world_core.ChunkColumn,
+    resolver: BlockStateResolver,
+) -> u64 {
+    let kinds = build_connect_kinds(resolver)
+    finish_chunk_connections_with_kinds(mut chunk, resolver, kinds.view_of())
+}

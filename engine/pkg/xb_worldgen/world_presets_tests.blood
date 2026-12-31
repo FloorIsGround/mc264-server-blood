@@ -1,0 +1,230 @@
+namespace xb_worldgen
+
+priv fn wp_test_data_root() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("XBEICHEN_VANILLA_DATA") is .Some(root) {
+        let ok: bool = try { std.sys.Fs.exists(std.path.join(root, "data/blocks.json"))? } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if ok { return .Some(root) }
+    }
+    let candidates: [str; 4] = [
+        "../.tools/reference/beichen-full-779",
+        ".tools/reference/beichen-full-779",
+        "../../.tools/reference/beichen-full-779",
+        "vanilla-data",
+    ]
+    for i in 0u64..candidates.len() {
+        let root = candidates[i]
+        let ok: bool = try { std.sys.Fs.exists(std.path.join(root, "data/blocks.json"))? } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if ok { return .Some(root.clone()) }
+    }
+    .None
+}
+
+priv fn pp_test_dir_on(reg: view xb_data.BlockRegistry, state: u32, key: str) -> bool {
+    let .Some(ps) = reg.state_props(state) else { return false }
+    for i in 0..ps.len() {
+        if ps[i].0 == key && ps[i].1 == "true" {
+            return true
+        }
+    }
+    false
+}
+
+test "W23 custom flat layers place exact blocks, biome cells, and heightmaps" {
+    let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let layers: Vec<xb_config.FlatLayerSpec> = [
+        xb_config.FlatLayerSpec { block: "minecraft:bedrock", height: 1u32 },
+        xb_config.FlatLayerSpec { block: "minecraft:dirt", height: 2u32 },
+        xb_config.FlatLayerSpec { block: "minecraft:stone", height: 3u32 },
+    ]
+    let col = generate_flat_chunk_from_layers(xb_math.ChunkPos.new(3, -2), layers.view_of(), BIOME_DESERT, resolver)
+    let b = resolver.blocks
+    assert col.pos == xb_math.ChunkPos.new(3, -2)
+    assert col.min_y == -64 && col.max_y() == 320
+    for lz in 0..16u64 {
+        for lx in 0..16u64 {
+            assert col.get_block(lx, -64, lz) == b.bedrock
+            assert col.get_block(lx, -63, lz) == b.dirt
+            assert col.get_block(lx, -62, lz) == b.dirt
+            assert col.get_block(lx, -61, lz) == b.stone
+            assert col.get_block(lx, -60, lz) == b.stone
+            assert col.get_block(lx, -59, lz) == b.stone
+            assert col.get_block(lx, -58, lz) == b.air
+            assert col.world_surface.first_available(lx, lz) == -58
+            assert col.motion_blocking.first_available(lx, lz) == -58
+        }
+    }
+    for si in 0..col.sections.len() {
+        if si == 0u64 {
+            for qy in 0..4u64 {
+                for qz in 0..4u64 {
+                    for qx in 0..4u64 {
+                        assert col.sections[si].get_biome(qx, qy, qz) == BIOME_DESERT
+                    }
+                }
+            }
+        } else {
+            assert col.sections[si].biomes.single_value() == .Some(BIOME_DESERT)
+        }
+    }
+    // Layer heights clamp to the 384-block Overworld height (min_y -64 .. max_y 320).
+    let tall: Vec<xb_config.FlatLayerSpec> = [
+        xb_config.FlatLayerSpec { block: "minecraft:stone", height: 400u32 },
+    ]
+    let col2 = generate_flat_chunk_from_layers(xb_math.ChunkPos.new(0, 0), tall.view_of(), BIOME_PLAINS, resolver)
+    assert col2.get_block(8, -64, 8) == b.stone
+    assert col2.get_block(8, 319, 8) == b.stone
+}
+
+priv fn pp_test_fence_state(reg: view xb_data.BlockRegistry, name: str, n: bool, e: bool, s: bool, w: bool) -> u32 {
+    let props: Map<str, str> = Map.new()
+    props.insert("north", if n { "true" } else { "false" })
+    props.insert("east", if e { "true" } else { "false" })
+    props.insert("south", if s { "true" } else { "false" })
+    props.insert("west", if w { "true" } else { "false" })
+    props.insert("waterlogged", "false")
+    reg.state_from_name_and_props(name, props) ?? 0u32
+}
+
+priv fn pp_test_gate_state(reg: view xb_data.BlockRegistry, facing: str) -> u32 {
+    let props: Map<str, str> = Map.new()
+    props.insert("facing", facing.clone())
+    props.insert("open", "false")
+    props.insert("powered", "false")
+    props.insert("in_wall", "false")
+    reg.state_from_name_and_props("minecraft:oak_fence_gate", props) ?? 0u32
+}
+
+test "W01-W03 fence, nether fence, gate, bars, pane and border connection finishing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let .Some(root) = wp_test_data_root() else { return }
+        let .Ok(reg_owned) = try xb_data.BlockRegistry.load(root) else { assert false; return }
+        let resolver = BlockStateResolver.from_registry(reg_owned)
+        let .Some(reg) = resolver.registry else { assert false; return }
+        let col = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 1, BIOME_PLAINS)
+        let stone = reg.default_state_id("minecraft:stone") ?? 0u32
+        let leaves = reg.default_state_id("minecraft:oak_leaves") ?? 0u32
+        let torch = reg.default_state_id("minecraft:torch") ?? 0u32
+        let oak = "minecraft:oak_fence"
+        let nether = "minecraft:nether_brick_fence"
+        let bars = "minecraft:iron_bars"
+        let pane = "minecraft:glass_pane"
+        let wall = "minecraft:cobblestone_wall"
+
+        // Row y=-60: wooden fence pair + nether fence + stone.
+        let y = -60i32
+        let _ = col.set_block(2, y, 2, pp_test_fence_state(reg, oak, false, false, false, false))
+        let _ = col.set_block(3, y, 2, pp_test_fence_state(reg, oak, false, false, false, false))
+        let _ = col.set_block(2, y, 3, pp_test_fence_state(reg, nether, false, false, false, false))
+        let _ = col.set_block(3, y, 3, stone)
+        let _ = col.set_block(2, y, 4, pp_test_fence_state(reg, oak, false, false, false, false))
+        let _ = col.set_block(2, y, 5, leaves)
+        let _ = col.set_block(3, y, 4, stone)
+        let _ = col.set_block(4, y, 4, torch)
+
+        // Row y=-59: fence gates aligned and misaligned + bars/pane/wall/leaves.
+        let y2 = -59i32
+        let _ = col.set_block(5, y2, 2, pp_test_fence_state(reg, oak, false, false, false, false))
+        let _ = col.set_block(6, y2, 2, pp_test_gate_state(reg, "north")) // Z axis aligned to east/west fence
+        let _ = col.set_block(5, y2, 4, pp_test_fence_state(reg, oak, false, false, false, false))
+        let _ = col.set_block(6, y2, 4, pp_test_gate_state(reg, "east")) // X axis misaligned
+        let _ = col.set_block(8, y2, 2, pp_test_gate_state(reg, "east")) // X axis aligned to north/south fence
+        let _ = col.set_block(8, y2, 3, pp_test_fence_state(reg, oak, false, false, false, false))
+        let _ = col.set_block(10, y2, 2, reg.default_state_id(bars) ?? 0u32)
+        let _ = col.set_block(11, y2, 2, reg.default_state_id(pane) ?? 0u32)
+        let _ = col.set_block(12, y2, 2, reg.default_state_id(wall) ?? 0u32)
+        let _ = col.set_block(11, y2, 3, stone)
+        let _ = col.set_block(10, y2, 3, leaves)
+        let _ = col.set_block(10, y2, 4, reg.default_state_id(pane) ?? 0u32)
+        let _ = col.set_block(11, y2, 4, torch)
+        let _ = col.set_block(12, y2, 4, reg.default_state_id(pane) ?? 0u32)
+        let _ = col.set_block(13, y2, 4, reg.default_state_id(pane) ?? 0u32)
+
+        // Border cells retain pre-existing outward sides.
+        let y3 = -58i32
+        let _ = col.set_block(0, y3, 2, pp_test_fence_state(reg, oak, false, false, false, true))
+        let _ = col.set_block(1, y3, 2, pp_test_fence_state(reg, oak, false, false, false, false))
+        let _ = col.set_block(15, y3, 2, pp_test_fence_state(reg, oak, false, true, false, false))
+        let _ = col.set_block(14, y3, 2, pp_test_fence_state(reg, oak, false, false, false, false))
+
+        let changed = finish_chunk_connections(mut col, resolver)
+        assert changed > 0u64
+        // Second call is a no-op (idempotent).
+        assert finish_chunk_connections(mut col, resolver) == 0u64
+
+        // oak-oak connect both ways, oak does not connect to nether brick fence.
+        assert pp_test_dir_on(reg, col.get_block(2, y, 2), "east")
+        assert pp_test_dir_on(reg, col.get_block(3, y, 2), "west")
+        // Oak at (2,4) does not connect to nether brick fence at (2,3) south side.
+        assert !pp_test_dir_on(reg, col.get_block(2, y, 4), "south")
+        // Nether fence connects to solid stone but not to wooden fence.
+        assert pp_test_dir_on(reg, col.get_block(2, y, 3), "east")
+        assert !pp_test_dir_on(reg, col.get_block(2, y, 3), "north")
+        // Fence vs solid/leaves/torch.
+        assert pp_test_dir_on(reg, col.get_block(2, y, 4), "east")
+        assert !pp_test_dir_on(reg, col.get_block(2, y, 4), "west")
+        assert !pp_test_dir_on(reg, col.get_block(2, y, 4), "north")
+        // Gate alignment.
+        assert pp_test_dir_on(reg, col.get_block(5, y2, 2), "east")
+        assert !pp_test_dir_on(reg, col.get_block(5, y2, 4), "east")
+        assert pp_test_dir_on(reg, col.get_block(8, y2, 3), "north")
+        // Bars / pane connect to each other, bars/pane, walls, and solid.
+        assert pp_test_dir_on(reg, col.get_block(10, y2, 2), "east")
+        assert pp_test_dir_on(reg, col.get_block(11, y2, 2), "west")
+        assert !pp_test_dir_on(reg, col.get_block(10, y2, 2), "south")
+        assert !pp_test_dir_on(reg, col.get_block(10, y2, 4), "east")
+        assert !pp_test_dir_on(reg, col.get_block(12, y2, 4), "west")
+        assert pp_test_dir_on(reg, col.get_block(12, y2, 4), "east")
+        assert pp_test_dir_on(reg, col.get_block(13, y2, 4), "west")
+        // Border outward side preserved; inward side recomputed.
+        assert pp_test_dir_on(reg, col.get_block(0, y3, 2), "west")
+        assert pp_test_dir_on(reg, col.get_block(0, y3, 2), "east")
+        assert pp_test_dir_on(reg, col.get_block(15, y3, 2), "east")
+        assert pp_test_dir_on(reg, col.get_block(15, y3, 2), "west")
+    }
+}
+
+test "W23 worldgen config selects large biomes, amplified, and single biome settings" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let .Some(root) = wp_test_data_root() else { return }
+        let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+        let base = WorldgenConfig.vanilla()
+        let large = base.with_preset(.LargeBiomes, 0u32, true)
+        let .Ok(large_data) = try VanillaPipelineData.load(root, 34, .Overworld, large, resolver) else {
+            assert false
+            return
+        }
+        assert large_data.settings_id == "minecraft:large_biomes"
+        let amp = base.with_preset(.Amplified, 0u32, true)
+        let res2 = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+        let .Ok(amp_data) = try VanillaPipelineData.load(root, 34, .Overworld, amp, res2) else {
+            assert false
+            return
+        }
+        assert amp_data.settings_id == "minecraft:amplified"
+        let single = base.with_preset(.SingleBiome, BIOME_DESERT, true)
+        let res3 = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+        let .Ok(single_data) = try VanillaPipelineData.load(root, 34, .Overworld, single, res3) else {
+            assert false
+            return
+        }
+        assert single_data.single_biome_id == BIOME_DESERT
+        let gc = generate_chunk_vanilla(single_data, 34, .Overworld, single, 0, 0)
+        assert gc.primary_biome == BIOME_DESERT
+        for si in 0..gc.chunk.sections.len() {
+            assert gc.chunk.sections[si].biomes.single_value() == .Some(BIOME_DESERT)
+        }
+        // Structures off keeps normal terrain generation deterministic and valid.
+        let no_struct = base.with_preset(.Normal, 0u32, false)
+        let res4 = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+        let .Ok(ns_data) = try VanillaPipelineData.load(root, 34, .Overworld, no_struct, res4) else {
+            assert false
+            return
+        }
+        let gc_ns = generate_chunk_vanilla(ns_data, 34, .Overworld, no_struct, 0, 0)
+        assert gc_ns.fingerprint != 0u64
+    }
+}

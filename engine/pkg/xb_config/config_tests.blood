@@ -525,3 +525,167 @@ test "P0 signed chat enforce secure profile defaults and toml precedence" {
     assert !toml_off.joining.require_signed_chat
     assert merge_config_texts("/srv", "/srv", .Some("enforce_secure_profile = \"nope\"\n"), .None, .None, .None).is_err()
 }
+
+test "W23 world presets parse all level-type aliases and reject invalid values" {
+    let cases: [(str, WorldPreset); 16] = [
+        ("", .Normal), ("default", .Normal), ("normal", .Normal), ("minecraft:normal", .Normal),
+        ("minecraft:default", .Normal), ("flat", .Flat), ("minecraft:flat", .Flat),
+        ("largebiomes", .LargeBiomes), ("large_biomes", .LargeBiomes),
+        ("minecraft:large_biomes", .LargeBiomes),
+        ("amplified", .Amplified), ("minecraft:amplified", .Amplified),
+        ("single_biome_surface", .SingleBiome), ("minecraft:single_biome_surface", .SingleBiome),
+        ("FLAT", .Flat), ("Minecraft:Amplified", .Amplified),
+    ]
+    for i in 0u64..cases.len() {
+        let (raw, want) = cases[i]
+        let props = "level-type=$raw\n"
+        let cfg = match merge_config_texts("/srv", "/srv", .None, .Some(props), .None, .None) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        assert cfg.world_preset == .Some(want)
+        assert cfg.flat_world == .Some(want is .Flat)
+        let toml = "level_type = \"$raw\"\n"
+        let tcfg = match merge_config_texts("/srv", "/srv", .Some(toml), .None, .None, .None) {
+            .Ok(c) => c,
+            .Err(_) => { assert false; return },
+        }
+        assert tcfg.world_preset == .Some(want)
+        assert tcfg.flat_world == .Some(want is .Flat)
+    }
+    assert merge_config_texts("/srv", "/srv", .None, .Some("level-type=bogus\n"), .None, .None).is_err()
+    assert merge_config_texts("/srv", "/srv", .Some("level_type = \"bogus\"\n"), .None, .None, .None).is_err()
+}
+
+test "W23 flat generator settings parse defaults, custom layers, and strict errors" {
+    let cfg = match merge_config_texts("/srv", "/srv", .None,
+        .Some("level-type=minecraft:flat\n"), .None, .None) {
+        .Ok(c) => c,
+        .Err(_) => { assert false; return },
+    }
+    let .Some(fs) = cfg.flat_settings else { assert false; return }
+    assert fs.biome == "minecraft:plains"
+    assert fs.layers.len() == 3u64
+    assert fs.layers[0].block == "minecraft:bedrock" && fs.layers[0].height == 1u32
+    assert fs.layers[1].block == "minecraft:dirt" && fs.layers[1].height == 2u32
+    assert fs.layers[2].block == "minecraft:grass_block" && fs.layers[2].height == 1u32
+    assert !fs.features && !fs.lakes
+
+    let custom_props = "level-type=flat\ngenerator-settings={\"layers\":[{\"block\":\"minecraft:bedrock\",\"height\":1},{\"block\":\"minecraft:stone\",\"height\":8},{\"block\":\"minecraft:glass\",\"height\":0}],\"biome\":\"minecraft:desert\",\"features\":true,\"lakes\":true,\"structure_overrides\":[\"minecraft:villages\"]}\n"
+    let c2 = match merge_config_texts("/srv", "/srv", .None, .Some(custom_props), .None, .None) {
+        .Ok(c) => c,
+        .Err(_) => { assert false; return },
+    }
+    let .Some(fs2) = c2.flat_settings else { assert false; return }
+    assert fs2.layers.len() == 3u64
+    assert fs2.layers[1].block == "minecraft:stone" && fs2.layers[1].height == 8u32
+    assert fs2.layers[2].height == 0u32
+    assert fs2.biome == "minecraft:desert"
+    assert fs2.features && fs2.lakes && fs2.structures
+
+    let toml_custom = "level_type = \"flat\"\ngenerator_settings = \"{\\\"layers\\\":[{\\\"block\\\":\\\"minecraft:bedrock\\\",\\\"height\\\":2}],\\\"biome\\\":\\\"minecraft:taiga\\\"}\"\n"
+    let c3 = match merge_config_texts("/srv", "/srv", .Some(toml_custom), .None, .None, .None) {
+        .Ok(c) => c,
+        .Err(_) => { assert false; return },
+    }
+    let .Some(fs3) = c3.flat_settings else { assert false; return }
+    assert fs3.layers.len() == 1u64 && fs3.layers[0].height == 2u32
+    assert fs3.biome == "minecraft:taiga"
+
+    // Malformed JSON, invalid types, negative or huge heights, bad block names fail strictly.
+    assert merge_config_texts("/srv", "/srv", .None, .Some("level-type=flat\ngenerator-settings={bad\n"), .None, .None).is_err()
+    assert merge_config_texts("/srv", "/srv", .None, .Some("level-type=flat\ngenerator-settings={\"layers\":[]} trailing\n"), .None, .None).is_err()
+    assert merge_config_texts("/srv", "/srv", .None, .Some("level-type=flat\ngenerator-settings={\"layers\":[{\"block\":\"minecraft:stone\",\"height\":-1}]}\n"), .None, .None).is_err()
+    assert merge_config_texts("/srv", "/srv", .None, .Some("level-type=flat\ngenerator-settings={\"layers\":[{\"block\":\"minecraft:stone\",\"height\":100},{\"block\":\"minecraft:dirt\",\"height\":300}]}\n"), .None, .None).is_err()
+    assert merge_config_texts("/srv", "/srv", .None, .Some("level-type=flat\ngenerator-settings={\"layers\":[{\"block\":\"Bad Block!\",\"height\":1}]}\n"), .None, .None).is_err()
+    assert merge_config_texts("/srv", "/srv", .None, .Some("level-type=flat\ngenerator-settings={\"layers\":[{\"block\":\"minecraft:stone\",\"height\":1.5}]}\n"), .None, .None).is_err()
+    assert merge_config_texts("/srv", "/srv", .None, .Some("level-type=flat\ngenerator-settings={\"features\":\"yes\"}\n"), .None, .None).is_err()
+}
+
+test "W23 single biome generator settings accept object or direct string and reject malformed" {
+    let p_obj = "level-type=minecraft:single_biome_surface\ngenerator-settings={\"biome\":\"minecraft:desert\"}\n"
+    let cfg = match merge_config_texts("/srv", "/srv", .None, .Some(p_obj), .None, .None) {
+        .Ok(c) => c,
+        .Err(_) => { assert false; return },
+    }
+    assert cfg.single_biome == .Some("minecraft:desert")
+    assert cfg.world_preset == .Some(.SingleBiome)
+    assert cfg.flat_world == .Some(false)
+
+    let p_str = "level-type=single_biome_surface\ngenerator-settings=\"minecraft:taiga\"\n"
+    let c2 = match merge_config_texts("/srv", "/srv", .None, .Some(p_str), .None, .None) {
+        .Ok(c) => c,
+        .Err(_) => { assert false; return },
+    }
+    assert c2.single_biome == .Some("minecraft:taiga")
+
+    let p_bare = "level-type=single_biome_surface\ngenerator-settings=minecraft:jagged_peaks\n"
+    let c3 = match merge_config_texts("/srv", "/srv", .None, .Some(p_bare), .None, .None) {
+        .Ok(c) => c,
+        .Err(_) => { assert false; return },
+    }
+    assert c3.single_biome == .Some("minecraft:jagged_peaks")
+
+    assert merge_config_texts("/srv", "/srv", .None, .Some("level-type=single_biome_surface\ngenerator-settings={bad\n"), .None, .None).is_err()
+    assert merge_config_texts("/srv", "/srv", .None, .Some("level-type=single_biome_surface\ngenerator-settings={\"biome\":\"\"}\n"), .None, .None).is_err()
+    assert merge_config_texts("/srv", "/srv", .None, .Some("level-type=single_biome_surface\ngenerator-settings={\"biome\":12}\n"), .None, .None).is_err()
+    assert merge_config_texts("/srv", "/srv", .None, .Some("level-type=single_biome_surface\ngenerator-settings=\"unterminated\n"), .None, .None).is_err()
+}
+
+test "R12 dedicated server property parity parses defaults, values, and bounds" {
+    let props = "allow-flight=true\nallow-nether=false\nenable-command-block=false\nspawn-monsters=false\nspawn-animals=false\nspawn-npcs=false\nplayer-idle-timeout=15\nmax-world-size=29999984\nentity-broadcast-range-percentage=250\nop-permission-level=3\nfunction-permission-level=1\nnetwork-compression-threshold=128\nsync-chunk-writes=false\nrate-limit=7\nmax-tick-time=-1\ngenerate-structures=false\ngenerator-settings={}\n"
+    let cfg = match merge_config_texts("/srv", "/srv", .None, .Some(props), .None, .None) {
+        .Ok(c) => c,
+        .Err(_) => { assert false; return },
+    }
+    assert cfg.allow_flight == .Some(true)
+    assert cfg.allow_nether == .Some(false)
+    assert cfg.enable_command_block == .Some(false)
+    assert cfg.spawn_monsters == .Some(false)
+    assert cfg.spawn_animals == .Some(false)
+    assert cfg.spawn_npcs == .Some(false)
+    assert cfg.player_idle_timeout == .Some(15i32)
+    assert cfg.max_world_size == .Some(29_999_984i32)
+    assert cfg.entity_broadcast_range_percentage == .Some(250i32)
+    assert cfg.op_permission_level == .Some(3u8)
+    assert cfg.function_permission_level == .Some(1u8)
+    assert cfg.compression_threshold == .Some(128i32)
+    assert cfg.sync_chunk_writes == .Some(false)
+    assert cfg.rate_limit == .Some(7i32)
+    assert cfg.max_tick_time == .Some(-1i64)
+    assert cfg.generate_structures == .Some(false)
+    assert cfg.generator_settings == .Some("{}")
+
+    // Defaults when absent.
+    let def = match merge_config_texts("/srv", "/srv", .None, .None, .None, .None) {
+        .Ok(c) => c,
+        .Err(_) => { assert false; return },
+    }
+    assert def.allow_flight == .None && def.allow_nether == .None
+    assert def.enable_command_block == .None && def.spawn_monsters == .None
+    assert def.generate_structures == .None
+
+    // Invalid values and out-of-range bounds are rejected strictly.
+    let bad_keys = [
+        "allow-flight=maybe\n", "allow-nether=maybe\n", "enable-command-block=1\n",
+        "spawn-monsters=yes\n", "spawn-animals=no\n", "spawn-npcs=on\n",
+        "player-idle-timeout=-1\n", "player-idle-timeout=2147483648\n",
+        "max-world-size=0\n", "max-world-size=29999985\n",
+        "entity-broadcast-range-percentage=9\n", "entity-broadcast-range-percentage=1001\n",
+        "op-permission-level=5\n", "op-permission-level=-1\n",
+        "function-permission-level=5\n", "function-permission-level=-1\n",
+        "sync-chunk-writes=maybe\n", "rate-limit=-1\n", "max-tick-time=-2\n",
+        "generate-structures=maybe\n",
+    ]
+    for i in 0u64..bad_keys.len() {
+        assert merge_config_texts("/srv", "/srv", .None, .Some(bad_keys[i].clone()), .None, .None).is_err()
+    }
+    // TOML generate_structures and generator_settings precedence.
+    let tcfg = match merge_config_texts("/srv", "/srv",
+        .Some("generate_structures = false\ngenerator_settings = \"{}\"\n"),
+        .Some("generate-structures=true\n"), .None, .None) {
+        .Ok(c) => c,
+        .Err(_) => { assert false; return },
+    }
+    assert tcfg.generate_structures == .Some(false)
+}

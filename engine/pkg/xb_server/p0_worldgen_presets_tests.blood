@@ -1,0 +1,112 @@
+/// Wave 3B `P0 worldgen` preset/config regressions: custom flat layers and
+/// dedicated property wiring through `ServerConfig`, plus startup generation
+/// for structures-off, SingleBiome, and LargeBiomes presets.
+namespace xb_server
+
+priv fn p0w_test_root() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("XBEICHEN_VANILLA_DATA") is .Some(root) {
+        let ok: bool = try { std.sys.Fs.exists(std.path.join(root, "data/blocks.json"))? } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if ok { return .Some(root) }
+    }
+    let candidates: [str; 4] = [
+        "../.tools/reference/beichen-full-779",
+        ".tools/reference/beichen-full-779",
+        "../../.tools/reference/beichen-full-779",
+        "vanilla-data",
+    ]
+    for i in 0u64..candidates.len() {
+        let root = candidates[i]
+        let ok: bool = try { std.sys.Fs.exists(std.path.join(root, "data/blocks.json"))? } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if ok { return .Some(root.clone()) }
+    }
+    .None
+}
+
+test "P0 worldgen custom flat layers and R12 properties load into ServerConfig and startup chunks" {
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop } {
+        let root = "/p0_flat_cfg"
+        std.sys.Fs.make_dir_all(root)?
+        let props = "level-type=minecraft:flat\ngenerator-settings={\"layers\":[{\"block\":\"minecraft:bedrock\",\"height\":1},{\"block\":\"minecraft:stone\",\"height\":3},{\"block\":\"minecraft:grass_block\",\"height\":1}],\"biome\":\"minecraft:desert\",\"features\":false,\"lakes\":false}\ngenerate-structures=false\nallow-nether=false\nenable-command-block=false\nspawn-monsters=false\nspawn-animals=false\nspawn-npcs=false\nplayer-idle-timeout=12\nmax-world-size=123456\nentity-broadcast-range-percentage=200\nop-permission-level=3\nfunction-permission-level=1\nsync-chunk-writes=false\nrate-limit=5\nmax-tick-time=-1\n"
+        std.sys.write_text("$root/server.properties", props)?
+        let .Ok(cfg) = load_server_config(root, .None, false) else { assert false; return }
+        assert cfg.world_preset == .Flat
+        assert cfg.generator_mode == .Flat
+        assert cfg.generate_structures == false
+        assert cfg.allow_nether == false && !cfg.enable_command_block
+        assert !cfg.spawn_monsters && !cfg.spawn_animals && !cfg.spawn_npcs
+        assert cfg.player_idle_timeout == 12i32
+        assert cfg.max_world_size == 123456i32
+        assert cfg.entity_broadcast_range_percentage == 200i32
+        assert cfg.op_permission_level == 3u8 && cfg.function_permission_level == 1u8
+        assert !cfg.sync_chunk_writes && cfg.rate_limit == 5i32 && cfg.max_tick_time == -1i64
+        let .Some(fs) = cfg.flat_generator_settings else { assert false; return }
+        assert fs.layers.len() == 3u64 && fs.biome == "minecraft:desert"
+        assert !fs.features && !fs.lakes
+        cfg.view_distance = 1u8
+        let srv = ServerState.minimal(cfg)
+        assert !srv.stage9.enabled
+        assert !srv.stage7.gamerules.allow_entering_nether_using_portals
+        assert !srv.stage7.gamerules.command_blocks_work
+        assert !srv.stage7.gamerules.spawn_monsters
+        let pos = xb_math.ChunkPos.new(0, 0)
+        let .Some(col) = srv.world.get_chunk_view(pos) else { assert false; return }
+        for lz in 0..16u64 {
+            for lx in 0..16u64 {
+                assert col.get_block(lx, -64, lz) == DEFAULT_BEDROCK_STATE_ID
+                assert col.get_block(lx, -63, lz) == DEFAULT_STONE_STATE_ID
+                assert col.get_block(lx, -62, lz) == DEFAULT_STONE_STATE_ID
+                assert col.get_block(lx, -61, lz) == DEFAULT_STONE_STATE_ID
+                assert col.get_block(lx, -60, lz) == DEFAULT_GRASS_STATE_ID
+                assert col.get_block(lx, -59, lz) == 0u32
+                assert col.world_surface.first_available(lx, lz) == -59
+            }
+        }
+    }
+}
+
+test "P0 worldgen structures-off SingleBiome and LargeBiomes startup chunks are valid" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let .Some(root) = p0w_test_root() else { return }
+        let presets: [xb_config.WorldPreset; 3] = [.Normal, .SingleBiome, .LargeBiomes]
+        let biomes: [str; 3] = ["", "minecraft:desert", ""]
+        let ids: [u32; 3] = [0u32, xb_worldgen.BIOME_DESERT, 0u32]
+        let structures: [bool; 3] = [false, true, true]
+        let settings_ids: [str; 3] = [
+            "minecraft:overworld", "minecraft:overworld", "minecraft:large_biomes",
+        ]
+        for ci in 0u64..3u64 {
+            let .Ok(vd) = try xb_data.VanillaData.load(root) else { assert false; return }
+            let .Ok(synced) = try xb_synced_reg.SyncedRegistries.load(root) else { assert false; return }
+            let cfg = ServerConfig.default()
+            cfg.vanilla_data_dir = .Some(root.clone())
+            cfg.generator_mode = .Vanilla
+            cfg.world_preset = presets[ci]
+            cfg.single_biome = biomes[ci].clone()
+            cfg.single_biome_id = ids[ci]
+            cfg.generate_structures = structures[ci]
+            cfg.world_seed = 34
+            cfg.dimension = .Overworld
+            cfg.view_distance = 1u8
+            let srv = ServerState.new_live(cfg, move synced, .Some(move vd))
+            s9_load_vanilla_generator(mut srv)
+            assert srv.stage9.vanilla_gen.is_some()
+            let vgen_opt = std.mem.replace(mut srv.stage9.vanilla_gen, .None)
+            let .Some(vgen) = vgen_opt else { assert false; return }
+            assert vgen.data.settings_id == settings_ids[ci]
+            assert vgen.data.generate_structures == structures[ci]
+            let gc = vgen.generate_chunk(0, 0)
+            assert gc.fingerprint != 0u64
+            assert gc.chunk.sections.len() == 24u64
+            if ci == 1u64 {
+                assert gc.primary_biome == xb_worldgen.BIOME_DESERT
+                for si in 0..gc.chunk.sections.len() {
+                    assert gc.chunk.sections[si].biomes.single_value() == .Some(xb_worldgen.BIOME_DESERT)
+                }
+            }
+        }
+    }
+}

@@ -33,6 +33,56 @@ pub enum ForwardingMode {
     Modern
 }
 
+/// Minecraft 26.4.1 world preset selected by `level-type`.
+@derive(Copy, Eq, Hash, Show)
+pub enum WorldPreset {
+    Normal
+    Flat
+    LargeBiomes
+    Amplified
+    SingleBiome
+}
+
+pub fn WorldPreset.as_str(p: WorldPreset) -> str {
+    match p {
+        .Normal => "normal",
+        .Flat => "flat",
+        .LargeBiomes => "large_biomes",
+        .Amplified => "amplified",
+        .SingleBiome => "single_biome_surface",
+    }
+}
+
+pub fn WorldPreset.resource_id(p: WorldPreset) -> str {
+    match p {
+        .Normal => "minecraft:normal",
+        .Flat => "minecraft:flat",
+        .LargeBiomes => "minecraft:large_biomes",
+        .Amplified => "minecraft:amplified",
+        .SingleBiome => "minecraft:single_biome_surface",
+    }
+}
+
+/// One layer in `FlatLevelGeneratorSettings.layers`.
+@derive(Eq, Show)
+pub struct FlatLayerSpec {
+    pub block: str
+    pub height: u32
+}
+
+/// Parsed `minecraft:flat` generator settings.
+@derive(Eq, Show)
+pub struct FlatGeneratorSettings {
+    pub layers: Vec<FlatLayerSpec>
+    pub biome: str
+    pub structures: bool
+    pub lakes: bool
+    pub features: bool
+}
+
+pub const DEFAULT_MAX_WORLD_SIZE: i32 = 29_999_984
+pub const MAX_FLAT_LAYER_HEIGHT: u64 = 384u64
+
 priv enum SecretSource {
     None
     Inline(str)
@@ -76,6 +126,25 @@ pub struct LoadedFileConfig {
     pub level_name: Option<str>
     pub world_seed: Option<i64>
     pub flat_world: Option<bool>
+    pub world_preset: Option<WorldPreset>
+    pub flat_settings: Option<FlatGeneratorSettings>
+    pub single_biome: Option<str>
+    pub generator_settings: Option<str>
+    pub generate_structures: Option<bool>
+    pub allow_flight: Option<bool>
+    pub allow_nether: Option<bool>
+    pub enable_command_block: Option<bool>
+    pub spawn_monsters: Option<bool>
+    pub spawn_animals: Option<bool>
+    pub spawn_npcs: Option<bool>
+    pub player_idle_timeout: Option<i32>
+    pub max_world_size: Option<i32>
+    pub entity_broadcast_range_percentage: Option<i32>
+    pub op_permission_level: Option<u8>
+    pub function_permission_level: Option<u8>
+    pub sync_chunk_writes: Option<bool>
+    pub rate_limit: Option<i32>
+    pub max_tick_time: Option<i64>
     pub hardcore: Option<bool>
     pub pause_when_empty_seconds: Option<i32>
     pub force_gamemode: Option<bool>
@@ -131,6 +200,25 @@ priv fn cfg_new_state(move work_dir: str, move config_dir: str, move config_path
             level_name: .None,
             world_seed: .None,
             flat_world: .None,
+            world_preset: .None,
+            flat_settings: .None,
+            single_biome: .None,
+            generator_settings: .None,
+            generate_structures: .None,
+            allow_flight: .None,
+            allow_nether: .None,
+            enable_command_block: .None,
+            spawn_monsters: .None,
+            spawn_animals: .None,
+            spawn_npcs: .None,
+            player_idle_timeout: .None,
+            max_world_size: .None,
+            entity_broadcast_range_percentage: .None,
+            op_permission_level: .None,
+            function_permission_level: .None,
+            sync_chunk_writes: .None,
+            rate_limit: .None,
+            max_tick_time: .None,
             hardcore: .None,
             pause_when_empty_seconds: .None,
             force_gamemode: .None,
@@ -580,12 +668,297 @@ priv fn cfg_apply_paper_world(mut st: MergeState, text: str) -> Result<(), str> 
     .Ok(())
 }
 
-priv fn cfg_flat_world(raw: str, source: str) -> Result<bool, str> {
+priv fn cfg_parse_world_preset(raw: str, source: str) -> Result<WorldPreset, str> {
     match cfg_ascii_lower(raw.trim()) {
-        "minecraft:flat" | "flat" => .Ok(true),
-        "" | "minecraft:normal" | "normal" | "default" | "minecraft:default" => .Ok(false),
-        _ => .Err("$source: unsupported level type (expected minecraft:normal or minecraft:flat)"),
+        "" | "default" | "normal" | "minecraft:normal" | "minecraft:default" => .Ok(.Normal),
+        "flat" | "minecraft:flat" => .Ok(.Flat),
+        "largebiomes" | "large_biomes" | "minecraft:large_biomes" => .Ok(.LargeBiomes),
+        "amplified" | "minecraft:amplified" => .Ok(.Amplified),
+        "single_biome_surface" | "minecraft:single_biome_surface" => .Ok(.SingleBiome),
+        _ => .Err("$source: unsupported level-type (expected normal, flat, large_biomes, amplified, or single_biome_surface)"),
     }
+}
+
+priv fn cfg_valid_resource_id(raw: str) -> bool {
+    let s = raw.trim()
+    if s.is_empty() || s.len() > 256u64 {
+        return false
+    }
+    let colon = -1i64
+    let has_letter = false
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if b == ':' {
+            if colon >= 0i64 || i == 0u64 || i + 1u64 >= s.len() {
+                return false
+            }
+            colon = i.to_i64()
+        } else if b == '/' {
+            // Slashes are valid only in the path component, never in the namespace.
+            if colon < 0i64 {
+                // Unqualified path may contain '/', unless a ':' appears later; checked below.
+            }
+        } else if b >= 'a' && b <= 'z' {
+            has_letter = true
+        } else if !((b >= '0' && b <= '9') || b == '_' || b == '.' || b == '-') {
+            return false
+        }
+    }
+    if !has_letter || s.contains("..") || s.starts_with("/") || s.ends_with("/") {
+        return false
+    }
+    if colon >= 0i64 {
+        for i in 0u64..colon.to_u64() {
+            if s.byte(i) == '/' {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn cfg_parse_generator_settings_json_flat(raw: str, source: str) -> Result<FlatGeneratorSettings, str> {
+    let text = raw.trim()
+    let layers: Vec<FlatLayerSpec> = Vec.new()
+    let biome = "minecraft:plains"
+    let structures = false
+    let lakes = false
+    let features = false
+    if text.is_empty() || text == "{}" {
+        layers.push(FlatLayerSpec { block: "minecraft:bedrock", height: 1u32 })
+        layers.push(FlatLayerSpec { block: "minecraft:dirt", height: 2u32 })
+        layers.push(FlatLayerSpec { block: "minecraft:grass_block", height: 1u32 })
+        return .Ok(FlatGeneratorSettings {
+            layers: move layers, biome: biome.clone(), structures: true, lakes: false, features: false,
+        })
+    }
+    let bytes: [u8] = text
+    let root = std.json.Cursor.new(bytes)
+    let kind_res: Result<std.json.Kind, str> = try {
+        .Ok(root.kind()?)
+    } catch {
+        std.json.Bad { .. } => .Err("$source: invalid JSON in generator-settings"),
+    }
+    let root_kind = kind_res?
+    if root_kind != .Object {
+        return .Err("$source: generator-settings must be a JSON object")
+    }
+    let checker = std.json.Cursor.new(bytes)
+    let valid_res: Result<bool, str> = try {
+        checker.skip_value()?
+        .Ok(checker.at_end())
+    } catch {
+        std.json.Bad { .. } => .Err("$source: malformed JSON in generator-settings"),
+    }
+    if !valid_res? {
+        return .Err("$source: trailing content after JSON object in generator-settings")
+    }
+    let has_layers = false
+    let total: u64 = 0u64
+    let opt_layers_res: Result<Option<std.json.Cursor>, str> = try {
+        .Ok(root.opt_field("layers")?)
+    } catch {
+        std.json.Bad { .. } => .Err("$source: malformed generator-settings layers"),
+    }
+    if opt_layers_res? is .Some(lc) {
+        let lk_res: Result<std.json.Kind, str> = try { .Ok(lc.kind()?) } catch {
+            std.json.Bad { .. } => .Err("$source: invalid generator-settings layers array"),
+        }
+        if lk_res? != .Array {
+            return .Err("$source: generator-settings layers must be an array")
+        }
+        has_layers = true
+        let cur = lc
+        loop {
+            let elem_res: Result<Option<std.json.Cursor>, str> = try { .Ok(cur.next_elem()?) } catch {
+                std.json.Bad { .. } => .Err("$source: malformed generator-settings layer"),
+            }
+            let elem_opt = elem_res?
+            let .Some(elem) = elem_opt else { break }
+            let ek_res: Result<std.json.Kind, str> = try { .Ok(elem.kind()?) } catch {
+                std.json.Bad { .. } => .Err("$source: invalid generator-settings layer"),
+            }
+            if ek_res? != .Object {
+                return .Err("$source: generator-settings layer must be a JSON object")
+            }
+            let block_res: Result<Option<std.json.Cursor>, str> = try { .Ok(elem.opt_field("block")?) } catch {
+                std.json.Bad { .. } => .Err("$source: malformed layer block"),
+            }
+            let .Some(block_c) = block_res? else {
+                return .Err("$source: generator-settings layer is missing block")
+            }
+            let bk_res: Result<std.json.Kind, str> = try { .Ok(block_c.kind()?) } catch {
+                std.json.Bad { .. } => .Err("$source: invalid layer block"),
+            }
+            if bk_res? != .Str {
+                return .Err("$source: generator-settings layer block must be a string")
+            }
+            let block_res2: Result<str, str> = try { .Ok(block_c.as_str()?) } catch {
+                std.json.Bad { .. } => .Err("$source: invalid layer block string"),
+            }
+            let block = block_res2?
+            if !cfg_valid_resource_id(block) {
+                return .Err("$source: invalid block name in generator-settings layer")
+            }
+            let height_res: Result<Option<std.json.Cursor>, str> = try { .Ok(elem.opt_field("height")?) } catch {
+                std.json.Bad { .. } => .Err("$source: malformed layer height"),
+            }
+            let .Some(height_c) = height_res? else {
+                return .Err("$source: generator-settings layer is missing height")
+            }
+            let hk_res: Result<std.json.Kind, str> = try { .Ok(height_c.kind()?) } catch {
+                std.json.Bad { .. } => .Err("$source: invalid layer height"),
+            }
+            if hk_res? != .Number {
+                return .Err("$source: generator-settings layer height must be an integer")
+            }
+            let h_res: Result<i64, str> = try { .Ok(height_c.as_i64()?) } catch {
+                std.json.Bad { .. } => .Err("$source: generator-settings layer height must be an integer"),
+            }
+            let h = h_res?
+            if h < 0i64 || h > MAX_FLAT_LAYER_HEIGHT.to_i64() {
+                return .Err("$source: generator-settings layer height must be in 0..=$MAX_FLAT_LAYER_HEIGHT")
+            }
+            total += h.to_u64()
+            if total > MAX_FLAT_LAYER_HEIGHT {
+                return .Err("$source: generator-settings layer heights must sum to at most $MAX_FLAT_LAYER_HEIGHT")
+            }
+            layers.push(FlatLayerSpec { block: block.clone(), height: h.to_u32() })
+        }
+    }
+    if !has_layers || layers.is_empty() {
+        layers.push(FlatLayerSpec { block: "minecraft:bedrock", height: 1u32 })
+        layers.push(FlatLayerSpec { block: "minecraft:dirt", height: 2u32 })
+        layers.push(FlatLayerSpec { block: "minecraft:grass_block", height: 1u32 })
+    }
+    let biome_res: Result<Option<std.json.Cursor>, str> = try { .Ok(root.opt_field("biome")?) } catch {
+        std.json.Bad { .. } => .Err("$source: malformed generator-settings biome"),
+    }
+    if biome_res? is .Some(bc) {
+        let b_ok_res: Result<str, str> = try {
+            if bc.kind()? != .Str { .Err("$source: generator-settings biome must be a string") }
+            else { .Ok(bc.as_str()?) }
+        } catch {
+            std.json.Bad { .. } => .Err("$source: invalid generator-settings biome"),
+        }
+        let b = b_ok_res?
+        if !cfg_valid_resource_id(b) {
+            return .Err("$source: invalid biome id in generator-settings")
+        }
+        biome = b.clone()
+    }
+    let features_res: Result<bool, str> = try { .Ok(root.bool_or("features", false)?) } catch {
+        std.json.Bad { .. } => .Err("$source: generator-settings features must be a boolean"),
+    }
+    features = features_res?
+    let lakes_res: Result<bool, str> = try { .Ok(root.bool_or("lakes", false)?) } catch {
+        std.json.Bad { .. } => .Err("$source: generator-settings lakes must be a boolean"),
+    }
+    lakes = lakes_res?
+    let opt_so_res: Result<Option<std.json.Cursor>, str> = try { .Ok(root.opt_field("structure_overrides")?) } catch {
+        std.json.Bad { .. } => .Err("$source: malformed structure_overrides"),
+    }
+    if opt_so_res? is .Some(sc) {
+        let sk_res: Result<std.json.Kind, str> = try { .Ok(sc.kind()?) } catch {
+            std.json.Bad { .. } => .Err("$source: invalid structure_overrides"),
+        }
+        let sk = sk_res?
+        if sk == .Array {
+            let count: u64 = 0u64
+            let cur = sc
+            loop {
+                let el_res: Result<Option<std.json.Cursor>, str> = try { .Ok(cur.next_elem()?) } catch {
+                    std.json.Bad { .. } => .Err("$source: malformed structure_overrides array"),
+                }
+                let el = el_res?
+                if el.is_none() { break }
+                count += 1u64
+            }
+            structures = count > 0u64
+        } else if sk == .Str {
+            let sv_res: Result<str, str> = try { .Ok(sc.as_str()?) } catch {
+                std.json.Bad { .. } => .Err("$source: invalid structure_overrides string"),
+            }
+            structures = !sv_res?.is_empty()
+        } else if sk == .Null {
+            structures = false
+        } else {
+            return .Err("$source: structure_overrides must be a string or array")
+        }
+    }
+    .Ok(FlatGeneratorSettings { layers: move layers, biome: biome.clone(), structures, lakes, features })
+}
+
+priv fn cfg_parse_generator_settings_json_single(raw: str, source: str) -> Result<str, str> {
+    let text = raw.trim()
+    if text.is_empty() || text == "{}" {
+        return .Ok("minecraft:plains")
+    }
+    if !text.starts_with("{") && !text.starts_with("\"") {
+        if cfg_valid_resource_id(text) {
+            return .Ok(text.clone())
+        }
+        return .Err("$source: invalid generator-settings for single_biome_surface")
+    }
+    let bytes: [u8] = text
+    let root = std.json.Cursor.new(bytes)
+    let kind_res: Result<std.json.Kind, str> = try { .Ok(root.kind()?) } catch {
+        std.json.Bad { .. } => .Err("$source: invalid JSON in generator-settings"),
+    }
+    let k = kind_res?
+    if k == .Str {
+        let checker = std.json.Cursor.new(bytes)
+        let valid_res: Result<bool, str> = try {
+            checker.skip_value()?
+            .Ok(checker.at_end())
+        } catch {
+            std.json.Bad { .. } => .Err("$source: malformed JSON in generator-settings"),
+        }
+        if !valid_res? {
+            return .Err("$source: trailing content in generator-settings")
+        }
+        let s_r: Result<str, str> = try { .Ok(root.as_str()?) } catch {
+            std.json.Bad { .. } => .Err("$source: invalid biome string in generator-settings"),
+        }
+        let b = s_r?
+        if !cfg_valid_resource_id(b) {
+            return .Err("$source: invalid biome id in generator-settings")
+        }
+        return .Ok(b)
+    }
+    if k == .Object {
+        let checker = std.json.Cursor.new(bytes)
+        let valid_res: Result<bool, str> = try {
+            checker.skip_value()?
+            .Ok(checker.at_end())
+        } catch {
+            std.json.Bad { .. } => .Err("$source: malformed JSON in generator-settings"),
+        }
+        if !valid_res? {
+            return .Err("$source: trailing content after JSON object in generator-settings")
+        }
+        let opt_res: Result<Option<std.json.Cursor>, str> = try { .Ok(root.opt_field("biome")?) } catch {
+            std.json.Bad { .. } => .Err("$source: malformed generator-settings biome"),
+        }
+        if opt_res? is .Some(bc) {
+            let b_res: Result<str, str> = try {
+                if bc.kind()? != .Str { .Err("$source: generator-settings biome must be a string") }
+                else { .Ok(bc.as_str()?) }
+            } catch {
+                std.json.Bad { .. } => .Err("$source: invalid generator-settings biome"),
+            }
+            let b = b_res?
+            if !cfg_valid_resource_id(b) {
+                return .Err("$source: invalid biome id in generator-settings")
+            }
+            return .Ok(b)
+        }
+        return .Ok("minecraft:plains")
+    }
+    if cfg_valid_resource_id(text) {
+        return .Ok(text.clone())
+    }
+    .Err("$source: invalid generator-settings for single_biome_surface")
 }
 
 priv fn cfg_apply_properties(mut st: MergeState, text: str) -> Result<(), str> {
@@ -619,7 +992,55 @@ priv fn cfg_apply_properties(mut st: MergeState, text: str) -> Result<(), str> {
                 st.out.world_seed = .Some(seed)
             }
         } else if key == "level-type" {
-            st.out.flat_world = .Some(cfg_flat_world(val, SERVER_PROPERTIES_FILE)?)
+            let preset = cfg_parse_world_preset(val, SERVER_PROPERTIES_FILE)?
+            st.out.world_preset = .Some(preset)
+            st.out.flat_world = .Some(preset is .Flat)
+        } else if key == "generator-settings" {
+            st.out.generator_settings = .Some(val.clone())
+        } else if key == "generate-structures" {
+            st.out.generate_structures = .Some(cfg_parse_strict_bool(val, SERVER_PROPERTIES_FILE, key)?)
+        } else if key == "allow-flight" {
+            st.out.allow_flight = .Some(cfg_parse_strict_bool(val, SERVER_PROPERTIES_FILE, key)?)
+        } else if key == "allow-nether" {
+            st.out.allow_nether = .Some(cfg_parse_strict_bool(val, SERVER_PROPERTIES_FILE, key)?)
+        } else if key == "enable-command-block" {
+            st.out.enable_command_block = .Some(cfg_parse_strict_bool(val, SERVER_PROPERTIES_FILE, key)?)
+        } else if key == "spawn-monsters" {
+            st.out.spawn_monsters = .Some(cfg_parse_strict_bool(val, SERVER_PROPERTIES_FILE, key)?)
+        } else if key == "spawn-animals" {
+            st.out.spawn_animals = .Some(cfg_parse_strict_bool(val, SERVER_PROPERTIES_FILE, key)?)
+        } else if key == "spawn-npcs" {
+            st.out.spawn_npcs = .Some(cfg_parse_strict_bool(val, SERVER_PROPERTIES_FILE, key)?)
+        } else if key == "player-idle-timeout" {
+            let n = cfg_parse_strict_i64(val, SERVER_PROPERTIES_FILE, key)?
+            let ok_n = cfg_validate_range(n, 0i64, 2_147_483_647i64, SERVER_PROPERTIES_FILE, key)?
+            st.out.player_idle_timeout = .Some(ok_n.to_i32())
+        } else if key == "max-world-size" {
+            let n = cfg_parse_strict_i64(val, SERVER_PROPERTIES_FILE, key)?
+            let ok_n = cfg_validate_range(n, 1i64, 29_999_984i64, SERVER_PROPERTIES_FILE, key)?
+            st.out.max_world_size = .Some(ok_n.to_i32())
+        } else if key == "entity-broadcast-range-percentage" {
+            let n = cfg_parse_strict_i64(val, SERVER_PROPERTIES_FILE, key)?
+            let ok_n = cfg_validate_range(n, 10i64, 1000i64, SERVER_PROPERTIES_FILE, key)?
+            st.out.entity_broadcast_range_percentage = .Some(ok_n.to_i32())
+        } else if key == "op-permission-level" {
+            let n = cfg_parse_strict_i64(val, SERVER_PROPERTIES_FILE, key)?
+            let ok_n = cfg_validate_range(n, 0i64, 4i64, SERVER_PROPERTIES_FILE, key)?
+            st.out.op_permission_level = .Some(ok_n.to_u8())
+        } else if key == "function-permission-level" {
+            let n = cfg_parse_strict_i64(val, SERVER_PROPERTIES_FILE, key)?
+            let ok_n = cfg_validate_range(n, 0i64, 4i64, SERVER_PROPERTIES_FILE, key)?
+            st.out.function_permission_level = .Some(ok_n.to_u8())
+        } else if key == "sync-chunk-writes" {
+            st.out.sync_chunk_writes = .Some(cfg_parse_strict_bool(val, SERVER_PROPERTIES_FILE, key)?)
+        } else if key == "rate-limit" {
+            let n = cfg_parse_strict_i64(val, SERVER_PROPERTIES_FILE, key)?
+            let ok_n = cfg_validate_range(n, 0i64, 2_147_483_647i64, SERVER_PROPERTIES_FILE, key)?
+            st.out.rate_limit = .Some(ok_n.to_i32())
+        } else if key == "max-tick-time" {
+            let n = cfg_parse_strict_i64(val, SERVER_PROPERTIES_FILE, key)?
+            let ok_n = cfg_validate_range(n, -1i64, 9_223_372_036_854_775_807i64, SERVER_PROPERTIES_FILE, key)?
+            st.out.max_tick_time = .Some(ok_n)
         } else if key == "level-name" {
             let cleaned = cfg_validate_path_value(val.trim(), SERVER_PROPERTIES_FILE, "level-name")?
             st.out.world_dir = .Some(cfg_join_path(st.out.work_dir, cleaned))
@@ -858,7 +1279,15 @@ priv fn cfg_apply_toml(mut st: MergeState, text: str) -> Result<(), str> {
     }
     if toml_get_child(doc, root, "level_type") is .Some(nid) {
         let raw = cfg_toml_require_str(doc, nid, "level_type")?
-        st.out.flat_world = .Some(cfg_flat_world(raw, SERVER_TOML_FILE)?)
+        let preset = cfg_parse_world_preset(raw, SERVER_TOML_FILE)?
+        st.out.world_preset = .Some(preset)
+        st.out.flat_world = .Some(preset is .Flat)
+    }
+    if toml_get_child(doc, root, "generator_settings") is .Some(nid) {
+        st.out.generator_settings = .Some(cfg_toml_require_str(doc, nid, "generator_settings")?)
+    }
+    if toml_get_child(doc, root, "generate_structures") is .Some(nid) {
+        st.out.generate_structures = .Some(cfg_toml_require_bool(doc, nid, "generate_structures")?)
     }
     if toml_get_child(doc, root, "level_seed") is .Some(nid) {
         if toml_get_i64(doc, nid) is .Some(v) {
@@ -951,6 +1380,18 @@ priv fn cfg_apply_toml(mut st: MergeState, text: str) -> Result<(), str> {
 priv fn cfg_finalize(move st: MergeState, resolve_velocity_secret: bool) -> Result<LoadedFileConfig, str> {
     if st.out.hardcore is .Some(true) {
         st.out.difficulty = .Some(3u8)
+    }
+    let preset = st.out.world_preset ?? match st.out.flat_world {
+        .Some(true) => .Flat,
+        _ => .Normal,
+    }
+    let raw_settings = st.out.generator_settings ?? "{}"
+    if preset is .Flat {
+        let parsed = cfg_parse_generator_settings_json_flat(raw_settings, SERVER_PROPERTIES_FILE)?
+        st.out.flat_settings = .Some(move parsed)
+    } else if preset is .SingleBiome {
+        let biome = cfg_parse_generator_settings_json_single(raw_settings, SERVER_PROPERTIES_FILE)?
+        st.out.single_biome = .Some(move biome)
     }
 
     let is_modern = match st.out.forwarding {
