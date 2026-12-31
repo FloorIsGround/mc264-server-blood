@@ -112,6 +112,69 @@ priv fn pb_uuid_eq(a: xb_proto.Uuid, b: xb_proto.Uuid) -> bool {
     a.hi == b.hi && a.lo == b.lo
 }
 
+priv fn pb_mob_eid_alive(srv: ServerState, ueid: u32) -> bool {
+    if srv.stage8.mobs.row_of(ueid) is .Some(row) {
+        let v = srv.stage8.mobs.hot.view_of()
+        return row < srv.stage8.mobs.hot.len() && v.alive[row]
+    }
+    false
+}
+
+/// Live mob, vehicle or extra with `u` in dimension `dcode`, if loaded.
+priv fn pb_find_entity_by_uuid_in_dim(srv: ServerState, u: xb_proto.Uuid, dcode: u8) -> Option<u32> {
+    let v = srv.stage8.mobs.hot.view_of()
+    let n = srv.stage8.mobs.hot.len()
+    for i in 0..n {
+        if !v.alive[i] {
+            continue
+        }
+        let ueid = v.entity_id[i]
+        if (srv.stage8.entity_dims.lookup(ueid.cast_signed()) ?? 0u8) != dcode {
+            continue
+        }
+        if pb_uuid_eq(entity_uuid(srv, ueid), u) {
+            return .Some(ueid)
+        }
+    }
+    for i in 0..srv.stage8.extras.len() {
+        let e = srv.stage8.extras[i]
+        if !e.alive || e.dim != dcode {
+            continue
+        }
+        let ueid = e.entity_id.cast_unsigned()
+        if pb_uuid_eq(entity_uuid(srv, ueid), u) {
+            return .Some(ueid)
+        }
+    }
+    .None
+}
+
+/// Resolves deferred entity leashes whose holder finished loading, dropping
+/// entries for removed mobs or mobs that already have a live leash.
+pub fn pb_resolve_pending_leashes(mut srv: ServerState) {
+    if srv.stage8.pending_leash_uuids.is_empty() {
+        return
+    }
+    let keys = srv.stage8.pending_leash_uuids.keys_view()
+    let done: Vec<u32> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        let meid = keys[i]
+        let .Some(target) = srv.stage8.pending_leash_uuids.lookup(meid) else { continue }
+        if srv.stage8.mobs.leashed_to.contains(meid) || !pb_mob_eid_alive(srv, meid) {
+            done.push(meid)
+            continue
+        }
+        let dim = srv.stage8.entity_dims.lookup(meid.cast_signed()) ?? 0u8
+        if pb_find_entity_by_uuid_in_dim(srv, target, dim) is .Some(holder) {
+            srv.stage8.mobs.leashed_to.insert(meid, holder)
+            done.push(meid)
+        }
+    }
+    for i in 0..done.len() {
+        let _ = srv.stage8.pending_leash_uuids.remove(done[i])
+    }
+}
+
 priv fn pb_nbt_entity_has_uuid(comp: xb_nbt.NbtCompound, u: xb_proto.Uuid, depth: u32) -> bool {
     if depth > 64u32 {
         return false
@@ -1798,6 +1861,7 @@ priv fn pb_save_dim_world(
         .None => .None,
     }
     let empty_be: Vec<xb_nbt.NbtCompound> = Vec.new()
+    let last_update: i64 = srv.initial_world_time + srv.tick.cast_signed()
     for ki in 0..keys.len() {
         let key = keys[ki]
         if pb_is_unreadable_dcode(srv, dcode, key) {
@@ -1820,7 +1884,6 @@ priv fn pb_save_dim_world(
             },
         }
         let inhabited: i64 = 0i64
-        let last_update: i64 = 0i64
         let status: str = xb_anvil.DEFAULT_CHUNK_STATUS.clone()
         let extra_root = xb_nbt.NbtCompound.new()
         let stored_root_opt: Option<xb_nbt.NbtCompound> = .None
@@ -1830,7 +1893,6 @@ priv fn pb_save_dim_world(
             let stored_status = r.get_str("status") ?? (r.get_str("Status") ?? xb_anvil.DEFAULT_CHUNK_STATUS.clone())
             if xb_anvil.status_has_blocks(stored_status) {
                 inhabited = r.get_long("InhabitedTime") ?? 0i64
-                last_update = r.get_long("LastUpdate") ?? 0i64
                 let rkeys = r.keys_view()
                 for j in 0..rkeys.len() {
                     let rk = rkeys[j]
@@ -2111,10 +2173,10 @@ pub fn pb_apply_vehicle_items_nbt(mut srv: ServerState, ueid: u32, comp: xb_nbt.
         .Some(v) => v.clone(),
         .None => return,
     }
-    let items = pb_parse_vehicle_items(srv, comp)
-    if items.is_empty() {
+    if !comp.contains("Items") {
         return
     }
+    let items = pb_parse_vehicle_items(srv, comp)
     let slots: u64 = if vk.ends_with("hopper_minecart") {
         5u64
     } else if vk.ends_with("chest_minecart") || vk.ends_with("_chest_boat") || vk.ends_with("_chest_raft") {
@@ -2126,14 +2188,21 @@ pub fn pb_apply_vehicle_items_nbt(mut srv: ServerState, ueid: u32, comp: xb_nbt.
         let eid = ueid.cast_signed()
         s6_cart_ensure(mut srv, eid, slots)
         if srv.stage6.cart_items.remove(eid) is .Some(slots_vec) {
-            let n = if items.len() < slots_vec.len() { items.len() } else { slots_vec.len() }
-            for i in 0..n {
-                slots_vec[i] = xb_menu.clone_stack(items[i])
+            for i in 0..slots_vec.len() {
+                if i < items.len() {
+                    slots_vec[i] = xb_menu.clone_stack(items[i])
+                } else {
+                    slots_vec[i] = xb_menu.ItemStack.empty()
+                }
             }
             srv.stage6.cart_items.insert(eid, move slots_vec)
         }
     }
-    srv.stage8.vehicle_items.insert(ueid, move items)
+    if items.is_empty() {
+        let _ = srv.stage8.vehicle_items.remove(ueid)
+    } else {
+        srv.stage8.vehicle_items.insert(ueid, move items)
+    }
 }
 
 priv fn pb_parse_vehicle_items(srv: ServerState, comp: xb_nbt.NbtCompound) -> Vec<xb_menu.ItemStack> {
@@ -2260,21 +2329,28 @@ priv fn pb_load_vehicle_entity(
     if !vitems.is_empty() {
         srv.stage8.vehicle_items.insert(ueid, move vitems)
     }
-    if norm == "minecraft:hopper_minecart" || norm == "minecraft:chest_minecart" {
+    let container_vehicle = norm == "minecraft:hopper_minecart" || norm == "minecraft:chest_minecart"
+        || norm.ends_with("_chest_boat") || norm.ends_with("_chest_raft")
+    if container_vehicle {
         let slots = if norm == "minecraft:hopper_minecart" { 5u64 } else { 27u64 }
         if !srv.stage6.cart_items.contains(ueid.cast_signed()) {
             s6_cart_ensure(mut srv, ueid.cast_signed(), slots)
         }
         if srv.stage8.vehicle_items.get_cloned(ueid) is .Some(items) {
             if srv.stage6.cart_items.remove(ueid.cast_signed()) is .Some(slots_vec) {
-                let n = if items.len() < slots_vec.len() { items.len() } else { slots_vec.len() }
-                for i in 0..n {
-                    slots_vec[i] = xb_menu.clone_stack(items[i])
+                for i in 0..slots_vec.len() {
+                    if i < items.len() {
+                        slots_vec[i] = xb_menu.clone_stack(items[i])
+                    } else {
+                        slots_vec[i] = xb_menu.ItemStack.empty()
+                    }
                 }
                 srv.stage6.cart_items.insert(ueid.cast_signed(), move slots_vec)
             }
         }
-        s8_veh_sync_container(mut srv, ueid)
+        if norm == "minecraft:hopper_minecart" || norm == "minecraft:chest_minecart" {
+            s8_veh_sync_container(mut srv, ueid)
+        }
     }
     if norm == "minecraft:furnace_minecart" {
         let fuel = pb_get_i32_any(comp, "Fuel") ?? 0i32
@@ -2425,6 +2501,10 @@ priv fn pb_load_extra_entity(
                 && xb_math.floor_f64(ex.y) == by
                 && xb_math.floor_f64(ex.z) == bz
             {
+                srv.stage7.extra_summon_nbt.insert(
+                    ex.entity_id.cast_unsigned(),
+                    xb_nbt.clone_compound(comp),
+                )
                 return .Some(ex.entity_id)
             }
         }
@@ -2452,6 +2532,20 @@ priv fn pb_load_extra_entity(
 }
 
 priv fn pb_load_entity_compound(
+    mut srv: ServerState,
+    norm: str,
+    comp: xb_nbt.NbtCompound,
+    dcode: u8,
+) -> Option<i32> {
+    let prev_dim = srv.stage8.pending_dim
+    srv.stage8.pending_dim = dcode
+    let res = pb_load_entity_compound_inner(mut srv, norm, comp, dcode)
+    srv.stage8.pending_dim = prev_dim
+    pb_resolve_pending_leashes(mut srv)
+    res
+}
+
+priv fn pb_load_entity_compound_inner(
     mut srv: ServerState,
     norm: str,
     comp: xb_nbt.NbtCompound,
@@ -2562,17 +2656,20 @@ pub fn persistence_on_chunk_loaded(
             pb_load_passengers(mut srv, eid, comp, dcode, 1u32)
         }
         srv.stage8.pending_dim = prev_dim
+        pb_resolve_pending_leashes(mut srv)
         mark_entity_chunk_dirty(mut srv, dcode, key)
     }
     let root: str = ""
     if srv.anvil is .Some(store) {
         root = store.root_dir.clone()
     } else {
+        pb_resolve_pending_leashes(mut srv)
         return
     }
     let layout = xb_anvil.WorldLayout.resolve(root) catch {
         err => {
             srv.log_line("entity chunk load error: cannot resolve world layout: ${std.text.show(err)}")
+            pb_resolve_pending_leashes(mut srv)
             return
         },
     }
@@ -2585,17 +2682,25 @@ pub fn persistence_on_chunk_loaded(
         if has_live && !dirty_for_dim {
             mark_entity_chunk_dirty(mut srv, dcode, key)
         }
+        pb_resolve_pending_leashes(mut srv)
         return
     }
     let dd = layout.dim_dirs(dcode)
     let nbt_opt = xb_anvil.read_region_chunk_nbt(dd.entities_dir, pos) catch {
         err => {
             srv.log_line("entity chunk load error at (${pos.x},${pos.z}): ${std.text.show(err)}")
+            pb_resolve_pending_leashes(mut srv)
             return
         },
     }
-    let .Some(named) = nbt_opt else { return }
-    let .Some(list) = named.root.get_list("Entities") else { return }
+    let .Some(named) = nbt_opt else {
+        pb_resolve_pending_leashes(mut srv)
+        return
+    }
+    let .Some(list) = named.root.get_list("Entities") else {
+        pb_resolve_pending_leashes(mut srv)
+        return
+    }
     let loaded_any = false
     let duplicate_seen = false
     let prev_dim = srv.stage8.pending_dim
@@ -2613,6 +2718,7 @@ pub fn persistence_on_chunk_loaded(
         loaded_any = true
     }
     srv.stage8.pending_dim = prev_dim
+    pb_resolve_pending_leashes(mut srv)
     if loaded_any || duplicate_seen {
         mark_entity_chunk_dirty(mut srv, dcode, key)
     }
@@ -2713,11 +2819,52 @@ priv fn pb_put_live_mob_state(mut c: xb_nbt.NbtCompound, srv: ServerState, eid_u
         // Written above from the same live values, or not part of saved data.
         match k {
             "id" | "Pos" | "Motion" | "Rotation" | "FallDistance" | "NoAI" | "Age" | "OnGround" | "Health"
-            | "PersistenceRequired" | "Invulnerable" | "UUID" | "Passengers" => continue,
+            | "PersistenceRequired" | "Invulnerable" | "UUID" | "Passengers" | "leash" => continue,
             _ => {},
         }
         if live.get_cloned(k) is .Some(tag) {
             c.insert(k.clone(), move tag)
+        }
+    }
+}
+
+/// Writes a container vehicle's authoritative live slots (`stage6.cart_items`
+/// first, then the `vehicle_items` mirror), honoring an unopened loot table.
+priv fn pb_write_vehicle_items_nbt(srv: ServerState, eid_u: u32, mut c: xb_nbt.NbtCompound) {
+    let kind_name = match srv.stage8.vehicle_kinds.lookup(eid_u) {
+        .Some(v) => v.clone(),
+        .None => "",
+    }
+    let container = kind_name == "minecraft:chest_minecart" || kind_name == "minecraft:hopper_minecart"
+        || kind_name.ends_with("_chest_boat") || kind_name.ends_with("_chest_raft")
+    if !container {
+        return
+    }
+    if c.contains("LootTable") && s8_veh_is_chest(srv, eid_u) {
+        let _ = c.remove("Items")
+        return
+    }
+    let eid = eid_u.cast_signed()
+    let from_cart = srv.stage6.cart_items.get_cloned(eid)
+    let from_vehicle = srv.stage8.vehicle_items.get_cloned(eid_u)
+    let _ = c.remove("Items")
+    let items_opt: Option<Vec<xb_menu.ItemStack>> = match from_cart {
+        .Some(v) => .Some(v),
+        .None => from_vehicle,
+    }
+    if items_opt is .Some(items) {
+        let list = xb_nbt.NbtList.new()
+        for i in 0..items.len() {
+            let stack = xb_menu.clone_stack(items[i])
+            if xb_menu.is_empty(stack) {
+                continue
+            }
+            let st = s7_item_stack_compound(srv, stack)
+            st.put_byte("Slot", i.to_i8())
+            list.push(.Compound(st))
+        }
+        if list.len() > 0u64 {
+            c.put_list("Items", move list)
         }
     }
 }
@@ -2752,21 +2899,7 @@ priv fn pb_mob_nbt(
             vc.put_bool("FlippedRotation", false)
             vc.put_bool("HasTicked", false)
         }
-        if srv.stage8.vehicle_items.get_cloned(eid_u) is .Some(items) {
-            let list = xb_nbt.NbtList.new()
-            for i in 0..items.len() {
-                let stack = xb_menu.clone_stack(items[i])
-                if xb_menu.is_empty(stack) {
-                    continue
-                }
-                let st = s7_item_stack_compound(srv, stack)
-                st.put_byte("Slot", i.to_i8())
-                list.push(.Compound(st))
-            }
-            if list.len() > 0u64 {
-                vc.put_list("Items", move list)
-            }
-        }
+        pb_write_vehicle_items_nbt(srv, eid_u, mut vc)
         if srv.stage8.vehicle_fuel.lookup(eid_u) is .Some(fuel) {
             vc.put_short("Fuel", fuel.to_i16())
         }
@@ -2782,22 +2915,7 @@ priv fn pb_mob_nbt(
         if srv.stage8.vehicle_enabled.lookup(eid_u) is .Some(en) {
             vc.put_bool("Enabled", en)
         }
-        if srv.stage8.vehicle_passengers.get_view(eid_u) is .Some(plist) {
-            let riders = xb_nbt.NbtList.new()
-            for pi in 0..plist.len() {
-                let pid = plist[pi]
-                if pid <= 0 || find_conn_by_entity_id(srv, pid).is_some() {
-                    continue
-                }
-                let child = s7_build_entity_compound(srv, pid)
-                if !child.is_empty() {
-                    riders.push(.Compound(child))
-                }
-            }
-            if riders.len() > 0u64 {
-                vc.put_list("Passengers", move riders)
-            }
-        }
+        s7_write_leash_nbt(srv, eid_u, mut vc)
         s7_put_tags(mut vc, srv, eid_u.cast_signed())
         return vc
     }
@@ -2904,21 +3022,7 @@ priv fn pb_mob_nbt(
         c.put_int("current_impulse_context_reset_grace_time", 0)
     }
     }
-    if c.contains("LootTable") && s8_veh_is_chest(srv, eid_u) {
-        let _ = c.remove("Items")
-    } else if srv.stage8.vehicle_items.get_cloned(eid_u) is .Some(items) {
-        let list = xb_nbt.NbtList.new()
-        for i in 0..items.len() {
-            let stack = xb_menu.clone_stack(items[i])
-            if xb_menu.is_empty(stack) {
-                continue
-            }
-            let st = s7_item_stack_compound(srv, stack)
-            st.put_byte("Slot", i.to_i8())
-            list.push(.Compound(st))
-        }
-        c.put_list("Items", move list)
-    }
+    pb_write_vehicle_items_nbt(srv, eid_u, mut c)
     if srv.stage8.vehicle_fuel.lookup(eid_u) is .Some(fuel) {
         c.put_short("Fuel", fuel.to_i16())
     }
@@ -2945,6 +3049,7 @@ priv fn pb_mob_nbt(
         c.put_bool("IsImmuneToZombification", zombification_immune(srv, eid_u, kind))
     }
     if kind == .Piglin { barter_save(mut c, srv, eid_u) }
+    s7_write_leash_nbt(srv, eid_u, mut c)
     c
 }
 
@@ -3219,6 +3324,7 @@ priv fn persistence_entity_tree_nbt(
         return .None
     }
     let .Some(c) = pb_entity_save_base(srv, eid) else { return .None }
+    let _ = c.remove("Passengers")
     if srv.stage8.vehicle_passengers.lookup(eid.cast_unsigned()) is .Some(plist) {
         let riders = xb_nbt.NbtList.new()
         for i in 0..plist.len() {
@@ -3276,6 +3382,7 @@ pub fn persistence_save_entities(mut srv: ServerState) -> Result<u64, str> needs
     } else {
         return .Ok(0u64)
     }
+    pb_resolve_pending_leashes(mut srv)
     let layout = xb_anvil.WorldLayout.resolve(root) catch {
         err => return .Err("failed to resolve world layout: ${std.text.show(err)}"),
     }
@@ -3456,7 +3563,7 @@ priv fn pb_load_advancements(mut srv: ServerState, uuid: str, path: str) needs {
             return
         },
     }
-    let prog = try {
+    let prog_opt = try {
         pb_parse_advancements(bytes.items.view_of())?
     } catch {
         std.json.Bad { .. } | std.Malformed { .. } => {
@@ -3464,7 +3571,17 @@ priv fn pb_load_advancements(mut srv: ServerState, uuid: str, path: str) needs {
             return
         },
     }
-    srv.stage7.adv_progress.insert(uuid.clone(), move prog)
+    match prog_opt {
+        .Some(prog) => {
+            let _ = srv.adv_readonly_uuids.remove(uuid)
+            srv.stage7.adv_progress.insert(uuid.clone(), move prog)
+        },
+        .None => {
+            let _ = srv.adv_readonly_uuids.insert(uuid.clone())
+            let _ = srv.stage7.adv_progress.remove(uuid)
+            srv.log_line("preserving future-version advancements file $path read-only")
+        },
+    }
 }
 
 priv fn pb_two_digits(n: i64) -> str {
@@ -3541,21 +3658,60 @@ priv fn pb_parse_obtained(s: str) -> Option<i64> {
     .Some(utc * 1000i64)
 }
 
+priv fn pb_json_hex_digit(n: u32) -> u8 {
+    if n < 10u32 { (48u32 + n).to_u8() } else { (87u32 + n).to_u8() }
+}
+
+priv fn pb_push_json_str(mut b: std.bytes.Bytes, s: str) {
+    let i: u64 = 0u64
+    let n = s.len()
+    while i < n {
+        let c = s.byte(i)
+        if c == 34u8 {
+            b.push_str("\\\"")
+        } else if c == 92u8 {
+            b.push_str("\\\\")
+        } else if c == 8u8 {
+            b.push_str("\\b")
+        } else if c == 12u8 {
+            b.push_str("\\f")
+        } else if c == 10u8 {
+            b.push_str("\\n")
+        } else if c == 13u8 {
+            b.push_str("\\r")
+        } else if c == 9u8 {
+            b.push_str("\\t")
+        } else if c < 32u8 {
+            b.push_str("\\u00")
+            b.push_byte(pb_json_hex_digit((c >> 4u8).to_u32()))
+            b.push_byte(pb_json_hex_digit((c & 15u8).to_u32()))
+        } else {
+            b.push_byte(c)
+        }
+        i += 1u64
+    }
+}
+
 /// Reads one player's `advancements/<uuid>.json`: advancement id -> `{criteria, done}`.
-priv fn pb_parse_advancements(bytes: [u8]) -> xb_rules.PlayerProgress fails { std.json.Bad, std.Malformed } {
+/// Returns `.None` if `DataVersion > 5141` so future-version files are preserved untouched.
+priv fn pb_parse_advancements(bytes: [u8]) -> Option<xb_rules.PlayerProgress> fails { std.json.Bad, std.Malformed } {
     let prog = xb_rules.PlayerProgress.new()
     let p = std.json.Pull.new(bytes)
+    let scratch = std.bytes.Bytes.new()
     p.enter_object()?
     loop {
-        let .Some(key) = p.next_field_key()? else { break }
+        let .Some(key) = p.next_field_key_bytes(mut scratch)? else { break }
         let adv_id = std.text.from_utf8_slice(key)?
         if adv_id == "DataVersion" {
-            p.skip_value()?
+            let dv = p.read_i64()?
+            if dv > 5141i64 {
+                return .None
+            }
             continue
         }
         p.enter_object()?
         loop {
-            let .Some(field_key) = p.next_field_key()? else { break }
+            let .Some(field_key) = p.next_field_key_bytes(mut scratch)? else { break }
             let field = std.text.from_utf8_slice(field_key)?
             if field == "done" {
                 if p.read_bool()? {
@@ -3565,7 +3721,7 @@ priv fn pb_parse_advancements(bytes: [u8]) -> xb_rules.PlayerProgress fails { st
                 p.enter_object()?
                 let done: Set<str> = Set.new()
                 loop {
-                    let .Some(criterion) = p.next_field_key()? else { break }
+                    let .Some(criterion) = p.next_field_key_bytes(mut scratch)? else { break }
                     let cname = std.text.from_utf8_slice(criterion)?
                     let _ = done.insert(cname.clone())
                     let when = p.read_str()?
@@ -3585,7 +3741,7 @@ priv fn pb_parse_advancements(bytes: [u8]) -> xb_rules.PlayerProgress fails { st
             }
         }
     }
-    prog
+    .Some(prog)
 }
 
 priv fn pb_save_advancements(
@@ -3593,6 +3749,9 @@ priv fn pb_save_advancements(
     uuid: str,
     path: str,
 ) -> Result<(), str> needs { std.sys.Fs } {
+    if srv.adv_readonly_uuids.contains(uuid) {
+        return .Ok(())
+    }
     let .Some(prog) = srv.stage7.adv_progress.get_view(uuid) else {
         return .Ok(())
     }
@@ -3611,7 +3770,7 @@ priv fn pb_save_advancements(
     for i in 0..id_items.len() {
         let id = id_items[i].clone()
         b.push_str(",\"")
-        b.push_str(id)
+        pb_push_json_str(mut b, id)
         b.push_str("\":{\"criteria\":{")
         let first = true
         if prog.criteria_done.get_view(id) is .Some(cset) {
@@ -3623,7 +3782,7 @@ priv fn pb_save_advancements(
                 first = false
                 let cname = cnames[j].clone()
                 b.push_str("\"")
-                b.push_str(cname)
+                pb_push_json_str(mut b, cname.clone())
                 b.push_str("\":\"")
                 let cms = 0i64
                 if prog.criteria_ms.get_view(id) is .Some(times) {
@@ -3654,23 +3813,29 @@ priv fn pb_save_advancements(
 priv fn pb_parse_stats(bytes: [u8]) -> PlayerStats fails { std.json.Bad, std.Malformed } {
     let ps = PlayerStats.new()
     let p = std.json.Pull.new(bytes)
+    let scratch = std.bytes.Bytes.new()
     p.enter_object()?
     loop {
-        let .Some(field) = p.next_field_key()? else { break }
+        let .Some(field) = p.next_field_key_bytes(mut scratch)? else { break }
         let name = std.text.from_utf8_slice(field)?
         if name == "stats" {
             p.enter_object()?
             loop {
-                let .Some(catfield) = p.next_field_key()? else { break }
+                let .Some(catfield) = p.next_field_key_bytes(mut scratch)? else { break }
                 let catfull = std.text.from_utf8_slice(catfield)?
-                if !catfull.starts_with("minecraft:") {
-                    p.skip_value()?
-                    continue
-                }
-                let cat = catfull[10..catfull.len()].clone()
+                let is_known_mc = catfull == "minecraft:custom"
+                    || catfull == "minecraft:mined"
+                    || catfull == "minecraft:crafted"
+                    || catfull == "minecraft:used"
+                    || catfull == "minecraft:broken"
+                    || catfull == "minecraft:picked_up"
+                    || catfull == "minecraft:dropped"
+                    || catfull == "minecraft:killed"
+                    || catfull == "minecraft:killed_by"
+                let cat = if is_known_mc { catfull[10..catfull.len()].clone() } else { catfull.clone() }
                 p.enter_object()?
                 loop {
-                    let .Some(entryfield) = p.next_field_key()? else { break }
+                    let .Some(entryfield) = p.next_field_key_bytes(mut scratch)? else { break }
                     let entry = std.text.from_utf8_slice(entryfield)?
                     let raw = p.read_i64()?
                     let v = if raw < 0i64 {
@@ -3680,7 +3845,11 @@ priv fn pb_parse_stats(bytes: [u8]) -> PlayerStats fails { std.json.Bad, std.Mal
                     } else {
                         raw.to_i32()
                     }
-                    ps.values.insert("$cat:$entry", v)
+                    if is_known_mc {
+                        ps.values.insert("${cat}:${entry}", v)
+                    } else {
+                        ps.values.insert("@rawcat:${catfull}@entry:${entry}", v)
+                    }
                 }
             }
         } else {
@@ -3729,7 +3898,7 @@ priv fn pb_save_stats(srv: ServerState, holder: str, path: str) -> Result<(), st
     let keys = ps.values.keys_view()
     for ci in 0..cats.len() {
         let cat = cats[ci]
-        let prefix = "$cat:"
+        let prefix = "${cat}:"
         let any = false
         for i in 0..keys.len() {
             if keys[i].starts_with(prefix) {
@@ -3744,7 +3913,9 @@ priv fn pb_save_stats(srv: ServerState, holder: str, path: str) -> Result<(), st
             b.push_str(",")
         }
         first_cat = false
-        b.push_str("\"minecraft:$cat\":{")
+        b.push_str("\"minecraft:")
+        b.push_str(cat)
+        b.push_str("\":{")
         let first_entry = true
         for i in 0..keys.len() {
             let k = keys[i]
@@ -3755,7 +3926,69 @@ priv fn pb_save_stats(srv: ServerState, holder: str, path: str) -> Result<(), st
                 first_entry = false
                 let entry = k[prefix.len()..k.len()]
                 let val = ps.values.lookup(k) ?? 0i32
-                b.push_str("\"$entry\":$val")
+                b.push_str("\"")
+                pb_push_json_str(mut b, entry.clone())
+                b.push_str("\":")
+                b.push_str("$val")
+            }
+        }
+        b.push_str("}")
+    }
+    // Preserve categories from namespaces other than `minecraft:`.
+    let raw_cats: Vec<str> = Vec.new()
+    let raw_seen: Set<str> = Set.new()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if k.starts_with("@rawcat:") {
+            let sep_opt: Option<u64> = try {
+                .Some(k.find("@entry:")?)
+            } catch {
+                NotFound { .. } => .None,
+            }
+            if sep_opt is .Some(sep) {
+                if sep > 8u64 {
+                    let catfull = k[8..sep].clone()
+                    if !raw_seen.contains(catfull.clone()) {
+                        let _ = raw_seen.insert(catfull.clone())
+                        raw_cats.push(move catfull)
+                    }
+                }
+            }
+        }
+    }
+    for ci in 0..raw_cats.len() {
+        let catfull = raw_cats[ci]
+        let prefix = "@rawcat:${catfull}@entry:"
+        let any = false
+        for i in 0..keys.len() {
+            if keys[i].starts_with(prefix) {
+                any = true
+                break
+            }
+        }
+        if !any {
+            continue
+        }
+        if !first_cat {
+            b.push_str(",")
+        }
+        first_cat = false
+        b.push_str("\"")
+        pb_push_json_str(mut b, catfull.clone())
+        b.push_str("\":{")
+        let first_entry = true
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if k.starts_with(prefix) {
+                if !first_entry {
+                    b.push_str(",")
+                }
+                first_entry = false
+                let entry = k[prefix.len()..k.len()]
+                let val = ps.values.lookup(k) ?? 0i32
+                b.push_str("\"")
+                pb_push_json_str(mut b, entry.clone())
+                b.push_str("\":$val")
             }
         }
         b.push_str("}")

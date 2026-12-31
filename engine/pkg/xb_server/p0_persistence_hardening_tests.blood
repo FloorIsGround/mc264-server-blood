@@ -494,3 +494,627 @@ test "P0 persistence block replacement prunes only the raw BE at the changed pos
     std.sync.Shared.release_mutex(move lay)
     std.sync.Shared.release_mutex(move hub)
 }
+
+priv fn p0_find_entity_comp(list: xb_nbt.NbtList, u: xb_proto.Uuid) -> Option<xb_nbt.NbtCompound> {
+    for i in 0..list.len() {
+        if list.get_compound(i) is .Some(c) {
+            if pb_comp_uuid(c) is .Some(cu) {
+                if pb_uuid_eq(cu, u) {
+                    return .Some(move c)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn p0_alive_mobs(srv: ServerState) -> u64 {
+    let n = 0u64
+    let v = srv.stage8.mobs.hot.view_of()
+    for i in 0..srv.stage8.mobs.hot.len() {
+        if v.alive[i] {
+            n += 1u64
+        }
+    }
+    n
+}
+
+priv fn p0_nested_stack_ok(st: xb_menu.ItemStack) -> bool {
+    if st.components.get_list("minecraft:container") is .Some(cont) {
+        if cont.len() == 1u64 {
+            if cont.get_compound(0u64) is .Some(entry) {
+                if entry.get_int("slot") == .Some(3) {
+                    if entry.get_compound("item") is .Some(item) {
+                        return item.get_str("id") == .Some("minecraft:diamond")
+                            && item.get_int("count") == .Some(7)
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn p0_item_list_nested_ok(list: xb_nbt.NbtList) -> bool {
+    for i in 0..list.len() {
+        if list.get_compound(i) is .Some(ic) {
+            let slot = pb_get_i32_any(ic, "Slot") ?? -1i32
+            if slot == 4i32 {
+                if ic.get_compound("components") is .Some(comps) {
+                    if comps.get_list("minecraft:container") is .Some(cont) {
+                        if cont.len() == 1u64 {
+                            if cont.get_compound(0u64) is .Some(entry) {
+                                if entry.get_int("slot") == .Some(3) {
+                                    if entry.get_compound("item") is .Some(item) {
+                                        return item.get_str("id") == .Some("minecraft:diamond")
+                                            && item.get_int("count") == .Some(7)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+test "P0 persistence block-post leash round-trips and detach does not resurrect" {
+    provide { std.sys.MemFs } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let root = "/p0_leash_post"
+        let .Ok(store) = try xb_anvil.AnvilWorldStore.open(root) else { assert false; return }
+        let .Ok(layout) = try xb_anvil.WorldLayout.resolve(root) else { assert false; return }
+        srv.anvil = .Some(move store)
+        let pos = xb_math.ChunkPos.new(0, 0)
+        let cow_uuid = xb_proto.Uuid { hi: 0x1111222233334444u64, lo: 0x5555666677778888u64 }
+        let comp = p0_entity_comp(0x1111222233334444u64, 0x5555666677778888u64)
+        pb_put_vec3(mut comp, "Pos", 2.5, 64.0, 2.5)
+        comp.put_str("id", "minecraft:cow")
+        let larr: Vec<i32> = [3, 64, -4]
+        comp.put_int_array("leash", move larr)
+        let .Some(eid) = pb_load_entity_compound(mut srv, "minecraft:cow", comp, 0u8) else {
+            assert false
+            return
+        }
+        let ueid = eid.cast_unsigned()
+        let .Some(knot) = srv.stage8.mobs.leashed_to.lookup(ueid) else { assert false; return }
+        let knot_ok = false
+        for i in 0..srv.stage8.extras.len() {
+            let ex = srv.stage8.extras[i]
+            if ex.alive && ex.kind == S8_EXTRA_LEASH_KNOT && ex.entity_id == knot.cast_signed() {
+                knot_ok = ex.dim == 0u8 && xb_math.floor_f64(ex.x) == 3
+                    && xb_math.floor_f64(ex.y) == 64 && xb_math.floor_f64(ex.z) == -4
+            }
+        }
+        assert knot_ok
+        let has_stale = match srv.stage8.mob_nbt_extra.get_view(ueid) {
+            .Some(extra) => extra.contains("leash"),
+            .None => true,
+        }
+        assert !has_stale
+
+        assert persistence_save_entities(mut srv).is_ok()
+        let .Ok(.Some(saved)) = try xb_anvil.read_region_chunk_nbt(layout.overworld.entities_dir, pos) else {
+            assert false
+            return
+        }
+        let .Some(saved_list) = saved.root.get_list("Entities") else { assert false; return }
+        let .Some(saved_cow) = p0_find_entity_comp(saved_list, cow_uuid) else { assert false; return }
+        let .Some(saved_leash) = saved_cow.get_int_array("leash") else { assert false; return }
+        assert saved_leash.len() == 3u64
+        assert saved_leash[0] == 3 && saved_leash[1] == 64 && saved_leash[2] == -4
+
+        let srv2 = ServerState.minimal(ServerConfig.default())
+        let .Ok(store2) = try xb_anvil.AnvilWorldStore.open(root) else { assert false; return }
+        srv2.anvil = .Some(move store2)
+        persistence_on_chunk_loaded(mut srv2, .Overworld, pos)
+        let .Some(reid) = pb_find_mob_by_uuid(srv2, cow_uuid) else { assert false; return }
+        let rueid = reid.cast_unsigned()
+        assert srv2.stage8.mobs.leashed_to.contains(rueid)
+        let stale2 = match srv2.stage8.mob_nbt_extra.get_view(rueid) {
+            .Some(extra) => extra.contains("leash"),
+            .None => true,
+        }
+        assert !stale2
+        let _ = xb_mobs.detach_leash(mut srv2.stage8.mobs, rueid)
+        assert !srv2.stage8.mobs.leashed_to.contains(rueid)
+        assert persistence_save_entities(mut srv2).is_ok()
+        let .Ok(.Some(saved2)) = try xb_anvil.read_region_chunk_nbt(layout.overworld.entities_dir, pos) else {
+            assert false
+            return
+        }
+        let .Some(list2) = saved2.root.get_list("Entities") else { assert false; return }
+        let .Some(cow2) = p0_find_entity_comp(list2, cow_uuid) else { assert false; return }
+        assert !cow2.contains("leash")
+    }
+}
+
+test "P0 persistence entity leash defers holder resolution and preserves pending UUID" {
+    provide { std.sys.MemFs } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let root = "/p0_leash_entity"
+        let .Ok(store) = try xb_anvil.AnvilWorldStore.open(root) else { assert false; return }
+        let .Ok(layout) = try xb_anvil.WorldLayout.resolve(root) else { assert false; return }
+        srv.anvil = .Some(move store)
+        let pos = xb_math.ChunkPos.new(1, 2)
+        let cow_uuid = xb_proto.Uuid { hi: 0xA1A2A3A4A5A6A7A8u64, lo: 0xB1B2B3B4B5B6B7B8u64 }
+        let holder_uuid = xb_proto.Uuid { hi: 0xC1C2C3C4C5C6C7C8u64, lo: 0xD1D2D3D4D5D6D7D8u64 }
+        let cow = p0_entity_comp(cow_uuid.hi, cow_uuid.lo)
+        pb_put_vec3(mut cow, "Pos", 18.5, 64.0, 34.5)
+        cow.put_str("id", "minecraft:cow")
+        let lc = xb_nbt.NbtCompound.new()
+        pb_put_uuid(mut lc, holder_uuid)
+        cow.put_compound("leash", move lc)
+        let .Some(cid) = pb_load_entity_compound(mut srv, "minecraft:cow", cow, 0u8) else {
+            assert false
+            return
+        }
+        let cu = cid.cast_unsigned()
+        let pending_ok = match srv.stage8.pending_leash_uuids.lookup(cu) {
+            .Some(t) => pb_uuid_eq(t, holder_uuid),
+            .None => false,
+        }
+        assert pending_ok
+        assert !srv.stage8.mobs.leashed_to.contains(cu)
+
+        assert persistence_save_entities(mut srv).is_ok()
+        let .Ok(.Some(saved)) = try xb_anvil.read_region_chunk_nbt(layout.overworld.entities_dir, pos) else {
+            assert false
+            return
+        }
+        let .Some(saved_list) = saved.root.get_list("Entities") else { assert false; return }
+        let .Some(saved_cow) = p0_find_entity_comp(saved_list, cow_uuid) else { assert false; return }
+        let .Some(saved_leash) = saved_cow.get_compound("leash") else { assert false; return }
+        let .Some(lu) = pb_uuid_from_ints(saved_leash.get_int_array("UUID")) else { assert false; return }
+        assert pb_uuid_eq(lu, holder_uuid)
+
+        let holder = p0_entity_comp(holder_uuid.hi, holder_uuid.lo)
+        pb_put_vec3(mut holder, "Pos", -20.5, 64.0, -20.5)
+        holder.put_str("id", "minecraft:cow")
+        let .Some(hid) = pb_load_entity_compound(mut srv, "minecraft:cow", holder, 0u8) else {
+            assert false
+            return
+        }
+        let holder_ok = match srv.stage8.mobs.leashed_to.lookup(cu) {
+            .Some(h) => h == hid.cast_unsigned(),
+            .None => false,
+        }
+        assert holder_ok
+        assert !srv.stage8.pending_leash_uuids.contains(cu)
+        assert persistence_save_entities(mut srv).is_ok()
+        let .Ok(.Some(saved_b)) = try xb_anvil.read_region_chunk_nbt(layout.overworld.entities_dir, pos) else {
+            assert false
+            return
+        }
+        let .Some(list_b) = saved_b.root.get_list("Entities") else { assert false; return }
+        let .Some(cow_b) = p0_find_entity_comp(list_b, cow_uuid) else { assert false; return }
+        let .Some(leash_b) = cow_b.get_compound("leash") else { assert false; return }
+        let .Some(lu_b) = pb_uuid_from_ints(leash_b.get_int_array("UUID")) else { assert false; return }
+        assert pb_uuid_eq(lu_b, holder_uuid)
+
+        // Deferred resolution while loading one chunk's entity list in order.
+        let srv2 = ServerState.minimal(ServerConfig.default())
+        let root2 = "/p0_leash_entity_chunk"
+        let .Ok(store2) = try xb_anvil.AnvilWorldStore.open(root2) else { assert false; return }
+        let .Ok(layout2) = try xb_anvil.WorldLayout.resolve(root2) else { assert false; return }
+        srv2.anvil = .Some(move store2)
+        let pos2 = xb_math.ChunkPos.new(2, 1)
+        let cow2_uuid = xb_proto.Uuid { hi: 0xE1E2E3E4E5E6E7E8u64, lo: 0xF1F2F3F4F5F6F7F8u64 }
+        let holder2_uuid = xb_proto.Uuid { hi: 0x1213141516171819u64, lo: 0x2122232425262728u64 }
+        let cow2 = p0_entity_comp(cow2_uuid.hi, cow2_uuid.lo)
+        pb_put_vec3(mut cow2, "Pos", 40.5, 64.0, 20.5)
+        cow2.put_str("id", "minecraft:cow")
+        let lc2 = xb_nbt.NbtCompound.new()
+        pb_put_uuid(mut lc2, holder2_uuid)
+        cow2.put_compound("leash", move lc2)
+        let holder2 = p0_entity_comp(holder2_uuid.hi, holder2_uuid.lo)
+        pb_put_vec3(mut holder2, "Pos", 41.5, 64.0, 20.5)
+        holder2.put_str("id", "minecraft:cow")
+        let entities = xb_nbt.NbtList.new()
+        entities.push(.Compound(move cow2))
+        entities.push(.Compound(move holder2))
+        let rn = xb_nbt.NbtCompound.new()
+        rn.put_int("DataVersion", PB_DATA_VERSION)
+        rn.put_list("Entities", move entities)
+        let parr: Vec<i32> = [pos2.x, pos2.z]
+        rn.put_int_array("Position", move parr)
+        let wr = try xb_anvil.write_region_chunk_nbt(
+            layout2.overworld.entities_dir, pos2, "", rn, 1u32, xb_anvil.CODEC_ZLIB)
+        assert wr.is_ok()
+        persistence_on_chunk_loaded(mut srv2, .Overworld, pos2)
+        let .Some(c2eid) = pb_find_mob_by_uuid(srv2, cow2_uuid) else { assert false; return }
+        let .Some(h2eid) = pb_find_mob_by_uuid(srv2, holder2_uuid) else { assert false; return }
+        let linked = match srv2.stage8.mobs.leashed_to.lookup(c2eid.cast_unsigned()) {
+            .Some(h) => h == h2eid.cast_unsigned(),
+            .None => false,
+        }
+        assert linked
+        assert !srv2.stage8.pending_leash_uuids.contains(c2eid.cast_unsigned())
+    }
+}
+
+test "P0 persistence vehicle passengers round-trip without duplicate roots" {
+    provide { std.sys.MemFs } {
+        let root = "/p0_vehicle_passengers"
+        let .Ok(store) = try xb_anvil.AnvilWorldStore.open(root) else { assert false; return }
+        let .Ok(layout) = try xb_anvil.WorldLayout.resolve(root) else { assert false; return }
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.anvil = .Some(move store)
+        let pos = xb_math.ChunkPos.new(0, 0)
+        let boat_uuid = xb_proto.Uuid { hi: 10u64, lo: 11u64 }
+        let cow_uuid = xb_proto.Uuid { hi: 12u64, lo: 13u64 }
+        let cart_uuid = xb_proto.Uuid { hi: 14u64, lo: 15u64 }
+        let pig_uuid = xb_proto.Uuid { hi: 16u64, lo: 17u64 }
+        let boat = p0_entity_comp(boat_uuid.hi, boat_uuid.lo)
+        boat.put_str("id", "minecraft:oak_boat")
+        pb_put_vec3(mut boat, "Pos", 2.5, 64.0, 2.5)
+        let cow = p0_entity_comp(cow_uuid.hi, cow_uuid.lo)
+        cow.put_str("id", "minecraft:cow")
+        pb_put_vec3(mut cow, "Pos", 2.5, 64.0, 2.5)
+        let riders1 = xb_nbt.NbtList.new()
+        riders1.push(.Compound(move cow))
+        boat.put_list("Passengers", move riders1)
+        let cart = p0_entity_comp(cart_uuid.hi, cart_uuid.lo)
+        cart.put_str("id", "minecraft:minecart")
+        pb_put_vec3(mut cart, "Pos", 4.5, 64.0, 2.5)
+        let pig = p0_entity_comp(pig_uuid.hi, pig_uuid.lo)
+        pig.put_str("id", "minecraft:pig")
+        pb_put_vec3(mut pig, "Pos", 4.5, 64.0, 2.5)
+        let riders2 = xb_nbt.NbtList.new()
+        riders2.push(.Compound(move pig))
+        cart.put_list("Passengers", move riders2)
+        let entities = xb_nbt.NbtList.new()
+        entities.push(.Compound(move boat))
+        entities.push(.Compound(move cart))
+        let rn = xb_nbt.NbtCompound.new()
+        rn.put_int("DataVersion", PB_DATA_VERSION)
+        rn.put_list("Entities", move entities)
+        let parr: Vec<i32> = [pos.x, pos.z]
+        rn.put_int_array("Position", move parr)
+        let wr = try xb_anvil.write_region_chunk_nbt(
+            layout.overworld.entities_dir, pos, "", rn, 1u32, xb_anvil.CODEC_ZLIB)
+        assert wr.is_ok()
+        persistence_on_chunk_loaded(mut srv, .Overworld, pos)
+        assert p0_alive_mobs(srv) == 4u64
+        let .Some(beid) = pb_find_mob_by_uuid(srv, boat_uuid) else { assert false; return }
+        let .Some(ceid) = pb_find_mob_by_uuid(srv, cow_uuid) else { assert false; return }
+        let .Some(kaeid) = pb_find_mob_by_uuid(srv, cart_uuid) else { assert false; return }
+        let .Some(peid) = pb_find_mob_by_uuid(srv, pig_uuid) else { assert false; return }
+        let link1 = match srv.stage8.rider_vehicle.lookup(ceid) {
+            .Some(v) => v == beid.cast_unsigned(),
+            .None => false,
+        }
+        let link2 = match srv.stage8.rider_vehicle.lookup(peid) {
+            .Some(v) => v == kaeid.cast_unsigned(),
+            .None => false,
+        }
+        assert link1 && link2
+
+        assert persistence_save_entities(mut srv).is_ok()
+        let .Ok(.Some(saved)) = try xb_anvil.read_region_chunk_nbt(layout.overworld.entities_dir, pos) else {
+            assert false
+            return
+        }
+        let .Some(saved_list) = saved.root.get_list("Entities") else { assert false; return }
+        assert saved_list.len() == 2u64
+        let .Some(saved_boat) = p0_find_entity_comp(saved_list, boat_uuid) else { assert false; return }
+        let .Some(boat_riders) = saved_boat.get_list("Passengers") else { assert false; return }
+        assert boat_riders.len() == 1u64
+        let .Some(saved_cow) = boat_riders.get_compound(0u64) else { assert false; return }
+        let cow_saved_ok = match pb_comp_uuid(saved_cow) { .Some(u) => pb_uuid_eq(u, cow_uuid), .None => false }
+        assert cow_saved_ok
+        let .Some(saved_cart) = p0_find_entity_comp(saved_list, cart_uuid) else { assert false; return }
+        let .Some(cart_riders) = saved_cart.get_list("Passengers") else { assert false; return }
+        assert cart_riders.len() == 1u64
+        let .Some(saved_pig) = cart_riders.get_compound(0u64) else { assert false; return }
+        let pig_saved_ok = match pb_comp_uuid(saved_pig) { .Some(u) => pb_uuid_eq(u, pig_uuid), .None => false }
+        assert pig_saved_ok
+        assert p0_find_entity_comp(saved_list, cow_uuid).is_none()
+        assert p0_find_entity_comp(saved_list, pig_uuid).is_none()
+
+        let srv2 = ServerState.minimal(ServerConfig.default())
+        let .Ok(store2) = try xb_anvil.AnvilWorldStore.open(root) else { assert false; return }
+        srv2.anvil = .Some(move store2)
+        persistence_on_chunk_loaded(mut srv2, .Overworld, pos)
+        assert p0_alive_mobs(srv2) == 4u64
+        let .Some(beid2) = pb_find_mob_by_uuid(srv2, boat_uuid) else { assert false; return }
+        let .Some(ceid2) = pb_find_mob_by_uuid(srv2, cow_uuid) else { assert false; return }
+        let link1b = match srv2.stage8.rider_vehicle.lookup(ceid2) {
+            .Some(v) => v == beid2.cast_unsigned(),
+            .None => false,
+        }
+        assert link1b
+    }
+}
+
+test "P0 persistence container vehicle inventories and nested shulker contents round-trip" {
+    provide { std.sys.MemFs } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let root = "/p0_vehicle_items"
+        let .Ok(store) = try xb_anvil.AnvilWorldStore.open(root) else { assert false; return }
+        let .Ok(layout) = try xb_anvil.WorldLayout.resolve(root) else { assert false; return }
+        srv.anvil = .Some(move store)
+        let pos = xb_math.ChunkPos.new(3, 4)
+        let cart_uuid = xb_proto.Uuid { hi: 21u64, lo: 22u64 }
+        let boat_uuid = xb_proto.Uuid { hi: 23u64, lo: 24u64 }
+        let .Some(shulker) = new_item_stack_by_name(srv, "minecraft:diamond", 1u8) else { assert false; return }
+        let nested = xb_nbt.NbtList.new()
+        let inner = xb_nbt.NbtCompound.new()
+        inner.put_str("id", "minecraft:diamond")
+        inner.put_int("count", 7)
+        let entry = xb_nbt.NbtCompound.new()
+        entry.put_int("slot", 3)
+        entry.put_compound("item", move inner)
+        nested.push(.Compound(move entry))
+        let comps = xb_nbt.NbtCompound.new()
+        comps.put_list("minecraft:container", move nested)
+        shulker.components = move comps
+
+        let cart_items = xb_nbt.NbtList.new()
+        let cart_ic = s7_item_stack_compound(srv, xb_menu.clone_stack(shulker))
+        cart_ic.put_byte("Slot", 4i8)
+        cart_items.push(.Compound(move cart_ic))
+        let cart = p0_entity_comp(cart_uuid.hi, cart_uuid.lo)
+        cart.put_str("id", "minecraft:chest_minecart")
+        pb_put_vec3(mut cart, "Pos", 50.5, 64.0, 66.5)
+        cart.put_list("Items", move cart_items)
+        let .Some(cart_eid) = pb_load_entity_compound(mut srv, "minecraft:chest_minecart", cart, 0u8) else {
+            assert false
+            return
+        }
+        let cart_u = cart_eid.cast_unsigned()
+        let cart_slots_ok = match srv.stage6.cart_items.get_view(cart_eid) {
+            .Some(slots) => slots.len() == 27u64 && 4u64 < slots.len() && p0_nested_stack_ok(slots[4]),
+            .None => false,
+        }
+        assert cart_slots_ok
+
+        let boat_items = xb_nbt.NbtList.new()
+        let boat_ic = s7_item_stack_compound(srv, xb_menu.clone_stack(shulker))
+        boat_ic.put_byte("Slot", 4i8)
+        boat_items.push(.Compound(move boat_ic))
+        let boat = p0_entity_comp(boat_uuid.hi, boat_uuid.lo)
+        boat.put_str("id", "minecraft:oak_chest_boat")
+        pb_put_vec3(mut boat, "Pos", 52.5, 64.0, 66.5)
+        boat.put_list("Items", move boat_items)
+        let .Some(boat_eid) = pb_load_entity_compound(mut srv, "minecraft:oak_chest_boat", boat, 0u8) else {
+            assert false
+            return
+        }
+        let boat_u = boat_eid.cast_unsigned()
+        let boat_slots_ok = match srv.stage6.cart_items.get_view(boat_eid) {
+            .Some(slots) => slots.len() == 27u64 && 4u64 < slots.len() && p0_nested_stack_ok(slots[4]),
+            .None => false,
+        }
+        assert boat_slots_ok
+
+        assert persistence_save_entities(mut srv).is_ok()
+        let .Ok(.Some(saved)) = try xb_anvil.read_region_chunk_nbt(layout.overworld.entities_dir, pos) else {
+            assert false
+            return
+        }
+        let .Some(saved_list) = saved.root.get_list("Entities") else { assert false; return }
+        let .Some(saved_cart) = p0_find_entity_comp(saved_list, cart_uuid) else { assert false; return }
+        let .Some(cart_list) = saved_cart.get_list("Items") else { assert false; return }
+        assert p0_item_list_nested_ok(cart_list)
+        let .Some(saved_boat) = p0_find_entity_comp(saved_list, boat_uuid) else { assert false; return }
+        let .Some(boat_list) = saved_boat.get_list("Items") else { assert false; return }
+        assert p0_item_list_nested_ok(boat_list)
+
+        let srv2 = ServerState.minimal(ServerConfig.default())
+        let .Ok(store2) = try xb_anvil.AnvilWorldStore.open(root) else { assert false; return }
+        srv2.anvil = .Some(move store2)
+        persistence_on_chunk_loaded(mut srv2, .Overworld, pos)
+        let .Some(re_cart) = pb_find_mob_by_uuid(srv2, cart_uuid) else { assert false; return }
+        let .Some(re_boat) = pb_find_mob_by_uuid(srv2, boat_uuid) else { assert false; return }
+        let re_cart_ok = match srv2.stage6.cart_items.get_view(re_cart) {
+            .Some(slots) => 4u64 < slots.len() && p0_nested_stack_ok(slots[4]),
+            .None => false,
+        }
+        assert re_cart_ok
+        let re_boat_ok = match srv2.stage6.cart_items.get_view(re_boat) {
+            .Some(slots) => 4u64 < slots.len() && p0_nested_stack_ok(slots[4]),
+            .None => false,
+        }
+        assert re_boat_ok
+
+        // Live slot edits (`stage6.cart_items`) win over a stale vehicle mirror.
+        let .Some(apple) = new_item_stack_by_name(srv2, "minecraft:apple", 5u8) else { assert false; return }
+        if srv2.stage6.cart_items.remove(re_cart) is .Some(slots) {
+            slots[4] = move apple
+            srv2.stage6.cart_items.insert(re_cart, move slots)
+        }
+        assert persistence_save_entities(mut srv2).is_ok()
+        let .Ok(.Some(saved2)) = try xb_anvil.read_region_chunk_nbt(layout.overworld.entities_dir, pos) else {
+            assert false
+            return
+        }
+        let .Some(list2) = saved2.root.get_list("Entities") else { assert false; return }
+        let .Some(saved_cart2) = p0_find_entity_comp(list2, cart_uuid) else { assert false; return }
+        let .Some(cart_list2) = saved_cart2.get_list("Items") else { assert false; return }
+        let apple_ok = false
+        for i in 0..cart_list2.len() {
+            if cart_list2.get_compound(i) is .Some(ic) {
+                if (pb_get_i32_any(ic, "Slot") ?? -1i32) == 4i32 {
+                    if ic.get_str("id") == .Some("minecraft:apple") && ic.get_int("count") == .Some(5) {
+                        apple_ok = true
+                    }
+                }
+            }
+        }
+        assert apple_ok
+        let .Some(saved_boat2) = p0_find_entity_comp(list2, boat_uuid) else { assert false; return }
+        let .Some(boat_list2) = saved_boat2.get_list("Items") else { assert false; return }
+        assert p0_item_list_nested_ok(boat_list2)
+        let _ = cart_u
+        let _ = boat_u
+    }
+}
+
+test "P0 persistence stats and advancements escape JSON and keep custom categories" {
+    provide { std.sys.MemFs } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let stats_path = "/p0_stats/stats.json"
+        let adv_path = "/p0_stats/advancements.json"
+        std.sys.Fs.make_dir_all("/p0_stats")?
+        let ps = PlayerStats.new()
+        let weird = "custom:quote\"slash\\key"
+        let marker = "@rawcat:custom:mod_stats@entry:${weird}"
+        ps.values.insert("mined:minecraft:stone", 4i32)
+        ps.values.insert(marker.clone(), 9i32)
+        srv.stage7.player_stats.insert("Tester".clone(), move ps)
+        assert pb_save_stats(srv, "Tester", stats_path).is_ok()
+        let bytes = xb_anvil.read_file_bytes(stats_path) catch { _ => { assert false; return } }
+        let text = std.text.from_utf8_slice(bytes.view_of()) catch { _ => { assert false; return } }
+        assert text.contains("\\\"")
+        assert text.contains("\\\\")
+        let parsed = try { pb_parse_stats(bytes.view_of())? } catch {
+            std.json.Bad { .. } | std.Malformed { .. } => { assert false; return },
+        }
+        assert parsed.values.lookup("mined:minecraft:stone") == .Some(4i32)
+        assert parsed.values.lookup(marker) == .Some(9i32)
+        assert parsed.values.len() == 2u64
+
+        let aid = "custom:quote\"slash\\adv"
+        let cid = "crit\"one\\two"
+        let prog = xb_rules.PlayerProgress.new()
+        let _ = prog.completed.insert(aid.clone())
+        let done: Set<str> = Set.new()
+        let _ = done.insert(cid.clone())
+        prog.criteria_done.insert(aid.clone(), move done)
+        let times: Map<str, i64> = Map.new()
+        times.insert(cid.clone(), 1234567000i64)
+        prog.criteria_ms.insert(aid.clone(), move times)
+        srv.stage7.adv_progress.insert("Tester".clone(), move prog)
+        assert pb_save_advancements(srv, "Tester", adv_path).is_ok()
+        let abytes = xb_anvil.read_file_bytes(adv_path) catch { _ => { assert false; return } }
+        let atext = std.text.from_utf8_slice(abytes.view_of()) catch { _ => { assert false; return } }
+        assert atext.contains("\\\"")
+        assert atext.contains("\\\\")
+        let aback_opt = try { pb_parse_advancements(abytes.view_of())? } catch {
+            std.json.Bad { .. } | std.Malformed { .. } => { assert false; return },
+        }
+        let .Some(aback) = aback_opt else { assert false; return }
+        assert aback.completed.contains(aid)
+        let done_ok = match aback.criteria_done.get_view(aid) {
+            .Some(cset) => cset.contains(cid),
+            .None => false,
+        }
+        assert done_ok
+        let ms_ok = match aback.criteria_ms.get_view(aid) {
+            .Some(tmap) => tmap.lookup(cid) == .Some(1234567000i64),
+            .None => false,
+        }
+        assert ms_ok
+
+        let future_path = "/p0_stats/future_adv.json"
+        let future_str = "{\"DataVersion\":5142,\"custom:future\":{\"criteria\":{},\"done\":true}}"
+        let future = std.bytes.Bytes.new()
+        future.push_str(future_str)
+        let fbytes = std.bytes.Bytes.into_vec(move future)
+        let fprog = try { pb_parse_advancements(fbytes.view_of())? } catch {
+            std.json.Bad { .. } | std.Malformed { .. } => { assert false; return },
+        }
+        assert fprog.is_none()
+        assert (try xb_anvil.atomic_write_file(future_path, move fbytes)).is_ok()
+        pb_load_advancements(mut srv, "FuturePlayer", future_path)
+        assert srv.adv_readonly_uuids.contains("FuturePlayer")
+        assert pb_save_advancements(srv, "FuturePlayer", future_path).is_ok()
+        let preserved = xb_anvil.read_file_bytes(future_path) catch { _ => { assert false; return } }
+        let preserved_str = std.text.from_utf8_slice(preserved.view_of()) catch { _ => { assert false; return } }
+        assert preserved_str == future_str
+    }
+}
+
+test "P0 persistence chunk InhabitedTime, LastUpdate and structures survive dirty save" {
+    provide { std.sys.MemFs } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let root = "/p0_chunk_meta"
+        let .Ok(store) = try xb_anvil.AnvilWorldStore.open(root) else { assert false; return }
+        let .Ok(layout) = try xb_anvil.WorldLayout.resolve(root) else { assert false; return }
+        let pos = xb_math.ChunkPos.new(-33, 7)
+        assert !srv.world.contains_chunk(pos)
+        let col = xb_world_core.ChunkColumn.empty(pos, -64, 24, 0u32)
+        let structs = xb_nbt.NbtCompound.new()
+        let starts = xb_nbt.NbtCompound.new()
+        let start = xb_nbt.NbtCompound.new()
+        start.put_str("id", "minecraft:village_plains")
+        starts.put_compound("minecraft:village_plains", move start)
+        structs.put_compound("starts", move starts)
+        let refs = xb_nbt.NbtCompound.new()
+        let rl = xb_nbt.NbtList.new()
+        rl.push(.Long(123i64))
+        refs.put_list("minecraft:village_plains", move rl)
+        structs.put_compound("References", move refs)
+        let extra = xb_nbt.NbtCompound.new()
+        extra.put_compound("structures", move structs)
+        srv.stage9.prepared_disk.insert(pos.pack_long(), xb_anvil.LoadedChunkRecord {
+            chunk: move col,
+            light: .None,
+            inhabited_time: 4242i64,
+            last_update: 11i64,
+            status: "minecraft:full".clone(),
+            block_entities: [],
+            extra_root: move extra,
+        })
+        srv.anvil = .Some(move store)
+        let _ = ensure_chunk_loaded_internal(mut srv, pos)
+        let .Some(meta) = srv.chunk_meta.get_view(pos.pack_long()) else { assert false; return }
+        assert meta.inhabited_time == 4242i64
+        let p = xb_math.BlockPos.new(pos.x * 16 + 3, 64, pos.z * 16 + 5)
+        let _ = srv.world.set_block(p, 2u32)
+        srv.tickets.mark_dirty(pos)
+        srv.tick = 77u64
+        assert flush_chunk_list_sync(mut srv, [pos]).is_ok()
+        let .Ok(.Some(saved)) = try xb_anvil.read_region_chunk_nbt(layout.overworld.region_dir, pos) else {
+            assert false
+            return
+        }
+        assert saved.root.get_long("InhabitedTime") == .Some(4242i64)
+        let want_ts = srv.initial_world_time + srv.tick.cast_signed()
+        assert saved.root.get_long("LastUpdate") == .Some(want_ts)
+        assert saved.root.get_str("status") == .Some("minecraft:full")
+        let .Some(struct_comp) = saved.root.get_compound("structures") else { assert false; return }
+        let .Some(starts_out) = struct_comp.get_compound("starts") else { assert false; return }
+        assert starts_out.contains("minecraft:village_plains")
+        let .Some(refs_out) = struct_comp.get_compound("References") else { assert false; return }
+        let refs_ok = match refs_out.get_list("minecraft:village_plains") {
+            .Some(rl_out) => rl_out.len() == 1u64,
+            .None => false,
+        }
+        assert refs_ok
+        assert saved.root.contains("Heightmaps")
+
+        // Secondary dimensions preserve InhabitedTime and update LastUpdate too.
+        let no_tags: Vec<xb_nbt.NbtCompound> = []
+        let dpos = xb_math.ChunkPos.new(-1, 2)
+        let dcol = xb_world_core.ChunkColumn.empty(dpos, 0, 16, 0u32)
+        let dnbt = xb_anvil.encode_chunk_nbt(
+            dcol, .None, 8181i64, 5i64, "minecraft:full".clone(),
+            no_tags.view_of(), .None, srv.biome_names.view_of())
+        let dirs = layout.dim_dirs(1u8)
+        let dwr = try xb_anvil.write_region_chunk_nbt(
+            dirs.region_dir, dpos, "", dnbt, 1u32, xb_anvil.CODEC_ZLIB)
+        assert dwr.is_ok()
+        assert persistence_load_dim_chunk(mut srv, .Nether, dpos)
+        assert dim_enter(mut srv, .Nether)
+        let dp = xb_math.BlockPos.new(dpos.x * 16 + 2, 64, dpos.z * 16 + 4)
+        let _ = srv.world.set_block(dp, 2u32)
+        stage6_mark_chunk_dirty(mut srv, dpos)
+        dim_leave(mut srv)
+        srv.tick = 88u64
+        let .Ok(dsaved) = persistence_save_dimension_chunks(mut srv) else { assert false; return }
+        assert dsaved >= 1u64
+        let .Ok(.Some(dread)) = try xb_anvil.read_region_chunk_nbt(dirs.region_dir, dpos) else {
+            assert false
+            return
+        }
+        assert dread.root.get_long("InhabitedTime") == .Some(8181i64)
+        assert dread.root.get_long("LastUpdate") == .Some(srv.initial_world_time + 88i64)
+        assert dread.root.get_str("status") == .Some("minecraft:full")
+        assert dread.root.get_compound("structures").is_some()
+        assert dread.root.contains("Heightmaps")
+    }
+}
