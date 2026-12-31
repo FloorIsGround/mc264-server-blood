@@ -6,87 +6,33 @@ namespace xb_worldgen
 pub struct DecorationWave {
     center: xb_math.ChunkPos,
     wide: bool,
-    dx: [i32; 3],
-    dz: [i32; 3],
-    front_x: i32,
-    front_z: i32,
 }
 
 pub fn DecorationWave.new(center: xb_math.ChunkPos) -> DecorationWave {
     DecorationWave.for_view(center, false)
 }
 
-@overflow(wrap)
 pub fn DecorationWave.for_view(center: xb_math.ChunkPos, wide: bool) -> DecorationWave {
-    let mask = if wide { 16383u64 } else { 8191u64 }
-    // A full 65 by 65 tracking square fits an 8192-slot ticket table.
-    // Approximate its descending iteration without constructing the table.
-    // Reserve the first ticket for the viewer and select three neighbours.
-    let xs = [0i32, -1, 1, 0, -1, 1, -1, 1]
-    let zs = [-1i32, 0, 0, 1, -1, -1, 1, 1]
-    let dx = [0i32; 3]
-    let dz = [0i32; 3]
-    let best = [0u64; 3]
-    for i in 0..8u64 {
-        let key = xb_math.ChunkPos.new(center.x + xs[i], center.z + zs[i]).pack_long()
-        // Zero occupies the special first slot. On collisions keep the
-        // nearer neighbour, then the earlier Z and X, by stable insertion.
-        let rank = if key == 0 { mask + 2 } else { 1u64 + reference_bucket(key, mask) }
-        if rank <= best[2] { continue }
-        let j = 2u64
-        while j > 0 && best[j-1] < rank {
-            best[j] = best[j-1]
-            dx[j] = dx[j-1]
-            dz[j] = dz[j-1]
-            j -= 1
-        }
-        best[j] = rank
-        dx[j] = xs[i]
-        dz[j] = zs[i]
-    }
-    let front_x = dx[0] + dx[1] + dx[2]
-    let front_z = dz[0] + dz[1] + dz[2]
-    DecorationWave { center, wide, dx, dz, front_x, front_z }
+    DecorationWave { center, wide }
 }
 
 /// Lower values are scheduled earlier. Equal ranks are resolved by Z then X.
+/// Fastutil iterates occupied hash buckets from high to low, with key zero
+/// in the special first slot, inside each FIFO Chebyshev ring.
 pub fn DecorationWave.priority(w: DecorationWave, pos: xb_math.ChunkPos) -> i64 {
     let x = pos.x.to_i64() - w.center.x.to_i64()
     let z = pos.z.to_i64() - w.center.z.to_i64()
     let ring = std.num.max(x.abs(),z.abs())
     if ring > 1024 { return std.i64.MAX }
-    let radial = x*x + z*z
-    if radial == 0 { return 0 }
-    let nearest = radial
-    for i in 0..3u64 {
-        let u = x - w.dx[i].to_i64()
-        let v = z - w.dz[i].to_i64()
-        nearest = std.num.min(nearest, u*u + v*v)
+    if ring == 0 { return 0 }
+    let mask = if w.wide { 16383u64 } else { 8191u64 }
+    let key = pos.pack_long()
+    let bucket_rank = if key == 0i64 {
+        0u64
+    } else {
+        (mask + 1u64) - reference_bucket(key, mask)
     }
-    // Local views keep the original distance rule. After a distant move,
-    // only the first three neighbours can join the center in the opening.
-    if !w.wide || nearest == 0 { return radial + 4 * nearest }
-
-    let horizontal = z.abs() >= x.abs()
-    let along = if horizontal { x } else { z }
-    let drift = 2 * std.num.max(0i64, ring-3) * along
-
-    // Each request admits a 3-by-3 patch in increasing X then Z. On a
-    // positive edge the new strip is admitted last. When all three
-    // opening tickets line up, start its continuation one strip earlier.
-    // Include corners here even if they tie on both axes.
-    if ring == 2 {
-        if w.front_x == 3 && x == ring { drift = 4 * (z-1) }
-        if w.front_z == 3 && z == ring { drift = 4 * (x-1) }
-    } else if ring >= 7 {
-        // With room for two three-column strips and a gap, a strong
-        // opening can also approach from the far end. Keep the earlier
-        // of the two ranks. A tie still uses the global Z/X ordering.
-        let leading = if horizontal { z > 0 && w.front_z >= 2 } else { x > 0 && w.front_x >= 2 }
-        if leading { drift = std.num.min(drift, 2 * ring * (1-along)) }
-    }
-    // Local scores stay between -2 and 6*ring^2 for rings up to 1024.
-    (ring << 24) + radial + nearest + drift
+    (ring << 24) + bucket_rank.to_i64()
 }
 
 pub fn DecorationWave.compare(w: DecorationWave, a: xb_math.ChunkPos, b: xb_math.ChunkPos) -> Ordering {
@@ -105,52 +51,118 @@ pub fn DecorationWave.order(w: DecorationWave, mut positions: Vec<xb_math.ChunkP
     positions.sort_by { a, b => w.compare(a, b) }
 }
 
-test "779 decoration wave aligned opening continues beyond its first strip" {
-    let origin = xb_math.ChunkPos.new(0,0)
-    let wave = DecorationWave {
-        center: origin, wide: true, dx: [1,1,1], dz: [-1,0,1], front_x: 3, front_z: 0,
+test "779 decoration wave ranks Chebyshev rings then exact fastutil buckets" {
+    let centers = [xb_math.ChunkPos.new(0,0), xb_math.ChunkPos.new(-90,48), xb_math.ChunkPos.new(1234,-567)]
+    for center in centers {
+        for wide in [false, true] {
+            let wave = DecorationWave.for_view(center, wide)
+            let mask = if wide { 16383u64 } else { 8191u64 }
+            assert wave.priority(center) == 0
+            let previous_max = 0i64
+            for r in 1i32..=9 {
+                let lowest = std.i64.MAX
+                let highest = 0i64
+                let positions: Vec<xb_math.ChunkPos> = []
+                for dx in -r..=r {
+                    for dz in -r..=r {
+                        let pos = xb_math.ChunkPos.new(center.x + dx, center.z + dz)
+                        let ring = std.num.max(dx.abs(), dz.abs())
+                        if ring == 0 {
+                            assert wave.priority(pos) == 0
+                            continue
+                        }
+                        let key = pos.pack_long()
+                        let rank = if key == 0i64 { 0u64 } else { (mask + 1u64) - reference_bucket(key, mask) }
+                        let expected = (ring.to_i64() << 24) + rank.to_i64()
+                        assert wave.priority(pos) == expected
+                        if ring == r {
+                            positions.push(pos)
+                            lowest = std.num.min(lowest, expected)
+                            highest = std.num.max(highest, expected)
+                        }
+                    }
+                }
+                assert previous_max < lowest
+                let prev_rank = std.u64.MAX
+                let first = true
+                wave.order(mut positions)
+                for pos in positions {
+                    let key = pos.pack_long()
+                    let rank = if key == 0i64 { 0u64 } else { (mask + 1u64) - reference_bucket(key, mask) }
+                    if key == 0i64 { assert first }
+                    if !first { assert prev_rank <= rank }
+                    prev_rank = rank
+                    first = false
+                }
+                previous_max = highest
+            }
+        }
     }
-    assert wave.priority(xb_math.ChunkPos.new(2,-2)) < wave.priority(xb_math.ChunkPos.new(2,0))
-    assert wave.priority(xb_math.ChunkPos.new(8,4)) < wave.priority(xb_math.ChunkPos.new(8,1))
-    assert wave.priority(xb_math.ChunkPos.new(-8,4)) > wave.priority(xb_math.ChunkPos.new(-8,1))
-    assert wave.priority(xb_math.ChunkPos.new(6,4)) > wave.priority(xb_math.ChunkPos.new(6,1))
-    let rotated = DecorationWave {
-        center: origin, wide: true, dx: [-1,0,1], dz: [1,1,1], front_x: 0, front_z: 3,
-    }
-    assert rotated.priority(xb_math.ChunkPos.new(-2,2)) < rotated.priority(xb_math.ChunkPos.new(0,2))
-    assert rotated.priority(xb_math.ChunkPos.new(4,8)) < rotated.priority(xb_math.ChunkPos.new(1,8))
 }
 
-test "779 decoration wave signed positions and stable ties" {
-    let center = xb_math.ChunkPos.new(-90, 48)
-    let wave = DecorationWave.new(center)
-    let keys: Vec<xb_math.ChunkPos> = []
-    for x in -3i32..=3 {
-        for z in -3i32..=3 { keys.push(xb_math.ChunkPos.new(center.x+x, center.z+z)) }
-    }
-    wave.order(mut keys)
-    assert keys.len() == 49 && keys[0] == center
-    assert keys[1] == xb_math.ChunkPos.new(-90,47)
-    assert keys[2] == xb_math.ChunkPos.new(-89,48)
-    assert keys[3] == xb_math.ChunkPos.new(-91,47)
-    assert keys[4] == xb_math.ChunkPos.new(-91,48)
-    assert keys[8] == xb_math.ChunkPos.new(-90,46)
-    for i in 1..keys.len() { assert wave.compare(keys[i-1], keys[i]) is .Less }
-}
-
-test "779 decoration wave distant relocation" {
-    let c = xb_math.ChunkPos.new(67,-91)
-    let p = xb_math.ChunkPos.new(66,-90)
-    assert DecorationWave.new(c).priority(p) > 2
-    assert DecorationWave.for_view(c, true).priority(p) == 2
-}
-
-test "779 decoration wave special zero ticket" {
+test "779 decoration wave special zero ticket leads its ring" {
     let wave = DecorationWave.new(xb_math.ChunkPos.new(1,1))
-    assert wave.priority(xb_math.ChunkPos.new(0,0)) == 2
-    assert wave.priority(xb_math.ChunkPos.new(2,1)) == 1
-    assert wave.priority(xb_math.ChunkPos.new(2,2)) == 2
-    assert wave.priority(xb_math.ChunkPos.new(1,0)) == 5
+    let zero = wave.priority(xb_math.ChunkPos.new(0,0))
+    assert zero == (1i64 << 24)
+    for dx in -1i32..=1 {
+        for dz in -1i32..=1 {
+            if dx == 0 && dz == 0 { continue }
+            if dx == -1 && dz == -1 { continue }
+            assert wave.priority(xb_math.ChunkPos.new(0,0)) < wave.priority(xb_math.ChunkPos.new(1 + dx, 1 + dz))
+        }
+    }
+    let wide = DecorationWave.for_view(xb_math.ChunkPos.new(1,1), true)
+    assert wide.priority(xb_math.ChunkPos.new(0,0)) == (1i64 << 24)
+    assert wide.priority(xb_math.ChunkPos.new(2,1)) == (1i64 << 24) + (16384u64 - reference_bucket(xb_math.ChunkPos.new(2,1).pack_long(), 16383u64)).to_i64()
+}
+
+test "779 decoration wave keeps Z then X ties for colliding buckets" {
+    let center = xb_math.ChunkPos.new(0,0)
+    for wide in [false, true] {
+        let wave = DecorationWave.for_view(center, wide)
+        let mask = if wide { 16383u64 } else { 8191u64 }
+        let seen: Vec<xb_math.ChunkPos> = []
+        let found_a: Option<xb_math.ChunkPos> = .None
+        let found_b: Option<xb_math.ChunkPos> = .None
+        loop (r: i32 = 1) {
+            if r > 64 || found_a is .Some(_) { break }
+            seen.clear()
+            for dx in -r..=r {
+                for dz in -r..=r {
+                    if std.num.max(dx.abs(), dz.abs()) != r { continue }
+                    let p = xb_math.ChunkPos.new(dx, dz)
+                    let key = p.pack_long()
+                    let bucket = if key == 0i64 { 0u64 } else { (mask + 1u64) - reference_bucket(key, mask) }
+                    for old in seen {
+                        let other_key = old.pack_long()
+                        let other = if other_key == 0i64 { 0u64 } else { (mask + 1u64) - reference_bucket(other_key, mask) }
+                        if other == bucket {
+                            found_a = .Some(old)
+                            found_b = .Some(p)
+                            break
+                        }
+                    }
+                    if found_a is .None { seen.push(p) }
+                    if found_a is .Some(_) { break }
+                }
+                if found_a is .Some(_) { break }
+            }
+            continue(r + 1)
+        }
+        let .Some(a) = found_a else { assert false; return }
+        let .Some(b) = found_b else { assert false; return }
+        assert wave.priority(a) == wave.priority(b)
+        if a.z < b.z || (a.z == b.z && a.x < b.x) {
+            assert wave.compare(a, b) is .Less
+            assert wave.compare(b, a) is .Greater
+        } else if a.z == b.z && a.x == b.x {
+            assert wave.compare(a, b) is .Equal
+            assert wave.compare(b, a) is .Equal
+        } else {
+            assert wave.compare(a, b) is .Greater
+            assert wave.compare(b, a) is .Less
+        }
+    }
 }
 
 test "779 decoration wave crosses complete square rings after a long move" {
@@ -183,14 +195,42 @@ test "779 decoration wave crosses complete square rings after a long move" {
     }
 }
 
-test "779 decoration wave advances along the outer edge while keeping center priority" {
+@budget(max_heap_allocs: 0)
+priv fn wave_zero_alloc_probe(center: xb_math.ChunkPos, wide: bool) -> i64 {
+    let wave = DecorationWave.for_view(center, wide)
+    let total = 0i64
+    for dx in -9i32..=9 {
+        for dz in -9i32..=9 {
+            total += wave.priority(xb_math.ChunkPos.new(center.x + dx, center.z + dz))
+        }
+    }
+    total
+}
+
+test "779 decoration wave ranking is deterministic and zero-alloc" {
     let center = xb_math.ChunkPos.new(-90,48)
-    let wave = DecorationWave.for_view(center,true)
-    let first = xb_math.ChunkPos.new(-90,47)
-    let across = xb_math.ChunkPos.new(-91,41)
-    let middle = xb_math.ChunkPos.new(-90,41)
-    assert wave.compare(center,first) is .Less
-    assert wave.compare(across,middle) is .Less
-    assert wave.compare(middle,across) is .Greater
-    assert wave.compare(middle,middle) is .Equal
+    let a = wave_zero_alloc_probe(center, false)
+    let b = wave_zero_alloc_probe(center, false)
+    assert a == b
+    let c = wave_zero_alloc_probe(center, true)
+    let d = wave_zero_alloc_probe(center, true)
+    assert c == d && c != a
+    let wave = DecorationWave.for_view(center, true)
+    let again = DecorationWave.for_view(center, true)
+    let positions: Vec<xb_math.ChunkPos> = []
+    for dx in -4i32..=4 {
+        for dz in -4i32..=4 {
+            let p = xb_math.ChunkPos.new(center.x + dx, center.z + dz)
+            positions.push(p)
+            assert wave.priority(p) == again.priority(p)
+        }
+    }
+    let first_order = positions.clone()
+    let second_order = positions.clone()
+    wave.order(mut first_order)
+    again.order(mut second_order)
+    assert first_order.len() == second_order.len()
+    for i in 0..first_order.len() {
+        assert first_order[i] == second_order[i]
+    }
 }
