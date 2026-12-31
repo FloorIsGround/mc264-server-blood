@@ -50,6 +50,20 @@ pub struct SelectorNbtFilter {
     pub negated: bool,
 }
 
+/// One advancement criterion truth filter (`advancements={id={criterion=true}}`).
+pub struct SelectorCriterionFilter {
+    pub name: str,
+    pub expected: bool,
+}
+
+/// One advancement filter with either a completion bool or nested criterion map.
+pub struct SelectorAdvancementFilter {
+    pub advancement: str,
+    pub has_criteria: bool,
+    pub expected: bool,
+    pub criteria: Vec<SelectorCriterionFilter>,
+}
+
 /// Parsed Minecraft entity selector with all bracket filter options.
 pub struct EntitySelector {
     pub kind: SelectorKind,
@@ -72,7 +86,9 @@ pub struct EntitySelector {
     pub dy: Option<f64>,
     pub dz: Option<f64>,
     pub scores: Vec<ScoreFilter>,
-    pub nbt: Option<SelectorNbtFilter>,
+    pub nbts: Vec<SelectorNbtFilter>,
+    pub advancements: Vec<SelectorAdvancementFilter>,
+    pub predicates: Vec<StringFilter>,
 }
 
 /// Entity snapshot fed to `resolve_selector`.
@@ -118,7 +134,9 @@ pub fn EntitySelector.empty(kind: SelectorKind, move target_name: str) -> Entity
         dy: .None,
         dz: .None,
         scores: [],
-        nbt: .None,
+        nbts: [],
+        advancements: [],
+        predicates: [],
     }
 }
 
@@ -186,19 +204,11 @@ priv fn read_option_key(mut r: CmdReader) -> str fails { ParseError } {
 priv fn read_negatable_prefix(mut r: CmdReader) -> bool {
     if r.can_read() && r.peek() == 33u8 { // '!'
         r.cursor += 1u64
+        r.skip_whitespace()
         true
     } else {
         false
     }
-}
-
-priv fn has_positive_filter(filters: [StringFilter]) -> bool {
-    for i in 0..filters.len() {
-        if !filters[i].negated {
-            return true
-        }
-    }
-    false
 }
 
 priv fn is_valid_gamemode(mode: str) -> bool {
@@ -245,6 +255,117 @@ priv fn read_selector_scores(mut r: CmdReader, mut out: Vec<ScoreFilter>) fails 
     }
 }
 
+priv fn store_advancement_filter(
+    mut out: Vec<SelectorAdvancementFilter>,
+    move filter: SelectorAdvancementFilter,
+) {
+    for j in 0..out.len() {
+        if out[j].advancement == filter.advancement {
+            out[j] = move filter
+            return
+        }
+    }
+    out.push(move filter)
+}
+
+priv fn read_selector_advancements(mut r: CmdReader, mut out: Vec<SelectorAdvancementFilter>) fails { ParseError } {
+    r.expect(123u8)? // '{'
+    r.skip_whitespace()
+    if r.can_read() && r.peek() == 125u8 {
+        r.cursor += 1u64
+        return
+    }
+    loop {
+        r.skip_whitespace()
+        let adv_id = r.read_resource_location()?
+        r.skip_whitespace()
+        r.expect(61u8)? // '='
+        r.skip_whitespace()
+        let has_criteria = false
+        let expected = false
+        let criteria: Vec<SelectorCriterionFilter> = []
+        if r.can_read() && r.peek() == 123u8 {
+            r.cursor += 1u64
+            has_criteria = true
+            r.skip_whitespace()
+            if r.can_read() && r.peek() == 125u8 {
+                r.cursor += 1u64
+            } else {
+                loop {
+                    r.skip_whitespace()
+                    let cpos = r.cursor
+                    let cname = r.read_unquoted_string()
+                    if cname.is_empty() {
+                        fail sel_err(cpos, "Expected advancement criterion name")
+                    }
+                    r.skip_whitespace()
+                    r.expect(61u8)? // '='
+                    r.skip_whitespace()
+                    let exp = r.read_bool()?
+                    let replaced = false
+                    for j in 0..criteria.len() {
+                        if criteria[j].name == cname {
+                            criteria[j].expected = exp
+                            replaced = true
+                            break
+                        }
+                    }
+                    if !replaced {
+                        criteria.push(SelectorCriterionFilter { name: move cname, expected: exp })
+                    }
+                    r.skip_whitespace()
+                    if !r.can_read() {
+                        fail sel_err(r.cursor, "Unclosed advancement criteria map in entity selector")
+                    }
+                    let ch = r.peek()
+                    if ch == 44u8 { // ','
+                        r.cursor += 1u64
+                        r.skip_whitespace()
+                        if r.can_read() && r.peek() == 125u8 {
+                            r.cursor += 1u64
+                            break
+                        }
+                        continue
+                    }
+                    if ch == 125u8 { // '}'
+                        r.cursor += 1u64
+                        break
+                    }
+                    fail sel_err(r.cursor, "Expected ',' or '}' in advancement criteria map")
+                }
+            }
+        } else {
+            expected = r.read_bool()?
+        }
+        let filter = SelectorAdvancementFilter {
+            advancement: move adv_id,
+            has_criteria: has_criteria,
+            expected: expected,
+            criteria: move criteria,
+        }
+        store_advancement_filter(mut out, move filter)
+        r.skip_whitespace()
+        if !r.can_read() {
+            fail sel_err(r.cursor, "Unclosed advancements={...} in entity selector")
+        }
+        let ch = r.peek()
+        if ch == 44u8 { // ','
+            r.cursor += 1u64
+            r.skip_whitespace()
+            if r.can_read() && r.peek() == 125u8 {
+                r.cursor += 1u64
+                return
+            }
+            continue
+        }
+        if ch == 125u8 { // '}'
+            r.cursor += 1u64
+            return
+        }
+        fail sel_err(r.cursor, "Expected ',' or '}' in advancements={...}")
+    }
+}
+
 priv fn read_selector_rotation(mut r: CmdReader) -> RotationRange fails { ParseError } {
     let range = read_float_range_bounds(mut r)?
     // Java's open bounds are 0 and 359 degrees before wrapping.
@@ -271,6 +392,7 @@ priv fn parse_selector_options(mut r: CmdReader, mut sel: EntitySelector) fails 
         return
     }
     let has_scores = false
+    let has_advancements = false
     loop {
         r.skip_whitespace()
         let key_pos = r.cursor
@@ -281,8 +403,8 @@ priv fn parse_selector_options(mut r: CmdReader, mut sel: EntitySelector) fails 
 
         if key == "type" {
             let neg = read_negatable_prefix(mut r)
-            if !neg && has_positive_filter(sel.entity_types.view_of()) {
-                fail sel_err(key_pos, "Option 'type' cannot have duplicate positive values")
+            if !neg && !sel.entity_types.is_empty() {
+                fail sel_err(key_pos, "Option 'type' cannot have positive values after another value")
             }
             let raw_ty = r.read_resource_location()?
             sel.entity_types.push(StringFilter { value: move raw_ty, negated: neg })
@@ -349,15 +471,15 @@ priv fn parse_selector_options(mut r: CmdReader, mut sel: EntitySelector) fails 
             sel.tags.push(StringFilter { value: move tag, negated: neg })
         } else if key == "team" {
             let neg = read_negatable_prefix(mut r)
-            if !neg && has_positive_filter(sel.teams.view_of()) {
-                fail sel_err(key_pos, "Option 'team' cannot have duplicate positive values")
+            if !neg && !sel.teams.is_empty() {
+                fail sel_err(key_pos, "Option 'team' cannot have positive values after another value")
             }
             let team = r.read_unquoted_string()
             sel.teams.push(StringFilter { value: move team, negated: neg })
         } else if key == "gamemode" {
             let neg = read_negatable_prefix(mut r)
-            if !neg && has_positive_filter(sel.gamemodes.view_of()) {
-                fail sel_err(key_pos, "Option 'gamemode' cannot have duplicate positive values")
+            if !neg && !sel.gamemodes.is_empty() {
+                fail sel_err(key_pos, "Option 'gamemode' cannot have positive values after another value")
             }
             let gm = r.read_unquoted_string()
             if !is_valid_gamemode(gm) {
@@ -366,8 +488,8 @@ priv fn parse_selector_options(mut r: CmdReader, mut sel: EntitySelector) fails 
             sel.gamemodes.push(StringFilter { value: move gm, negated: neg })
         } else if key == "name" {
             let neg = read_negatable_prefix(mut r)
-            if !neg && has_positive_filter(sel.names.view_of()) {
-                fail sel_err(key_pos, "Option 'name' cannot have duplicate positive values")
+            if !neg && !sel.names.is_empty() {
+                fail sel_err(key_pos, "Option 'name' cannot have positive values after another value")
             }
             let nm = r.read_string()?
             sel.names.push(StringFilter { value: move nm, negated: neg })
@@ -396,13 +518,20 @@ priv fn parse_selector_options(mut r: CmdReader, mut sel: EntitySelector) fails 
             has_scores = true
             read_selector_scores(mut r, mut sel.scores)?
         } else if key == "nbt" {
-            if sel.nbt is .Some(_) {
-                fail sel_err(key_pos, "Duplicate option 'nbt'")
-            }
             let negated = read_negatable_prefix(mut r)
             r.skip_whitespace()
             let compound = r.read_snbt_compound()?
-            sel.nbt = .Some(SelectorNbtFilter { expected: .Compound(move compound), negated: negated })
+            sel.nbts.push(SelectorNbtFilter { expected: .Compound(move compound), negated: negated })
+        } else if key == "advancements" {
+            if has_advancements {
+                fail sel_err(key_pos, "Duplicate option 'advancements'")
+            }
+            has_advancements = true
+            read_selector_advancements(mut r, mut sel.advancements)?
+        } else if key == "predicate" {
+            let negated = read_negatable_prefix(mut r)
+            let id = r.read_resource_location()?
+            sel.predicates.push(StringFilter { value: move id, negated: negated })
         } else {
             fail sel_err(key_pos, "Unknown selector option '$key'")
         }
@@ -511,7 +640,52 @@ pub fn parse_score_holder(mut r: CmdReader) -> EntitySelector fails { ParseError
     parse_selector(mut r)?
 }
 
-/// Copies a selector without its `nbt` predicate and explicit `limit`, keeping
+/// Deep-copies the selector's NBT clauses (used by live resolution before `sel` moves).
+pub fn EntitySelector.copy_live_nbts(sel: EntitySelector) -> Vec<SelectorNbtFilter> {
+    let out: Vec<SelectorNbtFilter> = Vec.with_capacity<SelectorNbtFilter>(sel.nbts.len())
+    for i in 0..sel.nbts.len() {
+        out.push(SelectorNbtFilter {
+            expected: xb_nbt.clone_tag(sel.nbts[i].expected),
+            negated: sel.nbts[i].negated,
+        })
+    }
+    out
+}
+
+/// Deep-copies the selector's advancement clauses.
+pub fn EntitySelector.copy_live_advancements(sel: EntitySelector) -> Vec<SelectorAdvancementFilter> {
+    let out: Vec<SelectorAdvancementFilter> = Vec.with_capacity<SelectorAdvancementFilter>(sel.advancements.len())
+    for i in 0..sel.advancements.len() {
+        let criteria: Vec<SelectorCriterionFilter> = Vec.with_capacity<SelectorCriterionFilter>(sel.advancements[i].criteria.len())
+        for j in 0..sel.advancements[i].criteria.len() {
+            criteria.push(SelectorCriterionFilter {
+                name: sel.advancements[i].criteria[j].name.clone(),
+                expected: sel.advancements[i].criteria[j].expected,
+            })
+        }
+        out.push(SelectorAdvancementFilter {
+            advancement: sel.advancements[i].advancement.clone(),
+            has_criteria: sel.advancements[i].has_criteria,
+            expected: sel.advancements[i].expected,
+            criteria: move criteria,
+        })
+    }
+    out
+}
+
+/// Copies the selector's datapack predicate clauses.
+pub fn EntitySelector.copy_live_predicates(sel: EntitySelector) -> Vec<StringFilter> {
+    let out: Vec<StringFilter> = Vec.with_capacity<StringFilter>(sel.predicates.len())
+    for i in 0..sel.predicates.len() {
+        out.push(StringFilter {
+            value: sel.predicates[i].value.clone(),
+            negated: sel.predicates[i].negated,
+        })
+    }
+    out
+}
+
+/// Copies a selector without its `nbt` predicates and explicit `limit`, keeping
 /// every other filter and the sort order (used for post-filtering `nbt=`).
 pub fn EntitySelector.copy_without_nbt_and_limit(sel: EntitySelector) -> EntitySelector {
     let types_out: Vec<StringFilter> = []
@@ -559,7 +733,9 @@ pub fn EntitySelector.copy_without_nbt_and_limit(sel: EntitySelector) -> EntityS
         dy: sel.dy,
         dz: sel.dz,
         scores: move scores_out,
-        nbt: .None,
+        nbts: [],
+        advancements: sel.copy_live_advancements(),
+        predicates: sel.copy_live_predicates(),
     }
 }
 
@@ -687,8 +863,11 @@ priv fn candidate_matches(
         }
     }
 
-    // Gamemode filters
+    // Gamemode filters (vanilla only matches players, including negated clauses)
     for i in 0..sel.gamemodes.len() {
+        if !c.is_player {
+            return false
+        }
         let f = sel.gamemodes[i]
         let eq = c.gamemode == f.value
         if f.negated {

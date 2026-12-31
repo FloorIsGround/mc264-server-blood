@@ -8,14 +8,181 @@ test "BAM batch2 parses a single positive or negated NBT selector predicate" {
     try {
         let pos = parse_selector_str(positive)?
         let neg = parse_selector_str(negated)?
-        assert pos.nbt is .Some(nbt) && !nbt.negated
-        assert neg.nbt is .Some(nbt) && nbt.negated
+        assert pos.nbts.len() == 1u64 && !pos.nbts[0].negated
+        assert neg.nbts.len() == 1u64 && neg.nbts[0].negated
     } catch { ParseError { .. } => assert false }
     assert ocm_sel_parse_at(positive, regs, lang).ok
     assert ocm_sel_parse_at(negated, regs, lang).ok
 
-    for malformed in ["@p[nbt=!]", "@p[nbt=![1]]"] {
+    for malformed in ["@p[nbt=!]", "@p[nbt=![1]]", "@p[nbt=1]", "@p[nbt={XpLevel:7}"] {
         assert (try parse_selector_str(malformed)).is_err()
         assert !ocm_sel_parse_at(malformed, regs, lang).ok
     }
+}
+
+test "A06 parses multiple ANDed nbt clauses" {
+    let regs = ocm_empty_regs()
+    let lang = ocm_empty_lang()
+    let input = "@e[nbt={NoAI:1b},nbt=!{Silent:1b},nbt={Invulnerable:1b}]"
+    try {
+        let sel = parse_selector_str(input)?
+        assert sel.nbts.len() == 3u64
+        assert !sel.nbts[0].negated && sel.nbts[1].negated && !sel.nbts[2].negated
+    } catch { ParseError { .. } => assert false }
+    assert ocm_sel_parse_at(input, regs, lang).ok
+    assert ocm_sel_parse_at("@e[nbt={A:1},nbt=!{B:1}]", regs, lang).ok
+}
+
+test "A06 parses vanilla advancements selectors including nested criteria" {
+    let regs = ocm_empty_regs()
+    let lang = ocm_empty_lang()
+    let flat = "@p[advancements={minecraft:story/root=true, story/mine_stone=false}]"
+    try {
+        let sel = parse_selector_str(flat)?
+        assert sel.advancements.len() == 2u64
+        assert sel.advancements[0].advancement == "minecraft:story/root"
+        assert !sel.advancements[0].has_criteria && sel.advancements[0].expected
+        assert sel.advancements[1].advancement == "minecraft:story/mine_stone"
+        assert !sel.advancements[1].has_criteria && !sel.advancements[1].expected
+    } catch { ParseError { .. } => assert false }
+    assert ocm_sel_parse_at(flat, regs, lang).ok
+
+    let nested = "@p[advancements={minecraft:adventure/kill_a_mob={zombie=true, skeleton=false}}]"
+    try {
+        let sel = parse_selector_str(nested)?
+        assert sel.advancements.len() == 1u64
+        let f = sel.advancements[0]
+        assert f.advancement == "minecraft:adventure/kill_a_mob"
+        assert f.has_criteria && f.criteria.len() == 2u64
+        assert f.criteria[0].name == "zombie" && f.criteria[0].expected
+        assert f.criteria[1].name == "skeleton" && !f.criteria[1].expected
+    } catch { ParseError { .. } => assert false }
+    assert ocm_sel_parse_at(nested, regs, lang).ok
+
+    let empty = parse_selector_str("@p[advancements={}]") catch { ParseError { .. } => {
+        assert false
+        EntitySelector.empty(SelectorKind.AllEntities, "")
+    } }
+    assert empty.advancements.len() == 0u64
+
+    for bad in [
+        "@p[advancements={story/root=true},advancements={story/root=false}]",
+        "@p[advancements={story/root=maybe}]",
+        "@p[advancements={story/root=true]",
+        "@p[advancements={story/root={zombie=maybe}}]",
+    ] {
+        assert (try parse_selector_str(bad)).is_err()
+    }
+}
+
+test "A06 parses multiple predicate filters and canonicalizes namespaces" {
+    let regs = ocm_empty_regs()
+    let lang = ocm_empty_lang()
+    let input = "@e[predicate=ns:good,predicate=!other:bad,predicate=bare]"
+    try {
+        let sel = parse_selector_str(input)?
+        assert sel.predicates.len() == 3u64
+        assert sel.predicates[0].value == "ns:good" && !sel.predicates[0].negated
+        assert sel.predicates[1].value == "other:bad" && sel.predicates[1].negated
+        assert sel.predicates[2].value == "minecraft:bare" && !sel.predicates[2].negated
+    } catch { ParseError { .. } => assert false }
+    assert ocm_sel_parse_at(input, regs, lang).ok
+    assert (try parse_selector_str("@e[predicate=!]")).is_err()
+}
+
+priv fn sn_must_sel(input: str) -> EntitySelector {
+    parse_selector_str(input) catch { ParseError { .. } => {
+        assert false
+        EntitySelector.empty(SelectorKind.AllEntities, "")
+    } }
+}
+
+priv fn sn_candidate(
+    entity_id: i32,
+    move name: str,
+    move entity_type: str,
+    is_player: bool,
+    move gamemode: str,
+    move team: str,
+    move tags: Vec<str>,
+) -> SelectorCandidate {
+    SelectorCandidate {
+        entity_id: entity_id,
+        name: move name,
+        entity_type: move entity_type,
+        is_player: is_player,
+        x: 1.0,
+        y: 64.0,
+        z: 1.0,
+        width: 0.6,
+        height: 1.8,
+        gamemode: move gamemode,
+        team: move team,
+        tags: move tags,
+        scores: Map.new(),
+    }
+}
+
+test "A06 team tag gamemode type and name empty and negated edge cases" {
+    let alice = sn_candidate(1, "Alice", "minecraft:player", true, "survival", "red", ["uhc"])
+    let bob = sn_candidate(2, "Bob", "minecraft:player", true, "spectator", "blue", [])
+    let zombie = sn_candidate(3, "", "minecraft:zombie", false, "", "", [])
+    let sheep = sn_candidate(4, "", "minecraft:sheep", false, "", "", ["wool"])
+    let candidates: Vec<SelectorCandidate> = [move alice, move bob, move zombie, move sheep]
+    let cv = candidates.view_of()
+
+    assert resolve_selector(sn_must_sel("@e[team=]"), 1, 1.0, 64.0, 1.0, cv, 1u64) == [3, 4]
+    assert resolve_selector(sn_must_sel("@e[team=!]"), 1, 1.0, 64.0, 1.0, cv, 1u64) == [1, 2]
+    assert resolve_selector(sn_must_sel("@a[tag=]"), 1, 1.0, 64.0, 1.0, cv, 1u64) == [2]
+    assert resolve_selector(sn_must_sel("@a[tag=!]"), 1, 1.0, 64.0, 1.0, cv, 1u64) == [1]
+    assert resolve_selector(sn_must_sel("@e[type=!zombie,type=!sheep]"), 1, 1.0, 64.0, 1.0, cv, 1u64) == [1, 2]
+    assert resolve_selector(sn_must_sel("@e[team=!red,team=!blue]"), 1, 1.0, 64.0, 1.0, cv, 1u64) == [3, 4]
+    assert resolve_selector(sn_must_sel("@a[team=!red,team=!blue]"), 1, 1.0, 64.0, 1.0, cv, 1u64).is_empty()
+    assert resolve_selector(sn_must_sel("@a[gamemode=!creative,gamemode=!spectator]"), 1, 1.0, 64.0, 1.0, cv, 1u64) == [1]
+    assert resolve_selector(sn_must_sel("@e[gamemode=!creative]"), 1, 1.0, 64.0, 1.0, cv, 1u64) == [1, 2]
+    assert resolve_selector(sn_must_sel("@a[name=!Alice,name=!Bob]"), 1, 1.0, 64.0, 1.0, cv, 1u64).is_empty()
+    assert resolve_selector(sn_must_sel("@a[name=Alice]"), 1, 1.0, 64.0, 1.0, cv, 1u64) == [1]
+
+    for bad in [
+        "@a[type=player,type=zombie]",
+        "@a[team=red,team=blue]",
+        "@a[gamemode=survival,gamemode=creative]",
+        "@a[name=Alice,name=Bob]",
+        "@a[type=!zombie,type=sheep]",
+        "@a[team=!red,team=blue]",
+        "@a[gamemode=!creative,gamemode=survival]",
+        "@a[name=!Alice,name=Bob]",
+    ] {
+        assert (try parse_selector_str(bad)).is_err()
+    }
+
+    // A positive value may still be followed by negated values.
+    assert (try parse_selector_str("@e[type=player,type=!zombie]")).is_ok()
+    assert (try parse_selector_str("@e[team=red,team=!blue]")).is_ok()
+    assert (try parse_selector_str("@a[gamemode=survival,gamemode=!creative]")).is_ok()
+    assert (try parse_selector_str("@a[name=Alice,name=!Bob]")).is_ok()
+}
+
+test "A06 duplicate advancement and criterion keys use last-wins semantics" {
+    let flat = sn_must_sel("@p[advancements={minecraft:story/root=true,minecraft:story/root=false}]")
+    assert flat.advancements.len() == 1u64
+    assert flat.advancements[0].advancement == "minecraft:story/root"
+    assert !flat.advancements[0].expected
+
+    let nested = sn_must_sel(
+        "@p[advancements={minecraft:adventure/kill_a_mob={zombie=true,skeleton=true,zombie=false}}]",
+    )
+    assert nested.advancements.len() == 1u64
+    assert nested.advancements[0].has_criteria
+    assert nested.advancements[0].criteria.len() == 2u64
+    assert nested.advancements[0].criteria[0].name == "zombie"
+    assert !nested.advancements[0].criteria[0].expected
+    assert nested.advancements[0].criteria[1].name == "skeleton"
+    assert nested.advancements[0].criteria[1].expected
+
+    let shape = sn_must_sel(
+        "@p[advancements={minecraft:story/root={a=true},minecraft:story/root=false,minecraft:story/root=true}]",
+    )
+    assert shape.advancements.len() == 1u64
+    assert !shape.advancements[0].has_criteria && shape.advancements[0].expected
 }

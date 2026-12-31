@@ -1,0 +1,553 @@
+namespace xb_server
+
+test "P0 selector evaluates multiple nbt clauses advancements and predicates" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let _ = join_offline_player(mut srv, hub, "Alice")
+        let _ = join_offline_player(mut srv, hub, "Bob")
+        let _ = handle_rcon_command(mut srv, "tp Alice 1 -60 0")
+        let _ = handle_rcon_command(mut srv, "tp Bob 5 -60 0")
+        let _ = handle_rcon_command(mut srv, "experience set Bob 7 levels")
+
+        let selectors = [
+            ("@a[nbt={XpLevel:7},nbt={XpLevel:7}]", "Test passed. Count: 1"),
+            ("@a[nbt={XpLevel:7},nbt=!{XpLevel:0}]", "Test passed. Count: 1"),
+            ("@a[nbt={XpLevel:7},nbt={XpLevel:8}]", "Test failed"),
+            ("@a[nbt=!{XpLevel:0},nbt=!{XpLevel:7}]", "Test failed"),
+            ("@p[nbt={XpLevel:7},sort=nearest,limit=1]", "Test passed. Count: 1"),
+        ]
+        for (sel, expected) in selectors {
+            let (reply, _) = handle_rcon_command(mut srv, "execute as Alice at @s if entity $sel")
+            assert reply == expected
+        }
+
+        // Player advancements: completion bool and nested criterion map.
+        srv.stage7.advancements.register(xb_rules.AdvancementDef {
+            id: "custom:p0_adv".clone(),
+            parent: .None,
+            criteria: ["a", "b"],
+            title: "P0 advancement",
+            requirements: [],
+        })
+        let (granted, _) = handle_rcon_command(mut srv, "advancement grant Alice only custom:p0_adv a")
+        assert granted.starts_with("Granted")
+        let adv_selectors = [
+            ("@a[advancements={custom:p0_adv={a=true}}]", "Test passed. Count: 1"),
+            ("@a[advancements={custom:p0_adv={a=true,b=false}}]", "Test passed. Count: 1"),
+            ("@a[advancements={custom:p0_adv={a=true,b=true}}]", "Test failed"),
+            ("@a[advancements={custom:p0_adv=true}]", "Test failed"),
+            ("@a[advancements={custom:p0_adv=false}]", "Test passed. Count: 2"),
+            ("@a[advancements={minecraft:story/root=false}]", "Test passed. Count: 2"),
+            ("@a[advancements={minecraft:story/root=true}]", "Test failed"),
+            ("@a[advancements={minecraft:no_such_advancement=false}]", "Test failed"),
+            ("@a[advancements={custom:p0_adv={no_such_criterion=false}}]", "Test failed"),
+        ]
+        for (sel, expected) in adv_selectors {
+            let (reply, _) = handle_rcon_command(mut srv, "execute as Alice at @s if entity $sel")
+            assert reply == expected
+        }
+
+        // Non-players always fail any advancements filter, even a false one.
+        let _ = handle_rcon_command(mut srv, "summon minecraft:zombie 1 -60 1")
+        let (mob_adv, _) = handle_rcon_command(mut srv, "execute if entity @e[type=minecraft:zombie,advancements={minecraft:story/root=false}]")
+        assert mob_adv == "Test failed"
+
+        // Named loot predicates (vanilla-data loot/predicate registry shape).
+        srv.stage7.loot_reg.predicates.insert(
+            "minecraft:raining".clone(),
+            "{\"condition\":\"minecraft:weather_check\",\"raining\":true}".clone(),
+        )
+        srv.stage7.loot_reg.predicates.insert(
+            "custom:five_kills".clone(),
+            "{\"condition\":\"minecraft:entity_scores\",\"entity\":\"this\",\"scores\":{\"kills\":{\"min\":5,\"max\":5}}}".clone(),
+        )
+        let _ = handle_rcon_command(mut srv, "scoreboard objectives add kills dummy")
+        let _ = handle_rcon_command(mut srv, "scoreboard players set Alice kills 5")
+        let _ = handle_rcon_command(mut srv, "weather rain")
+        let (rain_yes, _) = handle_rcon_command(mut srv, "execute if entity @a[predicate=minecraft:raining]")
+        assert rain_yes == "Test passed. Count: 2"
+        let (rain_no, _) = handle_rcon_command(mut srv, "execute if entity @a[predicate=!minecraft:raining]")
+        assert rain_no == "Test failed"
+        let _ = handle_rcon_command(mut srv, "weather clear")
+        let (clear_yes, _) = handle_rcon_command(mut srv, "execute if entity @a[predicate=!minecraft:raining]")
+        assert clear_yes == "Test passed. Count: 2"
+        let (clear_no, _) = handle_rcon_command(mut srv, "execute if entity @a[predicate=minecraft:raining]")
+        assert clear_no == "Test failed"
+        let (kills_one, _) = handle_rcon_command(mut srv, "execute if entity @a[predicate=custom:five_kills]")
+        assert kills_one == "Test passed. Count: 1"
+        let (both_pred, _) = handle_rcon_command(mut srv, "execute if entity @a[predicate=custom:five_kills,predicate=!minecraft:raining]")
+        assert both_pred == "Test passed. Count: 1"
+
+        // MC 26.4.1 EntitySelectorOptions returns false before inversion when a
+        // named predicate does not exist, so both positive and negated miss.
+        let (missing_pos, _) = handle_rcon_command(mut srv, "execute if entity @a[predicate=custom:missing]")
+        assert missing_pos == "Test failed"
+        let (missing_neg, _) = handle_rcon_command(mut srv, "execute if entity @a[predicate=!custom:missing]")
+        assert missing_neg == "Test failed"
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn p0_be_src() -> xb_nbt.NbtCompound {
+    let c = xb_nbt.NbtCompound.new()
+    c.put_str("id", "minecraft:test")
+    c.put_int("x", 1)
+    c.put_int("y", 64)
+    c.put_int("z", 1)
+    c.put_bool("keepPacked", true)
+    c.put_compound("components", xb_nbt.NbtCompound.new())
+    c.put_str("private_junk", "server-only")
+    // Sign / hanging sign
+    c.put_bool("allow_op_features", true)
+    c.put_compound("front_text", xb_nbt.NbtCompound.new())
+    c.put_compound("back_text", xb_nbt.NbtCompound.new())
+    c.put_bool("is_waxed", true)
+    // Spawner
+    c.put_short("Delay", 12i16)
+    c.put_short("MinSpawnDelay", 100i16)
+    c.put_short("MaxSpawnDelay", 200i16)
+    c.put_short("SpawnCount", 3i16)
+    c.put_short("MaxNearbyEntities", 4i16)
+    c.put_short("RequiredPlayerRange", 16i16)
+    c.put_short("SpawnRange", 5i16)
+    c.put_compound("SpawnData", xb_nbt.NbtCompound.new())
+    c.put_list("SpawnPotentials", xb_nbt.NbtList.new())
+    // Creaking heart / beacon / skull
+    c.put_str("creaking", "00000000-0000-0000-0000-000000000000")
+    c.put_str("primary_effect", "minecraft:speed")
+    c.put_str("secondary_effect", "minecraft:regeneration")
+    c.put_int("Levels", 2)
+    c.put_str("CustomName", "Custom")
+    c.put_str("lock", "secret")
+    c.put_compound("profile", xb_nbt.NbtCompound.new())
+    c.put_str("note_block_sound", "minecraft:block.note_block.harp")
+    c.put_str("custom_name", "Skull")
+    // Banner
+    c.put_list("patterns", xb_nbt.NbtList.new())
+    // Structure block
+    c.put_str("name", "p0")
+    c.put_str("author", "tester")
+    c.put_str("metadata", "meta")
+    c.put_int("posX", 1)
+    c.put_int("posY", 2)
+    c.put_int("posZ", 3)
+    c.put_int("sizeX", 4)
+    c.put_int("sizeY", 5)
+    c.put_int("sizeZ", 6)
+    c.put_str("rotation", "NONE")
+    c.put_str("mirror", "NONE")
+    c.put_str("mode", "DATA")
+    c.put_bool("ignoreEntities", true)
+    c.put_bool("strict", true)
+    c.put_bool("powered", true)
+    c.put_bool("showair", true)
+    c.put_bool("showboundingbox", true)
+    c.put_float("integrity", 1.0f32)
+    c.put_long("seed", 42i64)
+    // End gateway / conduit / jigsaw / campfire / shelf
+    c.put_long("Age", 7i64)
+    c.put_str("exit_portal", "minecraft:overworld")
+    c.put_bool("ExactTeleport", true)
+    c.put_list("Target", xb_nbt.NbtList.new())
+    c.put_str("target", "minecraft:empty")
+    c.put_str("pool", "minecraft:empty")
+    c.put_str("final_state", "minecraft:air")
+    c.put_str("joint", "aligned")
+    c.put_int("placement_priority", 1)
+    c.put_int("selection_priority", 2)
+    c.put_list("Items", xb_nbt.NbtList.new())
+    c.put_int_array("CookingTimes", [0i32, 0i32, 0i32, 0i32])
+    c.put_int_array("CookingTotalTimes", [0i32, 0i32, 0i32, 0i32])
+    c.put_bool("align_items_to_bottom", true)
+    // Brushable / decorated pot
+    c.put_str("hit_direction", "north")
+    c.put_compound("item", xb_nbt.NbtCompound.new())
+    let sherds = xb_nbt.NbtCompound.new()
+    let front = xb_nbt.NbtCompound.new()
+    front.put_str("id", "minecraft:archer_pottery_sherd")
+    sherds.put_compound("front", move front)
+    let extra_side = xb_nbt.NbtCompound.new()
+    extra_side.put_str("id", "minecraft:brick")
+    sherds.put_compound("extra_side", move extra_side)
+    c.put_compound("sherds", move sherds)
+    // Trial spawner / vault / test blocks / piston
+    c.put_long("next_mob_spawns_at", 123i64)
+    c.put_compound("spawn_data", xb_nbt.NbtCompound.new())
+    c.put_compound("shared_data", xb_nbt.NbtCompound.new())
+    c.put_str("message", "msg")
+    c.put_compound("data", xb_nbt.NbtCompound.new())
+    c.put_list("errors", xb_nbt.NbtList.new())
+    c.put_compound("blockState", xb_nbt.NbtCompound.new())
+    c.put_str("facing", "north")
+    c.put_float("progress", 0.5f32)
+    c.put_bool("extending", true)
+    c.put_bool("source", true)
+    c
+}
+
+priv fn p0_be_keys_has(keys: [str], k: str) -> bool {
+    for i in 0..keys.len() {
+        if keys[i] == k {
+            return true
+        }
+    }
+    false
+}
+
+priv fn p0_check_be_tag(
+    src: xb_nbt.NbtCompound,
+    entity_type: i32,
+    keys: [str],
+    trial_active: bool,
+) -> xb_nbt.NbtCompound {
+    let .Some(out) = s6_be_update_tag(src, entity_type, trial_active) else {
+        assert false
+        return xb_nbt.NbtCompound.new()
+    }
+    assert out.len() == keys.len()
+    for i in 0..keys.len() {
+        assert out.contains(keys[i])
+    }
+    for secret in [
+        "id", "x", "y", "z", "keepPacked", "private_junk", "SpawnPotentials",
+        "CookingTimes", "CookingTotalTimes", "extra_side", "next_mob_spawns_at",
+    ] {
+        if !p0_be_keys_has(keys, secret) {
+            assert !out.contains(secret)
+        }
+    }
+    out
+}
+
+test "P0 block_entity update tags cover all 49 types exactly" {
+    let want_packet: [bool; 49] = [false; 49]
+    for id in [7u64, 8u64, 9u64, 10u64, 15u64, 16u64, 20u64, 21u64, 22u64, 25u64, 31u64, 32u64, 39u64, 40u64, 41u64, 43u64, 44u64, 45u64, 46u64, 47u64] {
+        want_packet[id] = true
+    }
+    let want_tag: [bool; 49] = [false; 49]
+    for id in [7u64, 8u64, 9u64, 10u64, 11u64, 15u64, 16u64, 20u64, 21u64, 22u64, 25u64, 31u64, 32u64, 39u64, 40u64, 41u64, 43u64, 44u64, 45u64, 46u64] {
+        want_tag[id] = true
+    }
+    for id in 0i32..=48i32 {
+        let idx = id.to_u64()
+        assert s6_be_has_update_packet(id) == want_packet[idx]
+        assert s6_be_has_update_tag(id) == want_tag[idx]
+        if id != 1i32 && id != 2i32 && id != 47i32 && !want_tag[idx] {
+            assert s6_be_update_tag(p0_be_src(), id, false).is_none()
+        }
+    }
+
+    // Chests only carry the explicit pair metadata when paired.
+    assert s6_be_update_tag(p0_be_src(), 1, false).is_none()
+    let paired = xb_nbt.NbtCompound.new()
+    paired.put_int("pairx", 4)
+    paired.put_int("pairz", 5)
+    paired.put_byte("pairlead", 1i8)
+    paired.put_str("id", "minecraft:chest")
+    paired.put_list("Items", xb_nbt.NbtList.new())
+    let .Some(pair_tag) = s6_be_update_tag(paired, 1, false) else { assert false; return }
+    assert pair_tag.len() == 3u64 && pair_tag.contains("pairx") && pair_tag.contains("pairz") && pair_tag.contains("pairlead")
+
+    // Every getUpdateTag override emits only the exact vanilla client fields.
+    let _ = p0_check_be_tag(p0_be_src(), 7, ["allow_op_features", "front_text", "back_text", "is_waxed"], false)
+    let _ = p0_check_be_tag(p0_be_src(), 8, ["allow_op_features", "front_text", "back_text", "is_waxed"], false)
+    let _ = p0_check_be_tag(p0_be_src(), 9, [
+        "Delay", "MinSpawnDelay", "MaxSpawnDelay", "SpawnCount", "MaxNearbyEntities",
+        "RequiredPlayerRange", "SpawnRange", "SpawnData",
+    ], false)
+    let _ = p0_check_be_tag(p0_be_src(), 10, ["creaking"], false)
+    let _ = p0_check_be_tag(p0_be_src(), 11, ["blockState", "facing", "progress", "extending", "source"], false)
+    let _ = p0_check_be_tag(p0_be_src(), 15, ["primary_effect", "secondary_effect", "Levels", "CustomName", "lock"], false)
+    let _ = p0_check_be_tag(p0_be_src(), 16, ["profile", "note_block_sound", "custom_name"], false)
+    let _ = p0_check_be_tag(p0_be_src(), 20, ["patterns", "CustomName", "components"], false)
+    let _ = p0_check_be_tag(p0_be_src(), 21, [
+        "name", "author", "metadata", "posX", "posY", "posZ", "sizeX", "sizeY", "sizeZ",
+        "rotation", "mirror", "mode", "ignoreEntities", "strict", "powered", "showair",
+        "showboundingbox", "integrity", "seed",
+    ], false)
+    let _ = p0_check_be_tag(p0_be_src(), 22, ["Age", "exit_portal", "ExactTeleport"], false)
+    let _ = p0_check_be_tag(p0_be_src(), 25, ["Target"], false)
+    let _ = p0_check_be_tag(p0_be_src(), 31, [
+        "name", "target", "pool", "final_state", "joint", "placement_priority", "selection_priority",
+    ], false)
+    let _ = p0_check_be_tag(p0_be_src(), 32, ["Items"], false)
+    let _ = p0_check_be_tag(p0_be_src(), 39, ["Items", "align_items_to_bottom"], false)
+    let _ = p0_check_be_tag(p0_be_src(), 40, ["hit_direction", "item"], false)
+    let pot = p0_check_be_tag(p0_be_src(), 41, ["item", "sherds"], false)
+    let .Some(pot_sherds) = pot.get_compound("sherds") else { assert false; return }
+    assert pot_sherds.len() == 4u64
+    assert pot_sherds.contains("back") && pot_sherds.contains("left") && pot_sherds.contains("right") && pot_sherds.contains("front")
+    assert !pot_sherds.contains("extra_side")
+    let .Some(front_side) = pot_sherds.get_compound("front") else { assert false; return }
+    assert front_side.get_str("id") == .Some("minecraft:archer_pottery_sherd")
+    let .Some(back_side) = pot_sherds.get_compound("back") else { assert false; return }
+    assert back_side.get_str("id") == .Some("minecraft:brick")
+    let _ = p0_check_be_tag(p0_be_src(), 43, ["next_mob_spawns_at", "spawn_data"], true)
+    let _ = p0_check_be_tag(p0_be_src(), 43, ["spawn_data"], false)
+    let _ = p0_check_be_tag(p0_be_src(), 44, ["shared_data"], false)
+    let _ = p0_check_be_tag(p0_be_src(), 45, ["mode", "message", "powered"], false)
+    let _ = p0_check_be_tag(p0_be_src(), 46, ["data", "errors"], false)
+
+    // Copper golem statue overrides getUpdatePacket only: default empty getUpdateTag.
+    let .Some(copper) = s6_be_update_tag(p0_be_src(), 47, false) else { assert false; return }
+    assert copper.is_empty()
+
+    // Decorated pot with a loot table uses LootTable/LootTableSeed instead of item.
+    let pot_loot = xb_nbt.NbtCompound.new()
+    pot_loot.put_str("LootTable", "minecraft:chests/simple_dungeon")
+    pot_loot.put_long("LootTableSeed", 99i64)
+    pot_loot.put_list("Items", xb_nbt.NbtList.new())
+    pot_loot.put_str("private_junk", "drop")
+    let _ = p0_check_be_tag(pot_loot, 41, ["LootTable", "LootTableSeed", "sherds"], false)
+
+    // Brushable must not leak its private loot table.
+    let brush = p0_be_src()
+    brush.put_str("LootTable", "minecraft:archaeology/desert_pyramid")
+    brush.put_long("LootTableSeed", 7i64)
+    let _ = p0_check_be_tag(brush, 40, ["hit_direction", "item"], false)
+
+    // Banner always includes components, defaulting to an empty compound.
+    let banner = p0_be_src()
+    let _ = banner.remove("components")
+    let .Some(banner_tag) = s6_be_update_tag(banner, 20, false) else { assert false; return }
+    assert banner_tag.contains("components")
+
+    // Vault always includes shared_data.
+    let vault = p0_be_src()
+    let _ = vault.remove("shared_data")
+    let .Some(vault_tag) = s6_be_update_tag(vault, 44, false) else { assert false; return }
+    assert vault_tag.contains("shared_data")
+}
+
+priv fn p0_chunk_update_decode(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    kind: i32,
+    src: xb_nbt.NbtCompound,
+) -> Option<xb_nbt.NbtCompound> {
+    let key = pos.chunk_pos()
+    let compounds: Vec<xb_nbt.NbtCompound> = [xb_nbt.clone_compound(src)]
+    srv.chunk_meta.insert(key.pack_long(), PersistedChunkMeta {
+        block_entities: move compounds,
+        extra_root: xb_nbt.NbtCompound.new(),
+        inhabited_time: 0,
+    })
+    let retained: Map<i64, u64> = Map.new()
+    retained.insert(pos.pack_long(), 0u64)
+    let bytes = s6_chunk_update(srv, pos, 0u32, kind, retained)
+    if bytes.len() == 1u64 && bytes[0] == 0u8 {
+        return .None
+    }
+    let .Ok(tag) = try xb_nbt.decode_network(bytes.view_of()) else {
+        assert false
+        return .None
+    }
+    .Some(tag)
+}
+
+test "P0 chunk initial block_entity payload matches vanilla update tags" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let base = xb_math.BlockPos.new(16, 64, 16)
+    let src = p0_be_src()
+
+    // Types without getUpdateTag overrides send no tag bytes in the chunk packet
+    // (jukebox, lectern, command block, containers, copper golem).
+    for kind in [0i32, 1i32, 3i32, 4i32, 5i32, 23i32, 29i32, 47i32] {
+        let p = base.offset(kind, 0, 0)
+        assert p0_chunk_update_decode(mut srv, p, kind, xb_nbt.clone_compound(src)).is_none()
+    }
+
+    // Piston (11) overrides getUpdateTag but not getUpdatePacket.
+    let p11 = base.offset(11, 0, 0)
+    let .Some(piston) = p0_chunk_update_decode(mut srv, p11, 11, xb_nbt.clone_compound(src)) else { assert false; return }
+    assert piston.len() == 5u64 && piston.contains("blockState") && piston.contains("facing")
+    assert !piston.contains("private_junk")
+
+    // Brushable / spawner / vault / decorated pot exact chunks.
+    let p40 = base.offset(40, 0, 0)
+    let .Some(brush) = p0_chunk_update_decode(mut srv, p40, 40, xb_nbt.clone_compound(src)) else { assert false; return }
+    assert brush.contains("hit_direction") && brush.contains("item") && !brush.contains("private_junk")
+
+    let p9 = base.offset(9, 0, 0)
+    let .Some(spawner) = p0_chunk_update_decode(mut srv, p9, 9, xb_nbt.clone_compound(src)) else { assert false; return }
+    assert spawner.contains("Delay") && spawner.contains("SpawnData") && !spawner.contains("SpawnPotentials")
+
+    let p44 = base.offset(44, 0, 0)
+    let .Some(vault) = p0_chunk_update_decode(mut srv, p44, 44, xb_nbt.clone_compound(src)) else { assert false; return }
+    assert vault.contains("shared_data") && vault.len() == 1u64
+
+    let p41 = base.offset(41, 0, 0)
+    let .Some(pot) = p0_chunk_update_decode(mut srv, p41, 41, xb_nbt.clone_compound(src)) else { assert false; return }
+    assert pot.contains("item") && pot.contains("sherds") && !pot.contains("private_junk")
+}
+
+test "P0 selector player-only scoping stays global across dimensions" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = join_offline_player(mut srv, hub, "Bob")
+        srv.stage7.advancements.register(xb_rules.AdvancementDef {
+            id: "custom:p0_scope".clone(),
+            parent: .None,
+            criteria: ["done"],
+            title: "P0 scope",
+            requirements: [],
+        })
+        let _ = handle_rcon_command(mut srv, "advancement grant Alice only custom:p0_scope done")
+        let _ = handle_rcon_command(mut srv, "summon minecraft:zombie 1 -60 1")
+
+        // Move Alice to another dimension: player-only selectors stay global.
+        srv.stage10.player_dims.insert(alice.raw, .Nether)
+        let (all_players, _) = handle_rcon_command(mut srv, "execute if entity @e[type=player]")
+        assert all_players == "Test passed. Count: 2"
+        let (gm_players, _) = handle_rcon_command(mut srv, "execute if entity @e[gamemode=survival]")
+        assert gm_players == "Test passed. Count: 2"
+        let (adv_players, _) = handle_rcon_command(mut srv, "execute if entity @e[advancements={custom:p0_scope=true}]")
+        assert adv_players == "Test passed. Count: 1"
+        let (zombie_nbt_players, _) = handle_rcon_command(mut srv, "execute if entity @e[type=zombie,advancements={custom:p0_scope=false}]")
+        assert zombie_nbt_players == "Test failed"
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 selector evaluates non-player UUID scores and deterministic random rolls" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let _ = join_offline_player(mut srv, hub, "Alice")
+        let .Ok((_, zombie)) = summon_mob_raw(mut srv, "minecraft:zombie", 1.0, -60.0, 1.0) else {
+            assert false
+            return
+        }
+        let _ = srv.stage7.scoreboard.add_objective("kills", "dummy", "Kills")
+        let mob_uuid = entity_uuid(srv, zombie).to_dashed_str()
+        let _ = srv.stage7.scoreboard.set_score("kills", mob_uuid.clone(), 5)
+        srv.stage7.loot_reg.predicates.insert(
+            "custom:mob_five_kills".clone(),
+            "{\"condition\":\"minecraft:entity_scores\",\"entity\":\"this\",\"scores\":{\"kills\":{\"min\":5,\"max\":5}}}".clone(),
+        )
+        let (mob_score, _) = handle_rcon_command(
+            mut srv,
+            "execute if entity @e[type=minecraft:zombie,predicate=custom:mob_five_kills]",
+        )
+        assert mob_score == "Test passed. Count: 1"
+
+        // Predicate random_roll is a deterministic splitmix value in [0, 1), not 0.5.
+        let r0 = s7_selector_predicate_roll(123u64, zombie.cast_signed(), 0u64)
+        let r0_again = s7_selector_predicate_roll(123u64, zombie.cast_signed(), 0u64)
+        let r1 = s7_selector_predicate_roll(123u64, zombie.cast_signed(), 1u64)
+        assert r0 == r0_again
+        assert r0 >= 0.0 && r0 < 1.0
+        assert r0 != 0.5 && r0 != r1
+
+        srv.stage7.loot_reg.predicates.insert(
+            "custom:never".clone(),
+            "{\"condition\":\"minecraft:random_chance\",\"chance\":0.0}".clone(),
+        )
+        srv.stage7.loot_reg.predicates.insert(
+            "custom:always".clone(),
+            "{\"condition\":\"minecraft:random_chance\",\"chance\":1.0}".clone(),
+        )
+        let (never, _) = handle_rcon_command(mut srv, "execute if entity @e[type=minecraft:zombie,predicate=custom:never]")
+        assert never == "Test failed"
+        let (always, _) = handle_rcon_command(mut srv, "execute if entity @e[type=minecraft:zombie,predicate=custom:always]")
+        assert always == "Test passed. Count: 1"
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 live block_entity broadcast honors update packet and update tag overrides" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = drain_s2c(hub, alice)
+        let pos = xb_math.BlockPos.new(0, 64, 0)
+
+        // Piston (11) overrides getUpdateTag but not getUpdatePacket: no live packet.
+        stage6_broadcast_block_entity_data(mut srv, pos, 11i32, p0_be_src())
+        let piston_frames = drain_s2c(hub, alice)
+        assert !has_packet_id(piston_frames.view_of(), 7)
+
+        // Copper golem statue (47) overrides getUpdatePacket only and sends the empty tag.
+        stage6_broadcast_block_entity_data(mut srv, pos, 47i32, p0_be_src())
+        let copper_frames = drain_s2c(hub, alice)
+        let saw_copper = false
+        let copper_empty = false
+        for i in 0..copper_frames.len() {
+            let parsed: Option<(xb_math.BlockPos, i32, xb_nbt.NbtCompound)> = try {
+                let r = xb_proto.PacketReader.new(copper_frames[i].view_of())
+                let pid = r.read_varint()?
+                if pid == 7 {
+                    let p = r.read_position()?
+                    let et = r.read_varint()?
+                    let body = r.read_nbt_network()?
+                    .Some((p, et, body))
+                } else {
+                    .None
+                }
+            } catch {
+                _ => .None,
+            }
+            if parsed is .Some(info) {
+                if info.0 == pos && info.1 == 47i32 {
+                    saw_copper = true
+                    copper_empty = info.2.is_empty()
+                }
+            }
+        }
+        assert saw_copper && copper_empty
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 symbolic block entity wires apply update tags and drop private fields" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    assert srv.block_entity_types.is_empty()
+    let cpos = xb_math.ChunkPos.new(0, 0)
+    let sign_pos = xb_math.BlockPos.new(1, 64, 2)
+    let sign = xb_block_entities.SignBe.new()
+    sign.front_lines[0] = "Hello"
+    sign.waxed = true
+    sign.extra.put_str("private_junk", "secret")
+    srv.stage6.block_entities.insert(sign_pos, .Sign(move sign))
+    let jukebox_pos = xb_math.BlockPos.new(3, 64, 4)
+    let juke = xb_block_entities.JukeboxBe.new()
+    juke.extra.put_str("private_junk", "secret")
+    srv.stage6.block_entities.insert(jukebox_pos, .Jukebox(move juke))
+
+    let wires = s6_chunk_block_entity_wires(srv, cpos)
+    assert wires.len() == 2
+    let saw_sign = false
+    let saw_jukebox = false
+    for i in 0..wires.len() {
+        let w = wires[i]
+        if w.type_id == 7 {
+            assert w.packed_xz == 0x12u8 && w.y == 64i16
+            let .Ok(tag) = try xb_nbt.decode_network(w.nbt_bytes.view_of()) else {
+                assert false
+                return
+            }
+            assert tag.contains("allow_op_features") && tag.contains("front_text")
+            assert tag.contains("back_text") && tag.contains("is_waxed")
+            assert !tag.contains("private_junk")
+            assert !tag.contains("id") && !tag.contains("x")
+            saw_sign = true
+        } else if w.type_id == 4 {
+            assert w.packed_xz == 0x34u8 && w.y == 64i16
+            assert w.nbt_bytes.len() == 1u64 && w.nbt_bytes[0] == 0u8
+            saw_jukebox = true
+        }
+    }
+    assert saw_sign && saw_jukebox
+}

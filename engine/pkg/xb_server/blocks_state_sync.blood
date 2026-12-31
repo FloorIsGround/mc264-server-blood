@@ -751,16 +751,6 @@ priv fn s6_be_type_id_for_registry(reg_id: str) -> i32 {
     }
 }
 
-priv fn s6_be_sends_empty_update(reg_id: str) -> bool {
-    reg_id == "minecraft:chest" || reg_id == "minecraft:trapped_chest"
-        || reg_id == "minecraft:barrel" || reg_id == "minecraft:shulker_box"
-        || reg_id == "minecraft:hopper" || reg_id == "minecraft:furnace"
-        || reg_id == "minecraft:blast_furnace" || reg_id == "minecraft:smoker"
-        || reg_id == "minecraft:brewing_stand" || reg_id == "minecraft:dispenser"
-        || reg_id == "minecraft:dropper" || reg_id == "minecraft:crafter"
-        || reg_id == "minecraft:mob_spawner"
-}
-
 priv fn s6_encode_network_compound(tag: xb_nbt.NbtCompound) -> Option<Vec<u8>> {
     let buf = std.bytes.Bytes.new()
     let ok = try {
@@ -809,58 +799,44 @@ priv fn s6_symbolic_entity_wires(
         let y = comp.get_int("y") ?? 0
         let z = comp.get_int("z") ?? 0
         let packed_xz = (((x & 15) << 4) | (z & 15)).to_u8()
-        if s6_be_sends_empty_update(reg_id) {
-            if reg_id == "minecraft:chest" || reg_id == "minecraft:trapped_chest" {
-                let bpos = xb_math.BlockPos.new(x, y, z)
-                let bst = srv.world.get_block(bpos)
-                if s6_chest_double_pair(srv, bpos, bst) is .Some((px, pz, lead)) {
-                    let ptag = xb_nbt.NbtCompound.new()
-                    ptag.put_int("pairx", px)
-                    ptag.put_int("pairz", pz)
-                    ptag.put_byte("pairlead", if lead { 1i8 } else { 0i8 })
-                    if s6_encode_network_compound(ptag) is .Some(pbytes) {
-                        out.push(xb_world_core.ChunkBlockEntityWire {
-                            packed_xz,
-                            y: y.to_i16(),
-                            type_id,
-                            nbt_bytes: move pbytes,
-                        })
-                        continue
-                    }
+        let bpos = xb_math.BlockPos.new(x, y, z)
+        if type_id == 1i32 || type_id == 2i32 {
+            let bst = srv.world.get_block(bpos)
+            if s6_chest_double_pair(srv, bpos, bst) is .Some((px, pz, lead)) {
+                let ptag = xb_nbt.NbtCompound.new()
+                ptag.put_int("pairx", px)
+                ptag.put_int("pairz", pz)
+                ptag.put_byte("pairlead", if lead { 1i8 } else { 0i8 })
+                if s6_encode_network_compound(ptag) is .Some(pbytes) {
+                    out.push(xb_world_core.ChunkBlockEntityWire {
+                        packed_xz,
+                        y: y.to_i16(),
+                        type_id,
+                        nbt_bytes: move pbytes,
+                    })
+                    continue
                 }
             }
-            let empty_bytes: Vec<u8> = [0u8]
-            out.push(xb_world_core.ChunkBlockEntityWire {
-                packed_xz,
-                y: y.to_i16(),
-                type_id,
-                nbt_bytes: empty_bytes,
-            })
-            continue
         }
-        let _ = comp.remove("id")
-        let _ = comp.remove("x")
-        let _ = comp.remove("y")
-        let _ = comp.remove("z")
-        let _ = comp.remove("keepPacked")
-        if comp.is_empty() {
-            let empty_bytes: Vec<u8> = [0u8]
-            out.push(xb_world_core.ChunkBlockEntityWire {
-                packed_xz,
-                y: y.to_i16(),
-                type_id,
-                nbt_bytes: empty_bytes,
-            })
-            continue
+        let trial = type_id == 43i32
+            && (s6_prop_value(srv, srv.world.get_block(bpos), "trial_spawner_state") ?? "") == "active"
+        let nbt_bytes: Vec<u8> = match s6_be_update_tag(comp, type_id, trial) {
+            .Some(tag) => {
+                if tag.is_empty() {
+                    [0u8]
+                } else {
+                    s6_encode_network_compound(tag) ?? [0u8]
+                }
+            },
+            .None => [0u8],
         }
-        if s6_encode_network_compound(comp) is .Some(bytes) {
-            out.push(xb_world_core.ChunkBlockEntityWire {
-                packed_xz,
-                y: y.to_i16(),
-                type_id,
-                nbt_bytes: move bytes,
-            })
+        let wire = xb_world_core.ChunkBlockEntityWire {
+            packed_xz,
+            y: y.to_i16(),
+            type_id,
+            nbt_bytes: move nbt_bytes,
         }
+        out.push(move wire)
     }
     out
 }
@@ -883,16 +859,39 @@ pub fn s6_send_chunk_block_entities_to(
         let pos = xb_math.BlockPos.new(bx, by, bz)
         let bname = s6_block_name_for_state(srv, srv.world.get_block(pos))
         let type_id = s6_be_type_id_for_name(bname)
-        if type_id >= 0 {
-            let _ = s6_send_be_data_one(mut srv, conn_id, pos, type_id, comp)
+        if type_id < 0 {
+            continue
         }
+        if !s6_be_has_update_packet(type_id) && type_id != 1i32 && type_id != 2i32 {
+            continue
+        }
+        let trial_active = if type_id == 43i32 {
+            let st = srv.world.get_block(pos)
+            (s6_prop_value(srv, st, "trial_spawner_state") ?? "") == "active"
+        } else {
+            false
+        }
+        let .Some(update_tag) = s6_be_update_tag(comp, type_id, trial_active) else {
+            continue
+        }
+        let _ = s6_send_be_data_one(mut srv, conn_id, pos, type_id, update_tag)
     }
 }
 
-/// Whether vanilla 26.4 overrides `getUpdatePacket` for this block-entity type.
+/// Whether vanilla 26.4.1 overrides `getUpdatePacket` for this block-entity type.
 priv fn s6_be_has_update_packet(entity_type: i32) -> bool {
     match entity_type {
         7 | 8 | 9 | 10 | 15 | 16 | 20 | 21 | 22 | 25 | 31 | 32 | 39 | 40 | 41 | 43 | 44 | 45 | 46 | 47 => true,
+        _ => false,
+    }
+}
+
+/// Whether vanilla 26.4.1 overrides `getUpdateTag` for this block-entity type.
+/// `copper_golem_statue` (47) only overrides `getUpdatePacket`; `piston` (11)
+/// only overrides `getUpdateTag`.
+priv fn s6_be_has_update_tag(entity_type: i32) -> bool {
+    match entity_type {
+        7 | 8 | 9 | 10 | 11 | 15 | 16 | 20 | 21 | 22 | 25 | 31 | 32 | 39 | 40 | 41 | 43 | 44 | 45 | 46 => true,
         _ => false,
     }
 }
@@ -907,7 +906,8 @@ priv fn s6_be_keep(src: xb_nbt.NbtCompound, keys: [str]) -> xb_nbt.NbtCompound {
     out
 }
 
-/// `BlockEntity.getUpdateTag` subset for the types that override `getUpdatePacket`.
+/// Exact MC 26.4.1 `BlockEntity.getUpdateTag` subset for the types that override it.
+/// `None` means the default empty update tag (chunk sends `[0]`, live sends nothing).
 priv fn s6_be_update_tag(
     src: xb_nbt.NbtCompound,
     entity_type: i32,
@@ -916,23 +916,22 @@ priv fn s6_be_update_tag(
     if (entity_type == 1i32 || entity_type == 2i32) && src.contains("pairx") && src.contains("pairz") {
         return .Some(s6_be_keep(src, ["pairx", "pairz", "pairlead", "CustomName"]))
     }
-    if !s6_be_has_update_packet(entity_type) {
+    if !s6_be_has_update_tag(entity_type) {
+        if entity_type == 47i32 {
+            // CopperGolemStatueBlockEntity overrides getUpdatePacket with
+            // create(this), whose inherited getUpdateTag is the empty compound.
+            return .Some(xb_nbt.NbtCompound.new())
+        }
         return .None
     }
     match entity_type {
         7 | 8 => .Some(s6_be_keep(src, ["allow_op_features", "front_text", "back_text", "is_waxed"])),
-        9 => {
-            let out = xb_nbt.clone_compound(src)
-            let _ = out.remove("id")
-            let _ = out.remove("x")
-            let _ = out.remove("y")
-            let _ = out.remove("z")
-            let _ = out.remove("keepPacked")
-            let _ = out.remove("components")
-            let _ = out.remove("SpawnPotentials")
-            .Some(out)
-        },
+        9 => .Some(s6_be_keep(src, [
+            "Delay", "MinSpawnDelay", "MaxSpawnDelay", "SpawnCount", "MaxNearbyEntities",
+            "RequiredPlayerRange", "SpawnRange", "SpawnData",
+        ])),
         10 => .Some(s6_be_keep(src, ["creaking"])),
+        11 => .Some(s6_be_keep(src, ["blockState", "facing", "progress", "extending", "source"])),
         15 => .Some(s6_be_keep(src, ["primary_effect", "secondary_effect", "Levels", "CustomName", "lock"])),
         16 => .Some(s6_be_keep(src, ["profile", "note_block_sound", "custom_name"])),
         20 => {
@@ -977,21 +976,35 @@ priv fn s6_be_update_tag(
             }
             .Some(out)
         },
-        40 | 47 => .Some(xb_nbt.NbtCompound.new()),
+        40 => .Some(s6_be_keep(src, ["hit_direction", "item"])),
         41 => {
             let out = if src.contains("LootTable") {
-                s6_be_keep(src, ["LootTable", "LootTableSeed"])
+                let loot = s6_be_keep(src, ["LootTable"])
+                if src.get_long("LootTableSeed") is .Some(seed) {
+                    if seed != 0i64 {
+                        loot.put_long("LootTableSeed", seed)
+                    }
+                }
+                loot
             } else {
                 s6_be_keep(src, ["item"])
             }
             // Wire updates include the four visible pot sides even when the
             // persistent record omits undecorated faces.
-            let sherds = src.get_compound("sherds") ?? xb_nbt.NbtCompound.new()
+            let src_sherds: Option<xb_nbt.NbtCompound> = src.get_compound("sherds")
+            let sherds = xb_nbt.NbtCompound.new()
             for key in ["back", "left", "right", "front"] {
-                if !sherds.contains(key) {
-                    let side = xb_nbt.NbtCompound.new()
-                    side.put_str("id", "minecraft:brick")
-                    sherds.put_compound(key.clone(), move side)
+                let side: Option<xb_nbt.NbtTag> = match src_sherds {
+                    .Some(s) => s.get_cloned(key),
+                    .None => .None,
+                }
+                match side {
+                    .Some(t) => sherds.insert(key.clone(), move t),
+                    .None => {
+                        let brick = xb_nbt.NbtCompound.new()
+                        brick.put_str("id", "minecraft:brick")
+                        sherds.put_compound(key.clone(), move brick)
+                    },
                 }
             }
             out.put_compound("sherds", move sherds)
@@ -999,12 +1012,22 @@ priv fn s6_be_update_tag(
         },
         43 => {
             if trial_active {
-                .Some(s6_be_keep(src, ["next_mob_spawns_at", "spawn_data"]))
+                let out = s6_be_keep(src, ["next_mob_spawns_at", "spawn_data"])
+                if !out.contains("next_mob_spawns_at") {
+                    out.put_long("next_mob_spawns_at", 0i64)
+                }
+                .Some(out)
             } else {
                 .Some(s6_be_keep(src, ["spawn_data"]))
             }
         },
-        44 => .Some(s6_be_keep(src, ["shared_data"])),
+        44 => {
+            let out = s6_be_keep(src, ["shared_data"])
+            if !out.contains("shared_data") {
+                out.put_compound("shared_data", xb_nbt.NbtCompound.new())
+            }
+            .Some(out)
+        },
         45 => .Some(s6_be_keep(src, ["mode", "message", "powered"])),
         46 => .Some(s6_be_keep(src, ["data", "errors"])),
         _ => .None,
@@ -1018,6 +1041,9 @@ pub fn stage6_broadcast_block_entity_data(
     entity_type: i32,
     tag: xb_nbt.NbtCompound,
 ) needs { xb_net.NetTransport } {
+    if !s6_be_has_update_packet(entity_type) && entity_type != 1i32 && entity_type != 2i32 {
+        return
+    }
     let trial_active = if entity_type == 43i32 {
         let st = srv.world.get_block(pos)
         (s6_prop_value(srv, st, "trial_spawner_state") ?? "") == "active"

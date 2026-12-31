@@ -829,18 +829,39 @@ priv fn s7_sb_plugin_key(objective: str, holder: str) -> str {
     "${objective.len()}:$objective:$holder"
 }
 
+priv fn s7_selector_has_positive_player_type(sel: xb_commands.EntitySelector) -> bool {
+    for i in 0..sel.entity_types.len() {
+        let f = sel.entity_types[i]
+        if !f.negated && (f.value == "minecraft:player" || f.value == "player") {
+            return true
+        }
+    }
+    false
+}
+
+/// Options that force MC 26.4.1 `EntitySelector.setIncludesEntities(false)`.
+priv fn s7_selector_player_only(sel: xb_commands.EntitySelector) -> bool {
+    sel.level.is_some()
+        || !sel.gamemodes.is_empty()
+        || !sel.advancements.is_empty()
+        || s7_selector_has_positive_player_type(sel)
+}
+
 /// True when a selector's players are global across dimensions (vanilla
 /// `EntitySelector.world_limited` is false for player-only searches without
-/// position/distance/volume filters, including `@e[level=...]`).
+/// position/distance/volume filters, including `@e[level=...]`, `@e[gamemode=...]`,
+/// `@e[advancements=...]` and `@e[type=player]`).
 priv fn s7_selector_global_players(sel: xb_commands.EntitySelector) -> bool {
     let world_limited = sel.distance is .Some(_) || sel.x is .Some(_) || sel.y is .Some(_)
         || sel.z is .Some(_) || sel.dx is .Some(_) || sel.dy is .Some(_) || sel.dz is .Some(_)
     if world_limited {
         return false
     }
+    if s7_selector_player_only(sel) {
+        return true
+    }
     match sel.kind {
         .AllPlayers | .NearestPlayer | .RandomPlayer | .PlayerName | .EntityUuid => true,
-        .AllEntities => sel.level.is_some(),
         _ => false,
     }
 }
@@ -1115,13 +1136,216 @@ priv fn resolve_selector_entities(
     ctx: CmdExecCtx,
 ) -> Vec<i32> {
     let pg = s7_selector_global_players(sel)
-    let (cands, uuids) = if sel.level.is_some() {
+    let (cands, uuids) = if s7_selector_player_only(sel) {
         build_selector_candidates_with_uuids(srv, ctx.dim, pg)
     } else {
         build_all_selector_candidates_with_uuids(srv, ctx.dim, pg)
     }
     let seed = s7_next_selector_seed(mut srv, 0x53375F454E54u64)
     s7_resolve_selector_candidates(srv, sel, ctx, cands.view_of(), uuids.view_of(), seed)
+}
+
+priv fn s7_selector_advancement_matches_one(
+    srv: ServerState,
+    key: str,
+    f: xb_commands.SelectorAdvancementFilter,
+) -> bool {
+    let .Some(def) = srv.stage7.advancements.get_view(f.advancement) else { return false }
+    let prog_opt = srv.stage7.adv_progress.get_view(key)
+    if f.has_criteria {
+        for i in 0..f.criteria.len() {
+            let cf = f.criteria[i]
+            let known = for k in 0..def.criteria.len() {
+                if def.criteria[k] == cf.name { break true }
+            } else {
+                false
+            }
+            if !known { return false }
+            let done = match prog_opt {
+                .Some(p) => match p.criteria_done.get_view(f.advancement) {
+                    .Some(set) => set.contains(cf.name),
+                    .None => false,
+                },
+                .None => false,
+            }
+            if done != cf.expected { return false }
+        }
+        return true
+    }
+    let done = match prog_opt {
+        .Some(p) => p.completed.contains(f.advancement),
+        .None => false,
+    }
+    done == f.expected
+}
+
+priv fn s7_selector_advancements_match(
+    srv: ServerState,
+    eid: i32,
+    filters: [xb_commands.SelectorAdvancementFilter],
+) -> bool {
+    if filters.len() == 0u64 {
+        return true
+    }
+    let .Some(cid) = find_conn_by_entity_id(srv, eid) else { return false }
+    let .Some(sess) = srv.sessions.get_view(cid) else { return false }
+    let key = sess.uuid.to_dashed_str()
+    for i in 0..filters.len() {
+        if !s7_selector_advancement_matches_one(srv, key, filters[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn s7_selector_predicate_raw(srv: ServerState, id: str) -> Option<str> {
+    if srv.ops_state.datapacks.get_predicate(id) is .Some(entry) {
+        return .Some(entry.raw_json)
+    }
+    match srv.stage7.loot_reg.predicates.get_view(id) {
+        .Some(raw) => .Some(raw.to_owned()),
+        .None => .None,
+    }
+}
+
+priv fn s7_selector_predicate_map(srv: ServerState) -> Vec<(str, xb_advancements.LootCondition)> {
+    let out: Vec<(str, xb_advancements.LootCondition)> = []
+    let ids = srv.ops_state.datapacks.predicate_ids()
+    for i in 0..ids.len() {
+        let id = ids[i]
+        if srv.ops_state.datapacks.get_predicate(id) is .Some(entry) {
+            let val = std.json.Value.parse(entry.raw_json) catch {
+                std.json.Bad { .. } => { continue },
+            }
+            let conds = xb_advancements.parse_condition_list(val)
+            out.push((id.clone(), xb_advancements.LootCondition.AllOf(move conds)))
+        }
+    }
+    let keys = srv.stage7.loot_reg.predicates.keys_view()
+    for i in 0..keys.len() {
+        let id = keys[i]
+        if srv.stage7.loot_reg.predicates.get_view(id) is .Some(raw) {
+            let val = std.json.Value.parse(raw.to_owned()) catch {
+                std.json.Bad { .. } => { continue },
+            }
+            let conds = xb_advancements.parse_condition_list(val)
+            out.push((id.clone(), xb_advancements.LootCondition.AllOf(move conds)))
+        }
+    }
+    out
+}
+
+priv fn s7_selector_splitmix64(seed: u64) -> u64 {
+    let z = seed.wrapping_add(0x9E3779B97F4A7C15u64)
+    z = (z ^ (z >> 30u64)).wrapping_mul(0xBF58476D1CE4E5B9u64)
+    z = (z ^ (z >> 27u64)).wrapping_mul(0x94D049BB133111EBu64)
+    z ^ (z >> 31u64)
+}
+
+/// Deterministic per-candidate, per-predicate-clause roll in `[0.0, 1.0)`.
+priv fn s7_selector_predicate_roll(seed: u64, eid: i32, clause: u64) -> f64 {
+    let h = seed ^ eid.to_i64().cast_unsigned().wrapping_mul(0x9E3779B97F4A7C15u64)
+    let keyed = h ^ clause.wrapping_add(1u64).wrapping_mul(0xBF58476D1CE4E5B9u64)
+    let mixed = s7_selector_splitmix64(keyed)
+    (mixed >> 11u64).to_f64() * 1.1102230246251565e-16
+}
+
+priv fn s7_clone_predicate_map(
+    src: [(str, xb_advancements.LootCondition)],
+) -> Vec<(str, xb_advancements.LootCondition)> {
+    let out: Vec<(str, xb_advancements.LootCondition)> =
+        Vec.with_capacity<(str, xb_advancements.LootCondition)>(src.len())
+    for i in 0..src.len() {
+        out.push((src[i].0.clone(), src[i].1.clone()))
+    }
+    out
+}
+
+priv fn s7_selector_predicate_eval(
+    srv: ServerState,
+    eid: i32,
+    raw: str,
+    predicate_map: [(str, xb_advancements.LootCondition)],
+    roll: f64,
+) -> bool {
+    let val = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => return false,
+    }
+    let conds = xb_advancements.parse_condition_list(val)
+    let snap = adv_entity_snap(srv, eid)
+    let loc = snap.loc.clone()
+    let offsets = xb_advancements.LocOffsets.empty()
+    let items: Option<view xb_data.ItemRegistry> = match srv.item_registry {
+        .Some(reg) => .Some(reg),
+        .None => .None,
+    }
+    let tags: Option<view xb_data.TagRegistry> = match srv.tags {
+        .Some(reg) => .Some(reg),
+        .None => .None,
+    }
+    let ctx = xb_advancements.ConditionEvalCtx.default()
+    ctx.this_entity = snap.clone()
+    ctx.this_snap = snap.clone()
+    ctx.raining = srv.stage7.weather.raining
+    ctx.thundering = srv.stage7.weather.thundering
+    ctx.day_time = srv.stage7.world_time.day_time
+    ctx.random_roll = roll
+    ctx.predicate_map = s7_clone_predicate_map(predicate_map)
+    let holder: str = if find_conn_by_entity_id(srv, eid) is .Some(cid) {
+        if srv.sessions.get_view(cid) is .Some(sess) {
+            sess.name.clone()
+        } else {
+            entity_uuid(srv, eid.cast_unsigned()).to_dashed_str()
+        }
+    } else {
+        // Non-player entities use their entity UUID as the scoreboard holder.
+        entity_uuid(srv, eid.cast_unsigned()).to_dashed_str()
+    }
+    let obj_keys = srv.stage7.scoreboard.objectives.keys_view()
+    for j in 0..obj_keys.len() {
+        let obj_name = obj_keys[j]
+        if srv.stage7.scoreboard.get_score(obj_name, holder) is .Some(val) {
+            ctx.scores.push((obj_name.clone(), val.to_i64()))
+        }
+    }
+    xb_advancements.conditions_match_ctx(
+        conds.view_of(), snap, snap.x, snap.y, snap.z, loc, offsets,
+        false, xb_menu.ItemStack.empty(), "", items, tags, ctx,
+    )
+}
+
+priv fn s7_selector_live_matches(
+    srv: ServerState,
+    eid: i32,
+    nbts: [xb_commands.SelectorNbtFilter],
+    advancements: [xb_commands.SelectorAdvancementFilter],
+    predicates: [xb_commands.StringFilter],
+    predicate_map: [(str, xb_advancements.LootCondition)],
+    seed: u64,
+) -> bool {
+    if nbts.len() > 0u64 {
+        let actual = xb_nbt.NbtTag.Compound(s7_data_entity_compound(srv, eid))
+        for i in 0..nbts.len() {
+            let f = nbts[i]
+            let matched = xb_nbt.compare_nbt(xb_nbt.clone_tag(f.expected), .Some(actual))
+            if matched == f.negated {
+                return false
+            }
+        }
+    }
+    if !s7_selector_advancements_match(srv, eid, advancements) {
+        return false
+    }
+    for i in 0..predicates.len() {
+        let f = predicates[i]
+        let .Some(raw) = s7_selector_predicate_raw(srv, f.value) else { return false }
+        let roll = s7_selector_predicate_roll(seed, eid, i)
+        let matched = s7_selector_predicate_eval(srv, eid, raw, predicate_map, roll)
+        if matched == f.negated {
+            return false
+        }
+    }
+    true
 }
 
 priv fn s7_resolve_selector_candidates(
@@ -1132,12 +1356,23 @@ priv fn s7_resolve_selector_candidates(
     uuids: [str],
     seed: u64,
 ) -> Vec<i32> {
-    if sel.nbt is .Some(nbt) {
+    let has_live = sel.nbts.len() > 0u64 || sel.advancements.len() > 0u64 || sel.predicates.len() > 0u64
+    if has_live {
+        let nbts = sel.copy_live_nbts()
+        let advs = sel.copy_live_advancements()
+        let preds = sel.copy_live_predicates()
+        let predicate_map: Vec<(str, xb_advancements.LootCondition)> = if sel.predicates.is_empty() {
+            []
+        } else {
+            s7_selector_predicate_map(srv)
+        }
         return xb_commands.resolve_selector_with_filter(
             sel, ctx.origin_id, ctx.ox, ctx.oy, ctx.oz, cands, uuids, seed,
         ) { eid =>
-            let actual = xb_nbt.NbtTag.Compound(s7_data_entity_compound(srv, eid))
-            xb_nbt.compare_nbt(nbt.expected, .Some(actual)) != nbt.negated
+            s7_selector_live_matches(
+                srv, eid, nbts.view_of(), advs.view_of(), preds.view_of(),
+                predicate_map.view_of(), seed,
+            )
         }
     }
     xb_commands.resolve_selector_with_uuids(sel, ctx.origin_id, ctx.ox, ctx.oy, ctx.oz, cands, uuids, seed)
