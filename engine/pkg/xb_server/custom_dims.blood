@@ -1,0 +1,1255 @@
+/// Wave 11A (`W24`): pack-defined custom dimensions with MC 26.4.1
+/// `dimension_type` / `dimension` JSON parsing, per-dimension world state,
+/// coordinate scaling, and Anvil persistence under `dimensions/<ns>/<path>`.
+namespace xb_server
+
+pub const CUSTOM_DIM_FIRST_CODE: u8 = 3u8
+pub const CUSTOM_DIM_MAX_CODE: u8 = 254u8
+pub const CUSTOM_DIM_MAX_DIMS: u64 = 64u64
+pub const CUSTOM_DIM_MAX_COORD: f64 = 29999984.0
+pub const CUSTOM_DIM_MIN_Y_LIMIT: i32 = -2032
+pub const CUSTOM_DIM_MAX_Y_LIMIT: i32 = 2032
+pub const CUSTOM_DIM_HEIGHT_LIMIT: i32 = 4064
+
+/// MC 26.4.1 `DimensionType` fields relevant to server-side dimension behavior.
+/// `raw_nbt_json` preserves the exact datapack JSON for registry sync / round-trip.
+pub struct CustomDimTypeSpec {
+    pub id: str,
+    pub min_y: i32,
+    pub height: i32,
+    pub logical_height: i32,
+    pub coordinate_scale: f64,
+    pub has_skylight: bool,
+    pub has_ceiling: bool,
+    pub ultrawarm: bool,
+    pub natural: bool,
+    pub has_raids: bool,
+    pub piglin_safe: bool,
+    pub bed_works: bool,
+    pub respawn_anchor_works: bool,
+    /// `has_fixed_time` / legacy numeric `fixed_time`; when present the day time
+    /// is frozen at this value for the dimension.
+    pub fixed_time: Option<i64>,
+    pub ambient_light: f32,
+    pub infiniburn: str,
+    pub raw_nbt_json: str,
+}
+
+/// One loaded pack-defined dimension.
+pub struct CustomDimSpec {
+    pub code: u8,
+    pub id: str,
+    pub dim_type: CustomDimTypeSpec,
+    pub generator_kind: str,
+    pub flat_layers: Vec<(u32, i32)>,
+    pub seed: i64,
+    pub world: xb_world_core.WorldMap,
+    pub blocks: Option<Stage6State>,
+    pub light: Option<xb_light.LightEngine>,
+    pub dirty_chunks: Vec<i64>,
+    pub time_of_day: i64,
+    pub raining: bool,
+    pub thundering: bool,
+}
+
+/// Registry of custom dimension types and dimensions, capped at 64 dimensions.
+pub struct CustomDimRegistry {
+    pub types: Map<str, CustomDimTypeSpec>,
+    pub dims: Vec<CustomDimSpec>,
+    pub by_id: Map<str, u8>,
+}
+
+pub fn CustomDimRegistry.new() -> CustomDimRegistry {
+    CustomDimRegistry {
+        types: Map.new(),
+        dims: Vec.new(),
+        by_id: Map.new(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Identifier and spec validation
+// ---------------------------------------------------------------------------
+
+priv fn cd_is_ns_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8)
+        || (b >= 48u8 && b <= 57u8)
+        || b == 95u8
+        || b == 45u8
+        || b == 46u8
+}
+
+priv fn cd_is_path_byte(b: u8) -> bool {
+    cd_is_ns_byte(b) || b == 47u8
+}
+
+/// Strictly validates `namespace:path` and returns `(namespace, path)`.
+/// Rejects missing/multiple colons, `..` / `.` segments, and path traversal characters.
+pub fn custom_dim_split_id(raw: str) -> Option<(str, str)> {
+    if raw.is_empty() || raw.len() > 32767u64 {
+        return .None
+    }
+    let colon: i64 = -1i64
+    for i in 0..raw.len() {
+        if raw.byte(i) == 58u8 {
+            if colon >= 0i64 {
+                return .None
+            }
+            colon = i.to_i64()
+        }
+    }
+    if colon <= 0i64 {
+        return .None
+    }
+    let ci = colon.to_u64()
+    if ci + 1u64 >= raw.len() {
+        return .None
+    }
+    let ns = raw[0u64..ci].clone()
+    let path = raw[(ci + 1u64)..raw.len()].clone()
+    if ns == "." || ns == ".." || path.starts_with("/") || path.ends_with("/") {
+        return .None
+    }
+    for i in 0..ns.len() {
+        if !cd_is_ns_byte(ns.byte(i)) {
+            return .None
+        }
+    }
+    for i in 0..path.len() {
+        if !cd_is_path_byte(path.byte(i)) {
+            return .None
+        }
+    }
+    let parts = path.split("/")
+    for i in 0..parts.len() {
+        if parts[i].is_empty() || parts[i] == "." || parts[i] == ".." {
+            return .None
+        }
+    }
+    .Some((ns, path))
+}
+
+pub fn custom_dim_valid_id(raw: str) -> bool {
+    custom_dim_split_id(raw).is_some()
+}
+
+/// Parses a resource id, defaulting a missing namespace to `minecraft:`.
+pub fn custom_dim_canonical_id(raw: str) -> Option<str> {
+    if raw.contains(":") {
+        let .Some((ns, path)) = custom_dim_split_id(raw) else { return .None }
+        .Some("${ns}:${path}")
+    } else {
+        if raw.is_empty() || raw.len() > 32767u64 {
+            return .None
+        }
+        let full = "minecraft:${raw}"
+        let .Some((ns, path)) = custom_dim_split_id(full) else { return .None }
+        .Some("${ns}:${path}")
+    }
+}
+
+priv fn cd_is_vanilla_dim_type(id: str) -> bool {
+    id == "minecraft:overworld"
+        || id == "minecraft:overworld_caves"
+        || id == "minecraft:the_nether"
+        || id == "minecraft:the_end"
+}
+
+priv fn cd_is_vanilla_dim(id: str) -> bool {
+    id == "minecraft:overworld" || id == "minecraft:the_nether" || id == "minecraft:the_end"
+}
+
+pub fn custom_dim_is_vanilla_dim_id(id: str) -> bool {
+    cd_is_vanilla_dim(id)
+}
+
+/// Strict validation of a `CustomDimTypeSpec` (matches MC 26.4.1 `DimensionType` range checks).
+pub fn validate_custom_dim_type(spec: CustomDimTypeSpec) -> Result<(), str> {
+    if !custom_dim_valid_id(spec.id) {
+        return .Err("invalid dimension_type identifier: ${spec.id}")
+    }
+    if spec.min_y < CUSTOM_DIM_MIN_Y_LIMIT || spec.min_y > 2016i32 {
+        return .Err("dimension_type min_y out of range: ${spec.min_y}")
+    }
+    if (spec.min_y % 16i32) != 0i32 {
+        return .Err("dimension_type min_y must be a multiple of 16: ${spec.min_y}")
+    }
+    if spec.height < 16i32 || spec.height > CUSTOM_DIM_HEIGHT_LIMIT {
+        return .Err("dimension_type height out of range: ${spec.height}")
+    }
+    if (spec.height % 16i32) != 0i32 {
+        return .Err("dimension_type height must be a multiple of 16: ${spec.height}")
+    }
+    if spec.min_y.to_i64() + spec.height.to_i64() > CUSTOM_DIM_MAX_Y_LIMIT.to_i64() {
+        return .Err("dimension_type min_y + height exceeds $CUSTOM_DIM_MAX_Y_LIMIT")
+    }
+    if spec.logical_height < 0i32 || spec.logical_height > spec.height {
+        return .Err("dimension_type logical_height out of range: ${spec.logical_height}")
+    }
+    if !std.f64.is_finite(spec.coordinate_scale)
+        || spec.coordinate_scale < 1.0e-5
+        || spec.coordinate_scale > 3.0e7 {
+        return .Err("dimension_type coordinate_scale out of range")
+    }
+    if !std.f32.is_finite(spec.ambient_light)
+        || spec.ambient_light < 0.0f32
+        || spec.ambient_light > 1.0f32 {
+        return .Err("dimension_type ambient_light out of range")
+    }
+    .Ok(())
+}
+
+priv fn cd_copy_type(spec: CustomDimTypeSpec) -> CustomDimTypeSpec {
+    CustomDimTypeSpec {
+        id: spec.id.clone(),
+        min_y: spec.min_y,
+        height: spec.height,
+        logical_height: spec.logical_height,
+        coordinate_scale: spec.coordinate_scale,
+        has_skylight: spec.has_skylight,
+        has_ceiling: spec.has_ceiling,
+        ultrawarm: spec.ultrawarm,
+        natural: spec.natural,
+        has_raids: spec.has_raids,
+        piglin_safe: spec.piglin_safe,
+        bed_works: spec.bed_works,
+        respawn_anchor_works: spec.respawn_anchor_works,
+        fixed_time: spec.fixed_time,
+        ambient_light: spec.ambient_light,
+        infiniburn: spec.infiniburn.clone(),
+        raw_nbt_json: spec.raw_nbt_json.clone(),
+    }
+}
+
+priv fn cd_register_type_inner(
+    mut r: CustomDimRegistry,
+    spec: CustomDimTypeSpec,
+    explicit_override: bool,
+) -> Result<(), str> {
+    validate_custom_dim_type(spec)?
+    if r.types.contains(spec.id.clone()) {
+        return .Err("duplicate dimension_type: ${spec.id}")
+    }
+    if cd_is_vanilla_dim_type(spec.id) && !explicit_override {
+        return .Err("refusing to overwrite vanilla dimension_type: ${spec.id}")
+    }
+    if explicit_override && cd_is_vanilla_dim_type(spec.id) {
+        let _ = r.types.remove(spec.id.clone())
+    }
+    let owned = cd_copy_type(spec)
+    r.types.insert(owned.id.clone(), move owned)
+    .Ok(())
+}
+
+pub fn CustomDimRegistry.register_dimension_type(
+    mut r: CustomDimRegistry,
+    spec: CustomDimTypeSpec,
+) -> Result<(), str> {
+    cd_register_type_inner(mut r, spec, false)
+}
+
+/// Explicit override variant used by tooling/tests that intentionally replace a built-in type.
+pub fn CustomDimRegistry.register_dimension_type_explicit(
+    mut r: CustomDimRegistry,
+    spec: CustomDimTypeSpec,
+) -> Result<(), str> {
+    cd_register_type_inner(mut r, spec, true)
+}
+
+/// Seeds the three (plus caves) built-in MC 26.4.1 dimension types for lookups.
+pub fn custom_dim_vanilla_type(id: str) -> Option<CustomDimTypeSpec> {
+    if id == "minecraft:overworld" || id == "minecraft:overworld_caves" {
+        let cave = id == "minecraft:overworld_caves"
+        return .Some(CustomDimTypeSpec {
+            id: id.clone(),
+            min_y: -64i32,
+            height: 384i32,
+            logical_height: 384i32,
+            coordinate_scale: 1.0f64,
+            has_skylight: true,
+            has_ceiling: cave,
+            ultrawarm: false,
+            natural: true,
+            has_raids: true,
+            piglin_safe: false,
+            bed_works: true,
+            respawn_anchor_works: false,
+            fixed_time: .None,
+            ambient_light: 0.0f32,
+            infiniburn: "#minecraft:infiniburn_overworld".clone(),
+            raw_nbt_json: "".clone(),
+        })
+    }
+    if id == "minecraft:the_nether" {
+        return .Some(CustomDimTypeSpec {
+            id: id.clone(),
+            min_y: 0i32,
+            height: 256i32,
+            logical_height: 128i32,
+            coordinate_scale: 8.0f64,
+            has_skylight: false,
+            has_ceiling: true,
+            ultrawarm: true,
+            natural: false,
+            has_raids: false,
+            piglin_safe: true,
+            bed_works: false,
+            respawn_anchor_works: true,
+            fixed_time: .Some(18000i64),
+            ambient_light: 0.1f32,
+            infiniburn: "#minecraft:infiniburn_nether".clone(),
+            raw_nbt_json: "".clone(),
+        })
+    }
+    if id == "minecraft:the_end" {
+        return .Some(CustomDimTypeSpec {
+            id: id.clone(),
+            min_y: 0i32,
+            height: 256i32,
+            logical_height: 256i32,
+            coordinate_scale: 1.0f64,
+            has_skylight: true,
+            has_ceiling: false,
+            ultrawarm: false,
+            natural: false,
+            has_raids: false,
+            piglin_safe: false,
+            bed_works: false,
+            respawn_anchor_works: false,
+            fixed_time: .Some(6000i64),
+            ambient_light: 0.25f32,
+            infiniburn: "#minecraft:infiniburn_end".clone(),
+            raw_nbt_json: "".clone(),
+        })
+    }
+    .None
+}
+
+pub fn CustomDimRegistry.register_dimension(
+    mut r: CustomDimRegistry,
+    id: str,
+    type_id: str,
+    generator_kind: str,
+    seed: i64,
+) -> Result<u8, str> {
+    if !custom_dim_valid_id(id) {
+        return .Err("invalid dimension identifier: ${id}")
+    }
+    if cd_is_vanilla_dim(id) {
+        return .Err("dimension id is reserved for vanilla: ${id}")
+    }
+    if r.by_id.contains(id.clone()) {
+        return .Err("duplicate dimension: ${id}")
+    }
+    if r.dims.len() >= CUSTOM_DIM_MAX_DIMS {
+        return .Err("custom dimension limit reached ($CUSTOM_DIM_MAX_DIMS)")
+    }
+    if generator_kind.is_empty() {
+        return .Err("dimension generator kind must not be empty")
+    }
+    let next_code = CUSTOM_DIM_FIRST_CODE.to_u64() + r.dims.len()
+    if next_code > CUSTOM_DIM_MAX_CODE.to_u64() {
+        return .Err("custom dimension code space exhausted")
+    }
+    let type_spec = match r.types.get_cloned(type_id) {
+        .Some(t) => t,
+        .None => match custom_dim_vanilla_type(type_id) {
+            .Some(t) => t,
+            .None => return .Err("unknown dimension_type: ${type_id}"),
+        },
+    }
+    let code = next_code.to_u8()
+    let spec = CustomDimSpec {
+        code,
+        id: id.clone(),
+        dim_type: move type_spec,
+        generator_kind: generator_kind.clone(),
+        flat_layers: [],
+        seed,
+        world: xb_world_core.WorldMap.new(),
+        blocks: .None,
+        light: .None,
+        dirty_chunks: [],
+        time_of_day: 6000i64,
+        raining: false,
+        thundering: false,
+    }
+    r.by_id.insert(id.clone(), code)
+    r.dims.push(move spec)
+    .Ok(code)
+}
+
+// ---------------------------------------------------------------------------
+// JSON parsing (MC 26.4.1 dimension_type + dimension files)
+// ---------------------------------------------------------------------------
+
+priv fn cd_jget(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    try { c.get_field(key)? } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn cd_jkind(c: std.json.Cursor) -> std.json.Kind {
+    try { c.kind()? } catch { std.json.Bad { .. } => .Null }
+}
+
+priv fn cd_jstr_val(c: std.json.Cursor) -> Option<str> {
+    try { .Some(c.as_str()?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn cd_ji64_val(c: std.json.Cursor) -> Option<i64> {
+    try { .Some(c.as_i64()?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn cd_jf64_val(c: std.json.Cursor) -> Option<f64> {
+    let v: Option<f64> = try { .Some(c.as_f64()?) } catch { std.json.Bad { .. } => .None }
+    match v {
+        .Some(f) => .Some(f),
+        .None => match cd_ji64_val(c) {
+            .Some(i) => .Some(i.to_f64()),
+            .None => .None,
+        },
+    }
+}
+
+priv fn cd_jbool_val(c: std.json.Cursor) -> Option<bool> {
+    try { .Some(c.as_bool()?) } catch { std.json.Bad { .. } => .None }
+}
+
+priv fn cd_opt_str(c: std.json.Cursor, key: str) -> Option<str> {
+    match cd_jget(c, key) {
+        .Some(v) => cd_jstr_val(v),
+        .None => .None,
+    }
+}
+
+priv fn cd_opt_i64(c: std.json.Cursor, key: str) -> Option<i64> {
+    match cd_jget(c, key) {
+        .Some(v) => cd_ji64_val(v),
+        .None => .None,
+    }
+}
+
+priv fn cd_opt_f64(c: std.json.Cursor, key: str) -> Option<f64> {
+    match cd_jget(c, key) {
+        .Some(v) => cd_jf64_val(v),
+        .None => .None,
+    }
+}
+
+priv fn cd_opt_bool(c: std.json.Cursor, key: str) -> Option<bool> {
+    match cd_jget(c, key) {
+        .Some(v) => cd_jbool_val(v),
+        .None => .None,
+    }
+}
+
+priv fn cd_opt_cursor(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    cd_jget(c, key)
+}
+
+priv fn cd_strict_opt_i64(c: std.json.Cursor, key: str) -> Result<Option<i64>, str> {
+    match cd_jget(c, key) {
+        .Some(v) => match cd_ji64_val(v) {
+            .Some(n) => .Ok(.Some(n)),
+            .None => .Err("invalid integer field '${key}'"),
+        },
+        .None => .Ok(.None),
+    }
+}
+
+priv fn cd_strict_opt_f64(c: std.json.Cursor, key: str) -> Result<Option<f64>, str> {
+    match cd_jget(c, key) {
+        .Some(v) => match cd_jf64_val(v) {
+            .Some(f) => .Ok(.Some(f)),
+            .None => .Err("invalid number field '${key}'"),
+        },
+        .None => .Ok(.None),
+    }
+}
+
+priv fn cd_strict_opt_bool(c: std.json.Cursor, key: str) -> Result<Option<bool>, str> {
+    match cd_jget(c, key) {
+        .Some(v) => match cd_jbool_val(v) {
+            .Some(b) => .Ok(.Some(b)),
+            .None => .Err("invalid boolean field '${key}'"),
+        },
+        .None => .Ok(.None),
+    }
+}
+
+priv fn cd_strict_opt_str(c: std.json.Cursor, key: str) -> Result<Option<str>, str> {
+    match cd_jget(c, key) {
+        .Some(v) => match cd_jstr_val(v) {
+            .Some(s) => .Ok(.Some(s)),
+            .None => .Err("invalid string field '${key}'"),
+        },
+        .None => .Ok(.None),
+    }
+}
+
+/// Parses a `dimension_type/<path>.json` document into a validated spec.
+pub fn parse_custom_dim_type_json(id: str, json: str) -> Result<CustomDimTypeSpec, str> {
+    if !custom_dim_valid_id(id) {
+        return .Err("invalid dimension_type identifier: ${id}")
+    }
+    let bytes = std.bytes.of_str(json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    if cd_jkind(root) != .Object {
+        return .Err("dimension_type JSON is not an object: ${id}")
+    }
+    let min_y_i64 = (cd_strict_opt_i64(root, "min_y")?) ?? 0i64
+    let height_i64 = (cd_strict_opt_i64(root, "height")?) ?? 256i64
+    let logical_i64 = (cd_strict_opt_i64(root, "logical_height")?) ?? height_i64
+    if min_y_i64 < -2032i64 || min_y_i64 > 2016i64 {
+        return .Err("min_y out of range: ${min_y_i64}")
+    }
+    if height_i64 < 16i64 || height_i64 > 4064i64 {
+        return .Err("height out of range: ${height_i64}")
+    }
+    if logical_i64 < 0i64 || logical_i64 > height_i64 {
+        return .Err("logical_height out of range: ${logical_i64}")
+    }
+    let min_y = min_y_i64.to_i32()
+    let height = height_i64.to_i32()
+    let logical_height = logical_i64.to_i32()
+    let coordinate_scale = (cd_strict_opt_f64(root, "coordinate_scale")?) ?? 1.0f64
+    let ambient_f64 = (cd_strict_opt_f64(root, "ambient_light")?) ?? 0.0f64
+    let ambient_light = ambient_f64.to_f32()
+
+    let fixed_numeric = cd_strict_opt_i64(root, "fixed_time")?
+    let has_fixed_time = (cd_strict_opt_bool(root, "has_fixed_time")?) ?? false
+    let fixed_time: Option<i64> = match fixed_numeric {
+        .Some(t) => Option.Some(t),
+        .None => if has_fixed_time { Option.Some(6000i64) } else { Option.None },
+    }
+
+    let spec = CustomDimTypeSpec {
+        id: id.clone(),
+        min_y,
+        height,
+        logical_height,
+        coordinate_scale,
+        has_skylight: (cd_strict_opt_bool(root, "has_skylight")?) ?? false,
+        has_ceiling: (cd_strict_opt_bool(root, "has_ceiling")?) ?? false,
+        ultrawarm: (cd_strict_opt_bool(root, "ultrawarm")?) ?? false,
+        natural: (cd_strict_opt_bool(root, "natural")?) ?? false,
+        has_raids: (cd_strict_opt_bool(root, "has_raids")?) ?? false,
+        piglin_safe: (cd_strict_opt_bool(root, "piglin_safe")?) ?? false,
+        bed_works: (cd_strict_opt_bool(root, "bed_works")?) ?? true,
+        respawn_anchor_works: (cd_strict_opt_bool(root, "respawn_anchor_works")?) ?? false,
+        fixed_time: move fixed_time,
+        ambient_light,
+        infiniburn: (cd_strict_opt_str(root, "infiniburn")?) ?? "#minecraft:infiniburn_overworld".clone(),
+        raw_nbt_json: json.clone(),
+    }
+    validate_custom_dim_type(spec)?
+    .Ok(spec)
+}
+
+priv fn cd_block_state_for_layer(name: str) -> u32 {
+    let n = if name.starts_with("minecraft:") {
+        name[10u64..name.len()].clone()
+    } else {
+        name.clone()
+    }
+    if n == "air" {
+        0u32
+    } else if n == "bedrock" {
+        DEFAULT_BEDROCK_STATE_ID
+    } else if n == "stone" {
+        DEFAULT_STONE_STATE_ID
+    } else if n == "dirt" {
+        DEFAULT_DIRT_STATE_ID
+    } else if n == "grass_block" || n == "grass" {
+        DEFAULT_GRASS_STATE_ID
+    } else if n == "torch" {
+        DEFAULT_TORCH_STATE_ID
+    } else if n == "glowstone" {
+        DEFAULT_GLOWSTONE_STATE_ID
+    } else {
+        0u32
+    }
+}
+
+priv fn cd_parse_flat_layers(gen: std.json.Cursor) -> Vec<(u32, i32)> {
+    let out: Vec<(u32, i32)> = []
+    let settings = match cd_opt_cursor(gen, "settings") {
+        .Some(s) => s,
+        .None => gen,
+    }
+    let layers_c = match cd_opt_cursor(settings, "layers") {
+        .Some(v) => v,
+        .None => return out,
+    }
+    let cur = layers_c
+    loop {
+        let elem = cd_next_elem(mut cur)
+        let .Some(ec) = elem else { break }
+        let block = cd_opt_str(ec, "block") ?? "minecraft:air".clone()
+        let height_i64 = cd_opt_i64(ec, "height") ?? 1i64
+        if height_i64 > 0i64 && height_i64 <= 4064i64 {
+            out.push((cd_block_state_for_layer(block), height_i64.to_i32()))
+        }
+    }
+    out
+}
+
+priv fn cd_next_elem(mut c: std.json.Cursor) -> Option<std.json.Cursor> {
+    try { c.next_elem()? } catch { std.json.Bad { .. } => .None }
+}
+
+/// Parsed `dimension/<path>.json` data before registration.
+pub struct CustomDimJsonSpec {
+    pub id: str,
+    pub type_id: str,
+    pub generator_kind: str,
+    pub flat_layers: Vec<(u32, i32)>,
+    pub seed: i64,
+}
+
+pub fn parse_custom_dim_json(id: str, json: str, world_seed: i64) -> Result<CustomDimJsonSpec, str> {
+    if !custom_dim_valid_id(id) {
+        return .Err("invalid dimension identifier: ${id}")
+    }
+    let bytes = std.bytes.of_str(json)
+    let root = std.json.Cursor.new(bytes.view_of())
+    if cd_jkind(root) != .Object {
+        return .Err("dimension JSON is not an object: ${id}")
+    }
+    let raw_type = match cd_opt_str(root, "type") {
+        .Some(t) => t,
+        .None => return .Err("dimension JSON missing type: ${id}"),
+    }
+    let .Some(type_id) = custom_dim_canonical_id(raw_type) else {
+        return .Err("dimension JSON has invalid type identifier: ${id}")
+    }
+    let gen = match cd_opt_cursor(root, "generator") {
+        .Some(g) => g,
+        .None => return .Err("dimension JSON missing generator: ${id}"),
+    }
+    let raw_gen_type = cd_opt_str(gen, "type") ?? "minecraft:noise".clone()
+    let generator_kind = if raw_gen_type.starts_with("minecraft:") {
+        raw_gen_type[10u64..raw_gen_type.len()].clone()
+    } else {
+        raw_gen_type
+    }
+    let flat_layers = if generator_kind == "flat" {
+        cd_parse_flat_layers(gen)
+    } else {
+        []
+    }
+    .Ok(CustomDimJsonSpec {
+        id: id.clone(),
+        type_id,
+        generator_kind,
+        flat_layers,
+        seed: world_seed,
+    })
+}
+
+priv fn cd_entry_to_id(entry_key: str) -> Option<str> {
+    let inner = if entry_key.starts_with("data/") && entry_key.ends_with(".json")
+        && entry_key.len() > 10u64 {
+        entry_key[5u64..(entry_key.len() - 5u64)].clone()
+    } else {
+        entry_key.clone()
+    }
+    if inner.contains(":") {
+        return custom_dim_canonical_id(inner)
+    }
+    // data/<ns>/<category>/<path>.json
+    let parts = inner.split("/")
+    if parts.len() >= 3u64 {
+        let ns = parts[0].clone()
+        let path_parts: Vec<str> = []
+        for i in 2u64..parts.len() {
+            path_parts.push(parts[i].clone())
+        }
+        let path = std.text.join(path_parts, "/")
+        return custom_dim_canonical_id("${ns}:${path}")
+    }
+    custom_dim_canonical_id(inner)
+}
+
+/// Loads datapack `data/<ns>/dimension_type/*.json` and `data/<ns>/dimension/*.json`
+/// documents. Vanilla Overworld/Nether/End remain on the vanilla fast path and are skipped.
+/// Returns the number of custom dimensions registered.
+pub fn CustomDimRegistry.load_from_datapack_files(
+    mut r: CustomDimRegistry,
+    dim_type_jsons: [(str, str)],
+    dim_jsons: [(str, str)],
+    world_seed: i64,
+) -> Result<u64, str> {
+    for i in 0..dim_type_jsons.len() {
+        let (key, json) = dim_type_jsons[i]
+        let .Some(id) = cd_entry_to_id(key.clone()) else {
+            return .Err("invalid dimension_type path/id: ${key}")
+        }
+        if cd_is_vanilla_dim_type(id) {
+            continue
+        }
+        let spec = parse_custom_dim_type_json(id, json)?
+        r.register_dimension_type(spec)?
+    }
+    let loaded: u64 = 0u64
+    for i in 0..dim_jsons.len() {
+        let (key, json) = dim_jsons[i]
+        let .Some(id) = cd_entry_to_id(key.clone()) else {
+            return .Err("invalid dimension path/id: ${key}")
+        }
+        if cd_is_vanilla_dim(id) {
+            continue
+        }
+        let parsed = parse_custom_dim_json(id.clone(), json, world_seed)?
+        let code = r.register_dimension(
+            id,
+            parsed.type_id.clone(),
+            parsed.generator_kind.clone(),
+            parsed.seed,
+        )?
+        let idx = (code - CUSTOM_DIM_FIRST_CODE).to_u64()
+        r.dims[idx].flat_layers = move parsed.flat_layers
+        loaded += 1u64
+    }
+    .Ok(loaded)
+}
+
+// ---------------------------------------------------------------------------
+// Registry lookup and derived dimension properties
+// ---------------------------------------------------------------------------
+
+pub fn CustomDimRegistry.resolve_code(r: CustomDimRegistry, id: str) -> Option<u8> {
+    if id == "minecraft:overworld" || id == "overworld" {
+        return .Some(0u8)
+    }
+    if id == "minecraft:the_nether" || id == "the_nether" {
+        return .Some(1u8)
+    }
+    if id == "minecraft:the_end" || id == "the_end" {
+        return .Some(2u8)
+    }
+    match r.by_id.get_cloned(id) {
+        .Some(c) => .Some(c),
+        .None => .None,
+    }
+}
+
+pub fn CustomDimRegistry.dim_name(r: CustomDimRegistry, code: u8) -> Option<str> {
+    if code == 0u8 {
+        return .Some("minecraft:overworld".clone())
+    }
+    if code == 1u8 {
+        return .Some("minecraft:the_nether".clone())
+    }
+    if code == 2u8 {
+        return .Some("minecraft:the_end".clone())
+    }
+    if code < CUSTOM_DIM_FIRST_CODE {
+        return .None
+    }
+    let idx = (code - CUSTOM_DIM_FIRST_CODE).to_u64()
+    if idx < r.dims.len() && r.dims[idx].code == code {
+        .Some(r.dims[idx].id.clone())
+    } else {
+        .None
+    }
+}
+
+/// Returns the MC 26.4.1 Anvil dimension directory relative path
+/// `dimensions/<namespace>/<path>`, rejecting path traversal.
+pub fn CustomDimRegistry.storage_subdir(r: CustomDimRegistry, id: str) -> Result<str, str> {
+    let _ = r
+    let .Some((ns, path)) = custom_dim_split_id(id) else {
+        return .Err("invalid dimension id for storage path: ${id}")
+    }
+    if ns == "." || ns == ".." || path.contains("..") || path.starts_with("/") {
+        return .Err("dimension id contains path traversal: ${id}")
+    }
+    .Ok("dimensions/${ns}/${path}")
+}
+
+pub fn CustomDimRegistry.coordinate_scale(r: CustomDimRegistry, code: u8) -> f64 {
+    if code == 1u8 {
+        return 8.0f64
+    }
+    if code == 0u8 || code == 2u8 {
+        return 1.0f64
+    }
+    if code >= CUSTOM_DIM_FIRST_CODE {
+        let idx = (code - CUSTOM_DIM_FIRST_CODE).to_u64()
+        if idx < r.dims.len() && r.dims[idx].code == code {
+            return r.dims[idx].dim_type.coordinate_scale
+        }
+    }
+    1.0f64
+}
+
+pub fn CustomDimRegistry.scaled_transfer_pos(
+    r: CustomDimRegistry,
+    from_code: u8,
+    to_code: u8,
+    x: f64,
+    z: f64,
+) -> (f64, f64) {
+    let from_scale = r.coordinate_scale(from_code)
+    let to_scale = r.coordinate_scale(to_code)
+    let scale = if to_scale == 0.0f64 || !std.f64.is_finite(to_scale) || !std.f64.is_finite(from_scale) {
+        1.0f64
+    } else {
+        from_scale / to_scale
+    }
+    let rx = if std.f64.is_finite(x) { x * scale } else { 0.0f64 }
+    let rz = if std.f64.is_finite(z) { z * scale } else { 0.0f64 }
+    let sx = if std.f64.is_finite(rx) {
+        xb_math.clamp_finite_f64(rx, -CUSTOM_DIM_MAX_COORD, CUSTOM_DIM_MAX_COORD)
+    } else if rx > 0.0f64 { CUSTOM_DIM_MAX_COORD } else if rx < 0.0f64 { -CUSTOM_DIM_MAX_COORD } else { 0.0f64 }
+    let sz = if std.f64.is_finite(rz) {
+        xb_math.clamp_finite_f64(rz, -CUSTOM_DIM_MAX_COORD, CUSTOM_DIM_MAX_COORD)
+    } else if rz > 0.0f64 { CUSTOM_DIM_MAX_COORD } else if rz < 0.0f64 { -CUSTOM_DIM_MAX_COORD } else { 0.0f64 }
+    (sx, sz)
+}
+
+pub fn CustomDimRegistry.effective_time(r: CustomDimRegistry, code: u8, world_day_time: i64) -> i64 {
+    if code >= CUSTOM_DIM_FIRST_CODE {
+        let idx = (code - CUSTOM_DIM_FIRST_CODE).to_u64()
+        if idx < r.dims.len() && r.dims[idx].code == code {
+            if r.dims[idx].dim_type.fixed_time is .Some(t) {
+                return t
+            }
+        }
+    }
+    world_day_time
+}
+
+pub fn CustomDimRegistry.min_y(r: CustomDimRegistry, code: u8) -> i32 {
+    if code == 0u8 {
+        return xb_world_core.OVERWORLD_MIN_Y
+    }
+    if code == 1u8 || code == 2u8 {
+        return 0i32
+    }
+    if code >= CUSTOM_DIM_FIRST_CODE {
+        let idx = (code - CUSTOM_DIM_FIRST_CODE).to_u64()
+        if idx < r.dims.len() && r.dims[idx].code == code {
+            return r.dims[idx].dim_type.min_y
+        }
+    }
+    xb_world_core.OVERWORLD_MIN_Y
+}
+
+pub fn CustomDimRegistry.height(r: CustomDimRegistry, code: u8) -> i32 {
+    if code == 0u8 {
+        return xb_world_core.OVERWORLD_HEIGHT
+    }
+    if code == 1u8 || code == 2u8 {
+        return 256i32
+    }
+    if code >= CUSTOM_DIM_FIRST_CODE {
+        let idx = (code - CUSTOM_DIM_FIRST_CODE).to_u64()
+        if idx < r.dims.len() && r.dims[idx].code == code {
+            return r.dims[idx].dim_type.height
+        }
+    }
+    xb_world_core.OVERWORLD_HEIGHT
+}
+
+pub fn CustomDimRegistry.sections(r: CustomDimRegistry, code: u8) -> u64 {
+    let h = r.height(code)
+    if h <= 0 {
+        1u64
+    } else {
+        (h / 16i32).to_u64()
+    }
+}
+
+priv fn cd_dim_index(r: CustomDimRegistry, code: u8) -> Option<u64> {
+    if code < CUSTOM_DIM_FIRST_CODE {
+        return .None
+    }
+    let idx = (code - CUSTOM_DIM_FIRST_CODE).to_u64()
+    if idx < r.dims.len() && r.dims[idx].code == code {
+        .Some(idx)
+    } else {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ServerState integration and world/block/light swapping
+// ---------------------------------------------------------------------------
+
+pub fn custom_dim_code_valid(srv: ServerState, code: u8) -> bool {
+    if code < CUSTOM_DIM_FIRST_CODE {
+        return false
+    }
+    let idx = (code - CUSTOM_DIM_FIRST_CODE).to_u64()
+    idx < srv.custom_dims.dims.len() && srv.custom_dims.dims[idx].code == code
+}
+
+pub fn custom_dim_has_chunk(srv: ServerState, code: u8, cpos: xb_math.ChunkPos) -> bool {
+    if code < CUSTOM_DIM_FIRST_CODE {
+        return false
+    }
+    if code == srv.active_dim {
+        return srv.world.contains_chunk(cpos)
+    }
+    let .Some(idx) = cd_dim_index(srv.custom_dims, code) else { return false }
+    srv.custom_dims.dims[idx].world.contains_chunk(cpos)
+}
+
+pub fn custom_dim_slot_has_chunk(srv: ServerState, code: u8, cpos: xb_math.ChunkPos) -> bool {
+    if code < CUSTOM_DIM_FIRST_CODE {
+        return false
+    }
+    let .Some(idx) = cd_dim_index(srv.custom_dims, code) else { return false }
+    srv.custom_dims.dims[idx].world.contains_chunk(cpos)
+}
+
+pub fn custom_dim_get_block(srv: ServerState, code: u8, pos: xb_math.BlockPos) -> u32 {
+    if code < CUSTOM_DIM_FIRST_CODE {
+        return 0u32
+    }
+    if code == srv.active_dim {
+        return srv.world.get_block(pos)
+    }
+    let .Some(idx) = cd_dim_index(srv.custom_dims, code) else { return 0u32 }
+    srv.custom_dims.dims[idx].world.get_block(pos)
+}
+
+/// Reads the stored slot for `code` regardless of whether `code` is currently active.
+/// While a custom dimension is active, that slot holds the substituted Overworld.
+pub fn custom_dim_slot_get_block(srv: ServerState, code: u8, pos: xb_math.BlockPos) -> u32 {
+    if code < CUSTOM_DIM_FIRST_CODE {
+        return 0u32
+    }
+    let .Some(idx) = cd_dim_index(srv.custom_dims, code) else { return 0u32 }
+    srv.custom_dims.dims[idx].world.get_block(pos)
+}
+
+priv fn cd_mark_dirty(mut d: CustomDimSpec, key: i64) {
+    for i in 0..d.dirty_chunks.len() {
+        if d.dirty_chunks[i] == key {
+            return
+        }
+    }
+    d.dirty_chunks.push(key)
+}
+
+pub fn custom_dim_set_block(
+    mut srv: ServerState,
+    code: u8,
+    pos: xb_math.BlockPos,
+    state: u32,
+) -> bool {
+    if code < CUSTOM_DIM_FIRST_CODE {
+        return false
+    }
+    let .Some(idx) = cd_dim_index(srv.custom_dims, code) else { return false }
+    let key = pos.chunk_pos().pack_long()
+    let changed = if code == srv.active_dim {
+        srv.world.set_block_checked(pos, state)
+    } else {
+        srv.custom_dims.dims[idx].world.set_block_checked(pos, state)
+    }
+    if changed {
+        cd_mark_dirty(mut srv.custom_dims.dims[idx], key)
+    }
+    changed
+}
+
+pub fn custom_dim_ensure_chunk(
+    mut srv: ServerState,
+    code: u8,
+    cpos: xb_math.ChunkPos,
+) -> bool {
+    if code < CUSTOM_DIM_FIRST_CODE {
+        return false
+    }
+    let .Some(idx) = cd_dim_index(srv.custom_dims, code) else { return false }
+    if custom_dim_has_chunk(srv, code, cpos) {
+        return false
+    }
+    let min_y = srv.custom_dims.dims[idx].dim_type.min_y
+    let section_count = srv.custom_dims.sections(code)
+    let generator = srv.custom_dims.dims[idx].generator_kind.clone()
+    let col = if generator == "flat" {
+        let layers: Vec<xb_world_core.FlatLayer> = Vec.new()
+        let src = srv.custom_dims.dims[idx].flat_layers.view_of()
+        if src.len() > 0u64 {
+            for i in 0..src.len() {
+                let (st, count) = src[i]
+                if count > 0i32 {
+                    layers.push(xb_world_core.FlatLayer.new(st, count.to_u32()))
+                }
+            }
+        } else {
+            layers.push(xb_world_core.FlatLayer.new(DEFAULT_BEDROCK_STATE_ID, 1u32))
+            layers.push(xb_world_core.FlatLayer.new(DEFAULT_STONE_STATE_ID, 2u32))
+            layers.push(xb_world_core.FlatLayer.new(DEFAULT_GRASS_STATE_ID, 1u32))
+        }
+        let fs = xb_world_core.FlatSpec.custom(min_y, section_count, 0u32, move layers)
+        xb_world_core.generate_flat_chunk(cpos, fs)
+    } else {
+        xb_world_core.ChunkColumn.empty(cpos, min_y, section_count, 0u32)
+    }
+    if code == srv.active_dim {
+        srv.world.insert_chunk(move col)
+    } else {
+        srv.custom_dims.dims[idx].world.insert_chunk(move col)
+    }
+    true
+}
+
+pub fn custom_dim_swap(mut srv: ServerState, code: u8) {
+    let .Some(idx) = cd_dim_index(srv.custom_dims, code) else { return }
+    let min_y = srv.custom_dims.dims[idx].dim_type.min_y
+    let section_count = srv.custom_dims.sections(code)
+    let has_skylight = srv.custom_dims.dims[idx].dim_type.has_skylight
+
+    // World swap: the custom slot holds the previously active world while active.
+    let other = std.mem.replace(mut srv.custom_dims.dims[idx].world, xb_world_core.WorldMap.new())
+    srv.custom_dims.dims[idx].world = std.mem.replace(mut srv.world, move other)
+
+    // Block-state swap mirroring `dim_swap` (shared tables owned by the active world).
+    let ultrawarm = srv.custom_dims.dims[idx].dim_type.ultrawarm
+    let stored = std.mem.replace(mut srv.custom_dims.dims[idx].blocks, .None)
+    let incoming = match move stored {
+        .Some(s) => move s,
+        .None => {
+            let s = Stage6State.new_seeded(.None, srv.level_dat.seed + code.to_i64())
+            if ultrawarm {
+                s.fluids.rules = xb_fluids.FluidDimensionRules.nether()
+            }
+            s
+        },
+    }
+    std.mem.swap(mut incoming.blocks, mut srv.stage6.blocks)
+    std.mem.swap(mut incoming.fluids.table, mut srv.stage6.fluids.table)
+    std.mem.swap(mut incoming.redstone.table, mut srv.stage6.redstone.table)
+    std.mem.swap(mut incoming.rt_ids, mut srv.stage6.rt_ids)
+    std.mem.swap(mut incoming.state_track_flags, mut srv.stage6.state_track_flags)
+    std.mem.swap(mut incoming.dead_corals, mut srv.stage6.dead_corals)
+    std.mem.swap(mut incoming.use_real_registry_ids, mut srv.stage6.use_real_registry_ids)
+    std.mem.swap(mut incoming.obu_facts, mut srv.stage6.obu_facts)
+    incoming.cart_items = std.mem.replace(mut srv.stage6.cart_items, Map.new())
+    let outgoing = std.mem.replace(mut srv.stage6, move incoming)
+    srv.custom_dims.dims[idx].blocks = .Some(move outgoing)
+
+    // Light swap with the custom dimension's exact bounds.
+    let stored_light = std.mem.replace(mut srv.custom_dims.dims[idx].light, .None)
+    let incoming_light = match move stored_light {
+        .Some(l) => move l,
+        .None => {
+            let reg: Option<view xb_data.BlockRegistry> = match srv.block_registry {
+                .Some(r) => .Some(r),
+                .None => .None,
+            }
+            let opacity = build_light_opacity(reg, srv.stage10.bedrock_state_id, 0u32, 0u32)
+            xb_light.LightEngine.new(min_y, section_count, has_skylight, move opacity)
+        },
+    }
+    let outgoing_light = std.mem.replace(mut srv.light, move incoming_light)
+    srv.custom_dims.dims[idx].light = .Some(move outgoing_light)
+}
+
+/// Saves every dirty custom-dimension chunk under
+/// `<world_dir>/dimensions/<namespace>/<path>/region/`.
+pub fn custom_dim_save_all(
+    mut srv: ServerState,
+    world_dir: str,
+) -> Result<u64, str> needs { std.sys.Fs } {
+    let resume = srv.active_dim
+    if resume >= CUSTOM_DIM_FIRST_CODE {
+        dim_leave(mut srv)
+    }
+    let n_dims = srv.custom_dims.dims.len()
+    let ts: u32 = if srv.tick > 0u64 { srv.tick.to_u32() } else { 1u32 }
+    let saved_total = 0u64
+    for idx in 0..n_dims {
+        let id = srv.custom_dims.dims[idx].id.clone()
+        let subdir = match srv.custom_dims.storage_subdir(id) {
+            .Ok(p) => p,
+            .Err(e) => {
+                if resume >= CUSTOM_DIM_FIRST_CODE { let _ = dim_enter_code(mut srv, resume) }
+                return .Err(e)
+            },
+        }
+        let region_dir = std.path.join(std.path.join(world_dir.clone(), subdir), "region")
+
+        let keys: Vec<i64> = Vec.new()
+        let world_keys = srv.custom_dims.dims[idx].world.chunks.keys_view()
+        for ki in 0..world_keys.len() {
+            let key = world_keys[ki]
+            let dirty = false
+            let dk = srv.custom_dims.dims[idx].dirty_chunks.view_of()
+            for di in 0..dk.len() {
+                if dk[di] == key {
+                    dirty = true
+                    break
+                }
+            }
+            if !dirty {
+                if srv.custom_dims.dims[idx].world.chunks.get_view(key) is .Some(col) && col.dirty {
+                    dirty = true
+                }
+            }
+            if dirty {
+                keys.push(key)
+            }
+        }
+        if keys.is_empty() {
+            continue
+        }
+        let block_reg_view: Option<view xb_data.BlockRegistry> = match srv.block_registry {
+            .Some(reg) => .Some(reg),
+            .None => .None,
+        }
+        let saved_keys: Vec<i64> = Vec.new()
+        for ki in 0..keys.len() {
+            let key = keys[ki]
+            let .Some(col) = srv.custom_dims.dims[idx].world.chunks.remove(key) else { continue }
+            let pos = col.pos
+            let lighting: Option<view xb_world_core.ChunkLightData> = match srv.custom_dims.dims[idx].light {
+                .Some(le) => le.get_chunk_light(pos),
+                .None => Option.None,
+            }
+            let root = xb_anvil.encode_chunk_nbt(
+                col,
+                lighting,
+                0i64,
+                srv.tick.to_i64(),
+                xb_anvil.DEFAULT_CHUNK_STATUS.clone(),
+                [],
+                block_reg_view,
+                srv.biome_names.view_of(),
+            )
+            srv.custom_dims.dims[idx].world.chunks.insert(key, move col)
+            xb_anvil.write_region_chunk_nbt(
+                region_dir.clone(),
+                pos,
+                "",
+                root,
+                ts,
+                xb_anvil.CODEC_ZLIB,
+            ) catch {
+                err => {
+                    if resume >= CUSTOM_DIM_FIRST_CODE { let _ = dim_enter_code(mut srv, resume) }
+                    return .Err("failed to save custom dimension chunk: ${std.text.show(err)}")
+                },
+            }
+            saved_keys.push(key)
+            saved_total += 1u64
+        }
+        // Clear chunk dirty flags and remove saved keys from the dirty list.
+        for si in 0..saved_keys.len() {
+            let key = saved_keys[si]
+            if srv.custom_dims.dims[idx].world.chunks.remove(key) is .Some(c) {
+                c.dirty = false
+                srv.custom_dims.dims[idx].world.chunks.insert(key, move c)
+            }
+        }
+        let old_dirty = srv.custom_dims.dims[idx].dirty_chunks.view_of()
+        let remaining: Vec<i64> = Vec.new()
+        for di in 0..old_dirty.len() {
+            let key = old_dirty[di]
+            let was_saved = false
+            for si in 0..saved_keys.len() {
+                if saved_keys[si] == key {
+                    was_saved = true
+                    break
+                }
+            }
+            if !was_saved {
+                remaining.push(key)
+            }
+        }
+        srv.custom_dims.dims[idx].dirty_chunks = move remaining
+    }
+    if resume >= CUSTOM_DIM_FIRST_CODE {
+        let _ = dim_enter_code(mut srv, resume)
+    }
+    .Ok(saved_total)
+}
+
+/// Reloads one persisted chunk of custom dimension `code` from
+/// `<world_dir>/dimensions/<namespace>/<path>/region/`.
+pub fn custom_dim_load_chunk(
+    mut srv: ServerState,
+    world_dir: str,
+    code: u8,
+    cpos: xb_math.ChunkPos,
+) -> bool needs { std.sys.Fs } {
+    let .Some(idx) = cd_dim_index(srv.custom_dims, code) else { return false }
+    let id = srv.custom_dims.dims[idx].id.clone()
+    let subdir = match srv.custom_dims.storage_subdir(id) {
+        .Ok(p) => p,
+        .Err(_) => return false,
+    }
+    let region_dir = std.path.join(std.path.join(world_dir, subdir), "region")
+    let nbt_opt = xb_anvil.read_region_chunk_nbt(region_dir, cpos) catch {
+        err => {
+            let _ = err
+            return false
+        },
+    }
+    let .Some(named) = nbt_opt else { return false }
+    let block_reg_view: Option<view xb_data.BlockRegistry> = match srv.block_registry {
+        .Some(reg) => .Some(reg),
+        .None => .None,
+    }
+    let rec_opt: Option<xb_anvil.LoadedChunkRecord> = try {
+        .Some(xb_anvil.decode_chunk_nbt(named.root, block_reg_view, srv.biome_names.view_of())?)
+    } catch {
+        err => {
+            let _ = err
+            .None
+        },
+    }
+    let .Some(rec) = rec_opt else { return false }
+    if !xb_anvil.status_has_blocks(rec.status) {
+        return false
+    }
+    let expected_min_y = srv.custom_dims.dims[idx].dim_type.min_y
+    let expected_sections = srv.custom_dims.sections(code)
+    if rec.chunk.pos != cpos
+        || rec.chunk.min_y != expected_min_y
+        || rec.chunk.sections.len() != expected_sections {
+        return false
+    }
+    let chunk = rec.chunk
+    let stored_light = rec.light
+    chunk.dirty = false
+    if code == srv.active_dim {
+        srv.world.insert_chunk(move chunk)
+        match move stored_light {
+            .Some(ld) => srv.light.insert_stored_light(cpos, move ld),
+            .None => {},
+        }
+    } else {
+        srv.custom_dims.dims[idx].world.insert_chunk(move chunk)
+        match move stored_light {
+            .Some(ld) => {
+                let opt = std.mem.replace(mut srv.custom_dims.dims[idx].light, .None)
+                let le = match move opt {
+                    .Some(existing) => move existing,
+                    .None => {
+                        let reg: Option<view xb_data.BlockRegistry> = match srv.block_registry {
+                            .Some(r) => .Some(r),
+                            .None => .None,
+                        }
+                        let opacity = build_light_opacity(reg, srv.stage10.bedrock_state_id, 0u32, 0u32)
+                        xb_light.LightEngine.new(
+                            expected_min_y,
+                            expected_sections,
+                            srv.custom_dims.dims[idx].dim_type.has_skylight,
+                            move opacity,
+                        )
+                    },
+                }
+                le.insert_stored_light(cpos, move ld)
+                srv.custom_dims.dims[idx].light = .Some(move le)
+            },
+            .None => {},
+        }
+    }
+    true
+}

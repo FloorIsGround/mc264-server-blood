@@ -1,0 +1,351 @@
+/// Wave 11A (`W24`) P0 custom dimension tests: MC 26.4.1 datapack parsing,
+/// validation/rejection, dimension scaling, world/block/light swapping, and
+/// Anvil persistence under `dimensions/<namespace>/<path>/region/`.
+namespace xb_server
+
+priv fn p0_cd_type(id: str, min_y: i32, height: i32) -> CustomDimTypeSpec {
+    CustomDimTypeSpec {
+        id: id.clone(),
+        min_y,
+        height,
+        logical_height: height,
+        coordinate_scale: 1.0f64,
+        has_skylight: true,
+        has_ceiling: false,
+        ultrawarm: false,
+        natural: true,
+        has_raids: true,
+        piglin_safe: false,
+        bed_works: true,
+        respawn_anchor_works: false,
+        fixed_time: .None,
+        ambient_light: 0.0f32,
+        infiniburn: "#minecraft:infiniburn_overworld".clone(),
+        raw_nbt_json: "{}".clone(),
+    }
+}
+
+test "P0 custom_dim parses MC 26.4.1 dimension_type and dimension JSONs" {
+    provide { std.sys.MemFs } {
+        let type_json = r##"{
+            "min_y": -128,
+            "height": 512,
+            "logical_height": 256,
+            "coordinate_scale": 4.0,
+            "has_skylight": true,
+            "has_ceiling": false,
+            "ultrawarm": true,
+            "natural": false,
+            "has_raids": false,
+            "piglin_safe": true,
+            "bed_works": false,
+            "respawn_anchor_works": true,
+            "fixed_time": 6000,
+            "ambient_light": 0.2,
+            "infiniburn": "#minecraft:infiniburn_nether"
+        }"##
+        let dim_json = r#"{
+            "type": "mypack:void_type",
+            "generator": {
+                "type": "minecraft:flat",
+                "settings": {
+                    "layers": [
+                        {"block": "minecraft:bedrock", "height": 1},
+                        {"block": "minecraft:stone", "height": 2},
+                        {"block": "minecraft:grass_block", "height": 1}
+                    ],
+                    "biome": "minecraft:the_void"
+                }
+            }
+        }"#
+        // Vanilla fast-path entries must be skipped.
+        let vanilla_dim_json = r#"{
+            "type": "minecraft:overworld",
+            "generator": {"type": "minecraft:noise"}
+        }"#
+        let reg = CustomDimRegistry.new()
+        let type_files: [(str, str); 1] = [
+            ("data/mypack/dimension_type/void_type.json", type_json.clone()),
+        ]
+        let dim_files: [(str, str); 2] = [
+            ("data/mypack/dimension/sky_realm.json", dim_json.clone()),
+            ("data/minecraft/dimension/overworld.json", vanilla_dim_json.clone()),
+        ]
+        let .Ok(loaded) = reg.load_from_datapack_files(
+            type_files,
+            dim_files,
+            12345i64,
+        ) else { assert false; return }
+        assert loaded == 1u64
+        assert reg.dims.len() == 1u64
+        assert reg.resolve_code("minecraft:overworld") == .Some(0u8)
+        assert reg.resolve_code("minecraft:the_nether") == .Some(1u8)
+        assert reg.resolve_code("minecraft:the_end") == .Some(2u8)
+        assert reg.resolve_code("mypack:sky_realm") == .Some(3u8)
+        assert reg.dim_name(3u8) == .Some("mypack:sky_realm".clone())
+        assert reg.dim_name(0u8) == .Some("minecraft:overworld".clone())
+        assert reg.dim_name(9u8).is_none()
+        let .Some(t) = reg.types.get_cloned("mypack:void_type") else { assert false; return }
+        assert t.min_y == -128i32 && t.height == 512i32
+        assert t.logical_height == 256i32
+        assert t.coordinate_scale == 4.0f64
+        assert t.fixed_time == .Some(6000i64)
+        assert t.ultrawarm && t.piglin_safe && t.respawn_anchor_works
+        assert !t.natural && !t.has_raids && !t.bed_works
+        assert (t.ambient_light - 0.2f32).abs() < 1.0e-6f32
+        assert t.infiniburn == "#minecraft:infiniburn_nether".clone()
+        assert t.raw_nbt_json == type_json
+        assert reg.min_y(3u8) == -128i32
+        assert reg.height(3u8) == 512i32
+        assert reg.sections(3u8) == 32u64
+        assert reg.coordinate_scale(3u8) == 4.0f64
+        assert reg.effective_time(3u8, 12000i64) == 6000i64
+        assert reg.effective_time(0u8, 12000i64) == 12000i64
+        assert reg.storage_subdir("mypack:sky_realm") == .Ok("dimensions/mypack/sky_realm".clone())
+        assert reg.storage_subdir("mypack:../evil").is_err()
+        assert reg.storage_subdir("..:evil").is_err()
+        assert reg.storage_subdir("mypack:/evil").is_err()
+        let spec = reg.dims[0]
+        assert spec.code == 3u8
+        assert spec.id == "mypack:sky_realm"
+        assert spec.generator_kind == "flat"
+        assert spec.seed == 12345i64
+        assert spec.flat_layers.len() == 3u64
+        assert spec.flat_layers[0] == (DEFAULT_BEDROCK_STATE_ID, 1i32)
+        assert spec.flat_layers[1] == (DEFAULT_STONE_STATE_ID, 2i32)
+        assert spec.flat_layers[2] == (DEFAULT_GRASS_STATE_ID, 1i32)
+    }
+}
+
+test "P0 custom_dim rejects invalid type fields identifiers and limits" {
+    provide { std.sys.MemFs } {
+        let reg = CustomDimRegistry.new()
+        let bad_id = p0_cd_type("..:evil", -64, 384)
+        assert reg.register_dimension_type(bad_id).is_err()
+        let bad_path = p0_cd_type("mypack:../evil", -64, 384)
+        assert reg.register_dimension_type(bad_path).is_err()
+        let bad_slash = p0_cd_type("mypack:/evil", -64, 384)
+        assert reg.register_dimension_type(bad_slash).is_err()
+
+        let bad_min_y = p0_cd_type("mypack:bad_a", -127, 384)
+        assert reg.register_dimension_type(bad_min_y).is_err()
+        let bad_min_y_range = p0_cd_type("mypack:bad_b", -2048, 384)
+        assert reg.register_dimension_type(bad_min_y_range).is_err()
+        let bad_height = p0_cd_type("mypack:bad_c", -64, 20)
+        assert reg.register_dimension_type(bad_height).is_err()
+        let too_tall = p0_cd_type("mypack:bad_d", -64, 4080)
+        assert reg.register_dimension_type(too_tall).is_err()
+        let overflow = p0_cd_type("mypack:bad_e", 2000, 48)
+        assert reg.register_dimension_type(overflow).is_err()
+        let bad_logical = p0_cd_type("mypack:bad_f", -64, 384)
+        bad_logical.logical_height = 400
+        assert reg.register_dimension_type(bad_logical).is_err()
+        let nan_scale = p0_cd_type("mypack:bad_g", -64, 384)
+        nan_scale.coordinate_scale = 0.0 / 0.0
+        assert reg.register_dimension_type(nan_scale).is_err()
+        let inf_scale = p0_cd_type("mypack:bad_h", -64, 384)
+        inf_scale.coordinate_scale = std.f64.INFINITY
+        assert reg.register_dimension_type(inf_scale).is_err()
+        let low_scale = p0_cd_type("mypack:bad_i", -64, 384)
+        low_scale.coordinate_scale = 1.0e-7
+        assert reg.register_dimension_type(low_scale).is_err()
+        let bad_ambient = p0_cd_type("mypack:bad_j", -64, 384)
+        bad_ambient.ambient_light = 1.5f32
+        assert reg.register_dimension_type(bad_ambient).is_err()
+        let nan_ambient = p0_cd_type("mypack:bad_k", -64, 384)
+        nan_ambient.ambient_light = 0.0f32 / 0.0f32
+        assert reg.register_dimension_type(nan_ambient).is_err()
+
+        let vanilla_type = p0_cd_type("minecraft:overworld", -64, 384)
+        assert reg.register_dimension_type(vanilla_type).is_err()
+
+        let ok_type = p0_cd_type("mypack:void_type", -64, 384)
+        assert reg.register_dimension_type(ok_type).is_ok()
+        let dup_type = p0_cd_type("mypack:void_type", -64, 384)
+        assert reg.register_dimension_type(dup_type).is_err()
+        let explicit_type = p0_cd_type("minecraft:overworld", -64, 384)
+        assert reg.register_dimension_type_explicit(explicit_type).is_ok()
+
+        assert reg.register_dimension("mypack:d0", "mypack:missing", "flat", 1).is_err()
+        assert reg.register_dimension("minecraft:the_end", "mypack:void_type", "flat", 1).is_err()
+        let .Ok(first) = reg.register_dimension("mypack:d0", "mypack:void_type", "flat", 1) else {
+            assert false
+            return
+        }
+        assert first == 3u8
+        assert reg.register_dimension("mypack:d0", "mypack:void_type", "flat", 1).is_err()
+        // Fill up to the 64-dimension cap.
+        for i in 1u64..64u64 {
+            let id = "mypack:d$i"
+            assert reg.register_dimension(id, "mypack:void_type", "flat", i.to_i64()).is_ok()
+        }
+        assert reg.dims.len() == 64u64
+        assert reg.register_dimension("mypack:overflow", "mypack:void_type", "flat", 99).is_err()
+    }
+}
+
+test "P0 custom_dim scaled_transfer_pos matches DimensionType scaling and border" {
+    let reg = CustomDimRegistry.new()
+    let ty = p0_cd_type("mypack:scale_type", -64, 384)
+    ty.coordinate_scale = 4.0f64
+    assert reg.register_dimension_type(ty).is_ok()
+    assert reg.register_dimension("mypack:scaled", "mypack:scale_type", "void", 7).is_ok()
+    assert reg.coordinate_scale(0u8) == 1.0f64
+    assert reg.coordinate_scale(1u8) == 8.0f64
+    assert reg.coordinate_scale(2u8) == 1.0f64
+    assert reg.coordinate_scale(3u8) == 4.0f64
+
+    let (x0, z0) = reg.scaled_transfer_pos(0u8, 1u8, 800.0, -1600.0)
+    assert x0 == 100.0 && z0 == -200.0
+    let (x1, z1) = reg.scaled_transfer_pos(1u8, 0u8, 100.0, -200.0)
+    assert x1 == 800.0 && z1 == -1600.0
+    let (x2, z2) = reg.scaled_transfer_pos(0u8, 3u8, 400.0, -800.0)
+    assert x2 == 100.0 && z2 == -200.0
+    let (x3, z3) = reg.scaled_transfer_pos(3u8, 1u8, 200.0, -400.0)
+    assert x3 == 100.0 && z3 == -200.0
+    let (x4, z4) = reg.scaled_transfer_pos(1u8, 3u8, 50.0, -100.0)
+    assert x4 == 100.0 && z4 == -200.0
+    let (x5, z5) = reg.scaled_transfer_pos(1u8, 0u8, 1.0e12, -1.0e12)
+    assert x5 == CUSTOM_DIM_MAX_COORD && z5 == -CUSTOM_DIM_MAX_COORD
+}
+
+test "P0 custom_dim enter leave swaps world blocks and light with isolation" {
+    provide { std.sys.MemFs } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let cp = xb_math.ChunkPos.new(3, -2)
+        let pos = xb_math.BlockPos.new(3i32 * 16i32 + 2i32, 64i32, -2i32 * 16i32 + 3i32)
+
+        let ow = xb_world_core.ChunkColumn.empty(cp, -64, 24, 0u32)
+        let _ = ow.set_block(2, 64, 3, 2u32)
+        srv.world.insert_chunk(move ow)
+
+        assert dim_enter(mut srv, .Nether)
+        let nw = xb_world_core.ChunkColumn.empty(cp, 0, 16, 0u32)
+        let _ = nw.set_block(2, 64, 3, 9u32)
+        srv.world.insert_chunk(move nw)
+        dim_leave(mut srv)
+
+        assert dim_enter(mut srv, .TheEnd)
+        let en = xb_world_core.ChunkColumn.empty(cp, 0, 16, 0u32)
+        let _ = en.set_block(2, 64, 3, 10u32)
+        srv.world.insert_chunk(move en)
+        dim_leave(mut srv)
+
+        let ty = p0_cd_type("mypack:void_type", -128, 512)
+        assert srv.custom_dims.register_dimension_type(ty).is_ok()
+        let .Ok(code) = srv.custom_dims.register_dimension("mypack:sky_realm", "mypack:void_type", "flat", 123) else {
+            assert false
+            return
+        }
+        assert code == 3u8
+        assert custom_dim_ensure_chunk(mut srv, code, cp)
+        assert !custom_dim_ensure_chunk(mut srv, code, cp)
+        let floor_pos = xb_math.BlockPos.new(3i32 * 16i32, -128i32, -2i32 * 16i32)
+        assert custom_dim_get_block(srv, code, floor_pos) == DEFAULT_BEDROCK_STATE_ID
+        assert custom_dim_set_block(mut srv, code, pos, 50u32)
+        assert !custom_dim_set_block(mut srv, code, pos, 50u32)
+        assert custom_dim_get_block(srv, code, pos) == 50u32
+        assert dim_get_block(srv, code, pos) == 50u32
+        assert dim_get_block(srv, 0u8, pos) == 2u32
+        assert dim_get_block(srv, 1u8, pos) == 9u32
+        assert dim_get_block(srv, 2u8, pos) == 10u32
+
+        assert dim_enter_code(mut srv, code)
+        assert srv.active_dim == 3u8
+        assert srv.world.get_block(pos) == 50u32
+        assert srv.light.min_y() == -128i32
+        assert srv.light.section_count() == 32u64
+        assert srv.light.has_skylight()
+        assert dim_get_block(srv, 0u8, pos) == 2u32
+        assert dim_get_block(srv, 1u8, pos) == 9u32
+        assert dim_get_block(srv, 2u8, pos) == 10u32
+        assert dim_get_block(srv, code, pos) == 50u32
+        assert dim_has_chunk(srv, 0u8, cp) && dim_has_chunk(srv, code, cp)
+        assert custom_dim_set_block(mut srv, code, pos, 51u32)
+        assert srv.world.get_block(pos) == 51u32
+        assert dim_get_block(srv, 0u8, pos) == 2u32
+
+        dim_leave(mut srv)
+        assert srv.active_dim == 0u8
+        assert srv.world.get_block(pos) == 2u32
+        assert srv.light.min_y() == -64i32
+        assert srv.light.section_count() == 24u64
+        assert custom_dim_get_block(srv, code, pos) == 51u32
+        assert dim_get_block(srv, code, pos) == 51u32
+        assert dim_get_block(srv, 1u8, pos) == 9u32
+        assert dim_get_block(srv, 2u8, pos) == 10u32
+
+        assert dim_enter_code(mut srv, code)
+        assert srv.world.get_block(pos) == 51u32
+        assert srv.light.min_y() == -128i32 && srv.light.section_count() == 32u64
+        dim_leave(mut srv)
+        assert srv.world.get_block(pos) == 2u32
+
+        // Vanilla fast path still swaps Nether/End after registering custom dims.
+        assert dim_enter(mut srv, .Nether)
+        assert srv.world.get_block(pos) == 9u32
+        assert srv.light.min_y() == 0i32 && srv.light.section_count() == 16u64
+        dim_leave(mut srv)
+        assert srv.world.get_block(pos) == 2u32
+        assert !dim_enter_code(mut srv, 9u8)
+    }
+}
+
+test "P0 custom_dim Anvil save reload round-trip under dimensions namespace" {
+    provide { std.sys.MemFs } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let world_dir = "/p0_custom_dims_world"
+        let cp = xb_math.ChunkPos.new(2, -1)
+        let pos = xb_math.BlockPos.new(2i32 * 16i32 + 3i32, 5i32, -1i32 * 16i32 + 4i32)
+        let ty = p0_cd_type("mypack:void_type", -128, 512)
+        assert srv.custom_dims.register_dimension_type(ty).is_ok()
+        let .Ok(code) = srv.custom_dims.register_dimension("mypack:sky_realm", "mypack:void_type", "flat", 55) else {
+            assert false
+            return
+        }
+        assert code == 3u8
+        assert custom_dim_ensure_chunk(mut srv, code, cp)
+        assert custom_dim_set_block(mut srv, code, pos, 50u32)
+        let .Ok(saved) = custom_dim_save_all(mut srv, world_dir) else {
+            assert false
+            return
+        }
+        assert saved == 1u64
+        let region_path = "/p0_custom_dims_world/dimensions/mypack/sky_realm/region/r.0.-1.mca"
+        let exists = try { std.sys.Fs.exists(region_path)? } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert exists
+        let vanilla_exists = try { std.sys.Fs.exists("/p0_custom_dims_world/dimensions/minecraft")? } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert !vanilla_exists
+        let .Ok(repeat) = custom_dim_save_all(mut srv, world_dir) else {
+            assert false
+            return
+        }
+        assert repeat == 0u64
+
+        let fresh = ServerState.minimal(ServerConfig.default())
+        let ty2 = p0_cd_type("mypack:void_type", -128, 512)
+        assert fresh.custom_dims.register_dimension_type(ty2).is_ok()
+        let .Ok(code2) = fresh.custom_dims.register_dimension("mypack:sky_realm", "mypack:void_type", "flat", 55) else {
+            assert false
+            return
+        }
+        assert code2 == 3u8
+        assert !custom_dim_has_chunk(fresh, code2, cp)
+        assert custom_dim_load_chunk(mut fresh, world_dir, code2, cp)
+        assert custom_dim_has_chunk(fresh, code2, cp)
+        assert custom_dim_get_block(fresh, code2, pos) == 50u32
+        let floor_pos = xb_math.BlockPos.new(2i32 * 16i32, -128i32, -1i32 * 16i32)
+        assert custom_dim_get_block(fresh, code2, floor_pos) == DEFAULT_BEDROCK_STATE_ID
+        assert !custom_dim_load_chunk(mut fresh, world_dir, code2, xb_math.ChunkPos.new(99, 99))
+
+        assert dim_enter_code(mut fresh, code2)
+        let .Some(col) = fresh.world.get_chunk_view(cp) else { assert false; return }
+        assert col.min_y == -128i32 && col.sections.len() == 32u64
+        assert fresh.light.min_y() == -128i32 && fresh.light.section_count() == 32u64
+        dim_leave(mut fresh)
+    }
+}
