@@ -34,6 +34,9 @@ struct CliOptions {
     accept_eula_cli: bool,
     supervised: bool,
     hot_standby_fd: i32,
+    marrow_runtime: Option<str>,
+    marrow_clots: Vec<str>,
+    marrow_required: bool,
 }
 
 fn write_out_str(s: str) needs { std.sys.Stdio } {
@@ -232,6 +235,7 @@ priv fn is_bool_flag(name: str) -> bool {
         || name == "--playtest-tools" || name == "--workshop-tools"
         || name == "--enable-demo-static"
         || name == "--native-plugins"
+        || name == "--marrow-required"
         || name == "--profiler"
         || name == "--help"
         || name == "-h"
@@ -248,6 +252,8 @@ priv fn is_value_flag(name: str) -> bool {
         || name == "--plugin-dir"
         || name == "--native-plugin-dir"
         || name == "--native-plugin"
+        || name == "--marrow-runtime"
+        || name == "--marrow-clot"
         || name == "--port"
         || name == "--bind"
         || name == "--rcon-port"
@@ -458,6 +464,9 @@ priv fn apply_cli_overrides(
     let accept_eula_cli = false
     let supervised = false
     let hot_standby_fd = -1
+    let marrow_runtime: Option<str> = .None
+    let marrow_clots: Vec<str> = Vec.new()
+    let marrow_required = false
     let n = args.len()
 
     loop (i: u64 = 0u64) {
@@ -532,6 +541,18 @@ priv fn apply_cli_overrides(
             out_cfg.native_plugins_enabled = true
             out_cfg.native_plugins.push(val)
             continue(next_i)
+        } else if flag == "--marrow-runtime" {
+            let (val, next_i) = take_non_empty_val(args, i, flag, inline_val)?
+            marrow_runtime = .Some(val)
+            continue(next_i)
+        } else if flag == "--marrow-clot" {
+            let (val, next_i) = take_non_empty_val(args, i, flag, inline_val)?
+            marrow_clots.push(val)
+            continue(next_i)
+        } else if flag == "--marrow-required" {
+            if inline_val.is_some() { return .Err("flag --marrow-required does not accept a value") }
+            marrow_required = true
+            continue(i + 1u64)
         } else if flag == "--port" {
             let (val, next_i) = take_flag_val(args, i, flag, inline_val)?
             let v = parse_u64_range(flag, val, 0u64, 65535u64)?
@@ -760,6 +781,9 @@ priv fn apply_cli_overrides(
         accept_eula_cli,
         supervised,
         hot_standby_fd,
+        marrow_runtime: marrow_runtime,
+        marrow_clots: move marrow_clots,
+        marrow_required: marrow_required,
     })
 }
 
@@ -834,8 +858,14 @@ fn poll_rcon_once(
     for i in 0..cmd_buf.len() {
         let cmd = cmd_buf[i]
         let (reply, should_stop) = if cmd.command.trim() == "hotrestart" {
-            xb_server.request_hot_restart()
-            ("Hot restart requested", false)
+            if srv.marrow.enabled {
+                let msg = "Hot restart is disabled while Marrow runtime is active; perform a cold restart"
+                srv.log_line(msg)
+                (msg.clone(), false)
+            } else {
+                xb_server.request_hot_restart()
+                ("Hot restart requested", false)
+            }
         } else {
             xb_server.handle_rcon_command(mut srv, cmd.command)
         }
@@ -847,17 +877,416 @@ fn poll_rcon_once(
     rcon_opt = .Some(move rcon)
 }
 
+priv fn marrow_json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b < 0x20u8 || b == 0x7Fu8 {
+            out.push_byte(63u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn marrow_clot_basename(path: str) -> str {
+    let n = path.len()
+    let start: u64 = 0u64
+    for i in 0..n {
+        let b = path.byte(i)
+        if b == 47u8 || b == 92u8 {
+            start = i + 1u64
+        }
+    }
+    if start >= n {
+        return "clot"
+    }
+    path[start..n].clone()
+}
+
+priv fn marrow_manifest_json(server_name: str, clots: [str]) -> str {
+    let out = std.text.Builder.with_capacity(96u64 + server_name.len())
+    out.push_str("{\"schema\":1,\"server_name\":\"")
+    out.push_str(marrow_json_escape(server_name))
+    out.push_str("\",\"mods\":[")
+    for i in 0..clots.len() {
+        if i > 0u64 {
+            out.push_str(",")
+        }
+        out.push_str("\"")
+        out.push_str(marrow_json_escape(marrow_clot_basename(clots[i])))
+        out.push_str("\"")
+    }
+    out.push_str("]}")
+    out.finish()
+}
+
+priv fn marrow_pack_hash(clots: [str]) -> u64 needs { std.sys.Fs } {
+    if clots.len() == 0u64 {
+        return 0u64
+    }
+    let meta = std.text.Builder.with_capacity(128u64)
+    for i in 0..clots.len() {
+        let path = clots[i]
+        let base = marrow_clot_basename(path)
+        let bytes: Vec<u8> = try {
+            std.sys.Fs.read(path)?
+        } catch {
+            err => {
+                let _ = err
+                Vec.new<u8>()
+            },
+        }
+        let content_hash: u64 = if bytes.len() > 0u64 {
+            std.hash.xxh64(bytes.view_of(), 0u64)
+        } else {
+            0u64
+        }
+        meta.push_str("$base:${bytes.len()}:$content_hash;")
+    }
+    let combined = meta.finish()
+    let h = xb_marrow.xxh64_seed0(combined)
+    if h == 0u64 { 1u64 } else { h }
+}
+
+priv fn marrow_finish_terminal_session(
+    mut srv: xb_server.ServerState,
+    conn_raw: u64,
+    sess: xb_marrow.MarrowPackSyncSession,
+) needs { xb_net.NetTransport } {
+    if sess.state == .Done {
+        srv.marrow_finish_config_gate(conn_raw)
+    } else if sess.state == .Failed && srv.marrow.config_waiting.contains(conn_raw) {
+        let reason = if sess.failure_reason.is_empty() {
+            "Marrow handshake failed"
+        } else {
+            sess.failure_reason.clone()
+        }
+        srv.marrow_reject_config_gate(conn_raw, reason)
+    }
+}
+
+priv fn marrow_apply_pack_actions(
+    mut srv: xb_server.ServerState,
+    mut pack_sessions: Map<u64, xb_marrow.MarrowPackSyncSession>,
+    conn_raw: u64,
+    mut actions: Vec<xb_marrow.PackSyncAction>,
+) needs { xb_net.NetTransport } {
+    for i in 0..actions.len() {
+        match actions[i] {
+            .SendPackSync(frame) => {
+                let _ = srv.marrow_send_config_payload(
+                    conn_raw,
+                    xb_marrow.NET_CHANNEL_PACK_SYNC,
+                    frame.view_of(),
+                )
+            },
+            .SendHandshake(frame) => {
+                let _ = srv.marrow_send_config_payload(
+                    conn_raw,
+                    xb_marrow.HANDSHAKE_CHANNEL,
+                    frame.view_of(),
+                )
+            },
+            .SendCfgSync(frame) => {
+                let _ = srv.marrow_send_config_payload(
+                    conn_raw,
+                    xb_marrow.MCS1_CFG_CHANNEL,
+                    frame.view_of(),
+                )
+            },
+            .SendPing(id) => {
+                let _ = srv.marrow_send_config_ping(conn_raw, id.to_i32())
+            },
+            .Disconnect(reason) => {
+                srv.marrow_reject_config_gate(conn_raw, reason)
+                let _ = pack_sessions.remove(conn_raw)
+                break
+            },
+        }
+    }
+}
+
+priv fn marrow_tick_pump(
+    mut srv: xb_server.ServerState,
+    mut mh_opt: Option<xb_marrow.MarrowHost>,
+    mut pack_sessions: Map<u64, xb_marrow.MarrowPackSyncSession>,
+) needs { xb_marrow.MarrowDl, xb_net.NetTransport } {
+    if !srv.marrow.enabled {
+        return
+    }
+    // Drain configuration disconnects first so their pack-sync sessions are
+    // never leaked, then prune any session whose gate is gone.
+    let config_disconnects = std.mem.replace(mut srv.marrow.inbound_config_disconnects, [])
+    for i in 0..config_disconnects.len() {
+        let _ = pack_sessions.remove(config_disconnects[i])
+    }
+    let stale_sessions: Vec<u64> = []
+    for id in pack_sessions.keys_view() {
+        if !srv.marrow.config_waiting.contains(id) {
+            stale_sessions.push(id)
+        }
+    }
+    for i in 0..stale_sessions.len() {
+        let _ = pack_sessions.remove(stale_sessions[i])
+    }
+    // Create a per-connection 1-RTT session for newly gated connections. The
+    // initial offer/handshake/ping were already sent by `session_play`, so the
+    // three start actions are intentionally discarded here.
+    let waiting: Vec<u64> = []
+    for id in srv.marrow.config_waiting.keys_view() {
+        waiting.push(id)
+    }
+    for i in 0..waiting.len() {
+        let conn_raw = waiting[i]
+        if !pack_sessions.contains(conn_raw) {
+            if srv.marrow.config_waiting.get_view(conn_raw) is .Some(gate) {
+                let sess = xb_marrow.MarrowPackSyncSession.new(
+                    gate.nonce.cast_unsigned(),
+                    xb_marrow.MC_26_4_1,
+                    xb_marrow.BMOD_ABI_VERSION,
+                    srv.marrow.pack_hash,
+                    0u64,
+                    0u64,
+                    0u64,
+                    srv.marrow.manifest_json.clone(),
+                    srv.marrow.required,
+                    false,
+                    false,
+                )
+                if srv.marrow.cfg_snapshot_bytes.len() > 0u64 {
+                    sess.set_cfg_snapshot(srv.marrow.cfg_snapshot_bytes.view_of())
+                }
+                let _start_actions = sess.start()
+                pack_sessions.insert(conn_raw, move sess)
+            }
+        }
+    }
+
+    // Pump client Configuration messages through their sessions.
+    let config_msgs = std.mem.replace(mut srv.marrow.inbound_config_msgs, [])
+    for i in 0..config_msgs.len() {
+        match config_msgs[i] {
+            .PackSync { conn_raw, payload } => {
+                if pack_sessions.remove(conn_raw) is .Some(sess) {
+                    let actions = sess.handle_mps1(payload.view_of())
+                    marrow_apply_pack_actions(mut srv, mut pack_sessions, conn_raw, mut actions)
+                    if sess.is_terminal() {
+                        marrow_finish_terminal_session(mut srv, conn_raw, sess)
+                    } else {
+                        pack_sessions.insert(conn_raw, move sess)
+                    }
+                }
+            },
+            .Handshake { conn_raw, payload } => {
+                match xb_marrow.decode_mhs1(payload.view_of()) {
+                    .Ok(hs) => {
+                        if pack_sessions.remove(conn_raw) is .Some(sess) {
+                            sess.handle_legacy_handshake(hs)
+                            if sess.is_terminal() {
+                                marrow_finish_terminal_session(mut srv, conn_raw, sess)
+                            } else {
+                                pack_sessions.insert(conn_raw, move sess)
+                            }
+                        }
+                    },
+                    .Err(_) => {
+                        srv.log_line("marrow invalid handshake payload from conn ${conn_raw}")
+                    },
+                }
+            },
+            .Pong { conn_raw, id } => {
+                if pack_sessions.remove(conn_raw) is .Some(sess) {
+                    let actions = sess.handle_pong(id.cast_unsigned())
+                    marrow_apply_pack_actions(mut srv, mut pack_sessions, conn_raw, mut actions)
+                    if sess.is_terminal() {
+                        marrow_finish_terminal_session(mut srv, conn_raw, sess)
+                    } else {
+                        pack_sessions.insert(conn_raw, move sess)
+                    }
+                }
+            },
+            .Disconnect { conn_raw } => {
+                let _ = pack_sessions.remove(conn_raw)
+            },
+        }
+    }
+
+    // Tick every active sync session so stalled peers disconnect cleanly.
+    let active: Vec<u64> = []
+    for id in pack_sessions.keys_view() {
+        active.push(id)
+    }
+    for i in 0..active.len() {
+        let conn_raw = active[i]
+        if pack_sessions.remove(conn_raw) is .Some(sess) {
+            let actions = sess.tick()
+            marrow_apply_pack_actions(mut srv, mut pack_sessions, conn_raw, mut actions)
+            if sess.is_terminal() {
+                marrow_finish_terminal_session(mut srv, conn_raw, sess)
+            } else {
+                pack_sessions.insert(conn_raw, move sess)
+            }
+        }
+    }
+
+    let host_opt = std.mem.replace(mut mh_opt, .None)
+    let .Some(host) = host_opt else {
+        srv.marrow_reset_tick_caps()
+        return
+    }
+
+    let events = std.mem.replace(mut srv.marrow.inbound_events, [])
+    for i in 0..events.len() {
+        match events[i] {
+            .PlayerJoin { conn_raw: _, entity_id, dim, name: _ } => {
+                let _ = host.push_player_join(entity_id.to_u64(), dim)
+            },
+            .PlayerLeave { conn_raw: _, entity_id, dim } => {
+                let _ = host.push_player_leave(entity_id.to_u64(), dim)
+            },
+            .BlockBreak { conn_raw: _, entity_id, x, y, z, dim, block_state_id } => {
+                let _ = host.push_block_break(
+                    entity_id.to_u64(),
+                    dim,
+                    x,
+                    y,
+                    z,
+                    block_state_id,
+                    0u8,
+                    0u8,
+                    false,
+                )
+            },
+            .BlockPlace { conn_raw: _, entity_id, x, y, z, dim, block_state_id } => {
+                let _ = host.push_block_place(
+                    entity_id.to_u64(),
+                    dim,
+                    x,
+                    y,
+                    z,
+                    block_state_id,
+                    0u8,
+                    0u8,
+                    false,
+                )
+            },
+            .BlockInteract { conn_raw: _, entity_id, x, y, z, dim, face, block_state_id } => {
+                let _ = host.push_block_interact(
+                    entity_id.to_u64(),
+                    dim,
+                    x,
+                    y,
+                    z,
+                    block_state_id,
+                    face,
+                    0u8,
+                    false,
+                )
+            },
+            .CommandExec { conn_raw: _, entity_id, op_level, raw } => {
+                let _ = host.push_command(entity_id.to_u64(), op_level, raw)
+            },
+        }
+    }
+
+    let play_payloads = std.mem.replace(mut srv.marrow.inbound_play_payloads, [])
+    for i in 0..play_payloads.len() {
+        let pp = play_payloads[i]
+        if pp.channel == xb_marrow.MARROW_RAW_CHANNEL {
+            match xb_marrow.decode_marrow_raw(pp.payload.view_of(), true) {
+                .Ok(frame) => {
+                    let sender: u32 = (pp.conn_raw & 0xFFFF_FFFFu64).to_u32()
+                    let _ = host.push_c2s_payload(sender, frame.channel_hash, frame.payload.view_of())
+                },
+                .Err(_) => {
+                    srv.log_line("marrow raw play payload rejected from conn ${pp.conn_raw}")
+                },
+            }
+        } else if pp.channel == xb_marrow.HANDSHAKE_CHANNEL {
+            let verdict = xb_marrow.verify_mhs1_frame(
+                xb_marrow.NET_ABI_VERSION,
+                xb_marrow.MC_26_4_1,
+                srv.marrow.pack_hash,
+                pp.payload.view_of(),
+            )
+            if verdict.ok {
+                let _ = srv.marrow_send_play_payload(
+                    pp.conn_raw,
+                    xb_marrow.HANDSHAKE_CHANNEL,
+                    srv.marrow.mhs1_bytes.view_of(),
+                )
+            } else {
+                srv.log_line("marrow play handshake rejected from conn ${pp.conn_raw}: ${verdict.code}")
+            }
+        }
+    }
+
+    let cmds = host.tick(
+        srv.tick,
+        srv.stage7.world_time.day_time,
+        srv.play_conns.len().to_u32(),
+    )
+    for i in 0..cmds.len() {
+        let cmd = cmds[i]
+        if cmd.source == xb_marrow.MARROW_CMD_SOURCE_S2C_PACKET {
+            match xb_marrow.encode_marrow_raw(
+                cmd.channel_hash,
+                cmd.sender,
+                cmd.payload.view_of(),
+                false,
+            ) {
+                .Ok(env) => {
+                    let target: u64 = if cmd.sender == 0u32 { 0u64 } else { cmd.sender.to_u64() }
+                    let _ = srv.marrow_send_play_payload(
+                        target,
+                        xb_marrow.MARROW_RAW_CHANNEL,
+                        env.view_of(),
+                    )
+                },
+                .Err(_) => {
+                    srv.log_line("marrow s2c payload encode failed")
+                },
+            }
+        } else if cmd.opcode == xb_marrow.CMD_CHAT {
+            let text = std.bytes.to_str(cmd.payload.view_of()) catch {
+                std.Malformed { .. } => "",
+            }
+            if !text.is_empty() {
+                srv.marrow_send_chat(0u64, text)
+            }
+        } else {
+            srv.log_line("marrow cmd opcode=${cmd.opcode} flags=${cmd.flags} len=${cmd.payload.len()}")
+        }
+    }
+    srv.marrow_reset_tick_caps()
+    mh_opt = .Some(move host)
+}
+
 fn run_loop(
     mut srv: xb_server.ServerState,
     mut rcon_opt: Option<xb_rcon.RconServer>,
+    mut marrow_host: Option<xb_marrow.MarrowHost>,
     tui_enabled: bool,
     max_ticks: Option<u64>,
     gen_pool: xb_server.GenPool,
     save_pool: xb_server.SavePool,
     frames: xb_net.FramePool,
     layer_reactor: std.sync.Shared<std.sync.Mutex<xb_net.LiveReactor>>,
-) needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, xb_net.SessionWire, std.sys.Stdio, xb_net.NetTransport, xb_plugins.HotLoader } {
+) needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, xb_net.SessionWire, std.sys.Stdio, xb_net.NetTransport, xb_plugins.HotLoader, xb_marrow.MarrowDl } {
     let cmd_buf: Vec<xb_rcon.RconCommand> = Vec.with_capacity(8)
+    let marrow_pack_sessions: Map<u64, xb_marrow.MarrowPackSyncSession> = Map.new()
     let rcon_eager = 0u32
     let tick_count = 0u64
     // Only short, explicitly instrumented runs collect a trace. Emit
@@ -897,7 +1326,16 @@ fn run_loop(
             }
         }
         if xb_server.hot_restart_poll(mut srv) {
-            if !srv.should_stop {
+            if srv.marrow.enabled {
+                if srv.hot_standby is .Some((sock, child_pid, _)) {
+                    xb_hot_restart.close_fd(sock)
+                    let _ = xb_hot_restart.kill_pid(child_pid, xb_hot_restart.SIGKILL)
+                    let _ = xb_hot_restart.reap_pid(child_pid)
+                    srv.hot_standby = .None
+                }
+                srv.log_line("Hot restart is disabled while Marrow runtime is active; perform a cold restart")
+                write_out_str("HOT_RESTART_ABORTED marrow_active\n")
+            } else if !srv.should_stop {
                 xb_server.flush_handoff_predictions(mut srv)
                 xb_net.FramePool.drain(frames, layer_reactor)
                 xb_server.hot_restart_execute(mut srv, layer_reactor)
@@ -934,6 +1372,7 @@ fn run_loop(
         max_save_ns = std.num.max(max_save_ns, save_ns)
         if save_ns > 10_000_000 { busy_saves += 1 }
         xb_server.step_tick_timed(mut srv, .Some(0u64)) { std.sys.Clock.now() }
+        marrow_tick_pump(mut srv, mut marrow_host, mut marrow_pack_sessions)
         let game_ns = t0.elapsed_ns()
         poll_rcon_once(mut rcon_opt, mut srv, mut cmd_buf)
         xb_net.FramePool.flush_ready(frames, layer_reactor)
@@ -1039,13 +1478,14 @@ priv fn run_live_session(
     native_reactor_box: u64,
     mut srv: xb_server.ServerState,
     mut rcon_opt: Option<xb_rcon.RconServer>,
+    mut marrow_host: Option<xb_marrow.MarrowHost>,
     tui_enabled: bool,
     max_ticks: Option<u64>,
     actual_port: u16,
     actual_rcon_port: u16,
     fwd_str: str,
     vd_str: str,
-) -> u8 needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, xb_net.SessionWire, std.sys.Stdio, std.tasks.Tasks, xb_plugins.HotLoader, xb_native_host.NativeDl } {
+) -> u8 needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, xb_net.SessionWire, std.sys.Stdio, std.tasks.Tasks, xb_plugins.HotLoader, xb_native_host.NativeDl, xb_marrow.MarrowDl } {
     let exit_code: u8 = scope {
         let t_frames = fork { frames.run() }
         let workers = srv.config.chunk_workers
@@ -1076,6 +1516,9 @@ priv fn run_live_session(
             match native_res {
                 .Err(msg) => {
                     write_err("error: $msg")
+                    if std.mem.replace(mut marrow_host, .None) is .Some(mh) {
+                        mh.shutdown()
+                    }
                     match std.mem.replace(mut rcon_opt, .None) {
                         .Some(rcon) => xb_rcon.close(mut rcon),
                         .None => {},
@@ -1091,7 +1534,10 @@ priv fn run_live_session(
                     xb_server.dispatch_plugin_server_start(mut srv)
                     xb_server.flush_pending_console_cmds(mut srv)
                     write_out_str("READY port=$actual_port rcon_port=$actual_rcon_port forwarding=$fwd_str vanilla_data=$vd_str\n")
-                    run_loop(mut srv, mut rcon_opt, tui_enabled, max_ticks, gen_pool, save_pool, frames, layer_reactor)
+                    run_loop(mut srv, mut rcon_opt, mut marrow_host, tui_enabled, max_ticks, gen_pool, save_pool, frames, layer_reactor)
+                    if std.mem.replace(mut marrow_host, .None) is .Some(mh) {
+                        mh.shutdown()
+                    }
                     xb_native_host.shutdown_native_addons(mut srv)
                     xb_server.shutdown_plugins(mut srv)
                     if srv.stage9.enabled {
@@ -1148,10 +1594,13 @@ priv fn start_live_or_standby(
     hot_standby_fd: i32,
     effective_threads: u64,
     has_vanilla: bool,
+    marrow_runtime: Option<str>,
+    marrow_clots: Vec<str>,
+    marrow_required: bool,
     move cfg_in: xb_server.ServerConfig,
     move synced: xb_synced_reg.SyncedRegistries,
     move vdata: Option<xb_data.VanillaData>,
-) -> u8 needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, xb_net.SessionWire, std.sys.Stdio, std.tasks.Tasks, xb_plugins.HotLoader, xb_native_host.NativeDl, xb_http_tls.Native } {
+) -> u8 needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, xb_net.SessionWire, std.sys.Stdio, std.tasks.Tasks, xb_plugins.HotLoader, xb_native_host.NativeDl, xb_http_tls.Native, xb_marrow.MarrowDl } {
     let cfg = cfg_in
     let mojang_public_keys: Vec<Vec<u8>> = []
     let mojang_keys_warn = false
@@ -1287,6 +1736,92 @@ priv fn start_live_or_standby(
         xb_net.LiveReactor.close(mut reactor)
         return 1u8
     }
+    let marrow_host: Option<xb_marrow.MarrowHost> = .None
+    if marrow_runtime is .Some(rt_path) {
+        let marrow_game_dir = srv.config.work_dir.clone()
+        let marrow_world_dir = match srv.config.world_dir {
+            .Some(d) => d.clone(),
+            .None => std.path.join(srv.config.work_dir.clone(), srv.config.level_name.clone()),
+        }
+        let load_res: Result<xb_marrow.MarrowHost, str> = xb_marrow.MarrowHost.load(
+            rt_path,
+            marrow_game_dir,
+            marrow_world_dir,
+            marrow_clots.view_of(),
+        )
+        match load_res {
+            .Ok(host) => {
+                let pack_hash = marrow_pack_hash(marrow_clots.view_of())
+                let mhs1 = xb_marrow.encode_mhs1(xb_marrow.MC_26_4_1, pack_hash)
+                let manifest = marrow_manifest_json(srv.config.motd.clone(), marrow_clots.view_of())
+                let offer_res = xb_marrow.encode_mps1_offer(
+                    1u32,
+                    xb_marrow.MC_26_4_1,
+                    xb_marrow.BMOD_ABI_VERSION,
+                    pack_hash,
+                    0u64,
+                    0u64,
+                    0u64,
+                    manifest.clone(),
+                )
+                match offer_res {
+                    .Ok(offer) => {
+                        let empty_sets: [xb_marrow.Mcs1Entry; 0] = []
+                        let empty_unsets: [str; 0] = []
+                        let snap = match xb_marrow.encode_mcs1(
+                            xb_marrow.MCS1_CFG_MSG_SNAPSHOT,
+                            0u8,
+                            1u32,
+                            empty_sets,
+                            empty_unsets,
+                        ) {
+                            .Ok(v) => v,
+                            .Err(_) => Vec.new<u8>(),
+                        }
+                        let clock_ns: i64 = std.time.wall_ns()
+                        let seed_nonce: u32 = ((clock_ns.cast_unsigned() ^ pack_hash) & 0xFFFF_FFFFu64).to_u32()
+                        srv.marrow.enabled = true
+                        srv.marrow.required = marrow_required
+                        srv.marrow.pack_hash = pack_hash
+                        srv.marrow.mhs1_bytes = mhs1
+                        srv.marrow.offer_bytes = offer
+                        srv.marrow.cfg_snapshot_bytes = snap
+                        srv.marrow.manifest_json = manifest
+                        srv.marrow.next_nonce = if seed_nonce == 0u32 { 1u32 } else { seed_nonce }
+                        let req_str = bool_label(marrow_required)
+                        let ready_line = "Marrow runtime ready: abi=1 clots=${marrow_clots.len()} required=$req_str pack_hash=$pack_hash"
+                        write_out_str("$ready_line\n")
+                        srv.log_line(ready_line)
+                        marrow_host = .Some(move host)
+                    },
+                    .Err(err) => {
+                        let _ = err
+                        let bad_host = host
+                        bad_host.shutdown()
+                        write_err("error: failed to build Marrow pack-sync offer")
+                        xb_anvil.release_session_lock_opt(move session_lock)
+                        match std.mem.replace(mut rcon_opt, .None) {
+                            .Some(rcon) => xb_rcon.close(mut rcon),
+                            .None => (),
+                        }
+                        xb_net.LiveReactor.close(mut reactor)
+                        return 1u8
+                    },
+                }
+            },
+            .Err(msg) => {
+                write_err("error: marrow runtime load failed: $msg")
+                srv.log_line("marrow runtime load failed: $msg")
+                xb_anvil.release_session_lock_opt(move session_lock)
+                match std.mem.replace(mut rcon_opt, .None) {
+                    .Some(rcon) => xb_rcon.close(mut rcon),
+                    .None => (),
+                }
+                xb_net.LiveReactor.close(mut reactor)
+                return 1u8
+            },
+        }
+    }
     srv.log_line("Listening on port $actual_port (rcon=$actual_rcon_port, forwarding=$fwd_str, vanilla_data=$vd_str, generator=$gen_str, dim=$dim_str, seed=$seed_val, threads=$effective_threads)")
     write_out_str("threads=$effective_threads\n")
     let source = if !srv.stage9.enabled { "flat" }
@@ -1331,6 +1866,7 @@ priv fn start_live_or_standby(
             native_reactor_box,
             mut srv,
             mut rcon_opt,
+            mut marrow_host,
             tui_enabled,
             max_ticks,
             actual_port,
@@ -1355,10 +1891,13 @@ priv fn run_with_drivers(
     hot_standby_fd: i32,
     effective_threads: u64,
     has_vanilla: bool,
+    marrow_runtime: Option<str>,
+    marrow_clots: Vec<str>,
+    marrow_required: bool,
     move cfg: xb_server.ServerConfig,
     move synced: xb_synced_reg.SyncedRegistries,
     move vdata: Option<xb_data.VanillaData>,
-) -> u8 needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, xb_plugins.HotLoader, xb_native_host.NativeDl, xb_http_tls.Native, xb_net.SessionWire } {
+) -> u8 needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, xb_plugins.HotLoader, xb_native_host.NativeDl, xb_http_tls.Native, xb_net.SessionWire, xb_marrow.MarrowDl } {
     scope {
         let relay_task = fork { relay.run() }
         let rc: u8 = provide { xb_net.PeerTracking(peer_key) } {
@@ -1366,6 +1905,9 @@ priv fn run_with_drivers(
                 hot_standby_fd,
                 effective_threads,
                 has_vanilla,
+                marrow_runtime,
+                marrow_clots,
+                marrow_required,
                 move cfg,
                 move synced,
                 move vdata,
@@ -1427,6 +1969,9 @@ Core Options:
   --native-plugins                   Enable native addon loader
   --native-plugin-dir <dir>          Directory of native addons
   --native-plugin <path>             Load native addon at startup
+  --marrow-runtime <path>            Load literal Marrow runtime shared library
+  --marrow-clot <path>               Load a Marrow .clot file (repeatable)
+  --marrow-required                  Reject clients that do not speak Marrow
 
 Optional Operations & Profiling:
   --profiler                         Enable zero-alloc tick profiler at startup
@@ -1436,7 +1981,7 @@ Optional Operations & Profiling:
 """
 }
 
-pub fn run_server(args: [str]) -> u8 needs { std.sys.Random, xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.os.Libc, std.tasks.Tasks, xb_plugins.HotLoader, xb_native_host.NativeDl, xb_http_tls.Native, xb_net.SessionWire } {
+pub fn run_server(args: [str]) -> u8 needs { std.sys.Random, xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.os.Libc, std.tasks.Tasks, xb_plugins.HotLoader, xb_native_host.NativeDl, xb_http_tls.Native, xb_net.SessionWire, xb_marrow.MarrowDl } {
     if args.len()==1 && args[0]=="--version" {
         write_out_str("Blood & Metal | Java Edition 26.4.1 | protocol 779\n")
         return 0
@@ -1519,6 +2064,10 @@ pub fn run_server(args: [str]) -> u8 needs { std.sys.Random, xb_hot_restart.HotR
             return 2u8
         },
     }
+    if parsed.marrow_runtime is .None && (!parsed.marrow_clots.is_empty() || parsed.marrow_required) {
+        write_err("error: --marrow-clot and --marrow-required require --marrow-runtime <path>")
+        return 2u8
+    }
     if parsed.threads is .Some(n) {
         let want = std.text.show(n)
         let already = match std.sys.Env.var("BLOOD_THREADS") {
@@ -1560,6 +2109,9 @@ pub fn run_server(args: [str]) -> u8 needs { std.sys.Random, xb_hot_restart.HotR
         }
     }
     let effective_threads = std.tasks.Tasks.width()
+    let marrow_runtime = parsed.marrow_runtime
+    let marrow_clots = parsed.marrow_clots
+    let marrow_required = parsed.marrow_required
     let cfg = parsed.config
     cfg.worker_block_light = std.sys.Env.var("BAM_SERIAL_LIGHT") != .Some("1")
     cfg.worker_sky_light = cfg.worker_block_light && std.sys.Env.var("BAM_WORKER_SKY") != .Some("0")
@@ -1690,6 +2242,9 @@ pub fn run_server(args: [str]) -> u8 needs { std.sys.Random, xb_hot_restart.HotR
         parsed.hot_standby_fd,
         effective_threads,
         has_vanilla,
+        marrow_runtime,
+        marrow_clots,
+        marrow_required,
         move cfg,
         move synced,
         move vdata,
@@ -1706,10 +2261,12 @@ pub fn main() -> u8 {
                 provide { xb_plugins.HotDl } {
                     provide { xb_plugins.HotLoader.Native, xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys } {
                         provide { xb_native_host.NativeDl } {
-                            provide { xb_http_tls.Native, xb_net.SessionWire.OpenSSL } {
-                                provide { std.tasks.PoolTasks } {
-                                    let args = std.os.args()
-                                    run_server(args.view_of())
+                            provide { xb_marrow.MarrowDl } {
+                                provide { xb_http_tls.Native, xb_net.SessionWire.OpenSSL } {
+                                    provide { std.tasks.PoolTasks } {
+                                        let args = std.os.args()
+                                        run_server(args.view_of())
+                                    }
                                 }
                             }
                         }

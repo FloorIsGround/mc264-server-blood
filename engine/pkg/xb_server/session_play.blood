@@ -12,6 +12,9 @@ priv fn remove_session(
 ) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     let _ = srv.landings.remove(conn_raw)
     let _ = srv.pending_dig_acks.remove(conn_raw)
+    if srv.marrow.enabled && srv.marrow.config_waiting.remove(conn_raw) is .Some(_) {
+        srv.marrow_on_config_disconnect(conn_raw)
+    }
     let was_play = srv.play_conns.contains(conn_raw)
     let quit_snap: Option<xb_api.PlayerSnapshot> = if was_play {
         match srv.sessions.get_view(conn_raw) {
@@ -47,6 +50,13 @@ priv fn remove_session(
         let left_name = s.name.clone()
         let left_eid = s.entity_id
         let left_uuid = s.uuid
+        if srv.marrow.enabled {
+            srv.marrow_on_player_leave(
+                conn_raw,
+                left_eid,
+                s8_dim_to_u8(left_dim).to_i32(),
+            )
+        }
         award_custom_holder(mut srv, left_name, "minecraft:leave_game")
 
         tr_remove_entity(mut srv, left_eid)
@@ -506,9 +516,14 @@ priv fn enter_play(
     let conn_raw = s.conn_id.raw
     let join_name = s.name.clone()
     let join_conn_raw = s.conn_id.raw
+    let join_entity_id = s.entity_id
+    let join_dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, join_conn_raw)).to_i32()
     let join_snap = player_snapshot_from_session(s)
     players_cache_upsert(mut srv.players_cache, clone_player_snapshot(join_snap))
     srv.sessions.insert(join_conn_raw, move s)
+    if srv.marrow.enabled {
+        srv.marrow_on_player_join(join_conn_raw, join_entity_id, join_dim, join_name.clone())
+    }
     tr_mark_all_scan_now(mut srv)
     broadcast_system_chat(mut srv, "$join_name joined the game", .Some("yellow"), false)
     srv.log_line("$join_name joined the game")
@@ -750,13 +765,16 @@ priv fn execute_command_line(
     if cmd.is_empty() {
         return ("", false)
     }
-    let op: u8 = if is_console {
-        4u8
+    let (op, cmd_entity_id): (u8, i32) = if is_console {
+        (4u8, 0i32)
     } else {
         match srv.sessions.get_view(conn_id.raw) {
-            .Some(sess) => ac_op_level(srv, sess),
-            .None => 0u8,
+            .Some(sess) => (ac_op_level(srv, sess), sess.entity_id),
+            .None => (0u8, 0i32),
         }
+    }
+    if srv.marrow.enabled {
+        srv.marrow_on_command_exec(conn_id.raw, cmd_entity_id, op, cmd.clone())
     }
     let reply = ""
     let stop = false
@@ -1320,6 +1338,9 @@ priv fn handle_frame(
                         skp.encode(mut srv.writer)
                         keep_session = send_packet_from_writer(mut srv, conn_id, xb_proto.CONFIG_CB_SELECT_KNOWN_PACKS)
                     }
+                    if keep_session && srv.marrow.enabled {
+                        keep_session = srv.marrow_begin_config_gate(conn_id.raw)
+                    }
                 }
             }
         },
@@ -1348,11 +1369,23 @@ priv fn handle_frame(
                             false
                         }
                         s.client_has_core_pack = has_core
-                        keep_session = send_configuration_registries_and_finish(mut srv, mut s)
+                        if srv.marrow.enabled && srv.marrow.config_waiting.contains(conn_id.raw) {
+                            srv.marrow_note_known_packs(conn_id.raw, has_core)
+                            keep_session = true
+                        } else if srv.marrow.enabled && s.join_wait != .Registries {
+                            // The driver already resolved the Marrow gate and moved
+                            // configuration past the known-packs stage.
+                            keep_session = true
+                        } else {
+                            keep_session = send_configuration_registries_and_finish(mut srv, mut s)
+                        }
                     },
                 }
             } else if pkt_id == xb_proto.CONFIG_SB_FINISH_CONFIGURATION {
-                if s.join_wait == .Finish && r.is_empty() {
+                if srv.marrow.enabled && srv.marrow.config_waiting.contains(conn_id.raw) {
+                    xb_net.NetTransport.disconnect(conn_id, "finish configuration before marrow gate")
+                    keep_session = false
+                } else if s.join_wait == .Finish && r.is_empty() {
                     if enter_play(mut srv, move s) {
                         return
                     }
@@ -1391,6 +1424,32 @@ priv fn handle_frame(
                 keep_session = answer_challenge(mut srv, mut s, mut r)
             } else if pkt_id == xb_proto.CONFIG_SB_COOKIE_RESPONSE {
                 keep_session = join_refuse(mut srv, conn_id, s.phase, JOIN_UNEXPECTED)
+            } else if pkt_id == xb_proto.CONFIG_SB_CUSTOM_PAYLOAD && srv.marrow.enabled {
+                let cp_opt: Option<xb_proto.CustomPayload> = try {
+                    .Some(xb_proto.CustomPayload.decode(mut r)?)
+                } catch {
+                    err => {
+                        srv.log_line("config custom payload decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                if cp_opt is .Some(cp) {
+                    srv.marrow_on_config_custom_payload(conn_id.raw, cp.channel, cp.data.view_of())
+                }
+                keep_session = true
+            } else if pkt_id == xb_proto.CONFIG_SB_PONG && srv.marrow.enabled {
+                let pong_opt: Option<xb_proto.ConfigPong> = try {
+                    .Some(xb_proto.ConfigPong.decode(mut r)?)
+                } catch {
+                    err => {
+                        srv.log_line("config pong decode error: ${std.text.show(err)}")
+                        .None
+                    },
+                }
+                if pong_opt is .Some(pong) {
+                    srv.marrow_on_config_pong(conn_id.raw, pong.id)
+                }
+                keep_session = true
             } else {
                 keep_session = true
             }
@@ -2562,6 +2621,9 @@ priv fn handle_frame(
                 }
                 srv.sessions.insert(conn_id.raw, move s)
                 if cp_opt is .Some((ch, data)) {
+                    if srv.marrow.enabled {
+                        srv.marrow_on_play_payload(conn_id.raw, ch, data.view_of())
+                    }
                     play_record_client_payload(mut srv, conn_id.raw, ch, data.view_of())
                     let _ = dispatch_plugin_message_event(mut srv, conn_id.raw, ch, data.view_of())
                     flush_pending_console_cmds(mut srv)

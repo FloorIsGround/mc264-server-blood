@@ -1,0 +1,693 @@
+/// Focused Wave 8B tests for the pure-Blood Marrow server bridge.
+namespace xb_server
+
+priv struct P0mCapture {
+    frames: Map<u64, Vec<Vec<u8>>>,
+}
+
+priv fn P0mCapture.new() -> P0mCapture {
+    P0mCapture { frames: Map.new() }
+}
+
+priv fn P0mCapture.record(mut cap: P0mCapture, id: xb_net.ConnId, payload: [u8]) {
+    let owned: Vec<u8> = Vec.with_capacity(payload.len())
+    if payload.len() > 0u64 {
+        owned.push_bytes(payload)
+    }
+    if cap.frames.remove(id.raw) is .Some(list) {
+        list.push(move owned)
+        cap.frames.insert(id.raw, move list)
+    } else {
+        cap.frames.insert(id.raw, [move owned])
+    }
+}
+
+priv fn P0mCapture.take(mut cap: P0mCapture, id: xb_net.ConnId) -> Vec<Vec<u8>> {
+    cap.frames.remove(id.raw) ?? []
+}
+
+priv layer P0mCaptureTransport(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    cap: std.sync.Shared<std.sync.Mutex<P0mCapture>>,
+): xb_net.NetTransport {
+    fn local_port() -> u16 {
+        provide { xb_net.NetTransport.Loopback(hub) } {
+            xb_net.NetTransport.local_port()
+        }
+    }
+    fn conn_count() -> u64 {
+        provide { xb_net.NetTransport.Loopback(hub) } {
+            xb_net.NetTransport.conn_count()
+        }
+    }
+    fn poll_events(timeout_ns: Option<u64>, mut out: Vec<xb_net.NetEvent>) -> u64 fails { xb_net.NetError } {
+        provide { xb_net.NetTransport.Loopback(hub) } {
+            xb_net.NetTransport.poll_events(timeout_ns, mut out)?
+        }
+    }
+    fn send_frame(id: xb_net.ConnId, payload: [u8]) fails { xb_net.NetError } {
+        std.sync.Shared.with_mutex(cap) { mut c => c.record(id, payload) }
+        provide { xb_net.NetTransport.Loopback(hub) } {
+            xb_net.NetTransport.send_frame(id, payload)?
+        }
+    }
+    fn set_compression(id: xb_net.ConnId, threshold: i32) fails { xb_net.NetError } {
+        provide { xb_net.NetTransport.Loopback(hub) } {
+            xb_net.NetTransport.set_compression(id, threshold)?
+        }
+    }
+    fn disconnect(id: xb_net.ConnId, reason: str) {
+        provide { xb_net.NetTransport.Loopback(hub) } {
+            xb_net.NetTransport.disconnect(id, reason)
+        }
+    }
+    fn shutdown() {
+        provide { xb_net.NetTransport.Loopback(hub) } {
+            xb_net.NetTransport.shutdown()
+        }
+    }
+}
+
+priv fn p0m_begin_config(
+    mut srv: ServerState,
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    name: str,
+) -> xb_net.ConnId needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let cid = xb_net.client_connect(hub, "127.0.0.1:45000")
+    let w = xb_proto.PacketWriter.new()
+    xb_proto.Intention {
+        protocol_version: xb_proto.PROTOCOL_VERSION,
+        server_address: "localhost",
+        server_port: 25565,
+        next_state: xb_proto.INTENT_LOGIN,
+    }.encode(mut w)
+    send_c2s(hub, cid, xb_proto.HANDSHAKE_SB_INTENTION, w)
+    w.clear()
+    xb_proto.Hello { name: name.clone(), uuid: xb_proto.Uuid.nil() }.encode(mut w)
+    send_c2s(hub, cid, xb_proto.LOGIN_SB_HELLO, w)
+    step_tick(mut srv, .Some(0u64))
+    let _ = drain_s2c(hub, cid)
+    send_c2s_empty(hub, cid, xb_proto.LOGIN_SB_LOGIN_ACKNOWLEDGED)
+    step_tick(mut srv, .Some(0u64))
+    cid
+}
+
+priv fn p0m_config_payload_data(frames: [Vec<u8>], channel: str) -> Option<Vec<u8>> {
+    for i in 0..frames.len() {
+        let r = xb_proto.PacketReader.new(frames[i].view_of())
+        let pid_opt: Option<i32> = try {
+            .Some(r.read_varint()?)
+        } catch {
+            err => { let _ = err; .None }
+        }
+        if pid_opt is .Some(pid) && pid == xb_proto.CONFIG_CB_CUSTOM_PAYLOAD {
+            let cp_opt: Option<xb_proto.CustomPayload> = try {
+                .Some(xb_proto.CustomPayload.decode(mut r)?)
+            } catch {
+                err => { let _ = err; .None }
+            }
+            if cp_opt is .Some(cp) {
+                if cp.channel == channel {
+                    return .Some(move cp.data)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn p0m_config_ping_id(frames: [Vec<u8>]) -> Option<i32> {
+    for i in 0..frames.len() {
+        let r = xb_proto.PacketReader.new(frames[i].view_of())
+        let pid_opt: Option<i32> = try {
+            .Some(r.read_varint()?)
+        } catch {
+            err => { let _ = err; .None }
+        }
+        if pid_opt is .Some(pid) && pid == xb_proto.CONFIG_CB_PING {
+            let ping_opt: Option<xb_proto.ConfigPing> = try {
+                .Some(xb_proto.ConfigPing.decode(mut r)?)
+            } catch {
+                err => { let _ = err; .None }
+            }
+            if ping_opt is .Some(p) {
+                return .Some(p.id)
+            }
+        }
+    }
+    .None
+}
+
+priv fn p0m_send_known_packs(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    cid: xb_net.ConnId,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let w = xb_proto.PacketWriter.new()
+    xb_proto.SelectKnownPacks {
+        known_packs: [xb_proto.KnownPack {
+            r#namespace: "minecraft",
+            id: "core",
+            version: "26.4.1",
+        }],
+    }.encode(mut w)
+    send_c2s(hub, cid, xb_proto.CONFIG_SB_SELECT_KNOWN_PACKS, w)
+}
+
+priv fn p0m_send_pong(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    cid: xb_net.ConnId,
+    id: i32,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let w = xb_proto.PacketWriter.new()
+    xb_proto.ConfigPong { id: id }.encode(mut w)
+    send_c2s(hub, cid, xb_proto.CONFIG_SB_PONG, w)
+}
+
+priv fn p0m_play_custom_payload(
+    frames: [Vec<u8>],
+    channel: str,
+) -> Option<Vec<u8>> {
+    for i in 0..frames.len() {
+        let r = xb_proto.PacketReader.new(frames[i].view_of())
+        let pid_opt: Option<i32> = try {
+            .Some(r.read_varint()?)
+        } catch {
+            err => { let _ = err; .None }
+        }
+        if pid_opt is .Some(pid) && pid == PLAY_CB_CUSTOM_PAYLOAD_ID {
+            let cp_opt: Option<xb_proto.CustomPayload> = try {
+                .Some(xb_proto.CustomPayload.decode(mut r)?)
+            } catch {
+                err => { let _ = err; .None }
+            }
+            if cp_opt is .Some(cp) {
+                if cp.channel == channel {
+                    return .Some(move cp.data)
+                }
+            }
+        }
+    }
+    .None
+}
+
+test "P0 marrow vanilla fast-path sends zero marrow packets and completes configuration" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let cid = p0m_begin_config(mut srv, hub, "VanillaGuest")
+        let frames = drain_s2c(hub, cid)
+        assert has_packet_id(frames.view_of(), xb_proto.CONFIG_CB_SELECT_KNOWN_PACKS)
+        assert p0m_config_payload_data(frames.view_of(), "marrow:pack_sync") is .None
+        assert p0m_config_payload_data(frames.view_of(), "marrow:handshake") is .None
+        assert !has_packet_id(frames.view_of(), xb_proto.CONFIG_CB_PING)
+        assert srv.marrow.config_waiting.is_empty()
+        assert srv.marrow.inbound_config_msgs.is_empty()
+
+        p0m_send_known_packs(hub, cid)
+        step_tick(mut srv, .Some(0u64))
+        let reg_frames = drain_s2c(hub, cid)
+        assert has_packet_id(reg_frames.view_of(), xb_proto.CONFIG_CB_REGISTRY_DATA)
+        assert has_packet_id(reg_frames.view_of(), xb_proto.CONFIG_CB_FINISH_CONFIGURATION)
+        send_c2s_empty(hub, cid, xb_proto.CONFIG_SB_FINISH_CONFIGURATION)
+        step_tick(mut srv, .Some(0u64))
+        assert srv.play_conns.contains(cid.raw)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 marrow optional gate pauses configuration and completes after pong and finish gate" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    let srv = ServerState.minimal(move cfg)
+    srv.marrow.enabled = true
+    srv.marrow.required = false
+    let offer_raw: [u8; 4] = [77u8, 80u8, 83u8, 49u8]
+    let hs_raw: [u8; 24] = [7u8; 24]
+    srv.marrow.offer_bytes = clone_byte_vec(offer_raw)
+    srv.marrow.mhs1_bytes = clone_byte_vec(hs_raw)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let cid = p0m_begin_config(mut srv, hub, "MarrowGuest")
+        let frames = drain_s2c(hub, cid)
+        let sent_offer = p0m_config_payload_data(frames.view_of(), "marrow:pack_sync")
+        assert sent_offer is .Some(_)
+        if sent_offer is .Some(bytes) {
+            assert std.bytes.eq(bytes.view_of(), offer_raw)
+        } else {
+            assert false
+        }
+        let sent_hs = p0m_config_payload_data(frames.view_of(), "marrow:handshake")
+        assert sent_hs is .Some(_)
+        if sent_hs is .Some(bytes) {
+            assert std.bytes.eq(bytes.view_of(), hs_raw)
+        } else {
+            assert false
+        }
+        let nonce_opt = p0m_config_ping_id(frames.view_of())
+        assert nonce_opt is .Some(_)
+        let nonce: i32 = nonce_opt ?? -1i32
+        assert srv.marrow.config_waiting.get_view(cid.raw) is .Some(_)
+        if srv.marrow.config_waiting.get_view(cid.raw) is .Some(gate) {
+            assert gate.nonce == nonce
+            assert gate.started_tick <= srv.tick
+            assert !gate.ready && !gate.saw_marrow
+        } else {
+            assert false
+        }
+
+        p0m_send_known_packs(hub, cid)
+        step_tick(mut srv, .Some(0u64))
+        let paused = drain_s2c(hub, cid)
+        assert !has_packet_id(paused.view_of(), xb_proto.CONFIG_CB_REGISTRY_DATA)
+        assert !has_packet_id(paused.view_of(), xb_proto.CONFIG_CB_FINISH_CONFIGURATION)
+        if srv.marrow.config_waiting.get_view(cid.raw) is .Some(gate) {
+            assert gate.known_packs_received
+        } else {
+            assert false
+        }
+
+        p0m_send_pong(hub, cid, nonce)
+        step_tick(mut srv, .Some(0u64))
+        assert srv.marrow.inbound_config_msgs.len() == 1u64
+        let saw_pong = match srv.marrow.inbound_config_msgs[0] {
+            .Pong { conn_raw, id } => conn_raw == cid.raw && id == nonce,
+            _ => false,
+        }
+        assert saw_pong
+        let still_paused = drain_s2c(hub, cid)
+        assert !has_packet_id(still_paused.view_of(), xb_proto.CONFIG_CB_REGISTRY_DATA)
+
+        srv.marrow_finish_config_gate(cid.raw)
+        assert !srv.marrow.config_waiting.contains(cid.raw)
+        let reg_frames = drain_s2c(hub, cid)
+        assert has_packet_id(reg_frames.view_of(), xb_proto.CONFIG_CB_REGISTRY_DATA)
+        assert has_packet_id(reg_frames.view_of(), xb_proto.CONFIG_CB_FINISH_CONFIGURATION)
+        send_c2s_empty(hub, cid, xb_proto.CONFIG_SB_FINISH_CONFIGURATION)
+        step_tick(mut srv, .Some(0u64))
+        assert srv.play_conns.contains(cid.raw)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 marrow required gate rejects non-marrow client with config disconnect" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    let srv = ServerState.minimal(move cfg)
+    srv.marrow.enabled = true
+    srv.marrow.required = true
+    let offer_raw: [u8; 4] = [77u8, 80u8, 83u8, 49u8]
+    let hs_raw: [u8; 24] = [9u8; 24]
+    srv.marrow.offer_bytes = clone_byte_vec(offer_raw)
+    srv.marrow.mhs1_bytes = clone_byte_vec(hs_raw)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    let cap = std.sync.Shared.new_mutex(P0mCapture.new())
+    let cap_lay = cap.share()
+    provide { std.sys.MemFs, P0mCaptureTransport(hub_lay, cap_lay), xb_plugins.HotLoader.Noop } {
+        let cid = p0m_begin_config(mut srv, hub, "RequiredGuest")
+        let frames = drain_s2c(hub, cid)
+        let nonce = p0m_config_ping_id(frames.view_of()) ?? -1i32
+        assert nonce != -1i32
+        assert srv.marrow.config_waiting.contains(cid.raw)
+        p0m_send_pong(hub, cid, nonce)
+        step_tick(mut srv, .Some(0u64))
+        let saw_pong = for i in 0..srv.marrow.inbound_config_msgs.len() {
+            match srv.marrow.inbound_config_msgs[i] {
+                .Pong { conn_raw, id } => {
+                    if conn_raw == cid.raw && id == nonce { break true }
+                },
+                _ => {},
+            }
+        } else {
+            false
+        }
+        assert saw_pong
+
+        srv.marrow_reject_config_gate(cid.raw, "This server requires Marrow 0.3.19")
+        assert !srv.marrow.config_waiting.contains(cid.raw)
+        assert !srv.sessions.contains(cid.raw)
+        let captured = std.sync.Shared.with_mutex(cap) { mut c => c.take(cid) }
+        assert has_packet_id(captured.view_of(), xb_proto.CONFIG_CB_DISCONNECT)
+        let found_reason = for i in 0..captured.len() {
+            let r = xb_proto.PacketReader.new(captured[i].view_of())
+            let pid_opt: Option<i32> = try {
+                .Some(r.read_varint()?)
+            } catch {
+                err => { let _ = err; .None }
+            }
+            if pid_opt is .Some(pid) && pid == xb_proto.CONFIG_CB_DISCONNECT {
+                let disc_opt: Option<xb_proto.ConfigDisconnect> = try {
+                    .Some(xb_proto.ConfigDisconnect.decode(mut r)?)
+                } catch {
+                    err => { let _ = err; .None }
+                }
+                if disc_opt is .Some(disc) {
+                    if disc.reason.text.contains("requires Marrow") { break true }
+                }
+            }
+        } else {
+            false
+        }
+        assert found_reason
+    }
+    std.sync.Shared.release_mutex(move cap_lay)
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move cap)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 marrow play custom payload queues marrow raw and sends play payloads" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let cid = join_offline_player(mut srv, hub, "PlayGuest")
+        let _ = drain_s2c(hub, cid)
+        srv.marrow.enabled = true
+
+        let raw_arr: [u8; 19] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8]
+        let raw = clone_byte_vec(raw_arr)
+        let w = xb_proto.PacketWriter.new()
+        w.write_str("marrow:raw")
+        w.write_bytes(raw.view_of())
+        send_c2s(hub, cid, PLAY_SB_CUSTOM_PAYLOAD_ID, w)
+        step_tick(mut srv, .Some(0u64))
+        assert srv.marrow.inbound_play_payloads.len() == 1u64
+        let pp = srv.marrow.inbound_play_payloads[0]
+        assert pp.conn_raw == cid.raw
+        assert pp.channel == "marrow:raw"
+        assert std.bytes.eq(pp.payload.view_of(), raw.view_of())
+
+        // Other channels are ignored by the Marrow bridge queue.
+        let wi = xb_proto.PacketWriter.new()
+        wi.write_str("example:other")
+        wi.write_bytes(raw.view_of())
+        send_c2s(hub, cid, PLAY_SB_CUSTOM_PAYLOAD_ID, wi)
+        step_tick(mut srv, .Some(0u64))
+        assert srv.marrow.inbound_play_payloads.len() == 1u64
+
+        // Oversized C2S custom payload is rejected (32,768 > 32,767).
+        let big: Vec<u8> = Vec.filled<u8>(32768u64, 0x5Au8)
+        let wo = xb_proto.PacketWriter.new()
+        wo.write_str("marrow:raw")
+        wo.write_bytes(big.view_of())
+        send_c2s(hub, cid, PLAY_SB_CUSTOM_PAYLOAD_ID, wo)
+        step_tick(mut srv, .Some(0u64))
+        assert srv.marrow.inbound_play_payloads.len() == 1u64
+
+        // Direct helper enforces the same byte cap.
+        srv.marrow_on_play_payload(cid.raw, "marrow:raw", big.view_of())
+        assert srv.marrow.inbound_play_payloads.len() == 1u64
+
+        let _ = drain_s2c(hub, cid)
+        srv.marrow_send_play_payload(cid.raw, "marrow:raw", raw.view_of())
+        let one = drain_s2c(hub, cid)
+        let one_data = p0m_play_custom_payload(one.view_of(), "marrow:raw")
+        assert one_data is .Some(_)
+        if one_data is .Some(bytes) {
+            assert std.bytes.eq(bytes.view_of(), raw.view_of())
+        } else {
+            assert false
+        }
+
+        srv.marrow_send_play_payload(0u64, "marrow:raw", raw.view_of())
+        let all = drain_s2c(hub, cid)
+        let all_data = p0m_play_custom_payload(all.view_of(), "marrow:raw")
+        assert all_data is .Some(_)
+        if all_data is .Some(bytes) {
+            assert std.bytes.eq(bytes.view_of(), raw.view_of())
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 marrow disabled records zero events and enabled captures join leave and blocks" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let cid = join_offline_player(mut srv, hub, "NoMarrow")
+        assert srv.marrow.inbound_events.is_empty()
+        srv.marrow_on_player_join(cid.raw, 1i32, 0i32, "NoMarrow".clone())
+        srv.marrow_on_block_break(cid.raw, 1i32, 64i32, 2i32, 0i32, 0i32, 5u32)
+        srv.marrow_on_block_place(cid.raw, 1i32, 64i32, 2i32, 0i32, 0i32, 6u32)
+        srv.marrow_on_block_interact(cid.raw, 1i32, 64i32, 2i32, 0i32, 0i32, 1u8, 7u32)
+        srv.marrow_on_command_exec(cid.raw, 1i32, 0u8, "say hi")
+        assert srv.marrow.inbound_events.is_empty()
+        remove_session(mut srv, cid.raw)
+        assert srv.marrow.inbound_events.is_empty()
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+
+    let cfg2 = ServerConfig.default()
+    cfg2.compression_threshold = -1
+    cfg2.view_distance = 1u8
+    let srv2 = ServerState.minimal(move cfg2)
+    srv2.marrow.enabled = true
+    srv2.marrow.required = false
+    let offer_raw2: [u8; 4] = [77u8, 80u8, 83u8, 49u8]
+    let hs_raw2: [u8; 24] = [3u8; 24]
+    srv2.marrow.offer_bytes = clone_byte_vec(offer_raw2)
+    srv2.marrow.mhs1_bytes = clone_byte_vec(hs_raw2)
+    let hub2 = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay2 = hub2.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay2), xb_plugins.HotLoader.Noop } {
+        let cid = p0m_begin_config(mut srv2, hub2, "MarrowEvents")
+        let frames = drain_s2c(hub2, cid)
+        let nonce = p0m_config_ping_id(frames.view_of()) ?? -1i32
+        p0m_send_known_packs(hub2, cid)
+        step_tick(mut srv2, .Some(0u64))
+        p0m_send_pong(hub2, cid, nonce)
+        step_tick(mut srv2, .Some(0u64))
+        srv2.marrow_finish_config_gate(cid.raw)
+        let _ = drain_s2c(hub2, cid)
+        send_c2s_empty(hub2, cid, xb_proto.CONFIG_SB_FINISH_CONFIGURATION)
+        step_tick(mut srv2, .Some(0u64))
+        assert srv2.play_conns.contains(cid.raw)
+
+        let found_join = for i in 0..srv2.marrow.inbound_events.len() {
+            match srv2.marrow.inbound_events[i] {
+                .PlayerJoin { conn_raw, entity_id: _, dim: _, name } => {
+                    if conn_raw == cid.raw && name == "MarrowEvents" { break true }
+                },
+                _ => {},
+            }
+        } else {
+            false
+        }
+        assert found_join
+        let before_blocks = srv2.marrow.inbound_events.len()
+        srv2.marrow_on_block_break(cid.raw, 1i32, 64i32, 2i32, 0i32, 0i32, 5u32)
+        srv2.marrow_on_block_place(cid.raw, 3i32, 64i32, 4i32, 0i32, 0i32, 6u32)
+        srv2.marrow_on_block_interact(cid.raw, 5i32, 64i32, 6i32, 0i32, 0i32, 1u8, 7u32)
+        srv2.marrow_on_command_exec(cid.raw, 5i32, 2u8, "say marrow")
+        assert srv2.marrow.inbound_events.len() == before_blocks + 4u64
+        let pending_before_leave = srv2.marrow.inbound_events.len()
+        remove_session(mut srv2, cid.raw)
+        assert srv2.marrow.inbound_events.len() == pending_before_leave + 1u64
+        let last_idx = srv2.marrow.inbound_events.len() - 1u64
+        let saw_leave = match srv2.marrow.inbound_events[last_idx] {
+            .PlayerLeave { conn_raw, entity_id: _, dim: _ } => conn_raw == cid.raw,
+            _ => false,
+        }
+        assert saw_leave
+        // Queue is bounded at MARROW_QUEUE_CAP.
+        let push_i = 0u64
+        while push_i < MARROW_QUEUE_CAP + 64u64 {
+            srv2.marrow_on_command_exec(cid.raw, 5i32, 2u8, "say cap")
+            push_i += 1u64
+        }
+        assert srv2.marrow.inbound_events.len() == MARROW_QUEUE_CAP
+    }
+    std.sync.Shared.release_mutex(move lay2)
+    std.sync.Shared.release_mutex(move hub2)
+}
+
+test "P0 marrow config gate issues distinct nonces and patches the offer per connection" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    let srv = ServerState.minimal(move cfg)
+    srv.marrow.enabled = true
+    srv.marrow.required = false
+    let offer_raw: [u8; 16] = [
+        77u8, 80u8, 83u8, 49u8, 1u8, 0u8, 1u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let hs_raw: [u8; 24] = [5u8; 24]
+    srv.marrow.offer_bytes = clone_byte_vec(offer_raw)
+    srv.marrow.mhs1_bytes = clone_byte_vec(hs_raw)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let cid1 = p0m_begin_config(mut srv, hub, "NonceGuestA")
+        let frames1 = drain_s2c(hub, cid1)
+        let nonce1 = p0m_config_ping_id(frames1.view_of()) ?? 0i32
+        assert nonce1 != 0i32
+        let offer1 = p0m_config_payload_data(frames1.view_of(), "marrow:pack_sync")
+        assert offer1 is .Some(_)
+        if offer1 is .Some(bytes) {
+            assert bytes.len() >= 12u64
+            if bytes.len() >= 12u64 {
+                let patched1: u32 = bytes[8].to_u32()
+                    | (bytes[9].to_u32() << 8u32)
+                    | (bytes[10].to_u32() << 16u32)
+                    | (bytes[11].to_u32() << 24u32)
+                assert patched1 == nonce1.cast_unsigned()
+            }
+        } else {
+            assert false
+        }
+
+        let cid2 = p0m_begin_config(mut srv, hub, "NonceGuestB")
+        let frames2 = drain_s2c(hub, cid2)
+        let nonce2 = p0m_config_ping_id(frames2.view_of()) ?? 0i32
+        assert nonce2 != 0i32
+        assert nonce2 != nonce1
+        let offer2 = p0m_config_payload_data(frames2.view_of(), "marrow:pack_sync")
+        assert offer2 is .Some(_)
+        if offer2 is .Some(bytes) {
+            assert bytes.len() >= 12u64
+            if bytes.len() >= 12u64 {
+                let patched2: u32 = bytes[8].to_u32()
+                    | (bytes[9].to_u32() << 8u32)
+                    | (bytes[10].to_u32() << 16u32)
+                    | (bytes[11].to_u32() << 24u32)
+                assert patched2 == nonce2.cast_unsigned()
+            }
+        } else {
+            assert false
+        }
+        if srv.marrow.config_waiting.get_view(cid1.raw) is .Some(gate1)
+            && srv.marrow.config_waiting.get_view(cid2.raw) is .Some(gate2)
+        {
+            assert gate1.nonce == nonce1
+            assert gate2.nonce == nonce2
+            assert gate1.nonce != gate2.nonce
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 marrow config pong ignores wrong nonce and deduplicates matching pong" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    let srv = ServerState.minimal(move cfg)
+    srv.marrow.enabled = true
+    srv.marrow.required = false
+    let offer_raw: [u8; 4] = [77u8, 80u8, 83u8, 49u8]
+    let hs_raw: [u8; 24] = [6u8; 24]
+    srv.marrow.offer_bytes = clone_byte_vec(offer_raw)
+    srv.marrow.mhs1_bytes = clone_byte_vec(hs_raw)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let cid = p0m_begin_config(mut srv, hub, "PongGuest")
+        let frames = drain_s2c(hub, cid)
+        let nonce = p0m_config_ping_id(frames.view_of()) ?? 0i32
+        assert nonce != 0i32
+
+        p0m_send_pong(hub, cid, nonce + 1i32)
+        step_tick(mut srv, .Some(0u64))
+        assert srv.marrow.inbound_config_msgs.is_empty()
+        if srv.marrow.config_waiting.get_view(cid.raw) is .Some(gate) {
+            assert !gate.ready && !gate.pong_received
+        } else {
+            assert false
+        }
+
+        p0m_send_pong(hub, cid, nonce)
+        step_tick(mut srv, .Some(0u64))
+        assert srv.marrow.inbound_config_msgs.len() == 1u64
+        let saw_pong = match srv.marrow.inbound_config_msgs[0] {
+            .Pong { conn_raw, id } => conn_raw == cid.raw && id == nonce,
+            _ => false,
+        }
+        assert saw_pong
+        if srv.marrow.config_waiting.get_view(cid.raw) is .Some(gate) {
+            assert gate.ready && gate.pong_received
+        } else {
+            assert false
+        }
+
+        p0m_send_pong(hub, cid, nonce)
+        step_tick(mut srv, .Some(0u64))
+        assert srv.marrow.inbound_config_msgs.len() == 1u64
+        if srv.marrow.config_waiting.get_view(cid.raw) is .Some(gate) {
+            assert gate.ready && gate.pong_received
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 marrow config gate rejects early finish configuration" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    let srv = ServerState.minimal(move cfg)
+    srv.marrow.enabled = true
+    srv.marrow.required = false
+    let offer_raw: [u8; 4] = [77u8, 80u8, 83u8, 49u8]
+    let hs_raw: [u8; 24] = [7u8; 24]
+    srv.marrow.offer_bytes = clone_byte_vec(offer_raw)
+    srv.marrow.mhs1_bytes = clone_byte_vec(hs_raw)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let cid = p0m_begin_config(mut srv, hub, "EarlyFinishGuest")
+        let _ = drain_s2c(hub, cid)
+        assert srv.marrow.config_waiting.contains(cid.raw)
+        send_c2s_empty(hub, cid, xb_proto.CONFIG_SB_FINISH_CONFIGURATION)
+        step_tick(mut srv, .Some(0u64))
+        step_tick(mut srv, .Some(0u64))
+        assert !srv.play_conns.contains(cid.raw)
+        assert !srv.sessions.contains(cid.raw)
+        assert !srv.marrow.config_waiting.contains(cid.raw)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 marrow config disconnect is recorded when inbound_config_msgs is saturated" {
+    let cfg = ServerConfig.default()
+    let srv = ServerState.minimal(move cfg)
+    srv.marrow.enabled = true
+    let fill_i = 0u64
+    while fill_i < MARROW_QUEUE_CAP {
+        srv.marrow.inbound_config_msgs.push(.Pong { conn_raw: fill_i, id: 0i32 })
+        fill_i += 1u64
+    }
+    assert srv.marrow.inbound_config_msgs.len() == MARROW_QUEUE_CAP
+    srv.marrow_on_config_disconnect(55u64)
+    srv.marrow_on_config_disconnect(56u64)
+    assert srv.marrow.inbound_config_disconnects.len() == 2u64
+    assert srv.marrow.inbound_config_disconnects[0] == 55u64
+    assert srv.marrow.inbound_config_disconnects[1] == 56u64
+    assert srv.marrow.inbound_config_msgs.len() == MARROW_QUEUE_CAP
+}

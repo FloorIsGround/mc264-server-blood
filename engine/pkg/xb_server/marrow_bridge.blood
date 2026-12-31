@@ -1,0 +1,586 @@
+/// Pure-Blood server-side Marrow bridge state and packet/event queues.
+///
+/// `xb_server` stays free of `xb_marrow`/FFI. The `bam` host driver owns the
+/// native runtime and drains these queues between ticks. Every hook is guarded
+/// by `srv.marrow.enabled`, so vanilla servers have zero extra work or wire
+/// traffic.
+namespace xb_server
+
+pub const MARROW_QUEUE_CAP: u64 = 1024u64
+pub const MARROW_MAX_PAYLOAD_BYTES: u64 = 32767u64
+pub const MARROW_CONFIG_MSG_CAP_PER_TICK: u16 = 16u16
+pub const MARROW_PLAY_MSG_CAP_PER_TICK: u16 = 64u16
+pub const MARROW_CHANNEL_PACK_SYNC: str = "marrow:pack_sync"
+pub const MARROW_CHANNEL_CFG_SYNC: str = "marrow:cfg_sync"
+pub const MARROW_CHANNEL_HANDSHAKE: str = "marrow:handshake"
+pub const MARROW_CHANNEL_RAW: str = "marrow:raw"
+
+/// Per-connection Configuration-phase Marrow gate. The connection pauses at
+/// `SelectKnownPacks` until the host driver resolves the 1-RTT handshake and
+/// calls `marrow_finish_config_gate`.
+pub struct MarrowConfigGate {
+    pub nonce: i32 = 0i32,
+    pub started_tick: u64 = 0u64,
+    pub ready: bool = false,
+    pub pong_received: bool = false,
+    pub saw_marrow: bool = false,
+    pub known_packs_received: bool = false,
+    pub client_has_core_pack: bool = false,
+    pub msg_count: u16 = 0u16,
+}
+
+pub enum MarrowServerEvent {
+    PlayerJoin {
+        conn_raw: u64,
+        entity_id: i32,
+        dim: i32,
+        name: str,
+    }
+    PlayerLeave {
+        conn_raw: u64,
+        entity_id: i32,
+        dim: i32,
+    }
+    BlockBreak {
+        conn_raw: u64,
+        entity_id: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        dim: i32,
+        block_state_id: u32,
+    }
+    BlockPlace {
+        conn_raw: u64,
+        entity_id: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        dim: i32,
+        block_state_id: u32,
+    }
+    BlockInteract {
+        conn_raw: u64,
+        entity_id: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+        dim: i32,
+        face: u8,
+        block_state_id: u32,
+    }
+    CommandExec {
+        conn_raw: u64,
+        entity_id: i32,
+        op_level: u8,
+        raw: str,
+    }
+}
+
+pub enum MarrowConfigMsg {
+    PackSync {
+        conn_raw: u64,
+        payload: Vec<u8>,
+    }
+    Handshake {
+        conn_raw: u64,
+        payload: Vec<u8>,
+    }
+    Pong {
+        conn_raw: u64,
+        id: i32,
+    }
+    Disconnect {
+        conn_raw: u64,
+    }
+}
+
+pub struct MarrowPlayPayload {
+    pub conn_raw: u64,
+    pub channel: str,
+    pub payload: Vec<u8>,
+}
+
+pub struct MarrowBridgeState {
+    pub enabled: bool = false,
+    pub required: bool = false,
+    pub pack_hash: u64 = 0u64,
+    /// Pre-encoded 24-byte `MHS1` handshake frame (built by the `bam` driver).
+    pub mhs1_bytes: Vec<u8> = []
+    /// Pre-encoded `MPS1` `OFFER` frame (built by the `bam` driver).
+    pub offer_bytes: Vec<u8> = []
+    /// Pre-encoded `MCS1` snapshot frame (optional).
+    pub cfg_snapshot_bytes: Vec<u8> = []
+    /// Exact manifest JSON shared by the `OFFER` frame and pack-sync sessions.
+    pub manifest_json: str = ""
+    pub config_waiting: Map<u64, MarrowConfigGate> = Map.new(),
+    pub inbound_events: Vec<MarrowServerEvent> = [],
+    pub inbound_config_msgs: Vec<MarrowConfigMsg> = [],
+    /// Configuration-phase disconnects are never capped/dropped.
+    pub inbound_config_disconnects: Vec<u64> = [],
+    pub inbound_play_payloads: Vec<MarrowPlayPayload> = [],
+    pub play_msg_counts: Map<u64, u16> = Map.new(),
+    pub next_nonce: u32 = 1u32,
+}
+
+pub fn MarrowBridgeState.disabled() -> MarrowBridgeState {
+    MarrowBridgeState {
+        enabled: false,
+        required: false,
+        pack_hash: 0u64,
+        mhs1_bytes: [],
+        offer_bytes: [],
+        cfg_snapshot_bytes: [],
+        manifest_json: "",
+        config_waiting: Map.new(),
+        inbound_events: [],
+        inbound_config_msgs: [],
+        inbound_config_disconnects: [],
+        inbound_play_payloads: [],
+        play_msg_counts: Map.new(),
+        next_nonce: 1u32,
+    }
+}
+
+/// Clones the pre-encoded offer for one connection and patches the `MPS1`
+/// embedded nonce at bytes 8..12 (LE u32) when it is a real `MPS1` frame.
+priv fn marrow_offer_for_nonce(srv: ServerState, nonce: u32) -> Vec<u8> {
+    let raw = srv.marrow.offer_bytes.view_of()
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    if raw.len() > 0u64 {
+        out.push_bytes(raw)
+    }
+    if out.len() >= 12u64
+        && out[0] == 77u8 && out[1] == 80u8 && out[2] == 83u8 && out[3] == 49u8
+    {
+        out[8] = (nonce & 0xFFu32).to_u8()
+        out[9] = ((nonce >> 8u32) & 0xFFu32).to_u8()
+        out[10] = ((nonce >> 16u32) & 0xFFu32).to_u8()
+        out[11] = ((nonce >> 24u32) & 0xFFu32).to_u8()
+    }
+    out
+}
+
+/// Resets per-tick per-connection queue caps after the host driver has drained
+/// the bridge queues for the current tick.
+pub fn ServerState.marrow_reset_tick_caps(mut srv: ServerState) {
+    let waiting: Vec<u64> = []
+    for id in srv.marrow.config_waiting.keys_view() {
+        waiting.push(id)
+    }
+    for i in 0..waiting.len() {
+        let conn_raw = waiting[i]
+        if srv.marrow.config_waiting.remove(conn_raw) is .Some(gate) {
+            gate.msg_count = 0u16
+            srv.marrow.config_waiting.insert(conn_raw, move gate)
+        }
+    }
+    srv.marrow.play_msg_counts.clear()
+}
+
+pub fn ServerState.marrow_send_config_payload(
+    mut srv: ServerState,
+    conn_raw: u64,
+    channel: str,
+    data: [u8],
+) -> bool needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    srv.writer.write_str(channel)
+    if data.len() > 0u64 {
+        srv.writer.write_bytes(data)
+    }
+    send_packet_from_writer(
+        mut srv,
+        xb_net.ConnId { raw: conn_raw },
+        xb_proto.CONFIG_CB_CUSTOM_PAYLOAD,
+    )
+}
+
+pub fn ServerState.marrow_send_config_ping(
+    mut srv: ServerState,
+    conn_raw: u64,
+    nonce: i32,
+) -> bool needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    xb_proto.ConfigPing { id: nonce }.encode(mut srv.writer)
+    send_packet_from_writer(
+        mut srv,
+        xb_net.ConnId { raw: conn_raw },
+        xb_proto.CONFIG_CB_PING,
+    )
+}
+
+pub fn ServerState.marrow_finish_config_gate(
+    mut srv: ServerState,
+    conn_raw: u64,
+) needs { xb_net.NetTransport } {
+    let gate_opt: Option<MarrowConfigGate> = srv.marrow.config_waiting.remove(conn_raw)
+    let .Some(gate) = gate_opt else { return }
+    let .Some(s) = srv.sessions.remove(conn_raw) else { return }
+    if s.phase != .Configuration || s.join_wait != .Registries {
+        srv.sessions.insert(conn_raw, move s)
+        return
+    }
+    s.client_has_core_pack = if gate.known_packs_received {
+        gate.client_has_core_pack
+    } else {
+        false
+    }
+    let ok = send_configuration_registries_and_finish(mut srv, mut s)
+    if ok {
+        srv.sessions.insert(conn_raw, move s)
+    } else {
+        xb_net.NetTransport.disconnect(s.conn_id, "configuration failed")
+    }
+}
+
+pub fn ServerState.marrow_reject_config_gate(
+    mut srv: ServerState,
+    conn_raw: u64,
+    reason: str,
+) needs { xb_net.NetTransport } {
+    let _ = srv.marrow.config_waiting.remove(conn_raw)
+    let conn_id = xb_net.ConnId { raw: conn_raw }
+    let msg = xb_proto.TextComponent.plain(reason.clone())
+    srv.writer.clear()
+    let enc_ok = try {
+        xb_proto.ConfigDisconnect { reason: msg }.encode(mut srv.writer)?
+        true
+    } catch {
+        err => {
+            srv.log_line("marrow config disconnect encode error: ${std.text.show(err)}")
+            false
+        },
+    }
+    if enc_ok {
+        let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.CONFIG_CB_DISCONNECT)
+    }
+    xb_net.NetTransport.disconnect(conn_id, reason)
+    let _ = srv.sessions.remove(conn_raw)
+}
+
+pub fn ServerState.marrow_send_play_payload(
+    mut srv: ServerState,
+    conn_raw: u64,
+    channel: str,
+    data: [u8],
+) needs { xb_net.NetTransport } {
+    send_custom_payload_to_target(mut srv, conn_raw, channel, data)
+}
+
+pub fn ServerState.marrow_send_chat(
+    mut srv: ServerState,
+    conn_raw: u64,
+    text: str,
+) needs { xb_net.NetTransport } {
+    if conn_raw == 0u64 {
+        broadcast_system_chat(mut srv, text, .None, false)
+    } else {
+        let _ = send_system_chat(mut srv, xb_net.ConnId { raw: conn_raw }, text, .None, false)
+    }
+}
+
+pub fn ServerState.marrow_begin_config_gate(
+    mut srv: ServerState,
+    conn_raw: u64,
+) -> bool needs { xb_net.NetTransport } {
+    if !srv.marrow.enabled {
+        return true
+    }
+    let nonce: u32 = srv.marrow.next_nonce
+    if nonce == 0u32 {
+        nonce = 1u32
+    }
+    let next_nonce: u32 = nonce.wrapping_add(1u32)
+    if next_nonce == 0u32 {
+        next_nonce = 1u32
+    }
+    srv.marrow.next_nonce = next_nonce
+    let offer = marrow_offer_for_nonce(srv, nonce)
+    let offer_ok = srv.marrow_send_config_payload(
+        conn_raw,
+        MARROW_CHANNEL_PACK_SYNC,
+        offer.view_of(),
+    )
+    let hs_ok = srv.marrow_send_config_payload(
+        conn_raw,
+        MARROW_CHANNEL_HANDSHAKE,
+        srv.marrow.mhs1_bytes.view_of(),
+    )
+    let ping_ok = srv.marrow_send_config_ping(conn_raw, nonce.to_i32())
+    if !offer_ok || !hs_ok || !ping_ok {
+        return false
+    }
+    srv.marrow.config_waiting.insert(
+        conn_raw,
+        MarrowConfigGate {
+            nonce: nonce.to_i32(),
+            started_tick: srv.tick,
+            ready: false,
+            pong_received: false,
+            saw_marrow: false,
+            known_packs_received: false,
+            client_has_core_pack: false,
+            msg_count: 0u16,
+        },
+    )
+    true
+}
+
+pub fn ServerState.marrow_note_known_packs(
+    mut srv: ServerState,
+    conn_raw: u64,
+    has_core: bool,
+) {
+    if !srv.marrow.enabled {
+        return
+    }
+    if srv.marrow.config_waiting.remove(conn_raw) is .Some(gate) {
+        gate.known_packs_received = true
+        gate.client_has_core_pack = has_core
+        srv.marrow.config_waiting.insert(conn_raw, move gate)
+    }
+}
+
+fn marrow_mark_saw_marrow(mut srv: ServerState, conn_raw: u64) {
+    if srv.marrow.config_waiting.remove(conn_raw) is .Some(gate) {
+        gate.saw_marrow = true
+        srv.marrow.config_waiting.insert(conn_raw, move gate)
+    }
+}
+
+priv fn marrow_allow_config_msg(mut srv: ServerState, conn_raw: u64) -> bool {
+    if srv.marrow.config_waiting.remove(conn_raw) is .Some(gate) {
+        if gate.msg_count >= MARROW_CONFIG_MSG_CAP_PER_TICK {
+            srv.marrow.config_waiting.insert(conn_raw, move gate)
+            return false
+        }
+        gate.msg_count += 1u16
+        srv.marrow.config_waiting.insert(conn_raw, move gate)
+        return true
+    }
+    false
+}
+
+fn marrow_push_config_msg(mut srv: ServerState, move msg: MarrowConfigMsg) {
+    if srv.marrow.inbound_config_msgs.len() < MARROW_QUEUE_CAP {
+        srv.marrow.inbound_config_msgs.push(move msg)
+    }
+}
+
+pub fn ServerState.marrow_on_config_custom_payload(
+    mut srv: ServerState,
+    conn_raw: u64,
+    channel: str,
+    data: [u8],
+) {
+    if !srv.marrow.enabled || data.len() > MARROW_MAX_PAYLOAD_BYTES {
+        return
+    }
+    if channel == MARROW_CHANNEL_PACK_SYNC {
+        if !marrow_allow_config_msg(mut srv, conn_raw) {
+            return
+        }
+        marrow_mark_saw_marrow(mut srv, conn_raw)
+        let payload = clone_byte_vec(data)
+        marrow_push_config_msg(mut srv, .PackSync { conn_raw: conn_raw, payload: move payload })
+    } else if channel == MARROW_CHANNEL_HANDSHAKE {
+        if !marrow_allow_config_msg(mut srv, conn_raw) {
+            return
+        }
+        marrow_mark_saw_marrow(mut srv, conn_raw)
+        let payload = clone_byte_vec(data)
+        marrow_push_config_msg(mut srv, .Handshake { conn_raw: conn_raw, payload: move payload })
+    }
+}
+
+pub fn ServerState.marrow_on_config_pong(
+    mut srv: ServerState,
+    conn_raw: u64,
+    id: i32,
+) {
+    if !srv.marrow.enabled {
+        return
+    }
+    if srv.marrow.config_waiting.remove(conn_raw) is .Some(gate) {
+        if !gate.ready && !gate.pong_received && gate.nonce == id {
+            gate.ready = true
+            gate.pong_received = true
+            srv.marrow.config_waiting.insert(conn_raw, move gate)
+            marrow_push_config_msg(mut srv, .Pong { conn_raw: conn_raw, id: id })
+        } else {
+            srv.marrow.config_waiting.insert(conn_raw, move gate)
+        }
+    }
+}
+
+pub fn ServerState.marrow_on_config_disconnect(mut srv: ServerState, conn_raw: u64) {
+    if !srv.marrow.enabled {
+        return
+    }
+    srv.marrow.inbound_config_disconnects.push(conn_raw)
+}
+
+pub fn ServerState.marrow_on_play_payload(
+    mut srv: ServerState,
+    conn_raw: u64,
+    channel: str,
+    data: [u8],
+) {
+    if !srv.marrow.enabled || data.len() > MARROW_MAX_PAYLOAD_BYTES {
+        return
+    }
+    if channel != MARROW_CHANNEL_RAW && channel != MARROW_CHANNEL_HANDSHAKE {
+        return
+    }
+    if srv.marrow.inbound_play_payloads.len() >= MARROW_QUEUE_CAP {
+        return
+    }
+    let cur: u16 = if srv.marrow.play_msg_counts.remove(conn_raw) is .Some(n) { n } else { 0u16 }
+    if cur >= MARROW_PLAY_MSG_CAP_PER_TICK {
+        srv.marrow.play_msg_counts.insert(conn_raw, cur)
+        return
+    }
+    srv.marrow.play_msg_counts.insert(conn_raw, cur + 1u16)
+    let ch = channel.clone()
+    let payload = clone_byte_vec(data)
+    srv.marrow.inbound_play_payloads.push(MarrowPlayPayload {
+        conn_raw: conn_raw,
+        channel: move ch,
+        payload: move payload,
+    })
+}
+
+fn marrow_push_event(mut srv: ServerState, move ev: MarrowServerEvent) {
+    if srv.marrow.inbound_events.len() < MARROW_QUEUE_CAP {
+        srv.marrow.inbound_events.push(move ev)
+    }
+}
+
+pub fn ServerState.marrow_on_player_join(
+    mut srv: ServerState,
+    conn_raw: u64,
+    entity_id: i32,
+    dim: i32,
+    name: str,
+) {
+    if !srv.marrow.enabled {
+        return
+    }
+    let ev_name = name.clone()
+    marrow_push_event(mut srv, .PlayerJoin {
+        conn_raw: conn_raw,
+        entity_id: entity_id,
+        dim: dim,
+        name: move ev_name,
+    })
+}
+
+pub fn ServerState.marrow_on_player_leave(
+    mut srv: ServerState,
+    conn_raw: u64,
+    entity_id: i32,
+    dim: i32,
+) {
+    if !srv.marrow.enabled {
+        return
+    }
+    marrow_push_event(mut srv, .PlayerLeave {
+        conn_raw: conn_raw,
+        entity_id: entity_id,
+        dim: dim,
+    })
+}
+
+pub fn ServerState.marrow_on_block_break(
+    mut srv: ServerState,
+    conn_raw: u64,
+    entity_id: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    dim: i32,
+    block_state_id: u32,
+) {
+    if !srv.marrow.enabled {
+        return
+    }
+    marrow_push_event(mut srv, .BlockBreak {
+        conn_raw: conn_raw,
+        entity_id: entity_id,
+        x: x,
+        y: y,
+        z: z,
+        dim: dim,
+        block_state_id: block_state_id,
+    })
+}
+
+pub fn ServerState.marrow_on_block_place(
+    mut srv: ServerState,
+    conn_raw: u64,
+    entity_id: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    dim: i32,
+    block_state_id: u32,
+) {
+    if !srv.marrow.enabled {
+        return
+    }
+    marrow_push_event(mut srv, .BlockPlace {
+        conn_raw: conn_raw,
+        entity_id: entity_id,
+        x: x,
+        y: y,
+        z: z,
+        dim: dim,
+        block_state_id: block_state_id,
+    })
+}
+
+pub fn ServerState.marrow_on_block_interact(
+    mut srv: ServerState,
+    conn_raw: u64,
+    entity_id: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    dim: i32,
+    face: u8,
+    block_state_id: u32,
+) {
+    if !srv.marrow.enabled {
+        return
+    }
+    marrow_push_event(mut srv, .BlockInteract {
+        conn_raw: conn_raw,
+        entity_id: entity_id,
+        x: x,
+        y: y,
+        z: z,
+        dim: dim,
+        face: face,
+        block_state_id: block_state_id,
+    })
+}
+
+pub fn ServerState.marrow_on_command_exec(
+    mut srv: ServerState,
+    conn_raw: u64,
+    entity_id: i32,
+    op_level: u8,
+    raw: str,
+) {
+    if !srv.marrow.enabled {
+        return
+    }
+    let cmd = raw.clone()
+    marrow_push_event(mut srv, .CommandExec {
+        conn_raw: conn_raw,
+        entity_id: entity_id,
+        op_level: op_level,
+        raw: move cmd,
+    })
+}
