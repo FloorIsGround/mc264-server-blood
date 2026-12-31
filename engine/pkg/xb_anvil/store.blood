@@ -16,7 +16,74 @@ pub fn AnvilWorldStore.open(root_dir: str) -> AnvilWorldStore needs { std.sys.Fs
     AnvilWorldStore.open_with_options(root_dir, RegionOptions.default())?
 }
 
+/// Linear handle holding an exclusive advisory lock on `<root>/session.lock`
+/// for the full lifetime of a server process (matching Java `DirectoryLock`).
+/// Released explicitly on clean shutdown or automatically by the OS on crash.
+pub linear struct SessionLock {
+    priv fd: std.os.Fd,
+}
+
+/// Acquires an exclusive non-blocking lock on `<root>/session.lock` and writes
+/// the 3-byte UTF-8 snowman marker (`\u{2603}`) used by vanilla Java servers.
+pub fn SessionLock.acquire(root_dir: str) -> SessionLock needs { std.sys.Fs } fails { AnvilError } {
+    ensure_dir_all(root_dir)?
+    let path = std.path.join(root_dir, "session.lock")
+    let fd = std.sys.Fs.open(path, .ReadWriteCreate) catch {
+        err => { fail .Io("cannot open session.lock: ${std.text.show(err)}") },
+    }
+    match try std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking) {
+        .Ok(_) => {},
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail .Io("world session is already locked: ${std.text.show(err)}")
+        },
+    }
+    let dummy: [u8; 3] = [0xe2u8, 0x98u8, 0x83u8]
+    let _ = try std.sys.Fs.truncate(fd, 0u64)
+    match try std.sys.Fs.write_all(fd, dummy) {
+        .Ok(_) => {},
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail .Io("cannot update session.lock: ${std.text.show(err)}")
+        },
+    }
+    SessionLock { fd: move fd }
+}
+
+/// Releases `<root>/session.lock` cleanly after final world saves finish.
+pub fn SessionLock.release(move lock: SessionLock) needs { std.sys.Fs } {
+    match move lock {
+        SessionLock { fd } => std.sys.Fs.close_quiet(move fd),
+    }
+}
+
+/// Consumes and releases an optional `SessionLock`.
+pub fn release_session_lock_opt(move opt: Option<SessionLock>) needs { std.sys.Fs } {
+    match move opt {
+        .Some(lock) => SessionLock.release(move lock),
+        .None => {},
+    }
+}
+
+priv fn sweep_dimension_pending(d: DimensionDirs) needs { std.sys.Fs } {
+    sweep_stale_pending_files(d.region_dir)
+    sweep_stale_pending_files(d.entities_dir)
+    sweep_stale_pending_files(d.poi_dir)
+}
+
+/// Sweeps stale `r.*.mca.bam-*.pending` staging files across all dimensions.
+/// Must only be called while the caller holds `SessionLock` for `root_dir`.
+pub fn SessionLock.sweep_stale_pending(lock: SessionLock, root_dir: str) needs { std.sys.Fs } {
+    let _ = lock
+    let layout = WorldLayout.resolve(root_dir) catch { _ => return }
+    sweep_dimension_pending(layout.overworld)
+    sweep_dimension_pending(layout.nether)
+    sweep_dimension_pending(layout.the_end)
+}
+
 /// Opens (and creates if missing) an Anvil world directory with custom `RegionOptions`.
+/// Callers running a live server should hold `SessionLock.acquire(root_dir)` first
+/// and call `lock.sweep_stale_pending(root_dir)` before opening.
 pub fn AnvilWorldStore.open_with_options(
     root_dir: str,
     options: RegionOptions,

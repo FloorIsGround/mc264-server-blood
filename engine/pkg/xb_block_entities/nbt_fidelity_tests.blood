@@ -1,0 +1,414 @@
+/// NBT fidelity regression tests for block entity codecs.
+namespace xb_block_entities
+
+priv fn fidelity_registry() -> xb_data.ItemRegistry {
+    let items: Vec<xb_data.ItemRecord> = [
+        xb_data.ItemRecord {
+            id: 0u32,
+            name: "minecraft:air",
+            max_stack_size: 64u8,
+            block_id: .None,
+            components: "",
+        },
+        xb_data.ItemRecord {
+            id: 1u32,
+            name: "minecraft:stone",
+            max_stack_size: 64u8,
+            block_id: .None,
+            components: "",
+        },
+        xb_data.ItemRecord {
+            id: 2u32,
+            name: "minecraft:diamond",
+            max_stack_size: 64u8,
+            block_id: .None,
+            components: "",
+        },
+    ]
+    let by_name: Map<str, u32> = Map.new()
+    by_name.insert("minecraft:air", 0u32)
+    by_name.insert("minecraft:stone", 1u32)
+    by_name.insert("minecraft:diamond", 2u32)
+    xb_data.ItemRegistry { items: move items, by_name: move by_name }
+}
+
+priv fn fidelity_item_entry(slot: i8, name: str, count: i32) -> xb_nbt.NbtCompound {
+    let c = xb_nbt.NbtCompound.new()
+    c.put_byte("Slot", slot)
+    c.put_str("id", name.clone())
+    c.put_int("count", count)
+    c
+}
+
+test "furnace NBT round-trip preserves stored_xp and RecipesUsed" {
+    let pos = xb_math.BlockPos.new(1, 64, 2)
+    let f = FurnaceBe.new(.Regular)
+    f.stored_xp = 1.75f32
+    f.lock = "secret"
+    let used = xb_nbt.NbtCompound.new()
+    used.put_int("minecraft:iron_ingot_from_smelting_raw_iron", 2)
+    f.extra.insert("RecipesUsed", .Compound(move used))
+    let encoded = encode_block_entity_nbt(pos, BlockEntity.Furnace(move f), .None)
+    assert encoded.get_float("stored_xp") == .Some(1.75f32)
+    let .Some(pair) = decode_block_entity_nbt(encoded, .None) else {
+        assert false
+        return
+    }
+    let (_, be) = pair
+    let .Furnace(rf) = be else {
+        assert false
+        return
+    }
+    assert rf.stored_xp == 1.75f32
+    assert rf.lock == "secret"
+    let .Some(recipes) = rf.extra.get_compound("RecipesUsed") else {
+        assert false
+        return
+    }
+    assert recipes.get_int("minecraft:iron_ingot_from_smelting_raw_iron") == .Some(2)
+
+    rf.stored_xp = 0.0f32
+    let cleared = encode_block_entity_nbt(pos, BlockEntity.Furnace(move rf), .None)
+    assert !cleared.contains("stored_xp")
+    assert cleared.contains("RecipesUsed")
+
+    let bare = xb_nbt.NbtCompound.new()
+    bare.put_str("id", "minecraft:furnace")
+    bare.put_int("x", 1)
+    bare.put_int("y", 64)
+    bare.put_int("z", 2)
+    let .Some(bare_pair) = decode_block_entity_nbt(bare, .None) else {
+        assert false
+        return
+    }
+    let (_, bare_be) = bare_pair
+    let .Furnace(zf) = bare_be else {
+        assert false
+        return
+    }
+    assert zf.stored_xp == 0.0f32
+}
+
+test "hopper NBT round-trip preserves lock and clearing lock drops it" {
+    let pos = xb_math.BlockPos.new(3, 64, 4)
+    let fixture = xb_nbt.NbtCompound.new()
+    fixture.put_str("id", "minecraft:hopper")
+    fixture.put_int("x", 3)
+    fixture.put_int("y", 64)
+    fixture.put_int("z", 4)
+    fixture.put_str("lock", "key")
+    fixture.put_int("CustomField", 9)
+    fixture.put_compound("components", xb_nbt.NbtCompound.new())
+
+    let .Some(pair) = decode_block_entity_nbt(fixture, .None) else {
+        assert false
+        return
+    }
+    let (_, be) = pair
+    let .Hopper(h) = be else {
+        assert false
+        return
+    }
+    assert h.lock == "key"
+    assert !h.extra.contains("lock")
+    assert h.extra.get_int("CustomField") == .Some(9)
+    let encoded = encode_block_entity_nbt(pos, BlockEntity.Hopper(move h), .None)
+    assert encoded.get_str("lock") == .Some("key")
+    assert encoded.get_int("CustomField") == .Some(9)
+
+    let .Some(pair2) = decode_block_entity_nbt(fixture, .None) else {
+        assert false
+        return
+    }
+    let (_, be2) = pair2
+    let .Hopper(h2) = be2 else {
+        assert false
+        return
+    }
+    h2.lock = ""
+    let cleared = encode_block_entity_nbt(pos, BlockEntity.Hopper(move h2), .None)
+    assert !cleared.contains("lock")
+    assert cleared.get_int("CustomField") == .Some(9)
+    assert HopperBe.new(0u8).lock == ""
+}
+
+test "sign NBT preserves filtered_messages and unknown nested side fields" {
+    let pos = xb_math.BlockPos.new(5, 64, 6)
+    let fixture = xb_nbt.NbtCompound.new()
+    fixture.put_str("id", "minecraft:sign")
+    fixture.put_int("x", 5)
+    fixture.put_int("y", 64)
+    fixture.put_int("z", 6)
+    fixture.put_bool("is_waxed", true)
+    let fmsgs = xb_nbt.NbtList.new()
+    for i in 0..4u64 {
+        fmsgs.push(.String(if i == 0u64 { "{\"text\":\"front\"}" } else { "" }))
+    }
+    let ffilt = xb_nbt.NbtList.new()
+    for i in 0..4u64 {
+        ffilt.push(.String("filtered-front-$i"))
+    }
+    let front = xb_nbt.NbtCompound.new()
+    front.put_bool("has_glowing_text", false)
+    front.put_str("color", "red")
+    front.put_list("messages", move fmsgs)
+    front.put_list("filtered_messages", move ffilt)
+    let nested = xb_nbt.NbtCompound.new()
+    nested.put_int("n", 42)
+    front.put_compound("extra_side", move nested)
+    fixture.put_compound("front_text", move front)
+    let bmsgs = xb_nbt.NbtList.new()
+    for _ in 0..4u64 {
+        bmsgs.push(.String(""))
+    }
+    let bfilt = xb_nbt.NbtList.new()
+    for i in 0..4u64 {
+        bfilt.push(.String("filtered-back-$i"))
+    }
+    let back = xb_nbt.NbtCompound.new()
+    back.put_bool("has_glowing_text", true)
+    back.put_str("color", "blue")
+    back.put_list("messages", move bmsgs)
+    back.put_list("filtered_messages", move bfilt)
+    back.put_str("custom_nested", "keep")
+    fixture.put_compound("back_text", move back)
+    fixture.put_compound("components", xb_nbt.NbtCompound.new())
+
+    let .Some(pair) = decode_block_entity_nbt(fixture, .None) else {
+        assert false
+        return
+    }
+    let (_, be) = pair
+    let .Sign(sg) = be else {
+        assert false
+        return
+    }
+    let encoded = encode_block_entity_nbt(pos, BlockEntity.Sign(move sg), .None)
+    assert !encoded.contains("__xb_sign_front_text_extra")
+    assert !encoded.contains("__xb_sign_back_text_extra")
+    let .Some(fout) = encoded.get_compound("front_text") else {
+        assert false
+        return
+    }
+    let .Some(ffout) = fout.get_list("filtered_messages") else {
+        assert false
+        return
+    }
+    assert ffout.len() == 4u64 && ffout.get_str(0) == .Some("filtered-front-0")
+    let .Some(nested_out) = fout.get_compound("extra_side") else {
+        assert false
+        return
+    }
+    assert nested_out.get_int("n") == .Some(42)
+    let .Some(bout) = encoded.get_compound("back_text") else {
+        assert false
+        return
+    }
+    let .Some(bfout) = bout.get_list("filtered_messages") else {
+        assert false
+        return
+    }
+    assert bfout.len() == 4u64 && bfout.get_str(3) == .Some("filtered-back-3")
+    assert bout.get_str("custom_nested") == .Some("keep")
+}
+
+test "conduit NBT round-trip preserves unknown extra keys" {
+    let pos = xb_math.BlockPos.new(7, 64, 8)
+    let fixture = xb_nbt.NbtCompound.new()
+    fixture.put_str("id", "minecraft:conduit")
+    fixture.put_int("x", 7)
+    fixture.put_int("y", 64)
+    fixture.put_int("z", 8)
+    fixture.put_bool("Active", true)
+    let custom = xb_nbt.NbtCompound.new()
+    custom.put_str("marker", "keep-conduit")
+    fixture.put_compound("CustomConduit", move custom)
+    fixture.put_compound("components", xb_nbt.NbtCompound.new())
+
+    let .Some(pair) = decode_block_entity_nbt(fixture, .None) else {
+        assert false
+        return
+    }
+    let (_, be) = pair
+    let .Conduit(cd) = be else {
+        assert false
+        return
+    }
+    assert cd.extra.get_bool("Active") == .Some(true)
+    let .Some(custom_out) = cd.extra.get_compound("CustomConduit") else {
+        assert false
+        return
+    }
+    assert custom_out.get_str("marker") == .Some("keep-conduit")
+    let encoded = encode_block_entity_nbt(pos, BlockEntity.Conduit(move cd), .None)
+    assert xb_nbt.compounds_equal_unordered(fixture, encoded)
+}
+
+test "jukebox NBT round-trip preserves comparator_signal" {
+    let pos = xb_math.BlockPos.new(9, 64, 10)
+    let fixture = xb_nbt.NbtCompound.new()
+    fixture.put_str("id", "minecraft:jukebox")
+    fixture.put_int("x", 9)
+    fixture.put_int("y", 64)
+    fixture.put_int("z", 10)
+    fixture.put_int("comparator_signal", 9)
+    fixture.put_compound("components", xb_nbt.NbtCompound.new())
+
+    let .Some(pair) = decode_block_entity_nbt(fixture, .None) else {
+        assert false
+        return
+    }
+    let (_, be) = pair
+    let .Jukebox(j) = be else {
+        assert false
+        return
+    }
+    assert j.comparator_signal == 9u8
+    assert !j.extra.contains("comparator_signal")
+    let encoded = encode_block_entity_nbt(pos, BlockEntity.Jukebox(move j), .None)
+    assert encoded.get_int("comparator_signal") == .Some(9)
+    assert xb_nbt.compounds_equal_unordered(fixture, encoded)
+}
+
+test "container NBT preserves unknown item compounds per slot without affecting known items" {
+    let pos = xb_math.BlockPos.new(11, 64, 12)
+    let reg = fidelity_registry()
+    let chest = xb_nbt.NbtCompound.new()
+    chest.put_str("id", "minecraft:chest")
+    chest.put_int("x", 11)
+    chest.put_int("y", 64)
+    chest.put_int("z", 12)
+    let items = xb_nbt.NbtList.new()
+    items.push(.Compound(fidelity_item_entry(0i8, "minecraft:stone", 5)))
+    let raw = fidelity_item_entry(2i8, "modded:widget", 3)
+    let raw_comps = xb_nbt.NbtCompound.new()
+    raw_comps.put_str("modded:tag", "keep")
+    raw.put_compound("components", move raw_comps)
+    items.push(.Compound(move raw))
+    chest.put_list("Items", move items)
+    chest.put_compound("components", xb_nbt.NbtCompound.new())
+
+    let .Some(pair) = decode_block_entity_nbt(chest, .Some(reg)) else {
+        assert false
+        return
+    }
+    let (_, be) = pair
+    let .Chest(c) = be else {
+        assert false
+        return
+    }
+    assert c.slots[0].item_id == 1u32 && c.slots[0].count == 5u8
+    assert xb_menu.is_empty(c.slots[2])
+    assert c.unknown_items.len() == 1u64
+    let encoded = encode_block_entity_nbt(pos, BlockEntity.Chest(move c), .Some(reg))
+    assert xb_nbt.compounds_equal_unordered(chest, encoded)
+
+    let .Some(pair2) = decode_block_entity_nbt(chest, .Some(reg)) else {
+        assert false
+        return
+    }
+    let (_, be2) = pair2
+    let .Chest(c2) = be2 else {
+        assert false
+        return
+    }
+    c2.slots[2] = xb_menu.ItemStack.new(2u32, 4u8, 64u8)
+    let replaced = encode_block_entity_nbt(pos, BlockEntity.Chest(move c2), .Some(reg))
+    let .Some(out_items) = replaced.get_list("Items") else {
+        assert false
+        return
+    }
+    assert out_items.len() == 2u64
+    let .Some(slot2) = out_items.get_compound(1u64) else {
+        assert false
+        return
+    }
+    assert slot2.get_str("id") == .Some("minecraft:diamond")
+    assert slot2.get_int("count") == .Some(4)
+}
+
+test "loot-table containers omit empty Items and retain raw unknown items" {
+    let pos = xb_math.BlockPos.new(13, 64, 14)
+    let reg = fidelity_registry()
+    let chest = xb_nbt.NbtCompound.new()
+    chest.put_str("id", "minecraft:chest")
+    chest.put_int("x", 13)
+    chest.put_int("y", 64)
+    chest.put_int("z", 14)
+    chest.put_str("LootTable", "minecraft:chests/simple_dungeon")
+    chest.put_long("LootTableSeed", 42i64)
+    chest.put_compound("components", xb_nbt.NbtCompound.new())
+
+    let .Some(pair) = decode_block_entity_nbt(chest, .Some(reg)) else {
+        assert false
+        return
+    }
+    let (_, be) = pair
+    let .Chest(c) = be else {
+        assert false
+        return
+    }
+    assert c.extra.contains("LootTable")
+    let encoded = encode_block_entity_nbt(pos, BlockEntity.Chest(move c), .Some(reg))
+    assert !encoded.contains("Items")
+    assert encoded.get_str("LootTable") == .Some("minecraft:chests/simple_dungeon")
+    assert xb_nbt.compounds_equal_unordered(chest, encoded)
+
+    // Explicit empty Items plus an unmaterialized LootTable also re-encodes without Items.
+    let with_empty = xb_nbt.clone_compound(chest)
+    with_empty.put_list("Items", xb_nbt.NbtList.new())
+    let .Some(pair2) = decode_block_entity_nbt(with_empty, .Some(reg)) else {
+        assert false
+        return
+    }
+    let (_, be2) = pair2
+    let .Chest(c2) = be2 else {
+        assert false
+        return
+    }
+    let empty_encoded = encode_block_entity_nbt(pos, BlockEntity.Chest(move c2), .Some(reg))
+    assert !empty_encoded.contains("Items")
+
+    // A live known item forces Items to be emitted.
+    let with_live = xb_nbt.clone_compound(chest)
+    let live_list = xb_nbt.NbtList.new()
+    live_list.push(.Compound(fidelity_item_entry(0i8, "minecraft:stone", 1)))
+    with_live.put_list("Items", move live_list)
+    let .Some(pair3) = decode_block_entity_nbt(with_live, .Some(reg)) else {
+        assert false
+        return
+    }
+    let (_, be3) = pair3
+    let .Chest(c3) = be3 else {
+        assert false
+        return
+    }
+    let live_encoded = encode_block_entity_nbt(pos, BlockEntity.Chest(move c3), .Some(reg))
+    assert live_encoded.get_list("Items") is .Some(_)
+
+    // A raw unknown item also keeps Items materialized so it is not lost.
+    let with_unknown = xb_nbt.clone_compound(chest)
+    let raw_list = xb_nbt.NbtList.new()
+    raw_list.push(.Compound(fidelity_item_entry(1i8, "modded:widget", 2)))
+    with_unknown.put_list("Items", move raw_list)
+    let .Some(pair4) = decode_block_entity_nbt(with_unknown, .Some(reg)) else {
+        assert false
+        return
+    }
+    let (_, be4) = pair4
+    let .Chest(c4) = be4 else {
+        assert false
+        return
+    }
+    let unknown_encoded = encode_block_entity_nbt(pos, BlockEntity.Chest(move c4), .Some(reg))
+    let .Some(unknown_items) = unknown_encoded.get_list("Items") else {
+        assert false
+        return
+    }
+    assert unknown_items.len() == 1u64
+    let .Some(raw_out) = unknown_items.get_compound(0u64) else {
+        assert false
+        return
+    }
+    assert raw_out.get_str("id") == .Some("modded:widget")
+}

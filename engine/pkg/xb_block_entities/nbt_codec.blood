@@ -182,6 +182,41 @@ priv fn encode_items_list(
     list
 }
 
+priv fn item_compound_is_unknown_item(
+    comp: xb_nbt.NbtCompound,
+    items_reg: Option<view xb_data.ItemRegistry>,
+) -> bool {
+    let .Some(id_name) = comp.get_str("id") else { return false }
+    let (item_id, _) = item_id_and_max_for_name(id_name, items_reg)
+    if item_id != 0u32 {
+        return false
+    }
+    let raw_count: i32 = match comp.get_int("count") {
+        .Some(v) => v,
+        .None => match comp.get_byte("Count") {
+            .Some(b) => b.to_i32(),
+            .None => 0,
+        },
+    }
+    raw_count > 0
+}
+
+priv fn encode_container_items(
+    c: ContainerBe,
+    items_reg: Option<view xb_data.ItemRegistry>,
+) -> xb_nbt.NbtList {
+    let list = xb_nbt.NbtList.new()
+    for i in 0..c.slots.len() {
+        let s = c.slots[i]
+        if !xb_menu.is_empty(s) {
+            list.push(.Compound(encode_item_compound(s, .Some(i.to_u8()), items_reg)))
+        } else if c.unknown_items.get_cloned(i) is .Some(raw) {
+            list.push(.Compound(move raw))
+        }
+    }
+    list
+}
+
 priv fn decode_items_into(
     list: xb_nbt.NbtList,
     mut slots: Vec<xb_menu.ItemStack>,
@@ -196,6 +231,52 @@ priv fn decode_items_into(
             }
         }
     }
+}
+
+priv fn decode_container_items_into(
+    list: xb_nbt.NbtList,
+    mut slots: Vec<xb_menu.ItemStack>,
+    mut unknown_items: Map<u64, xb_nbt.NbtCompound>,
+    items_reg: Option<view xb_data.ItemRegistry>,
+) {
+    for i in 0..list.len() {
+        if list.get_compound(i) is .Some(icomp) {
+            let (slot, stack) = decode_item_compound(icomp, items_reg)
+            let idx = slot.to_u64()
+            if idx >= slots.len() {
+                continue
+            }
+            if !xb_menu.is_empty(stack) {
+                slots[idx] = move stack
+                let _ = unknown_items.remove(idx)
+            } else if xb_menu.is_empty(slots[idx]) && item_compound_is_unknown_item(icomp, items_reg) {
+                unknown_items.insert(idx, move icomp)
+            }
+        }
+    }
+}
+
+priv fn sign_front_extra_key() -> str {
+    "__xb_sign_front_text_extra"
+}
+
+priv fn sign_back_extra_key() -> str {
+    "__xb_sign_back_text_extra"
+}
+
+priv fn capture_sign_side_extra(side: xb_nbt.NbtCompound) -> xb_nbt.NbtCompound {
+    let out = xb_nbt.NbtCompound.new()
+    let keys = side.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if k == "has_glowing_text" || k == "color" || k == "messages" {
+            continue
+        }
+        if side.get_cloned(k) is .Some(tag) {
+            out.insert(k.clone(), move tag)
+        }
+    }
+    out
 }
 
 priv fn encode_sign_side(lines: [str], glowing: bool, color: str) -> xb_nbt.NbtCompound {
@@ -315,7 +396,10 @@ priv fn encode_container_fields(
     c: ContainerBe,
     items_reg: Option<view xb_data.ItemRegistry>,
 ) {
-    comp.put_list("Items", encode_items_list(c.slots.view_of(), items_reg))
+    let omit_empty_items = c.extra.contains("LootTable") && c.is_empty() && c.unknown_items.is_empty()
+    if !omit_empty_items {
+        comp.put_list("Items", encode_container_items(c, items_reg))
+    }
     if !c.custom_name.is_empty() {
         comp.put_str("CustomName", c.custom_name.clone())
     }
@@ -330,7 +414,7 @@ priv fn decode_container_be(
 ) -> ContainerBe {
     let c = ContainerBe.new()
     if comp.get_list("Items") is .Some(list) {
-        decode_items_into(list, mut c.slots, items_reg)
+        decode_container_items_into(list, mut c.slots, mut c.unknown_items, items_reg)
     }
     if comp.get_str("CustomName") is .Some(name) {
         c.custom_name = move name
@@ -482,7 +566,12 @@ priv fn block_entity_extra(be: BlockEntity) -> xb_nbt.NbtCompound {
         .Furnace(f) => xb_nbt.clone_compound(f.extra),
         .Campfire(c) => xb_nbt.clone_compound(c.extra),
         .Spawner(sp) => xb_nbt.clone_compound(sp.extra),
-        .Sign(s) => xb_nbt.clone_compound(s.extra),
+        .Sign(s) => {
+            let extra = xb_nbt.clone_compound(s.extra)
+            let _ = extra.remove(sign_front_extra_key())
+            let _ = extra.remove(sign_back_extra_key())
+            extra
+        },
         .Beacon(b) => xb_nbt.clone_compound(b.extra),
         .Conduit(c) => xb_nbt.clone_compound(c.extra),
         .Jukebox(j) => xb_nbt.clone_compound(j.extra),
@@ -520,6 +609,9 @@ pub fn encode_block_entity_nbt(
             if !h.custom_name.is_empty() {
                 comp.put_str("CustomName", h.custom_name.clone())
             }
+            if !h.lock.is_empty() {
+                comp.put_str("lock", h.lock.clone())
+            }
         },
         .Furnace(f) => {
             let list = xb_nbt.NbtList.new()
@@ -538,6 +630,9 @@ pub fn encode_block_entity_nbt(
             comp.put_int("cooking_time_spent", f.cook_time.cast_signed())
             comp.put_int("cooking_total_time", f.cook_total.cast_signed())
             comp.put_float("speed_multiplier", f.speed_multiplier)
+            if f.stored_xp.is_finite() && f.stored_xp > 0.0f32 {
+                comp.put_float("stored_xp", f.stored_xp)
+            }
             if !f.custom_name.is_empty() {
                 comp.put_str("CustomName", f.custom_name.clone())
             }
@@ -583,8 +678,16 @@ pub fn encode_block_entity_nbt(
             let legacy_glow = !s.front_glowing && !s.back_glowing && s.glowing
             let fg = s.front_glowing || legacy_glow
             let bg = s.back_glowing || legacy_glow
-            comp.put_compound("front_text", encode_sign_side(s.front_lines.view_of(), fg, s.front_color))
-            comp.put_compound("back_text", encode_sign_side(s.back_lines.view_of(), bg, s.back_color))
+            let front_side = encode_sign_side(s.front_lines.view_of(), fg, s.front_color)
+            if s.extra.get_compound(sign_front_extra_key()) is .Some(fextra) {
+                overlay_extra_compound(mut front_side, fextra)
+            }
+            comp.put_compound("front_text", move front_side)
+            let back_side = encode_sign_side(s.back_lines.view_of(), bg, s.back_color)
+            if s.extra.get_compound(sign_back_extra_key()) is .Some(bextra) {
+                overlay_extra_compound(mut back_side, bextra)
+            }
+            comp.put_compound("back_text", move back_side)
         },
         .Beacon(b) => {
             comp.put_int("Levels", b.levels.to_i32())
@@ -615,6 +718,9 @@ pub fn encode_block_entity_nbt(
             }
             if j.playing {
                 comp.put_long("ticks_since_song_started", j.ticks_since_song_started.cast_signed())
+            }
+            if j.comparator_signal != 0u8 {
+                comp.put_int("comparator_signal", j.comparator_signal.to_i32())
             }
         },
         .BrewingStand(s) => {
@@ -766,8 +872,11 @@ pub fn decode_block_entity_nbt(
             if comp.get_str("CustomName") is .Some(name) {
                 h.custom_name = move name
             }
+            if comp.get_str("lock") is .Some(lk) {
+                h.lock = move lk
+            }
             h.extra = capture_be_extra(comp, [
-                "Items", "TransferCooldown", "CustomName",
+                "Items", "TransferCooldown", "CustomName", "lock",
                 "facing", "last_ticked", "redstone_locked",
             ])
             BlockEntity.Hopper(move h)
@@ -814,6 +923,8 @@ pub fn decode_block_entity_nbt(
                 f.lock = move lk
             }
             f.speed_multiplier = comp.get_float("speed_multiplier") ?? 1.0f32
+            let raw_xp = comp.get_float("stored_xp") ?? 0.0f32
+            f.stored_xp = if raw_xp.is_finite() && raw_xp > 0.0f32 { raw_xp } else { 0.0f32 }
             f.extra = capture_be_extra(comp, [
                 "Items", "lit_time_remaining", "lit_total_time",
                 "cooking_time_spent", "cooking_total_time", "CustomName",
@@ -872,19 +983,37 @@ pub fn decode_block_entity_nbt(
         },
         .Sign => {
             let waxed = comp.get_bool("is_waxed") ?? false
+            let front_nested = xb_nbt.NbtCompound.new()
             let (front_lines, fglow, fcolor) = match comp.get_compound("front_text") {
-                .Some(fc) => decode_sign_side(fc),
+                .Some(fc) => {
+                    front_nested = capture_sign_side_extra(fc)
+                    decode_sign_side(fc)
+                },
                 .None => {
                     let empty_f: Vec<str> = ["", "", "", ""]
                     (move empty_f, false, "black")
                 },
             }
+            let back_nested = xb_nbt.NbtCompound.new()
             let (back_lines, bglow, bcolor) = match comp.get_compound("back_text") {
-                .Some(bc) => decode_sign_side(bc),
+                .Some(bc) => {
+                    back_nested = capture_sign_side_extra(bc)
+                    decode_sign_side(bc)
+                },
                 .None => {
                     let empty_b: Vec<str> = ["", "", "", ""]
                     (move empty_b, false, "black")
                 },
+            }
+            let sign_extra = capture_be_extra(comp, [
+                "is_waxed", "front_text", "back_text",
+                sign_front_extra_key(), sign_back_extra_key(),
+            ])
+            if !front_nested.is_empty() {
+                sign_extra.insert(sign_front_extra_key(), .Compound(move front_nested))
+            }
+            if !back_nested.is_empty() {
+                sign_extra.insert(sign_back_extra_key(), .Compound(move back_nested))
             }
             BlockEntity.Sign(SignBe {
                 front_lines,
@@ -895,7 +1024,7 @@ pub fn decode_block_entity_nbt(
                 back_glowing: bglow,
                 waxed,
                 glowing: fglow || bglow,
-                extra: capture_be_extra(comp, ["is_waxed", "front_text", "back_text"]),
+                extra: move sign_extra,
             })
         },
         .Beacon => {
@@ -936,6 +1065,7 @@ pub fn decode_block_entity_nbt(
         },
         .Conduit => {
             let c = ConduitBe.new()
+            c.extra = capture_be_extra(comp, [])
             BlockEntity.Conduit(move c)
         },
         .Jukebox => {
@@ -947,6 +1077,15 @@ pub fn decode_block_entity_nbt(
             if comp.get_long("ticks_since_song_started") is .Some(ts) {
                 j.ticks_since_song_started = if ts < 0i64 { 0u64 } else { ts.cast_unsigned() }
                 j.playing = true
+            }
+            if nbt_int_or_short_or_byte(comp, "comparator_signal") is .Some(v) {
+                j.comparator_signal = if v < 0 {
+                    0u8
+                } else if v > 255 {
+                    255u8
+                } else {
+                    v.to_u8()
+                }
             }
             j.extra = capture_be_extra(comp, [
                 "RecordItem", "ticks_since_song_started", "playing", "comparator_signal",

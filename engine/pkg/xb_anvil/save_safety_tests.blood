@@ -1,0 +1,283 @@
+/// Save safety regression tests for future-version guards, pending sweep, and session.lock.
+namespace xb_anvil
+
+priv fn chunk_fixture(version: Option<i32>) -> xb_nbt.NbtCompound {
+    let root = xb_nbt.NbtCompound.new()
+    if version is .Some(v) {
+        root.put_int("DataVersion", v)
+    }
+    root.put_int("xPos", 0)
+    root.put_int("yPos", -4)
+    root.put_int("zPos", 0)
+    let secs = xb_nbt.NbtList.new()
+    let sec = xb_nbt.NbtCompound.new()
+    sec.put_byte("Y", -4i8)
+    let bs = xb_nbt.NbtCompound.new()
+    let pl = xb_nbt.NbtList.new()
+    let air = xb_nbt.NbtCompound.new()
+    air.put_str("Name", "minecraft:air")
+    pl.push(.Compound(move air))
+    bs.put_list("palette", move pl)
+    sec.put_compound("block_states", move bs)
+    secs.push(.Compound(move sec))
+    root.put_list("sections", move secs)
+    root
+}
+
+test "future level.dat DataVersion is rejected while older and missing versions still load" {
+    let future_root = xb_nbt.NbtCompound.new()
+    let future_data = xb_nbt.NbtCompound.new()
+    future_data.put_int("DataVersion", MC_26_4_1_DATA_VERSION + 1)
+    future_data.put_str("LevelName", "future")
+    future_root.put_compound("Data", move future_data)
+    let decode_rejected = try {
+        let _ = decode_level_dat_nbt(future_root)?
+        false
+    } catch {
+        AnvilError.InvalidSchema(_) => true,
+        other => {
+            dbg(other)
+            false
+        },
+    }
+    assert decode_rejected
+
+    let old_root = xb_nbt.NbtCompound.new()
+    let old_data = xb_nbt.NbtCompound.new()
+    old_data.put_int("DataVersion", MC_26_4_1_DATA_VERSION - 1)
+    old_data.put_str("LevelName", "old")
+    old_root.put_compound("Data", move old_data)
+    let old_ld = decode_level_dat_nbt(old_root) catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    assert old_ld.data_version == MC_26_4_1_DATA_VERSION - 1
+
+    let legacy_root = xb_nbt.NbtCompound.new()
+    let legacy_data = xb_nbt.NbtCompound.new()
+    legacy_data.put_str("LevelName", "legacy")
+    legacy_root.put_compound("Data", move legacy_data)
+    let legacy_ld = decode_level_dat_nbt(legacy_root) catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    assert legacy_ld.data_version == MC_26_4_1_DATA_VERSION
+
+    provide { std.sys.MemFs() } {
+        ensure_dir_all("/future_level_world") catch {
+            _ => {
+                assert false
+                return
+            },
+        }
+        write_named_gzip_atomic("/future_level_world/level.dat", "", future_root) catch {
+            _ => {
+                assert false
+                return
+            },
+        }
+        let before = read_file_bytes("/future_level_world/level.dat") catch {
+            _ => {
+                assert false
+                return
+            },
+        }
+        let read_rejected = try {
+            let _ = read_level_dat("/future_level_world")?
+            false
+        } catch {
+            AnvilError.InvalidSchema(_) => true,
+            other => {
+                dbg(other)
+                false
+            },
+        }
+        assert read_rejected
+        let ld = LevelDat.default_flat("would_overwrite", 1i64)
+        let write_rejected = try {
+            write_level_dat("/future_level_world", ld)?
+            false
+        } catch {
+            AnvilError.InvalidSchema(_) => true,
+            other => {
+                dbg(other)
+                false
+            },
+        }
+        assert write_rejected
+        let after = read_file_bytes("/future_level_world/level.dat") catch {
+            _ => {
+                assert false
+                return
+            },
+        }
+        assert after == before
+    }
+}
+
+test "future chunk DataVersion is rejected while supported and missing versions decode" {
+    let future = chunk_fixture(.Some(MC_26_4_DATA_VERSION + 1))
+    let rejected = try {
+        let _ = decode_chunk_nbt(future, .None, [])?
+        false
+    } catch {
+        AnvilError.InvalidSchema(_) => true,
+        other => {
+            dbg(other)
+            false
+        },
+    }
+    assert rejected
+
+    let supported = chunk_fixture(.Some(MC_26_4_DATA_VERSION))
+    let rec = decode_chunk_nbt(supported, .None, []) catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    assert rec.chunk.pos.x == 0
+
+    let legacy = chunk_fixture(.None)
+    let legacy_rec = decode_chunk_nbt(legacy, .None, []) catch {
+        _ => {
+            assert false
+            return
+        },
+    }
+    assert legacy_rec.chunk.pos.z == 0
+}
+
+test "opening a world sweeps stale bam pending files and leaves real region files" {
+    provide { std.sys.MemFs() } {
+        let root = "/sweep_world"
+        let region_dir = "$root/dimensions/minecraft/overworld/region"
+        let entities_dir = "$root/dimensions/minecraft/overworld/entities"
+        let poi_dir = "$root/dimensions/minecraft/overworld/poi"
+        ensure_dir_all(region_dir) catch { _ => { assert false; return } }
+        ensure_dir_all(entities_dir) catch { _ => { assert false; return } }
+        ensure_dir_all(poi_dir) catch { _ => { assert false; return } }
+        let stale_region = "$region_dir/r.0.0.mca.bam-55-2.pending"
+        let stale_entities = "$entities_dir/r.0.0.mca.bam-1-2.pending"
+        let stale_poi = "$poi_dir/r.0.0.mca.bam-3-4.pending"
+        let real_mca = "$region_dir/r.0.0.mca"
+        let unrelated = "$region_dir/keep.pending"
+        std.sys.Fs.write(stale_region, std.bytes.of_str("pending-a")) catch { _ => { assert false; return } }
+        std.sys.Fs.write(stale_entities, std.bytes.of_str("pending-b")) catch { _ => { assert false; return } }
+        std.sys.Fs.write(stale_poi, std.bytes.of_str("pending-c")) catch { _ => { assert false; return } }
+        std.sys.Fs.write(real_mca, std.bytes.of_str("real-region")) catch { _ => { assert false; return } }
+        std.sys.Fs.write(unrelated, std.bytes.of_str("keep")) catch { _ => { assert false; return } }
+
+        let lock = SessionLock.acquire(root) catch {
+            _ => {
+                assert false
+                return
+            },
+        }
+        lock.sweep_stale_pending(root)
+        let _store = AnvilWorldStore.open(root) catch {
+            _ => {
+                SessionLock.release(move lock)
+                assert false
+                return
+            },
+        }
+        SessionLock.release(move lock)
+        assert !file_exists(stale_region)?
+        assert !file_exists(stale_entities)?
+        assert !file_exists(stale_poi)?
+        assert file_exists(real_mca)?
+        assert file_exists(unrelated)?
+        assert read_file_bytes(real_mca)? == std.bytes.of_str("real-region")
+    }
+}
+
+test "SessionLock holds exclusive lock until released on MemFs" {
+    provide { std.sys.MemFs() } {
+        let lock1 = SessionLock.acquire("/session_world") catch {
+            _ => {
+                assert false
+                return
+            },
+        }
+        let lock_path = "/session_world/session.lock"
+        let exists = file_exists(lock_path) catch { _ => false }
+        let contents: Vec<u8> = read_file_bytes(lock_path) catch { _ => [] }
+
+        let second_rejected = match try SessionLock.acquire("/session_world") {
+            .Ok(lock2) => {
+                SessionLock.release(move lock2)
+                false
+            },
+            .Err(AnvilError.Io(_)) => true,
+            .Err(other) => {
+                dbg(other)
+                false
+            },
+        }
+        SessionLock.release(move lock1)
+        assert exists
+        assert contents.len() == 3u64
+        assert contents[0] == 0xe2u8 && contents[1] == 0x98u8 && contents[2] == 0x83u8
+        assert second_rejected
+
+        let lock3 = SessionLock.acquire("/session_world") catch {
+            _ => {
+                assert false
+                return
+            },
+        }
+        SessionLock.release(move lock3)
+    }
+}
+
+test "SessionLock holds exclusive lock until released on the real filesystem" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("xb-anvil-session-") catch {
+            _ => {
+                assert false
+                return
+            },
+        }
+        let world = td.path()
+        let lock1 = SessionLock.acquire(world) catch {
+            _ => {
+                std.r#test.TempDir.close_quiet(move td)
+                assert false
+                return
+            },
+        }
+        let lock_path = std.path.join(world, "session.lock")
+        let exists = file_exists(lock_path) catch { _ => false }
+        let second_rejected = match try SessionLock.acquire(world) {
+            .Ok(lock2) => {
+                SessionLock.release(move lock2)
+                false
+            },
+            .Err(AnvilError.Io(_)) => true,
+            .Err(other) => {
+                dbg(other)
+                false
+            },
+        }
+        SessionLock.release(move lock1)
+        let reopened = match try SessionLock.acquire(world) {
+            .Ok(lock3) => {
+                SessionLock.release(move lock3)
+                true
+            },
+            .Err(other) => {
+                dbg(other)
+                false
+            },
+        }
+        std.r#test.TempDir.close_quiet(move td)
+        assert exists
+        assert second_rejected
+        assert reopened
+    }
+}
