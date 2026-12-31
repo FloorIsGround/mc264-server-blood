@@ -61,6 +61,36 @@ pub struct ExtraState {
     /// Last `/compute` command result value and success flag for chaining.
     pub last_result_value: i32,
     pub last_result_success: i32,
+    /// `/debug start|stop` tick profiler session (start tick and wall ns).
+    pub debug_profiling: bool,
+    pub debug_start_tick: u64,
+    pub debug_start_wall_ns: i64,
+    /// `/debug function <name>` tracing state and bounded trace lines.
+    pub debug_trace_active: bool,
+    pub debug_trace_count: u32,
+    pub debug_trace_lines: Vec<str>,
+    /// `/perf start|stop` 10-second metrics recording session.
+    pub perf_recording: bool,
+    pub perf_start_tick: u64,
+    pub perf_start_wall_ns: i64,
+    /// Native JFR availability diagnostic state (BAM has no JVM FlightRecorder).
+    pub jfr_started: bool,
+    pub jfr_last_start_tick: u64,
+    /// Per-village iron-golem spawn cooldown keyed by dimension/village cell.
+    pub village_golem_cooldowns: Map<str, u64>,
+    /// Last bell/gathering POI scan tick per villager.
+    pub village_bell_scan_ticks: Map<u32, u64>,
+    /// Current-tick villager POI scan budget (max 4 scans per server tick).
+    pub village_poi_scan_tick: u64,
+    pub village_poi_scan_count: u32,
+    /// Last gossip exchange tick per villager (1200-tick cooldown).
+    pub village_last_gossip_ticks: Map<u32, u64>,
+    /// Pair proximity checks performed by the latest gossip tick (capped at 16).
+    pub village_gossip_checks: u64,
+    /// Generated debug/perf report files retained for this server run (max 64).
+    pub debug_report_paths: Vec<str>,
+    /// Cleared to 0 outside traced `/debug function`; caps commands at GAMEMASTER (2).
+    pub debug_permission_capped: bool,
 }
 
 pub fn ExtraState.new() -> ExtraState {
@@ -91,6 +121,25 @@ pub fn ExtraState.new() -> ExtraState {
         func_returned: false,
         last_result_value: 0,
         last_result_success: 0,
+        debug_profiling: false,
+        debug_start_tick: 0u64,
+        debug_start_wall_ns: 0i64,
+        debug_trace_active: false,
+        debug_trace_count: 0u32,
+        debug_trace_lines: [],
+        perf_recording: false,
+        perf_start_tick: 0u64,
+        perf_start_wall_ns: 0i64,
+        jfr_started: false,
+        jfr_last_start_tick: 0u64,
+        village_golem_cooldowns: Map.new(),
+        village_bell_scan_ticks: Map.new(),
+        village_poi_scan_tick: 0u64,
+        village_poi_scan_count: 0u32,
+        village_last_gossip_ticks: Map.new(),
+        village_gossip_checks: 0u64,
+        debug_report_paths: [],
+        debug_permission_capped: false,
     }
 }
 
@@ -613,18 +662,29 @@ pub fn extra_tick(mut srv: ServerState) needs { xb_plugins.HotLoader, std.sys.Fs
             }
         }
     }
+    if srv.extra.perf_recording {
+        let now_ns = srv.unix_millis * 1_000_000i64
+        let ticks_due = srv.tick >= srv.extra.perf_start_tick + 200u64
+        let wall_due = now_ns - srv.extra.perf_start_wall_ns >= 10_000_000_000i64
+        if ticks_due || wall_due {
+            let msg = extra_perf_stop_text(mut srv)
+            srv.log_line(msg)
+        }
+    }
     extra_tick_schedules(mut srv)
 }
 
 priv fn extra_op_level(srv: ServerState, conn_raw: u64) -> u8 {
     // Connection id 0 is the console/RCON sender, which has owner permissions.
-    if conn_raw == 0u64 {
-        return 4u8
+    let base: u8 = if conn_raw == 0u64 {
+        4u8
+    } else {
+        match srv.sessions.get_view(conn_raw) {
+            .Some(s) => ac_op_level(srv, s),
+            .None => 0u8,
+        }
     }
-    match srv.sessions.get_view(conn_raw) {
-        .Some(s) => ac_op_level(srv, s),
-        .None => 0u8,
-    }
+    if srv.extra.debug_permission_capped && base > 2u8 { 2u8 } else { base }
 }
 
 priv fn extra_find_conn_by_name(srv: ServerState, name: str) -> u64 {
@@ -2049,7 +2109,9 @@ priv fn extra_exec_function(
                 }
                 b.finish()
             }
-            let _ = execute_command_line(
+            let trace_active = srv.extra.debug_trace_active
+            let trace_raw = if trace_active { line.clone() } else { "" }
+            let (line_result, _line_ok) = execute_command_line(
                 mut srv,
                 xb_net.ConnId { raw: conn_raw },
                 player_name,
@@ -2062,6 +2124,16 @@ priv fn extra_exec_function(
                 is_console,
                 true,
             )
+            if trace_active && srv.extra.debug_trace_active {
+                srv.extra.debug_trace_count += 1u32
+                if srv.extra.debug_trace_lines.len() < 512u64 {
+                    let rl = std.f64.min(trace_raw.len().to_f64(), 240.0f64).to_u64()
+                    let ol = std.f64.min(line_result.len().to_f64(), 160.0f64).to_u64()
+                    let shown = if rl > 0u64 { trace_raw[0u64..rl].clone() } else { "".clone() }
+                    let res = if ol > 0u64 { line_result[0u64..ol].clone() } else { "".clone() }
+                    srv.extra.debug_trace_lines.push("$shown -> $res")
+                }
+            }
         }
     }
     let failed = srv.extra.func_failed
@@ -3765,6 +3837,145 @@ priv fn extra_profile_lookup_uuid(srv: ServerState, uuid: xb_proto.Uuid) -> Opti
     .None
 }
 
+/// Filename-safe UTC timestamp (`yyyy-MM-dd_HH-mm-ss`) from the server wall clock.
+priv fn extra_cmd_stamp(srv: ServerState) -> str {
+    let base = ac_format_stamp(srv.unix_millis / 1000i64)
+    if base.len() < 19u64 {
+        return "0000-00-00_00-00-00".clone()
+    }
+    let b = std.bytes.Bytes.with_capacity(19u64)
+    for i in 0..19u64 {
+        let c = base.byte(i)
+        if i == 10u64 {
+            b.push_byte(95u8)
+        } else if c == 58u8 {
+            b.push_byte(45u8)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.into_str_lossy()
+}
+
+/// Picks a non-colliding report filename in `dir`, matching `FileUtil.findAvailableName`
+/// (`name.txt`, then `name-1.txt`, `name-2.txt`, ...).
+priv fn extra_cmd_report_name(dir: str, filename: str) -> (str, str) needs { std.sys.Fs } {
+    let stem = if filename.ends_with(".txt") {
+        filename[0u64..filename.len() - 4u64].clone()
+    } else {
+        filename.clone()
+    }
+    let n: u64 = 0u64
+    while n < 100000u64 {
+        let cand = if n == 0u64 { "${stem}.txt" } else { "${stem}-${n}.txt" }
+        let path = std.path.join(dir, cand.clone())
+        if !extra_fs_exists(path) {
+            return (cand, path)
+        }
+        n += 1u64
+    }
+    (filename.clone(), std.path.join(dir, filename.clone()))
+}
+
+priv fn extra_cmd_write_report(
+    mut srv: ServerState,
+    subdir: str,
+    filename: str,
+    body: str,
+) -> (bool, str) needs { std.sys.Fs } {
+    let d = srv.config.work_dir
+    let base = if d.is_empty() { "." } else { d.clone() }
+    let dir = if base == "." { subdir.clone() } else { std.path.join(base, subdir.clone()) }
+    let (actual, path) = extra_cmd_report_name(dir.clone(), filename)
+    let rel = "$subdir/$actual"
+    let ok = false
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(path.clone(), body)?
+        ok = true
+    } catch {
+        err => {
+            srv.log_line("debug report: cannot write $path: ${std.text.show(err)}")
+            ok = false
+        },
+    }
+    if ok {
+        // Retain at most 64 generated debug/perf reports per server run.
+        srv.extra.debug_report_paths.push(path.clone())
+        while srv.extra.debug_report_paths.len() > 64u64 {
+            if srv.extra.debug_report_paths.try_remove(0u64) is .Some(oldest) {
+                try {
+                    std.sys.Fs.remove(oldest)?
+                } catch {
+                    _ => {},
+                }
+            } else {
+                break
+            }
+        }
+    }
+    (ok, rel)
+}
+
+priv fn extra_perf_elapsed(srv: ServerState) -> (u64, f64, f64) {
+    let ticks_u: u64 = if srv.tick >= srv.extra.perf_start_tick {
+        srv.tick - srv.extra.perf_start_tick
+    } else {
+        0u64
+    }
+    let now_ns = srv.unix_millis * 1_000_000i64
+    let elapsed_ns = if now_ns > srv.extra.perf_start_wall_ns {
+        now_ns - srv.extra.perf_start_wall_ns
+    } else {
+        0i64
+    }
+    let secs = elapsed_ns.to_f64() / 1_000_000_000.0
+    let tps = if secs > 0.0 { ticks_u.to_f64() / secs } else { 0.0f64 }
+    (ticks_u, secs, tps)
+}
+
+priv fn extra_perf_stop_text(mut srv: ServerState) -> str needs { std.sys.Fs } {
+    let (ticks_u, secs, tps) = extra_perf_elapsed(srv)
+    let start_tick = srv.extra.perf_start_tick
+    let now_tick = srv.tick
+    srv.extra.perf_recording = false
+    let stamp = extra_cmd_stamp(srv)
+    let body_b = std.text.Builder.with_capacity(256u64)
+    body_b.push_str("Performance profiling report\n")
+    body_b.push_str("started_tick=$start_tick\n")
+    body_b.push_str("stopped_tick=$now_tick\n")
+    body_b.push_str("ticks=${ticks_u}\n")
+    body_b.push_str("elapsed_seconds=${extra_fixed2(secs)}\n")
+    body_b.push_str("average_tps=${extra_fixed2(tps)}\n")
+    body_b.push_str("players=${srv.play_conns.len()}\n")
+    body_b.push_str("mobs=${srv.stage8.mobs.len()}\n")
+    let body = body_b.finish()
+    let (written, rel) = extra_cmd_write_report(mut srv, "debug", "perf-results-$stamp.txt", body)
+    let stopped = extra_tr_fmt(
+        srv,
+        "commands.perf.stopped",
+        "Stopped performance profiling after %s second(s) and %s tick(s) (%s tick(s) per second)",
+        [extra_fixed2(secs), s7_num(ticks_u), extra_fixed2(tps)],
+    )
+    if written {
+        let saved = extra_tr_fmt(
+            srv,
+            "commands.perf.reportSaved",
+            "Created debug report in %s",
+            [rel],
+        )
+        "$stopped\n$saved"
+    } else {
+        let failed = extra_tr_fmt(
+            srv,
+            "commands.perf.reportFailed",
+            "Failed to create debug report",
+            [],
+        )
+        "$stopped\n$failed"
+    }
+}
+
 pub fn handle_extra_command(
     mut srv: ServerState,
     conn_id: xb_net.ConnId,
@@ -4282,7 +4493,8 @@ pub fn handle_extra_command(
                 return "You do not have permission to use this command"
             }
             access_ensure_loaded(mut srv)
-            ac_prune_expired(mut srv)
+            // Like `StoredUserList.getEntries()`, listing is a read-only view:
+            // never prune or rewrite expired bans from `/banlist`.
             let b = std.text.Builder.with_capacity(128u64)
             let total: u64 = 0u64
             if scope == "" || scope == "players" {
@@ -5727,6 +5939,9 @@ pub fn handle_extra_command(
             if srv.extra.func_depth == 0u32 {
                 return ""
             }
+            if mode == 2 && srv.extra.debug_trace_active {
+                return "Cannot use 'return run' with '/debug function'"
+            }
             if mode == 2 {
                 let is_console = conn_id.raw == 0u64
                 let _ = execute_command_line(
@@ -6451,6 +6666,205 @@ pub fn handle_extra_command(
                     )
                 },
             }
+        },
+        .Debug { action, name } => {
+            if extra_op_level(srv, conn_id.raw) < 3u8 {
+                return "You do not have permission to use this command"
+            }
+            if action == "start" {
+                if srv.extra.debug_profiling {
+                    return extra_tr_fmt(
+                        srv,
+                        "commands.debug.alreadyRunning",
+                        "The tick profiler is already started",
+                        [],
+                    )
+                }
+                srv.extra.debug_profiling = true
+                srv.extra.debug_start_tick = srv.tick
+                srv.extra.debug_start_wall_ns = srv.unix_millis * 1_000_000i64
+                return extra_tr_fmt(srv, "commands.debug.started", "Started tick profiling", [])
+            }
+            if action == "stop" {
+                if !srv.extra.debug_profiling {
+                    return extra_tr_fmt(
+                        srv,
+                        "commands.debug.notRunning",
+                        "The tick profiler hasn't started",
+                        [],
+                    )
+                }
+                let ticks_u: u64 = if srv.tick >= srv.extra.debug_start_tick {
+                    srv.tick - srv.extra.debug_start_tick
+                } else {
+                    0u64
+                }
+                let now_ns = srv.unix_millis * 1_000_000i64
+                let elapsed_ns = if now_ns > srv.extra.debug_start_wall_ns {
+                    now_ns - srv.extra.debug_start_wall_ns
+                } else {
+                    0i64
+                }
+                let secs = elapsed_ns.to_f64() / 1_000_000_000.0
+                let tps = if secs > 0.0 { ticks_u.to_f64() / secs } else { 0.0f64 }
+                let start_tick = srv.extra.debug_start_tick
+                let stamp = extra_cmd_stamp(srv)
+                let body_b = std.text.Builder.with_capacity(256u64)
+                body_b.push_str("Tick profiling report\n")
+                body_b.push_str("started_tick=$start_tick\n")
+                body_b.push_str("stopped_tick=${srv.tick}\n")
+                body_b.push_str("ticks=$ticks_u\n")
+                body_b.push_str("elapsed_ns=$elapsed_ns\n")
+                body_b.push_str("elapsed_seconds=${extra_fixed2(secs)}\n")
+                body_b.push_str("average_tps=${extra_fixed2(tps)}\n")
+                let body = body_b.finish()
+                let (written, rel) = extra_cmd_write_report(mut srv, "debug", "profile-results-$stamp.txt", body)
+                srv.extra.debug_profiling = false
+                let stopped = extra_tr_fmt(
+                    srv,
+                    "commands.debug.stopped",
+                    "Stopped tick profiling after %s second(s) and %s tick(s) (%s tick(s) per second)",
+                    [extra_fixed2(secs), s7_num(ticks_u), extra_fixed2(tps)],
+                )
+                if written {
+                    let saved = extra_tr_fmt(
+                        srv,
+                        "commands.perf.reportSaved",
+                        "Created debug report in %s",
+                        [rel],
+                    )
+                    return "$stopped\n$saved"
+                }
+                let failed = extra_tr_fmt(
+                    srv,
+                    "commands.perf.reportFailed",
+                    "Failed to create debug report",
+                    [],
+                )
+                return "$stopped\n$failed"
+            }
+            // /debug function <name>
+            extra_ensure_packs(mut srv)
+            let fids = extra_function_ids(srv, name.clone())
+            if fids.is_empty() {
+                return extra_tr_fmt(
+                    srv,
+                    "commands.debug.function.unknown",
+                    "Unknown function '%s'",
+                    [name],
+                )
+            }
+            if srv.extra.debug_trace_active {
+                return extra_tr_fmt(
+                    srv,
+                    "commands.debug.function.noRecursion",
+                    "Can't trace from inside of function",
+                    [],
+                )
+            }
+            let n_ids = fids.len()
+            srv.extra.debug_trace_active = true
+            srv.extra.debug_trace_count = 0u32
+            srv.extra.debug_trace_lines.clear()
+            let prev_cap = srv.extra.debug_permission_capped
+            srv.extra.debug_permission_capped = true
+            let is_console = conn_id.raw == 0u64
+            let macro_args = extra_parse_macro_args("")
+            let _ = extra_exec_function(
+                mut srv, fids, conn_id.raw, player_name, px, py, pz, yaw, pitch,
+                is_console, macro_args,
+            )
+            srv.extra.debug_permission_capped = prev_cap
+            srv.extra.debug_trace_active = false
+            let count = srv.extra.debug_trace_count
+            let stamp = extra_cmd_stamp(srv)
+            let file = "function-$stamp.txt"
+            let body_b = std.text.Builder.with_capacity(512u64)
+            body_b.push_str("Function trace for $name\n")
+            body_b.push_str("traced_commands=$count\n")
+            for i in 0..srv.extra.debug_trace_lines.len() {
+                body_b.push_str(srv.extra.debug_trace_lines[i].clone())
+                body_b.push_str("\n")
+            }
+            let body = body_b.finish()
+            let (written, rel) = extra_cmd_write_report(mut srv, "debug", file, body)
+            if !written {
+                return extra_tr_fmt(
+                    srv,
+                    "commands.debug.function.traceFailed",
+                    "Failed to trace function",
+                    [],
+                )
+            }
+            if n_ids == 1u64 {
+                return extra_tr_fmt(
+                    srv,
+                    "commands.debug.function.success.single",
+                    "Traced %s command(s) from function '%s' to output file %s",
+                    [s7_num(count.to_u64()), name, rel],
+                )
+            }
+            extra_tr_fmt(
+                srv,
+                "commands.debug.function.success.multiple",
+                "Traced %s command(s) from %s functions to output file %s",
+                [s7_num(count.to_u64()), s7_num(n_ids), rel],
+            )
+        },
+        .Perf { start } => {
+            if extra_op_level(srv, conn_id.raw) < 4u8 {
+                return "You do not have permission to use this command"
+            }
+            if start {
+                if srv.extra.perf_recording {
+                    return extra_tr_fmt(
+                        srv,
+                        "commands.perf.alreadyRunning",
+                        "The performance profiler is already started",
+                        [],
+                    )
+                }
+                srv.extra.perf_recording = true
+                srv.extra.perf_start_tick = srv.tick
+                srv.extra.perf_start_wall_ns = srv.unix_millis * 1_000_000i64
+                return extra_tr_fmt(
+                    srv,
+                    "commands.perf.started",
+                    "Started a 10-second performance profiling run (use '/perf stop' to stop early)",
+                    [],
+                )
+            }
+            if !srv.extra.perf_recording {
+                return extra_tr_fmt(
+                    srv,
+                    "commands.perf.notRunning",
+                    "The performance profiler hasn't started",
+                    [],
+                )
+            }
+            extra_perf_stop_text(mut srv)
+        },
+        .Jfr { start } => {
+            if extra_op_level(srv, conn_id.raw) < 4u8 {
+                return "You do not have permission to use this command"
+            }
+            srv.extra.jfr_last_start_tick = srv.tick
+            srv.extra.jfr_started = false
+            if start {
+                // Native JvmProfiler.NoOpProfiler: JFR is unavailable without a JVM.
+                return extra_tr_fmt(
+                    srv,
+                    "commands.jfr.start.failed",
+                    "Failed to start JFR profiling",
+                    [],
+                )
+            }
+            extra_tr_fmt(
+                srv,
+                "commands.jfr.dump.failed",
+                "Failed to dump JFR recording: %s",
+                ["Attempted to stop Flight Recorder, but it's not supported on this JVM"],
+            )
         },
         .Unsupported { root, args } => {
             let _ = root

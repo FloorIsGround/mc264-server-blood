@@ -1,0 +1,180 @@
+/// Village POI, gossip, panic/gathering and iron-golem proximity rules.
+/// Pure helpers used by the live server tick; all callers gate queries by the
+/// mob's dimension (`dim`) so Overworld, Nether and End villages never share
+/// beds, workstations, bells, gossip or golem spawn checks.
+namespace xb_mobs
+
+/// Vanilla `AcquirePoi.SCAN_RANGE` (blocks) for homes, job sites and bells.
+pub const VILLAGE_POI_SCAN_RANGE: i32 = 48
+/// `Villager.TIME_SINCE_SLEEPING_FOR_GOLEM_SPAWNING`.
+pub const VILLAGE_GOLEM_SLEEP_WINDOW: u64 = 24000
+/// `VillagerPanicTrigger` calls `spawnGolemIfNeeded(..., 3)`.
+pub const VILLAGE_GOLEM_NEEDED: u64 = 3
+/// Villager `NEAREST_LIVING_ENTITIES`/golem sensor range (follow range 48).
+pub const VILLAGE_GOLEM_NEARBY_RANGE: f64 = 48.0
+/// `GolemSensor.MEMORY_TIME_TO_LIVE` (600 ticks).
+pub const VILLAGE_GOLEM_COOLDOWN_TICKS: u64 = 600
+/// `SpawnUtil.trySpawnMob(type, reason, level, pos, 10, 8, 6, LEGACY_IRON_GOLEM, false)`:
+/// 10 attempts, horizontal range 8, vertical search 6 (13 downward cells).
+pub const VILLAGE_GOLEM_ATTEMPTS: u64 = 10
+pub const VILLAGE_GOLEM_XZ_RANGE: i32 = 8
+pub const VILLAGE_GOLEM_Y_RANGE: i32 = 6
+/// `spawnGolemIfNeeded` counts villagers in the anchor's box inflated by 10.
+pub const VILLAGE_GOLEM_SLEEPER_INFLATE: i32 = 10
+/// Villagers gossip with other villagers within 10 blocks.
+pub const VILLAGE_GOSSIP_RANGE: f64 = 10.0
+/// Minimum ticks between two gossip exchanges for either participant.
+pub const VILLAGE_GOSSIP_COOLDOWN_TICKS: u64 = 1200u64
+/// Maximum gossip topics transferred in one exchange (`GossipContainer.transferFrom(..., 10)`).
+pub const VILLAGE_GOSSIP_TRANSFER_LIMIT: u64 = 10u64
+/// Maximum pair proximity checks performed per server tick.
+pub const VILLAGE_GOSSIP_MAX_PAIRS_PER_TICK: u64 = 16u64
+/// Villagers gather at a meeting-point bell within 48 blocks.
+pub const VILLAGE_BELL_RANGE: f64 = 48.0
+/// Vexes stay within 32 blocks of their bound origin/owner.
+pub const VEX_BOUND_RADIUS: f64 = 32.0
+
+pub fn village_poi_in_range(ax: i32, ay: i32, az: i32, bx: i32, by: i32, bz: i32, radius: i32) -> bool {
+    let dx = (ax - bx).to_i64()
+    let dy = (ay - by).to_i64()
+    let dz = (az - bz).to_i64()
+    dx * dx + dy * dy + dz * dz <= radius.to_i64() * radius.to_i64()
+}
+
+/// Bed POIs are registered at the head half only (`PoiTypes.HOME`).
+pub fn village_bed_part_is_head(part: str) -> bool {
+    part.is_empty() || part == "head"
+}
+
+pub fn village_is_bed_head_block(name: str, part: str) -> bool {
+    name.ends_with("_bed") && village_bed_part_is_head(part)
+}
+
+pub fn village_is_bell_block(name: str) -> bool {
+    name == "minecraft:bell" || name == "bell" || name.ends_with("_bell")
+}
+
+/// Two claims on the same bed head/foot pair conflict.
+pub fn village_beds_conflict(a: xb_math.BlockPos, b: xb_math.BlockPos) -> bool {
+    if a.y != b.y {
+        return false
+    }
+    let dx = (a.x - b.x).abs()
+    let dz = (a.z - b.z).abs()
+    (dx == 0 && dz == 0) || (dx + dz) == 1
+}
+
+pub fn village_golem_sleeper_eligible(last_slept: u64, now: u64, window: u64) -> bool {
+    now >= last_slept && (now - last_slept) < window
+}
+
+pub fn village_golem_count_enough(sleepers: u64) -> bool {
+    sleepers >= VILLAGE_GOLEM_NEEDED
+}
+
+pub fn village_golem_cooldown_ready(last_attempt: u64, now: u64) -> bool {
+    now >= last_attempt + VILLAGE_GOLEM_COOLDOWN_TICKS
+}
+
+pub fn village_golem_box_contains(
+    ax: f64, ay: f64, az: f64,
+    bx: f64, by: f64, bz: f64,
+) -> bool {
+    let r = VILLAGE_GOLEM_SLEEPER_INFLATE.to_f64()
+    let dx = bx - ax
+    let dy = by - ay
+    let dz = bz - az
+    dx >= -r && dx <= r && dy >= -r && dy <= r && dz >= -r && dz <= r
+}
+
+pub fn village_gossip_in_range(d2: f64) -> bool {
+    d2 <= VILLAGE_GOSSIP_RANGE * VILLAGE_GOSSIP_RANGE
+}
+
+pub fn village_bell_in_range(d2: f64) -> bool {
+    d2 <= VILLAGE_BELL_RANGE * VILLAGE_BELL_RANGE
+}
+
+/// Deterministic village cell key for per-village golem spawn cooldowns.
+pub fn village_golem_cooldown_key(dim: u8, x: f64, z: f64) -> str {
+    let bx = std.i64.div_floor(xb_math.floor_f64(x).to_i64(), 32i64).to_i32()
+    let bz = std.i64.div_floor(xb_math.floor_f64(z).to_i64(), 32i64).to_i32()
+    "${dim}:${bx}:${bz}"
+}
+
+/// `Villager.gossip`: transfers up to 10 higher reputation topics to a nearby
+/// same-dimension villager.
+pub fn village_share_gossip(mut to: VillagerData, from: VillagerData) {
+    let remaining: u64 = VILLAGE_GOSSIP_TRANSFER_LIMIT
+    let k1 = from.gossip_major_positive.keys_view()
+    for i in 0..k1.len() {
+        if remaining == 0u64 { return }
+        let k = k1[i].clone()
+        let v = from.gossip_major_positive.lookup(k.clone()) ?? 0
+        let prev = to.gossip_major_positive.lookup(k.clone()) ?? 0
+        if v > prev {
+            to.gossip_major_positive.insert(k, v)
+            remaining -= 1u64
+        }
+    }
+    let k2 = from.gossip_minor_positive.keys_view()
+    for i in 0..k2.len() {
+        if remaining == 0u64 { return }
+        let k = k2[i].clone()
+        let v = from.gossip_minor_positive.lookup(k.clone()) ?? 0
+        let prev = to.gossip_minor_positive.lookup(k.clone()) ?? 0
+        if v > prev {
+            to.gossip_minor_positive.insert(k, v)
+            remaining -= 1u64
+        }
+    }
+    let k3 = from.gossip_minor_negative.keys_view()
+    for i in 0..k3.len() {
+        if remaining == 0u64 { return }
+        let k = k3[i].clone()
+        let v = from.gossip_minor_negative.lookup(k.clone()) ?? 0
+        let prev = to.gossip_minor_negative.lookup(k.clone()) ?? 0
+        if v > prev {
+            to.gossip_minor_negative.insert(k, v)
+            remaining -= 1u64
+        }
+    }
+    let k4 = from.gossip_trading.keys_view()
+    for i in 0..k4.len() {
+        if remaining == 0u64 { return }
+        let k = k4[i].clone()
+        let v = from.gossip_trading.lookup(k.clone()) ?? 0
+        let prev = to.gossip_trading.lookup(k.clone()) ?? 0
+        if v > prev {
+            to.gossip_trading.insert(k, v)
+            remaining -= 1u64
+        }
+    }
+}
+
+/// Copies only a villager's gossip maps so a reciprocal exchange can use the
+/// pre-exchange snapshot without duplicating gossip merge logic.
+pub fn village_snapshot_gossip(v: VillagerData) -> VillagerData {
+    let out = VillagerData.new(v.profession)
+    let k1 = v.gossip_major_positive.keys_view()
+    for i in 0..k1.len() {
+        let k = k1[i].clone()
+        out.gossip_major_positive.insert(k.clone(), v.gossip_major_positive.lookup(k) ?? 0)
+    }
+    let k2 = v.gossip_minor_positive.keys_view()
+    for i in 0..k2.len() {
+        let k = k2[i].clone()
+        out.gossip_minor_positive.insert(k.clone(), v.gossip_minor_positive.lookup(k) ?? 0)
+    }
+    let k3 = v.gossip_minor_negative.keys_view()
+    for i in 0..k3.len() {
+        let k = k3[i].clone()
+        out.gossip_minor_negative.insert(k.clone(), v.gossip_minor_negative.lookup(k) ?? 0)
+    }
+    let k4 = v.gossip_trading.keys_view()
+    for i in 0..k4.len() {
+        let k = k4[i].clone()
+        out.gossip_trading.insert(k.clone(), v.gossip_trading.lookup(k) ?? 0)
+    }
+    out
+}

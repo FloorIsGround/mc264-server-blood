@@ -7,11 +7,13 @@ namespace xb_server
 
 pub const SMP_VILLAGER_WORK_START: i64 = 2000i64
 pub const SMP_VILLAGER_WORK_END: i64 = 9000i64
-pub const SMP_VILLAGER_SLEEP_START: i64 = 12500i64
+pub const SMP_VILLAGER_MEET_START: i64 = 9000i64
+pub const SMP_VILLAGER_MEET_END: i64 = 11000i64
+pub const SMP_VILLAGER_SLEEP_START: i64 = 12000i64
 pub const SMP_VILLAGER_SLEEP_END: i64 = 24000i64
-pub const SMP_VILLAGER_JOB_RADIUS: i32 = 8
+pub const SMP_VILLAGER_JOB_RADIUS: i32 = 48
 pub const SMP_VILLAGER_FARM_RADIUS: i32 = 5
-pub const SMP_VILLAGER_SLEEP_RADIUS: i32 = 6
+pub const SMP_VILLAGER_SLEEP_RADIUS: i32 = 48
 pub const SMP_VILLAGER_FOOD_TO_BREED: i32 = 12
 pub const SMP_VILLAGER_LOVE_TICKS: u16 = 600u16
 pub const SMP_GOLEM_SLEEP_WINDOW: u64 = 24000u64
@@ -1120,6 +1122,247 @@ priv fn smp_block_is_job_site(srv: ServerState, st: u32) -> bool {
     smp_profession_for_block(name) != .None
 }
 
+priv fn smp_dim_chunk_view(
+    srv: ServerState,
+    dim: u8,
+    pos: xb_math.ChunkPos,
+) -> Option<view xb_world_core.ChunkColumn> {
+    if dim == srv.active_dim {
+        return srv.world.get_chunk_view(pos)
+    }
+    if dim == 1u8 || (dim == 0u8 && srv.active_dim == 1u8) {
+        return srv.stage10.nether_world.get_chunk_view(pos)
+    }
+    srv.stage10.end_world.get_chunk_view(pos)
+}
+
+priv fn smp_state_bed_is_head(srv: ServerState, st: u32) -> bool {
+    if st == 0u32 { return false }
+    let name = smp_state_block_name(srv, st)
+    if !name.ends_with("_bed") { return false }
+    let part = match s6_prop_value(srv, st, "part") {
+        .Some(p) => p,
+        .None => "".clone(),
+    }
+    xb_mobs.village_bed_part_is_head(part)
+}
+
+priv fn smp_poi_state_matches(
+    srv: ServerState,
+    st: u32,
+    mode: u8,
+    want: xb_mobs.VillagerProfession,
+) -> Option<xb_mobs.VillagerProfession> {
+    if st == 0u32 { return .None }
+    let name = smp_state_block_name(srv, st)
+    if mode == 0u8 {
+        let prof = smp_profession_for_block(name)
+        if prof == .None { return .None }
+        if want != .None && prof != want { return .None }
+        return .Some(prof)
+    }
+    if mode == 1u8 {
+        if !xb_mobs.village_is_bed_head_block(name.clone(), {
+            match s6_prop_value(srv, st, "part") {
+                .Some(p) => p,
+                .None => "".clone(),
+            }
+        }) {
+            return .None
+        }
+        return .Some(.None)
+    }
+    if xb_mobs.village_is_bell_block(name) {
+        return .Some(.None)
+    }
+    .None
+}
+
+priv fn smp_poi_claimed_set(
+    srv: ServerState,
+    dim: u8,
+    mode: u8,
+) -> Set<i64> {
+    let claimed: Set<i64> = Set.new()
+    if mode == 2u8 { return claimed }
+    let vkeys = srv.stage8.mobs.villagers.keys_view()
+    for ki in 0..vkeys.len() {
+        let veid = vkeys[ki]
+        let odim = srv.stage8.entity_dims.lookup(veid.cast_signed()) ?? 0u8
+        if odim != dim { continue }
+        if srv.stage8.mobs.villagers.get_view(veid) is .Some(other) {
+            if mode == 1u8 {
+                if other.bed_pos is .Some(q) {
+                    claimed.insert(q.pack_long())
+                    claimed.insert(xb_math.BlockPos.new(q.x + 1, q.y, q.z).pack_long())
+                    claimed.insert(xb_math.BlockPos.new(q.x - 1, q.y, q.z).pack_long())
+                    claimed.insert(xb_math.BlockPos.new(q.x, q.y, q.z + 1).pack_long())
+                    claimed.insert(xb_math.BlockPos.new(q.x, q.y, q.z - 1).pack_long())
+                }
+            } else {
+                if other.job_site is .Some(q) {
+                    claimed.insert(q.pack_long())
+                }
+                if other.potential_job_site is .Some(q) {
+                    claimed.insert(q.pack_long())
+                }
+            }
+        }
+    }
+    claimed
+}
+
+priv fn smp_axis_gap(c: i64, lo: i64, hi: i64) -> i64 {
+    if c < lo { lo - c } else if c > hi { c - hi } else { 0i64 }
+}
+
+/// Chunk-section POI query in `dim` within the vanilla 48-block scan range.
+/// Candidate chunks are sorted by AABB distance, sections are skipped when their
+/// AABB cannot beat `best_d2`, claimed POIs are pre-collected once per query, and
+/// indirect palettes use a 256-bit match mask so the 4096 loop skips non-POI IDs.
+priv fn smp_scan_nearest_poi(
+    srv: ServerState,
+    dim: u8,
+    cx: i32,
+    cy: i32,
+    cz: i32,
+    radius: i32,
+    mode: u8,
+    want: xb_mobs.VillagerProfession,
+) -> Option<(xb_math.BlockPos, xb_mobs.VillagerProfession)> {
+    let best: Option<(xb_math.BlockPos, xb_mobs.VillagerProfession)> = .None
+    let best_d2: i64 = std.i64.MAX
+    let r2 = radius.to_i64() * radius.to_i64()
+    let min_cx = (cx - radius) >> 4
+    let max_cx = (cx + radius) >> 4
+    let min_cz = (cz - radius) >> 4
+    let max_cz = (cz + radius) >> 4
+    let qx = cx.to_i64()
+    let qy = cy.to_i64()
+    let qz = cz.to_i64()
+    let claimed = smp_poi_claimed_set(srv, dim, mode)
+    let chunks: Vec<(i64, i32, i32)> = []
+    for ccx in min_cx..=max_cx {
+        let x0 = ccx.to_i64() * 16i64
+        let ddx = smp_axis_gap(qx, x0, x0 + 15i64)
+        for ccz in min_cz..=max_cz {
+            let z0 = ccz.to_i64() * 16i64
+            let ddz = smp_axis_gap(qz, z0, z0 + 15i64)
+            let hd2 = ddx * ddx + ddz * ddz
+            if hd2 > r2 { continue }
+            chunks.push((hd2, ccx, ccz))
+        }
+    }
+    chunks.sort_by { a, b =>
+        if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal }
+    }
+    for ci in 0..chunks.len() {
+        if chunks[ci].0 >= best_d2 { continue }
+        let ccx = chunks[ci].1
+        let ccz = chunks[ci].2
+        let cp = xb_math.ChunkPos.new(ccx, ccz)
+        let .Some(col) = smp_dim_chunk_view(srv, dim, cp) else { continue }
+        let nsec = col.sections.len()
+        for si in 0..nsec {
+            let base_y = col.min_y + si.to_i32() * 16i32
+            let sy0 = base_y.to_i64()
+            let yy = smp_axis_gap(qy, sy0, sy0 + 15i64)
+            if yy * yy > r2 { continue }
+            let sx0 = ccx.to_i64() * 16i64
+            let sz0 = ccz.to_i64() * 16i64
+            let xx = smp_axis_gap(qx, sx0, sx0 + 15i64)
+            let zz = smp_axis_gap(qz, sz0, sz0 + 15i64)
+            let sec_min_d2 = xx * xx + yy * yy + zz * zz
+            if sec_min_d2 > r2 || sec_min_d2 >= best_d2 { continue }
+            let sec = col.sections[si]
+            if sec.has_only_air() { continue }
+            match sec.blocks {
+                .SingleValue { state } => {
+                    if state == 0u32 { continue }
+                    let .Some(prof) = smp_poi_state_matches(srv, state, mode, want) else { continue }
+                    for n in 0..4096u64 {
+                        let bx = (ccx << 4) + (n & 15u64).to_i32()
+                        let bz = (ccz << 4) + ((n >> 4u64) & 15u64).to_i32()
+                        let by = base_y + (n >> 8u64).to_i32()
+                        let dx = (bx - cx).to_i64()
+                        let dy = (by - cy).to_i64()
+                        let dz = (bz - cz).to_i64()
+                        let d2 = dx * dx + dy * dy + dz * dz
+                        if d2 > r2 || d2 >= best_d2 { continue }
+                        let bp = xb_math.BlockPos.new(bx, by, bz)
+                        if claimed.contains(bp.pack_long()) { continue }
+                        best_d2 = d2
+                        best = .Some((bp, prof))
+                    }
+                },
+                .Indirect { bits, palette, data } => {
+                    let mask: [u64; 4] = [0u64; 4]
+                    let any_match = false
+                    let plen = palette.len()
+                    for pi in 0..plen {
+                        if smp_poi_state_matches(srv, palette[pi], mode, want).is_some() {
+                            if pi < 256u64 {
+                                let wi = pi >> 6u64
+                                mask[wi] = mask[wi] | (1u64 << (pi & 63u64))
+                                any_match = true
+                            }
+                        }
+                    }
+                    if !any_match { continue }
+                    let b32 = bits.to_u32()
+                    let dview = data.view_of()
+                    for n in 0..4096u64 {
+                        let pid: u64 = if bits == 4u8 {
+                            let word = data[n >> 4u64]
+                            (word >> ((n & 15u64) * 4u64)) & 0xFu64
+                        } else {
+                            xb_math.get_packed_u64(b32, dview, n).to_u64()
+                        }
+                        if pid >= plen { continue }
+                        let wi = pid >> 6u64
+                        if (mask[wi] & (1u64 << (pid & 63u64))) == 0u64 { continue }
+                        let st = palette[pid]
+                        if st == 0u32 { continue }
+                        let .Some(prof) = smp_poi_state_matches(srv, st, mode, want) else { continue }
+                        let bx = (ccx << 4) + (n & 15u64).to_i32()
+                        let bz = (ccz << 4) + ((n >> 4u64) & 15u64).to_i32()
+                        let by = base_y + (n >> 8u64).to_i32()
+                        let dx = (bx - cx).to_i64()
+                        let dy = (by - cy).to_i64()
+                        let dz = (bz - cz).to_i64()
+                        let d2 = dx * dx + dy * dy + dz * dz
+                        if d2 > r2 || d2 >= best_d2 { continue }
+                        let bp = xb_math.BlockPos.new(bx, by, bz)
+                        if claimed.contains(bp.pack_long()) { continue }
+                        best_d2 = d2
+                        best = .Some((bp, prof))
+                    }
+                },
+                .Direct { .. } => {
+                    for n in 0..4096u64 {
+                        let st = sec.blocks.get_at(n)
+                        if st == 0u32 { continue }
+                        let .Some(prof) = smp_poi_state_matches(srv, st, mode, want) else { continue }
+                        let bx = (ccx << 4) + (n & 15u64).to_i32()
+                        let bz = (ccz << 4) + ((n >> 4u64) & 15u64).to_i32()
+                        let by = base_y + (n >> 8u64).to_i32()
+                        let dx = (bx - cx).to_i64()
+                        let dy = (by - cy).to_i64()
+                        let dz = (bz - cz).to_i64()
+                        let d2 = dx * dx + dy * dy + dz * dz
+                        if d2 > r2 || d2 >= best_d2 { continue }
+                        let bp = xb_math.BlockPos.new(bx, by, bz)
+                        if claimed.contains(bp.pack_long()) { continue }
+                        best_d2 = d2
+                        best = .Some((bp, prof))
+                    }
+                },
+            }
+        }
+    }
+    best
+}
+
 priv fn smp_scan_job_site(
     srv: ServerState,
     dim: u8,
@@ -1128,62 +1371,21 @@ priv fn smp_scan_job_site(
     cz: i32,
     want: xb_mobs.VillagerProfession,
 ) -> Option<(xb_math.BlockPos, xb_mobs.VillagerProfession)> {
-    let r = SMP_VILLAGER_JOB_RADIUS
-    let best_d2: i32 = 1000000i32
-    let best: Option<(xb_math.BlockPos, xb_mobs.VillagerProfession)> = .None
-    for bx in (cx - r)..=(cx + r) {
-        for bz in (cz - r)..=(cz + r) {
-            for by in (cy - 2)..=(cy + 3) {
-                let bp = xb_math.BlockPos.new(bx, by, bz)
-                let st = s8_dim_block(srv, dim, bp)
-                if st == 0u32 {
-                    continue
-                }
-                let name = smp_state_block_name(srv, st)
-                let prof = smp_profession_for_block(name)
-                if prof == .None {
-                    continue
-                }
-                if want != .None && prof != want {
-                    continue
-                }
-                // A job-site ticket belongs to at most one villager.
-                let taken = false
-                let vkeys = srv.stage8.mobs.villagers.keys_view()
-                for ki in 0..vkeys.len() {
-                    if srv.stage8.mobs.villagers.get_view(vkeys[ki]) is .Some(other) {
-                        match other.job_site {
-                            .Some(q) => if q.x == bx && q.y == by && q.z == bz {
-                                taken = true
-                            },
-                            .None => {},
-                        }
-                        match other.potential_job_site {
-                            .Some(q) => if q.x == bx && q.y == by && q.z == bz {
-                                taken = true
-                            },
-                            .None => {},
-                        }
-                        if taken {
-                            break
-                        }
-                    }
-                }
-                if taken {
-                    continue
-                }
-                let dx = bx - cx
-                let dy = by - cy
-                let dz = bz - cz
-                let d2 = dx * dx + dy * dy + dz * dz
-                if d2 < best_d2 {
-                    best_d2 = d2
-                    best = .Some((bp, prof))
-                }
-            }
-        }
+    smp_scan_nearest_poi(srv, dim, cx, cy, cz, SMP_VILLAGER_JOB_RADIUS, 0u8, want)
+}
+
+priv fn smp_find_nearest_bell(
+    srv: ServerState,
+    dim: u8,
+    cx: i32,
+    cy: i32,
+    cz: i32,
+) -> Option<xb_math.BlockPos> {
+    let radius = xb_mobs.VILLAGE_POI_SCAN_RANGE
+    match smp_scan_nearest_poi(srv, dim, cx, cy, cz, radius, 2u8, .None) {
+        .Some((bp, _)) => .Some(bp),
+        .None => .None,
     }
-    best
 }
 
 priv fn smp_villager_move_toward(
@@ -1275,57 +1477,90 @@ priv fn smp_find_free_bed(
     cy: i32,
     cz: i32,
 ) -> Option<xb_math.BlockPos> {
-    let r = SMP_VILLAGER_SLEEP_RADIUS
-    let best: Option<xb_math.BlockPos> = .None
-    let best_d2 = 1000000i32
-    for bx in (cx - r)..=(cx + r) {
-        for bz in (cz - r)..=(cz + r) {
-            for by in (cy - 2)..=(cy + 1) {
-                let bp = xb_math.BlockPos.new(bx, by, bz)
-                let st = s8_dim_block(srv, dim, bp)
-                if st == 0u32 {
-                    continue
-                }
-                if !smp_state_block_name(srv, st).ends_with("_bed") {
-                    continue
-                }
-                let taken = false
-                let vkeys = srv.stage8.mobs.villagers.keys_view()
-                for ki in 0..vkeys.len() {
-                    if srv.stage8.mobs.villagers.get_view(vkeys[ki]) is .Some(other) {
-                        if other.bed_pos is .Some(q) {
-                            if q.x == bx && q.y == by && q.z == bz {
-                                taken = true
-                            }
-                        }
-                        if taken {
-                            break
-                        }
-                    }
-                }
-                if taken {
-                    continue
-                }
-                let dx = bx - cx
-                let dy = by - cy
-                let dz = bz - cz
-                let d2 = dx * dx + dy * dy + dz * dz
-                if d2 < best_d2 {
-                    best_d2 = d2
-                    best = .Some(bp)
-                }
+    match smp_scan_nearest_poi(srv, dim, cx, cy, cz, SMP_VILLAGER_SLEEP_RADIUS, 1u8, .None) {
+        .Some((bp, _)) => .Some(bp),
+        .None => .None,
+    }
+}
+
+pub const SMP_POI_SCANS_PER_TICK: u32 = 4u32;
+
+priv fn smp_poi_budget_take(mut srv: ServerState) -> bool {
+    if srv.extra.village_poi_scan_tick != srv.tick {
+        srv.extra.village_poi_scan_tick = srv.tick
+        srv.extra.village_poi_scan_count = 0u32
+    }
+    if srv.extra.village_poi_scan_count >= SMP_POI_SCANS_PER_TICK {
+        return false
+    }
+    srv.extra.village_poi_scan_count += 1u32
+    true
+}
+
+/// Clears dead/invalid villagers from the bell-scan and gossip maps and evicts
+/// iron-golem cooldown cells older than the 600-tick sensor TTL.
+priv fn smp_prune_village_state(mut srv: ServerState) {
+    let villager_id = xb_mobs.MobKind.Villager.to_id()
+    if !srv.extra.village_bell_scan_ticks.is_empty() {
+        let keys = srv.extra.village_bell_scan_ticks.keys_view()
+        let dead: Vec<u32> = []
+        for i in 0..keys.len() {
+            let id = keys[i]
+            let alive = match srv.stage8.mobs.row_of(id) {
+                .Some(row) => {
+                    let hv = srv.stage8.mobs.hot.view_of()
+                    row < srv.stage8.mobs.hot.len() && hv.alive[row] && hv.kind_id[row] == villager_id
+                },
+                .None => false,
             }
+            if !alive { dead.push(id) }
+        }
+        for i in 0..dead.len() {
+            let _ = srv.extra.village_bell_scan_ticks.remove(dead[i])
         }
     }
-    best
+    if !srv.extra.village_last_gossip_ticks.is_empty() {
+        let keys = srv.extra.village_last_gossip_ticks.keys_view()
+        let dead: Vec<u32> = []
+        for i in 0..keys.len() {
+            let id = keys[i]
+            let alive = match srv.stage8.mobs.row_of(id) {
+                .Some(row) => {
+                    let hv = srv.stage8.mobs.hot.view_of()
+                    row < srv.stage8.mobs.hot.len() && hv.alive[row] && hv.kind_id[row] == villager_id
+                },
+                .None => false,
+            }
+            if !alive { dead.push(id) }
+        }
+        for i in 0..dead.len() {
+            let _ = srv.extra.village_last_gossip_ticks.remove(dead[i])
+        }
+    }
+    if !srv.extra.village_golem_cooldowns.is_empty() {
+        let keys = srv.extra.village_golem_cooldowns.keys_view()
+        let old: Vec<str> = []
+        for i in 0..keys.len() {
+            let k = keys[i]
+            let last = srv.extra.village_golem_cooldowns.lookup(k.clone()) ?? 0u64
+            if srv.tick >= last && srv.tick - last > xb_mobs.VILLAGE_GOLEM_COOLDOWN_TICKS {
+                old.push(k.clone())
+            }
+        }
+        for i in 0..old.len() {
+            let _ = srv.extra.village_golem_cooldowns.remove(old[i].clone())
+        }
+    }
 }
 
 priv fn smp_tick_villagers(mut srv: ServerState) needs { xb_net.NetTransport } {
+    smp_prune_village_state(mut srv)
     if srv.stage8.mobs.is_empty() {
         return
     }
     let day_time = srv.stage7.world_time.day_time % 24000i64
     let is_work_time = day_time >= SMP_VILLAGER_WORK_START && day_time < SMP_VILLAGER_WORK_END
+    let is_meet_time = day_time >= SMP_VILLAGER_MEET_START && day_time < SMP_VILLAGER_MEET_END
     let is_night_time = day_time >= SMP_VILLAGER_SLEEP_START && day_time < SMP_VILLAGER_SLEEP_END
     let buf = std.mem.replace(mut srv.stage8.smp_ids_buf, [])
     buf.clear()
@@ -1341,8 +1576,10 @@ priv fn smp_tick_villagers(mut srv: ServerState) needs { xb_net.NetTransport } {
             }
         }
     }
-    for bi in 0..buf.len() {
-        let ueid = buf[bi]
+    let nb = buf.len()
+    let loop_start = if nb > 0u64 { (srv.tick % nb) } else { 0u64 }
+    for bi in 0..nb {
+        let ueid = buf[(bi + loop_start) % nb]
         let .Some(row) = srv.stage8.mobs.row_of(ueid) else { continue }
         let hot_len = srv.stage8.mobs.hot.len()
         if row >= hot_len {
@@ -1414,6 +1651,7 @@ priv fn smp_tick_villagers(mut srv: ServerState) needs { xb_net.NetTransport } {
                 // Claim the nearest free job site this villager accepts.
                 if vd.job_site.is_none() && vd.potential_job_site.is_none()
                     && (srv.tick + ueid.to_u64()) % 20u64 == 0u64
+                    && smp_poi_budget_take(mut srv)
                 {
                     if smp_scan_job_site(srv, dim, cx, cy, cz, vd.profession)
                         is .Some((jp, _))
@@ -1494,6 +1732,28 @@ priv fn smp_tick_villagers(mut srv: ServerState) needs { xb_net.NetTransport } {
             }
         }
 
+        // Meeting/gathering: villagers gather at a same-dimension bell POI in
+        // the 9000..11000 meet window instead of standing idle. Scan at most
+        // once every 20 ticks per villager, starting on the first meet tick.
+        if is_meet_time && !srv.stage8.mobs.is_panicking(ueid) {
+            let last_scan = srv.extra.village_bell_scan_ticks.lookup(ueid) ?? 0u64
+            if (last_scan == 0u64 || srv.tick >= last_scan + 20u64)
+                && smp_poi_budget_take(mut srv)
+            {
+                let stamp_tick = if srv.tick == 0u64 { 1u64 } else { srv.tick }
+                srv.extra.village_bell_scan_ticks.insert(ueid, stamp_tick)
+                if smp_find_nearest_bell(srv, dim, cx, cy, cz) is .Some(bell) {
+                    let bdx = (bell.x.to_f64() + 0.5) - mx
+                    let bdz = (bell.z.to_f64() + 0.5) - mz
+                    if bdx * bdx + bdz * bdz > 2.25 {
+                        smp_villager_move_toward(
+                            mut srv, row, bell.x.to_f64() + 0.5, bell.z.to_f64() + 0.5, 0.5,
+                        )
+                    }
+                }
+            }
+        }
+
         // Farmer crop harvesting/replanting.
         if is_work_time && !nitwit {
             let is_farmer = match srv.stage8.mobs.villagers.get_view(ueid) {
@@ -1511,12 +1771,12 @@ priv fn smp_tick_villagers(mut srv: ServerState) needs { xb_net.NetTransport } {
             if srv.stage8.mobs.villagers.get_view(ueid) is .Some(vd) {
                 if vd.bed_pos is .Some(bp) {
                     let st = s8_dim_block(srv, dim, bp)
-                    if st != 0u32 && smp_state_block_name(srv, st).ends_with("_bed") {
+                    if smp_state_bed_is_head(srv, st) {
                         have_bed = true
                     }
                 }
             }
-            if !have_bed {
+            if !have_bed && smp_poi_budget_take(mut srv) {
                 if srv.stage8.mobs.villagers.remove(ueid) is .Some(vd) {
                     if vd.bed_pos is .Some(_) {
                         vd.bed_pos = .None
@@ -1593,117 +1853,179 @@ priv fn smp_tick_villagers(mut srv: ServerState) needs { xb_net.NetTransport } {
     buf.clear()
     srv.stage8.smp_ids_buf = move buf
 
+    if (srv.tick % 10u64) == 0u64 {
+        smp_tick_village_gossip(mut srv)
+    }
+
     // Iron golem spawning (checked every 100 ticks like vanilla).
     if srv.tick > 0u64 && (srv.tick % 100u64) == 0u64 {
         smp_tick_golem_spawn(mut srv)
     }
 }
 
+/// Nearby same-dimension villagers within 10 blocks share gossip/reputation.
+/// Both participants must be off their 1200-tick gossip cooldown; at most 16
+/// pair checks run per tick, and `village_share_gossip` enforces the 10-topic cap.
+priv fn smp_tick_village_gossip(mut srv: ServerState) {
+    if srv.stage8.mobs.villagers.len() < 2u64 { return }
+    let vkeys = srv.stage8.mobs.villagers.keys_view()
+    let ids: Vec<u32> = []
+    for i in 0..vkeys.len() { ids.push(vkeys[i]) }
+    let n = ids.len()
+    if n < 2u64 { return }
+    let checked: u64 = 0u64
+    let max_checks = xb_mobs.VILLAGE_GOSSIP_MAX_PAIRS_PER_TICK
+    srv.extra.village_gossip_checks = 0u64
+    let start = srv.tick % n
+    let oi: u64 = 0u64
+    while oi < n && checked < max_checks {
+        let i = (start + oi) % n
+        let ai = ids[i]
+        let last_a = srv.extra.village_last_gossip_ticks.lookup(ai) ?? 0u64
+        if srv.tick >= last_a + xb_mobs.VILLAGE_GOSSIP_COOLDOWN_TICKS {
+            if srv.stage8.mobs.pos_of(ai) is .Some((ax, ay, az)) {
+                let adim = smp_mob_dim(srv, ai)
+                let j = i + 1u64
+                let gossiped = false
+                while j < n && checked < max_checks && !gossiped {
+                    checked += 1u64
+                    srv.extra.village_gossip_checks = checked
+                    let bi = ids[j]
+                    j += 1u64
+                    let last_b = srv.extra.village_last_gossip_ticks.lookup(bi) ?? 0u64
+                    if srv.tick < last_b + xb_mobs.VILLAGE_GOSSIP_COOLDOWN_TICKS { continue }
+                    if smp_mob_dim(srv, bi) != adim { continue }
+                    let .Some((bx, by, bz)) = srv.stage8.mobs.pos_of(bi) else { continue }
+                    let dx = bx - ax
+                    let dy = by - ay
+                    let dz = bz - az
+                    if !xb_mobs.village_gossip_in_range(dx * dx + dy * dy + dz * dz) { continue }
+                    let .Some(ta) = srv.stage8.mobs.villagers.remove(ai) else { continue }
+                    let .Some(tb) = srv.stage8.mobs.villagers.remove(bi) else {
+                        srv.stage8.mobs.villagers.insert(ai, ta)
+                        continue
+                    }
+                    let a_snap = xb_mobs.village_snapshot_gossip(ta)
+                    xb_mobs.village_share_gossip(mut ta, tb)
+                    xb_mobs.village_share_gossip(mut tb, a_snap)
+                    srv.stage8.mobs.villagers.insert(ai, move ta)
+                    srv.stage8.mobs.villagers.insert(bi, move tb)
+                    srv.extra.village_last_gossip_ticks.insert(ai, srv.tick)
+                    srv.extra.village_last_gossip_ticks.insert(bi, srv.tick)
+                    gossiped = true
+                }
+            }
+        }
+        oi += 1u64
+    }
+}
+
 priv fn smp_tick_golem_spawn(mut srv: ServerState) needs { xb_net.NetTransport } {
+    smp_prune_village_state(mut srv)
     if srv.stage8.mobs.is_empty() {
         return
     }
-    // Count recent sleepers and locate a hostile mob near one of them.
-    let sleeper_buf = std.mem.replace(mut srv.stage8.smp_ids_buf, [])
-    sleeper_buf.clear()
-    let hostiles: Vec<u32> = []
-    let golem_exists = false
+    // Vanilla `Villager.spawnGolemIfNeeded`: only recently-slept villagers
+    // (within 24000 ticks), in the anchor's inflated-10 box, and only in the
+    // same dimension count toward the three-villager threshold. A golem is
+    // suppressed by a same-dimension golem within the villager follow range (48),
+    // not by a golem in another dimension.
+    let villagers: Vec<(u32, u8, f64, f64, f64)> = []
+    let hostiles: Vec<(u8, f64, f64, f64)> = []
+    let golems: Vec<(u8, f64, f64, f64)> = []
     {
         let n = srv.stage8.mobs.hot.len()
         let v = srv.stage8.mobs.hot.view_of()
+        let villager_id = xb_mobs.MobKind.Villager.to_id()
+        let golem_id = xb_mobs.MobKind.IronGolem.to_id()
         for i in 0..n {
-            if !v.alive[i] {
-                continue
-            }
-            if v.kind_id[i] == xb_mobs.MobKind.IronGolem.to_id() {
-                golem_exists = true
-            }
-            if v.kind_id[i] == xb_mobs.MobKind.Villager.to_id() {
-                sleeper_buf.push(v.entity_id[i])
-            }
-        }
-    }
-    if !golem_exists {
-        let cands = std.mem.replace(mut srv.stage8.smp_ids_buf, [])
-        cands.clear()
-        for si in 0..sleeper_buf.len() {
-            let seid = sleeper_buf[si]
-            if srv.stage8.villager_slept.lookup(seid) is .Some(t) {
-                if srv.tick >= t && srv.tick - t < SMP_GOLEM_SLEEP_WINDOW {
-                    cands.push(seid)
+            if !v.alive[i] { continue }
+            let eid = v.entity_id[i]
+            let k = v.kind_id[i]
+            let dim = srv.stage8.entity_dims.lookup(eid.cast_signed()) ?? 0u8
+            if k == villager_id {
+                if srv.stage8.villager_slept.lookup(eid) is .Some(t) {
+                    if xb_mobs.village_golem_sleeper_eligible(t, srv.tick, SMP_GOLEM_SLEEP_WINDOW) {
+                        villagers.push((eid, dim, v.x[i], v.y[i], v.z[i]))
+                    }
+                }
+            } else if k == golem_id {
+                golems.push((dim, v.x[i], v.y[i], v.z[i]))
+            } else if xb_mobs.MobKind.from_id(k) is .Some(mk) {
+                let spec = xb_mobs.mob_spec(mk)
+                if spec.category == .Monster && mk != .Creeper {
+                    hostiles.push((dim, v.x[i], v.y[i], v.z[i]))
                 }
             }
         }
-        sleeper_buf.clear()
-        for ci in 0..cands.len() {
-            sleeper_buf.push(cands[ci])
-        }
-        cands.clear()
-        srv.stage8.smp_ids_buf = move cands
     }
-    if golem_exists {
-        sleeper_buf.clear()
-        srv.stage8.smp_ids_buf = move sleeper_buf
+    if villagers.is_empty() || hostiles.is_empty() {
         return
     }
-    if sleeper_buf.len() < SMP_GOLEM_NEEDED {
-        sleeper_buf.clear()
-        srv.stage8.smp_ids_buf = move sleeper_buf
-        return
-    }
-    {
-        let n = srv.stage8.mobs.hot.len()
-        let v = srv.stage8.mobs.hot.view_of()
-        for i in 0..n {
-            if !v.alive[i] {
-                continue
-            }
-            let .Some(k) = xb_mobs.MobKind.from_id(v.kind_id[i]) else { continue }
-            let okspec = xb_mobs.mob_spec(k)
-            if okspec.category == .Monster && k != .Creeper {
-                hostiles.push(v.entity_id[i])
-            }
-        }
-    }
-    if !hostiles.is_empty() {
-        // Pick a sleeper whose position has a hostile within 16 blocks.
-        let anchor: Option<(u32, f64, f64, f64)> = .None
-        let anchor_dim: u8 = 0u8
-        for si in 0..sleeper_buf.len() {
-            let seid = sleeper_buf[si]
-            let .Some(spos) = srv.stage8.mobs.pos_of(seid) else { continue }
-            for hi in 0..hostiles.len() {
-                let .Some(hpos) = srv.stage8.mobs.pos_of(hostiles[hi]) else { continue }
-                let dx = hpos.0 - spos.0
-                let dy = hpos.1 - spos.1
-                let dz = hpos.2 - spos.2
-                if dx * dx + dy * dy + dz * dz <= 256.0 {
-                    anchor = .Some((seid, spos.0, spos.1, spos.2))
-                    break
-                }
-            }
-            if anchor is .Some(_) {
+    for vi in 0..villagers.len() {
+        let vdim = villagers[vi].1
+        let vx = villagers[vi].2
+        let vy = villagers[vi].3
+        let vz = villagers[vi].4
+        // `VillagerPanicTrigger`: only a villager with a hostile within 16
+        // blocks (same dimension) attempts golem spawning.
+        let threatened = false
+        for hi in 0..hostiles.len() {
+            if hostiles[hi].0 != vdim { continue }
+            let dx = hostiles[hi].1 - vx
+            let dy = hostiles[hi].2 - vy
+            let dz = hostiles[hi].3 - vz
+            if dx * dx + dy * dy + dz * dz <= 256.0 {
+                threatened = true
                 break
             }
         }
-        if anchor is .Some((_, ax, ay, az)) {
-            anchor_dim = srv.stage8.entity_dims.lookup(sleeper_buf[0].cast_signed()) ?? 0u8
-            let acx = floor_to_i32(ax)
-            let acy = floor_to_i32(ay)
-            let acz = floor_to_i32(az)
-            let spot_opt = smp_find_golem_spot(mut srv, anchor_dim, acx, acy, acz)
-            if spot_opt is .Some(spot) {
-                s8_sync_next_id_in(mut srv)
-                let geid = srv.stage8.mobs.spawn_mob(.IronGolem, spot.0, spot.1, spot.2)
-                s8_sync_next_id_out(mut srv)
-                srv.stage8.last_sent_pos.insert(geid, (spot.0, spot.1, spot.2))
-                s8_broadcast_mob_add(mut srv, geid, .IronGolem, spot.0, spot.1, spot.2, 0.0f32, 0.0f32)
+        if !threatened { continue }
+        let sleepers: u64 = 0u64
+        for vj in 0..villagers.len() {
+            if villagers[vj].1 != vdim { continue }
+            if xb_mobs.village_golem_box_contains(
+                vx, vy, vz,
+                villagers[vj].2, villagers[vj].3, villagers[vj].4,
+            ) {
+                sleepers += 1u64
             }
         }
+        if !xb_mobs.village_golem_count_enough(sleepers) { continue }
+        let nearby_golem = false
+        for gi in 0..golems.len() {
+            if golems[gi].0 != vdim { continue }
+            let dx = golems[gi].1 - vx
+            let dy = golems[gi].2 - vy
+            let dz = golems[gi].3 - vz
+            let r = xb_mobs.VILLAGE_GOLEM_NEARBY_RANGE
+            if dx * dx + dy * dy + dz * dz <= r * r {
+                nearby_golem = true
+                break
+            }
+        }
+        if nearby_golem { continue }
+        let key = xb_mobs.village_golem_cooldown_key(vdim, vx, vz)
+        let last = srv.extra.village_golem_cooldowns.lookup(key.clone()) ?? 0u64
+        if last != 0u64 && !xb_mobs.village_golem_cooldown_ready(last, srv.tick) {
+            continue
+        }
+        let acx = floor_to_i32(vx)
+        let acy = floor_to_i32(vy)
+        let acz = floor_to_i32(vz)
+        let .Some(spot) = smp_find_golem_spot(mut srv, vdim, acx, acy, acz) else { continue }
+        s8_sync_next_id_in(mut srv)
+        let geid = srv.stage8.mobs.spawn_mob(.IronGolem, spot.0, spot.1, spot.2)
+        s8_sync_next_id_out(mut srv)
+        s8_set_entity_dim_u8(mut srv, geid.cast_signed(), vdim)
+        s8_register_species_state(mut srv, geid, .IronGolem, vdim, spot.0, spot.1, spot.2)
+        srv.stage8.last_sent_pos.insert(geid, (spot.0, spot.1, spot.2))
+        s8_broadcast_mob_add(mut srv, geid, .IronGolem, spot.0, spot.1, spot.2, 0.0f32, 0.0f32)
+        srv.extra.village_golem_cooldowns.insert(key, srv.tick)
+        golems.push((vdim, spot.0, spot.1, spot.2))
+        // Keep scanning so distinct village cells/dimensions can spawn this pulse.
+        continue
     }
-    sleeper_buf.clear()
-    srv.stage8.smp_ids_buf = move sleeper_buf
-    hostiles.clear()
 }
 
 /// `SpawnUtil.Strategy.LEGACY_IRON_GOLEM`: the support has a solid top face
@@ -1763,16 +2085,18 @@ priv fn smp_find_golem_spot(
     cy: i32,
     cz: i32,
 ) -> Option<(f64, f64, f64)> {
-    // `SpawnUtil.trySpawnMob`: ten random attempts, range XZ 8, range Y 6.
-    for _ in 0..10u64 {
-        let dx = srv.stage8.rng.next_int_bounded(17) - 8
-        let dz = srv.stage8.rng.next_int_bounded(17) - 8
+    // `SpawnUtil.trySpawnMob`: 10 random attempts, range XZ 8, range Y 6.
+    let xz = xb_mobs.VILLAGE_GOLEM_XZ_RANGE
+    let yr = xb_mobs.VILLAGE_GOLEM_Y_RANGE
+    for _ in 0..xb_mobs.VILLAGE_GOLEM_ATTEMPTS {
+        let dx = srv.stage8.rng.next_int_bounded(2i32 * xz + 1i32) - xz
+        let dz = srv.stage8.rng.next_int_bounded(2i32 * xz + 1i32) - xz
         let bx = cx + dx
         let bz = cz + dz
-        let y = cy + 6
+        let y = cy + yr
         // `moveToPossibleSpawnPosition`: walk down from `start.y + 6`; the
         // first iteration tests `start.y + 5` as the support.
-        for dy in 0i32..=12i32 {
+        for dy in 0i32..=(2i32 * yr) {
             let sy = y - 1 - dy
             if smp_golem_support_ok(srv, dim, bx, sy, bz) {
                 return .Some((bx.to_f64() + 0.5, (sy + 1).to_f64(), bz.to_f64() + 0.5))
@@ -3318,6 +3642,200 @@ priv fn smp_bee_find_hive(
     best
 }
 
+/// True when `ueid` names a live player or live mob in `dim`. Never relies on
+/// an absent entity defaulting to dimension 0.
+priv fn smp_entity_alive_in_dim(srv: ServerState, ueid: u32, dim: u8) -> bool {
+    if ueid == 0u32 { return false }
+    let eid = ueid.cast_signed()
+    if find_conn_by_entity_id(srv, eid) is .Some(cid) {
+        if srv.sessions.get_view(cid) is .Some(s) {
+            return !s.vitals.dead && s8_entity_dim_u8(srv, eid) == dim
+        }
+        return false
+    }
+    if srv.stage8.mobs.row_of(ueid) is .Some(row) {
+        let hn = srv.stage8.mobs.hot.len()
+        if row < hn {
+            let hv = srv.stage8.mobs.hot.view_of()
+            return hv.alive[row] && s8_entity_dim_u8(srv, eid) == dim
+        }
+    }
+    false
+}
+
+/// Explicitly binds an Evoker-summoned Vex to its owner, fixed summon-time
+/// `bound_origin`, and 20-tick-multiple limited-life roll (persisting RNG).
+pub fn smp_bind_evoker_vex(
+    mut srv: ServerState,
+    vex_eid: u32,
+    owner_eid: u32,
+    bound: xb_math.BlockPos,
+) {
+    let vr = srv.stage8.nat_rng
+    let st = xb_mobs.vex_summoned_state(owner_eid, bound, mut vr)
+    srv.stage8.nat_rng = vr
+    srv.stage8.hostile_store.vexes.insert(vex_eid, st)
+}
+
+/// Live Ghast/Blaze/Vex wiring. The constant-input `HostileMobStore` helper is
+/// skipped for these species on the server; this pass supplies real world,
+/// terrain, water/rain, target, owner and LOS state to their active controllers.
+priv fn smp_tick_live_flyers(mut srv: ServerState) needs { xb_net.NetTransport } {
+    let g_id = xb_mobs.MobKind.Ghast.to_id()
+    let b_id = xb_mobs.MobKind.Blaze.to_id()
+    let v_id = xb_mobs.MobKind.Vex.to_id()
+    let ids: Vec<u32> = []
+    {
+        let hv = srv.stage8.mobs.hot.view_of()
+        let hn = srv.stage8.mobs.hot.len()
+        for i in 0..hn {
+            if !hv.alive[i] { continue }
+            let k = hv.kind_id[i]
+            if k == g_id || k == b_id || k == v_id {
+                ids.push(hv.entity_id[i])
+            }
+        }
+    }
+    if ids.is_empty() {
+        if !srv.stage8.hostile_store.ghasts.is_empty() { srv.stage8.hostile_store.ghasts.clear() }
+        if !srv.stage8.hostile_store.blazes.is_empty() { srv.stage8.hostile_store.blazes.clear() }
+        if !srv.stage8.hostile_store.vexes.is_empty() { srv.stage8.hostile_store.vexes.clear() }
+        return
+    }
+    // Drop stale sparse entries after death/despawn.
+    let stale: Vec<u32> = []
+    for eid in srv.stage8.hostile_store.ghasts.keys_view() {
+        if !srv.stage8.mobs.contains(eid) { stale.push(eid) }
+    }
+    for i in 0..stale.len() { let _ = srv.stage8.hostile_store.ghasts.remove(stale[i]) }
+    stale.clear()
+    for eid in srv.stage8.hostile_store.blazes.keys_view() {
+        if !srv.stage8.mobs.contains(eid) { stale.push(eid) }
+    }
+    for i in 0..stale.len() { let _ = srv.stage8.hostile_store.blazes.remove(stale[i]) }
+    stale.clear()
+    for eid in srv.stage8.hostile_store.vexes.keys_view() {
+        if !srv.stage8.mobs.contains(eid) { stale.push(eid) }
+    }
+    for i in 0..stale.len() { let _ = srv.stage8.hostile_store.vexes.remove(stale[i]) }
+    stale.clear()
+
+    for idx in 0..ids.len() {
+        let eid = ids[idx]
+        let .Some(row) = srv.stage8.mobs.row_of(eid) else { continue }
+        if row >= srv.stage8.mobs.hot.len() { continue }
+        let .Some((mx, my, mz)) = srv.stage8.mobs.pos_of(eid) else { continue }
+        let .Some(kind) = srv.stage8.mobs.kind_of(eid) else { continue }
+        let dim = smp_mob_dim(srv, eid)
+        if kind == .Ghast {
+            if srv.stage8.mobs.floaters.lookup(eid) is .Some(gs) {
+                srv.stage8.hostile_store.ghasts.insert(eid, gs)
+            } else if srv.stage8.hostile_store.ghasts.lookup(eid) is .Some(gs) {
+                srv.stage8.mobs.floaters.insert(eid, gs)
+            } else {
+                let p = xb_mobs.ghast_clamp_explosion_power(
+                    smp_extra_get_i32(srv, eid, "ExplosionPower") ?? 1i32,
+                )
+                let gs = xb_mobs.GhastState.new(p)
+                srv.stage8.mobs.floaters.insert(eid, gs)
+                srv.stage8.hostile_store.ghasts.insert(eid, gs)
+            }
+        } else if kind == .Blaze {
+            if !srv.stage8.hostile_store.blazes.contains(eid) {
+                srv.stage8.hostile_store.blazes.insert(eid, xb_mobs.BlazeState.new())
+            }
+            let spec = xb_mobs.mob_spec(.Blaze)
+            let in_water = smp_mob_in_waterlike(srv, dim, mx, my, mz, spec.width, spec.height)
+            let in_rain = smp_mob_in_rain(srv, dim, mx, my, mz, spec.height)
+            let dmg = xb_mobs.blaze_environment_damage(dim, in_water, in_rain)
+            if dmg > 0.0f32 {
+                // Water/rain interrupts an active volley and sends the charged=false byte.
+                if srv.stage8.mobs.blaze_shots.remove(eid).is_some() {
+                    send_mob_byte_metadata(mut srv, eid, 16u8, 0u8)
+                }
+                {
+                    let v = srv.stage8.mobs.hot.view_of_mut()
+                    v.attack_cooldown[row] = 0u8
+                }
+                let _ = smp_hurt_mob(mut srv, eid, dmg, .Drown)
+                if !srv.stage8.mobs.contains(eid) { continue }
+            }
+            let .Some(row2) = srv.stage8.mobs.row_of(eid) else { continue }
+            if row2 >= srv.stage8.mobs.hot.len() { continue }
+            let cooldown: u8 = srv.stage8.mobs.hot.view_of().attack_cooldown[row2]
+            let bs = match srv.stage8.hostile_store.blazes.remove(eid) {
+                .Some(s) => s,
+                .None => xb_mobs.BlazeState.new(),
+            }
+            bs.attack_time = cooldown.to_u16()
+            if srv.stage8.mobs.blaze_shots.lookup(eid) is .Some(shots) {
+                bs.charged = true
+                bs.attack_step = if shots < 3u8 { shots + 1u8 } else { 4u8 }
+            } else {
+                bs.charged = false
+                bs.attack_step = 0u8
+            }
+            srv.stage8.hostile_store.blazes.insert(eid, bs)
+        } else if kind == .Vex {
+            let .Some(row0) = srv.stage8.mobs.row_of(eid) else { continue }
+            let vs = match srv.stage8.hostile_store.vexes.remove(eid) {
+                .Some(s) => s,
+                .None => xb_mobs.vex_default_state(),
+            }
+            let owner_valid = vs.owner_id != 0u32
+                && smp_entity_alive_in_dim(srv, vs.owner_id, dim)
+            let owner_target = 0u32
+            if owner_valid {
+                // `bound_origin` is fixed at Evoker summon time; never move it each tick.
+                if srv.stage8.mobs.row_of(vs.owner_id) is .Some(orow) {
+                    if orow < srv.stage8.mobs.hot.len() {
+                        owner_target = srv.stage8.mobs.hot.view_of().target_entity_id[orow]
+                    }
+                }
+            }
+            let cur_target: u32 = if row0 < srv.stage8.mobs.hot.len() {
+                srv.stage8.mobs.hot.view_of().target_entity_id[row0]
+            } else { 0u32 }
+            if xb_mobs.vex_should_copy_owner_target(cur_target, owner_target, owner_valid)
+                && smp_entity_alive_in_dim(srv, owner_target, dim)
+            {
+                if srv.stage8.mobs.row_of(eid) is .Some(rset) {
+                    if rset < srv.stage8.mobs.hot.len() {
+                        let hv = srv.stage8.mobs.hot.view_of_mut()
+                        hv.target_entity_id[rset] = owner_target
+                    }
+                }
+                cur_target = owner_target
+            }
+            // Stay near the fixed bound origin when idle and far away.
+            if cur_target == 0u32 && owner_valid {
+                if vs.bound_origin is .Some(bp) {
+                    let dx = (bp.x.to_f64() + 0.5) - mx
+                    let dy = (bp.y.to_f64() + 0.5) - my
+                    let dz = (bp.z.to_f64() + 0.5) - mz
+                    if xb_mobs.vex_should_recenter(dx * dx + dy * dy + dz * dz, 32.0) {
+                        xb_mobs.mob_walk_to(
+                            mut srv.stage8.mobs, eid,
+                            bp.x.to_f64() + 0.5, bp.y.to_f64() + 0.5, bp.z.to_f64() + 0.5, 0.5,
+                        )
+                    }
+                }
+            }
+            let dmg: f32 = if xb_mobs.vex_has_limited_life(vs) {
+                xb_mobs.vex_tick(mut vs)
+            } else {
+                0.0f32
+            }
+            vs.charging = srv.stage8.mobs.dives.contains(eid)
+            srv.stage8.hostile_store.vexes.insert(eid, vs)
+            if dmg > 0.0f32 {
+                let _ = smp_hurt_mob(mut srv, eid, dmg, .Starve)
+            }
+        }
+    }
+    ids.clear()
+}
+
 priv fn smp_tick_live_breezes(mut srv: ServerState) needs { xb_net.NetTransport } {
     if srv.stage8.hostile_store.breezes.is_empty() {
         return
@@ -4378,6 +4896,28 @@ pub fn s8_register_species_state(
                 srv.stage8.hostile_store.breezes.insert(ueid, xb_mobs.BreezeState.new())
             }
         },
+        .Ghast => {
+            if !srv.stage8.hostile_store.ghasts.contains(ueid) {
+                let p = xb_mobs.ghast_clamp_explosion_power(
+                    smp_extra_get_i32(srv, ueid, "ExplosionPower") ?? 1i32,
+                )
+                let gs = xb_mobs.GhastState.new(p)
+                srv.stage8.mobs.floaters.insert(ueid, gs)
+                srv.stage8.hostile_store.ghasts.insert(ueid, gs)
+            }
+        },
+        .Blaze => {
+            if !srv.stage8.hostile_store.blazes.contains(ueid) {
+                srv.stage8.hostile_store.blazes.insert(ueid, xb_mobs.BlazeState.new())
+            }
+        },
+        .Vex => {
+            if !srv.stage8.hostile_store.vexes.contains(ueid) {
+                // Plain `/summon` Vex: no owner and no limited-life starvation.
+                // Evoker-summoned Vexes are explicitly bound by `et_summon_vexes`.
+                srv.stage8.hostile_store.vexes.insert(ueid, xb_mobs.vex_default_state())
+            }
+        },
         .Bogged => {
             if !srv.stage8.hostile_store.bogged.contains(ueid) {
                 srv.stage8.hostile_store.bogged.insert(ueid, xb_mobs.BoggedState.new(srv.stage8.difficulty == 1u8))
@@ -4921,6 +5461,9 @@ priv fn s8_cat_deter_creepers(mut srv: ServerState) {
 /// Ticks all populated sparse parity stores and materializes emitted events.
 /// Strictly zero heap allocations when all 3 stores are empty.
 pub fn s8_smp_tick_parity_stores(mut srv: ServerState) needs { xb_net.NetTransport } {
+    // Ghast/Blaze/Vex live state is lazily registered by this pass, so run it
+    // before the empty-store fast path (it avoids allocation when none exist).
+    smp_tick_live_flyers(mut srv)
     if srv.stage8.passive_store.is_empty()
         && srv.stage8.hostile_store.is_empty()
         && srv.stage8.ambient_store.is_empty()
@@ -4969,7 +5512,7 @@ pub fn s8_smp_tick_parity_stores(mut srv: ServerState) needs { xb_net.NetTranspo
         let hevs = std.mem.replace(mut srv.stage8.hostile_events_buf, [])
         hevs.clear()
         let is_hard = srv.stage8.difficulty >= 3u8
-        srv.stage8.hostile_store.tick_all_with(true, !is_night, is_hard, true, true, mut srv.stage8.nat_rng, mut hevs)
+        srv.stage8.hostile_store.tick_all_with(true, !is_night, is_hard, true, true, true, mut srv.stage8.nat_rng, mut hevs)
         for i in 0..hevs.len() {
             match hevs[i] {
                 .BreezeLongJump { entity_id, vx, vy, vz } => {

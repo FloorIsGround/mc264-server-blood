@@ -1,0 +1,1000 @@
+/// Wave 9A-2 focused tests: A03 /debug /perf /jfr, N04 expired-ban first attempt,
+/// M16 Ghast/Blaze/Vex live inputs, and M22 village proximity queries.
+namespace xb_server
+
+priv fn p0w9_join_player(
+    mut srv: ServerState,
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    name: str,
+    op: u8,
+) -> xb_net.ConnId needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let id = join_offline_player(mut srv, hub, name)
+    srv.access.loaded = false
+    if srv.sessions.remove(id.raw) is .Some(s0) {
+        let s = s0
+        s.name = name.clone()
+        s.uuid = xb_proto.Uuid.offline_player(name)
+        s.op_level = op
+        s.phase = .Play
+        s.loaded = true
+        srv.sessions.insert(id.raw, s)
+    }
+    id
+}
+
+priv fn p0w9_run_extra(
+    mut srv: ServerState,
+    conn: xb_net.ConnId,
+    player_name: str,
+    raw: str,
+) -> str needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let parsed = xb_commands.parse_extra_command(raw) catch {
+        e => {
+            let _ = e
+            assert false
+            return ""
+        },
+    }
+    let .Some(ps) = srv.sessions.get_view(conn.raw) else { return "" }
+    let px = ps.x
+    let py = ps.y
+    let pz = ps.z
+    let yaw = ps.yaw
+    let pitch = ps.pitch
+    handle_extra_command(mut srv, conn, player_name, px, py, pz, yaw, pitch, move parsed)
+}
+
+priv fn p0w9_find_report(dir: str, prefix: str) -> Option<str> needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return .None }
+    for i in 0..entries.len() {
+        if entries[i].name.starts_with(prefix.clone()) {
+            return .Some(std.path.join(dir, entries[i].name.clone()))
+        }
+    }
+    .None
+}
+
+priv fn p0w9_reports(dir: str, prefix: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let entries = try { std.sys.Fs.list(dir)? } catch { _ => return out }
+    for i in 0..entries.len() {
+        if entries[i].name.starts_with(prefix.clone()) {
+            out.push(entries[i].name.clone())
+        }
+    }
+    out
+}
+
+priv fn p0w9_report_containing(dir: str, prefix: str, needle: str) -> bool needs { std.sys.Fs } {
+    let names = p0w9_reports(dir, prefix)
+    for i in 0..names.len() {
+        let path = std.path.join(dir, names[i].clone())
+        let text = try { std.sys.Fs.read_text(path)? } catch { _ => "".clone() }
+        if text.contains(needle) { return true }
+    }
+    false
+}
+
+priv fn p0w9_count_all_reports(dir: str) -> u64 needs { std.sys.Fs } {
+    p0w9_reports(dir, "profile-results-").len()
+        + p0w9_reports(dir, "perf-results-").len()
+        + p0w9_reports(dir, "function-").len()
+}
+
+priv fn p0w9_golems(srv: ServerState, dim: u8) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let hv = srv.stage8.mobs.hot.view_of()
+    for i in 0..srv.stage8.mobs.hot.len() {
+        if hv.alive[i] && hv.kind_id[i] == xb_mobs.MobKind.IronGolem.to_id() {
+            let eid = hv.entity_id[i]
+            if s8_entity_dim_u8(srv, eid.cast_signed()) == dim { out.push(eid) }
+        }
+    }
+    out
+}
+
+priv fn p0w9_ac_server(dir: str, now_ms: i64) -> ServerState {
+    let cfg = ServerConfig.default()
+    cfg.work_dir = dir.clone()
+    cfg.world_dir = .None
+    let srv = ServerState.minimal(move cfg)
+    srv.unix_millis = now_ms
+    srv
+}
+
+priv fn p0w9_mob_root() -> str needs { std.sys.Env } {
+    std.sys.Env.var("XBEICHEN_VANILLA_DATA") ?? "../.tools/reference/beichen-full-779"
+}
+
+priv fn p0w9_new_chunk(mut srv: ServerState, cx: i32, cz: i32) {
+    let col = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(cx, cz), -64, 24, 0)
+    let _ = srv.world.insert_chunk(move col)
+}
+
+priv fn p0w9_new_nether_chunk(mut srv: ServerState, cx: i32, cz: i32) {
+    let col = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(cx, cz), -64, 24, 0)
+    let _ = srv.stage10.nether_world.insert_chunk(move col)
+}
+
+priv fn p0w9_floor(mut srv: ServerState, y: i32) {
+    let .Some(stone) = resolve_block_state_arg(srv, "minecraft:stone") else {
+        assert false
+        return
+    }
+    for x in 0i32..16 {
+        for z in 0i32..16 {
+            let _ = srv.world.set_block(xb_math.BlockPos.new(x, y, z), stone)
+        }
+    }
+}
+
+priv fn p0w9_set_block(mut srv: ServerState, x: i32, y: i32, z: i32, name: str) -> u32 {
+    let .Some(st) = resolve_block_state_arg(srv, name) else {
+        assert false
+        return 0u32
+    }
+    let _ = srv.world.set_block(xb_math.BlockPos.new(x, y, z), st)
+    st
+}
+
+priv fn p0w9_set_nether_block(mut srv: ServerState, x: i32, y: i32, z: i32, name: str) -> u32 {
+    let .Some(st) = resolve_block_state_arg(srv, name) else {
+        assert false
+        return 0u32
+    }
+    let _ = srv.stage10.nether_world.set_block(xb_math.BlockPos.new(x, y, z), st)
+    st
+}
+
+priv fn p0w9_add_player(
+    mut srv: ServerState,
+    cid: xb_net.ConnId,
+    eid: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+) {
+    let p = Session.new(cid, "loopback")
+    p.phase = .Play
+    p.loaded = true
+    p.name = "W9P${eid}"
+    p.entity_id = eid
+    p.x = x
+    p.y = y
+    p.z = z
+    p.on_ground = true
+    p.vitals.gamemode = .Survival
+    srv.sessions.insert(cid.raw, p)
+    srv.entity_to_conn.insert(eid, cid.raw)
+    let _ = srv.play_conns.insert(cid.raw)
+}
+
+test "P0 wave9a A03 debug perf and jfr command handling" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let cfg = ServerConfig.default()
+        cfg.work_dir = "/w9a".clone()
+        let srv = ServerState.minimal(move cfg)
+        srv.unix_millis = 1700000000000i64
+        srv.extra.packs_scanned = true
+        let admin = p0w9_join_player(mut srv, hub, "Admin", 4u8)
+        let mod3 = p0w9_join_player(mut srv, hub, "Mod3", 3u8)
+        let guest = p0w9_join_player(mut srv, hub, "Guest", 0u8)
+
+        // Parser accepts all subcommands and rejects unknown ones.
+        let p_start = xb_commands.parse_extra_command("debug start") catch { _ => xb_commands.ExtraCommand.Unsupported { root: "parse-failed".clone(), args: "".clone() } }
+        match p_start {
+            .Debug { action, name: _ } => assert action == "start",
+            _ => assert false,
+        }
+        let p_stop = xb_commands.parse_extra_command("debug stop") catch { _ => xb_commands.ExtraCommand.Unsupported { root: "parse-failed".clone(), args: "".clone() } }
+        match p_stop {
+            .Debug { action, name: _ } => assert action == "stop",
+            _ => assert false,
+        }
+        let p_fn = xb_commands.parse_extra_command("debug function test:one") catch { _ => xb_commands.ExtraCommand.Unsupported { root: "parse-failed".clone(), args: "".clone() } }
+        match p_fn {
+            .Debug { action, name } => assert action == "function" && name == "test:one",
+            _ => assert false,
+        }
+        let p_perf = xb_commands.parse_extra_command("perf start") catch { _ => xb_commands.ExtraCommand.Unsupported { root: "parse-failed".clone(), args: "".clone() } }
+        match p_perf {
+            .Perf { start } => assert start,
+            _ => assert false,
+        }
+        let p_jfr = xb_commands.parse_extra_command("jfr stop") catch { _ => xb_commands.ExtraCommand.Unsupported { root: "parse-failed".clone(), args: "".clone() } }
+        match p_jfr {
+            .Jfr { start } => assert !start,
+            _ => assert false,
+        }
+        let bad_debug: bool = try { let _ = xb_commands.parse_extra_command("debug bogus")?; false } catch { _ => true }
+        let bad_perf: bool = try { let _ = xb_commands.parse_extra_command("perf bogus")?; false } catch { _ => true }
+        let bad_jfr: bool = try { let _ = xb_commands.parse_extra_command("jfr bogus")?; false } catch { _ => true }
+        assert bad_debug && bad_perf && bad_jfr
+
+        // Permission gating (debug 3, perf/jfr 4) and unknown subcommand tree errors.
+        assert p0w9_run_extra(mut srv, guest, "Guest", "debug start") == "You do not have permission to use this command"
+        assert p0w9_run_extra(mut srv, guest, "Guest", "perf start") == "You do not have permission to use this command"
+        assert p0w9_run_extra(mut srv, guest, "Guest", "jfr start") == "You do not have permission to use this command"
+        assert p0w9_run_extra(mut srv, mod3, "Mod3", "perf start") == "You do not have permission to use this command"
+        assert p0w9_run_extra(mut srv, mod3, "Mod3", "jfr start") == "You do not have permission to use this command"
+
+        // /debug start/stop: tick profiler session, duplicate/not-running errors and bounded report.
+        assert p0w9_run_extra(mut srv, mod3, "Mod3", "debug stop") == "The tick profiler hasn't started"
+        srv.tick = 100u64
+        assert p0w9_run_extra(mut srv, mod3, "Mod3", "debug start") == "Started tick profiling"
+        assert p0w9_run_extra(mut srv, mod3, "Mod3", "debug start") == "The tick profiler is already started"
+        srv.tick = 140u64
+        srv.unix_millis += 2000i64
+        let ds = p0w9_run_extra(mut srv, mod3, "Mod3", "debug stop")
+        assert ds.contains("Stopped tick profiling after 2.00 second(s) and 40 tick(s) (20.00 tick(s) per second)")
+        assert !srv.extra.debug_profiling
+        let prof_path = p0w9_find_report("/w9a/debug", "profile-results-") ?? ""
+        assert !prof_path.is_empty()
+        let prof_text = std.sys.Fs.read_text(prof_path) catch { _ => "".clone() }
+        assert prof_text.contains("ticks=40") && prof_text.contains("average_tps=20.0")
+        assert prof_text.len() <= 4096u64
+
+        // /debug function traces executed command lines into debug/function-<stamp>.txt.
+        srv.extra.funcs.insert("w9:one".clone(), ["say hello".clone(), "say world".clone()])
+        let df = p0w9_run_extra(mut srv, mod3, "Mod3", "debug function w9:one")
+        assert df.contains("Traced 2 command(s) from function 'w9:one'")
+        assert !srv.extra.debug_trace_active
+        let trace_path = p0w9_find_report("/w9a/debug", "function-") ?? ""
+        assert !trace_path.is_empty()
+        let trace_text = std.sys.Fs.read_text(trace_path) catch { _ => "".clone() }
+        assert trace_text.contains("traced_commands=2")
+        let miss = p0w9_run_extra(mut srv, mod3, "Mod3", "debug function w9:none")
+        assert miss == "Unknown function 'w9:none'"
+
+        // Traced functions run capped at GAMEMASTER (2): op-level-3 commands fail.
+        srv.extra.funcs.insert("w9:esc".clone(), ["debug start".clone(), "stop".clone()])
+        let esc = p0w9_run_extra(mut srv, admin, "Admin", "debug function w9:esc")
+        assert esc.contains("Traced 2 command(s)")
+        assert !srv.extra.debug_profiling && !srv.should_stop
+        assert p0w9_report_containing("/w9a/debug", "function-", "Unknown or incomplete command")
+        // `return run` chaining is rejected during `/debug function`.
+        srv.extra.funcs.insert("w9:rr".clone(), ["return run stop".clone()])
+        let rr = p0w9_run_extra(mut srv, mod3, "Mod3", "debug function w9:rr")
+        assert rr.contains("Traced 1 command(s)") && !srv.should_stop
+        assert p0w9_report_containing("/w9a/debug", "function-", "Cannot use 'return run' with '/debug function'")
+
+        // /perf start/stop early summary, report file, duplicate/not-running errors.
+        assert p0w9_run_extra(mut srv, admin, "Admin", "perf stop") == "The performance profiler hasn't started"
+        srv.tick = 200u64
+        let ps = p0w9_run_extra(mut srv, admin, "Admin", "perf start")
+        assert ps == "Started a 10-second performance profiling run (use '/perf stop' to stop early)"
+        assert p0w9_run_extra(mut srv, admin, "Admin", "perf start") == "The performance profiler is already started"
+        srv.tick = 240u64
+        srv.unix_millis += 2000i64
+        let pstop = p0w9_run_extra(mut srv, admin, "Admin", "perf stop")
+        assert pstop.contains("Stopped performance profiling after 2.00 second(s) and 40 tick(s) (20.00 tick(s) per second)")
+        assert pstop.contains("Created debug report in debug/perf-results-")
+        assert !srv.extra.perf_recording
+        assert p0w9_find_report("/w9a/debug", "perf-results-").is_some()
+
+        // /perf auto-stops after 200 ticks even without an explicit stop.
+        srv.tick = 300u64
+        let _ = p0w9_run_extra(mut srv, admin, "Admin", "perf start")
+        srv.tick = 500u64
+        extra_tick(mut srv)
+        assert !srv.extra.perf_recording
+
+        // Native non-JVM /jfr matches JfrCommand's NoOpProfiler messages.
+        srv.tick = 600u64
+        assert p0w9_run_extra(mut srv, admin, "Admin", "jfr start") == "Failed to start JFR profiling"
+        assert p0w9_run_extra(mut srv, admin, "Admin", "jfr stop") == "Failed to dump JFR recording: Attempted to stop Flight Recorder, but it's not supported on this JVM"
+        assert !srv.extra.jfr_started
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 wave9a A03 report filenames retention cap and write failures" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let cfg = ServerConfig.default()
+        cfg.work_dir = "/w9a_rpt".clone()
+        let srv = ServerState.minimal(move cfg)
+        srv.unix_millis = 1700000000000i64
+        srv.tick = 100u64
+        srv.extra.packs_scanned = true
+        let admin = p0w9_join_player(mut srv, hub, "Admin", 4u8)
+        let mod3 = p0w9_join_player(mut srv, hub, "Mod3", 3u8)
+        srv.extra.funcs.insert("w9:one".clone(), ["say one".clone()])
+        // Same-second reports get non-colliding `-1`, `-2` suffixes.
+        assert p0w9_run_extra(mut srv, mod3, "Mod3", "debug function w9:one").contains("Traced 1 command(s)")
+        assert p0w9_run_extra(mut srv, mod3, "Mod3", "debug function w9:one").contains("Traced 1 command(s)")
+        assert p0w9_run_extra(mut srv, mod3, "Mod3", "debug function w9:one").contains("Traced 1 command(s)")
+        let names = p0w9_reports("/w9a_rpt/debug", "function-")
+        assert names.len() == 3u64
+        let has_suffix_1 = false
+        let has_suffix_2 = false
+        for i in 0..names.len() {
+            if names[i].ends_with("-1.txt") { has_suffix_1 = true }
+            if names[i].ends_with("-2.txt") { has_suffix_2 = true }
+        }
+        assert has_suffix_1 && has_suffix_2
+        // Retain at most 64 generated debug/perf report files per server run.
+        for _ in 0..70u64 {
+            assert p0w9_run_extra(mut srv, mod3, "Mod3", "debug start") == "Started tick profiling"
+            let st = p0w9_run_extra(mut srv, mod3, "Mod3", "debug stop")
+            assert st.contains("Created debug report in debug/profile-results-")
+        }
+        assert p0w9_count_all_reports("/w9a_rpt/debug") == 64u64
+
+        // Write failures are reported honestly by /debug stop, /perf stop, and function trace.
+        let _ = try std.sys.Fs.make_dir_all("/w9a_rpt_fail")
+        let _ = try std.sys.write_text("/w9a_rpt_fail/debug", "not a directory")
+        let cfg2 = ServerConfig.default()
+        cfg2.work_dir = "/w9a_rpt_fail".clone()
+        let srv2 = ServerState.minimal(move cfg2)
+        srv2.unix_millis = 1700000000000i64
+        srv2.tick = 100u64
+        srv2.extra.packs_scanned = true
+        let admin2 = p0w9_join_player(mut srv2, hub, "Admin", 4u8)
+        srv2.extra.funcs.insert("w9:one".clone(), ["say one".clone()])
+        assert p0w9_run_extra(mut srv2, admin2, "Admin", "debug start") == "Started tick profiling"
+        let bad_stop = p0w9_run_extra(mut srv2, admin2, "Admin", "debug stop")
+        assert bad_stop.contains("Stopped tick profiling") && bad_stop.contains("Failed to create debug report")
+        let ps = p0w9_run_extra(mut srv2, admin2, "Admin", "perf start")
+        assert ps.contains("Started a 10-second performance profiling run")
+        let bad_perf = p0w9_run_extra(mut srv2, admin2, "Admin", "perf stop")
+        assert bad_perf.contains("Stopped performance profiling") && bad_perf.contains("Failed to create debug report")
+        let bad_fn = p0w9_run_extra(mut srv2, admin2, "Admin", "debug function w9:one")
+        assert bad_fn == "Failed to trace function"
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 wave9a access expired bans first attempt boundary and persisted cleanup" {
+    provide { std.sys.MemFs } {
+        let dir_p = "/w9a_ac_player"
+        let dir_i = "/w9a_ac_ip"
+        let expiry_sec: i64 = 1577836800i64 // 2020-01-01 00:00:00 +0000
+        let stamp = "2020-01-01 00:00:00 +0000"
+        let pu = xb_proto.Uuid.offline_player("ExpiredPlayer")
+        let pkey = pu.to_dashed_str()
+        std.sys.Fs.make_dir_all(dir_p)?
+        std.sys.Fs.make_dir_all(dir_i)?
+
+        // Player ban: load keeps the expired entry, exact second is still active,
+        // one millisecond later the first attempt is refused and pruned, retry admitted.
+        let pjson = "[{\"uuid\":\"$pkey\",\"name\":\"ExpiredPlayer\",\"created\":\"2019-01-01 00:00:00 +0000\",\"source\":\"Console\",\"expires\":\"$stamp\",\"reason\":\"expired-player\"}]\n"
+        std.sys.write_text("$dir_p/banned-players.json", pjson)?
+        std.sys.write_text("$dir_p/banned-ips.json", "[]\n")?
+        let srv = p0w9_ac_server(dir_p, expiry_sec * 1000i64)
+        access_ensure_loaded(mut srv)
+        assert srv.access.banned_players.len() == 1u64
+        assert access_login_denial(mut srv, "ExpiredPlayer", pu, "127.0.0.1:25565").is_some()
+        assert srv.access.banned_players.len() == 1u64
+        srv.unix_millis += 1i64
+        let first = access_login_denial(mut srv, "ExpiredPlayer", pu, "127.0.0.1:25565")
+        assert first is .Some(msg) && msg.contains("expired-player")
+        assert srv.access.banned_players.is_empty()
+        let disk_p = std.sys.Fs.read_text("$dir_p/banned-players.json")?
+        assert !disk_p.contains("ExpiredPlayer")
+        assert access_login_denial(mut srv, "ExpiredPlayer", pu, "127.0.0.1:25565").is_none()
+
+        // IP ban: same exact-boundary and first-attempt semantics, persisted cleanup.
+        let ij = "[{\"ip\":\"192.0.2.44\",\"created\":\"2019-01-01 00:00:00 +0000\",\"source\":\"Console\",\"expires\":\"$stamp\",\"reason\":\"expired-ip\"}]\n"
+        std.sys.write_text("$dir_i/banned-players.json", "[]\n")?
+        std.sys.write_text("$dir_i/banned-ips.json", ij)?
+        let srv_i = p0w9_ac_server(dir_i, expiry_sec * 1000i64)
+        access_ensure_loaded(mut srv_i)
+        let other = xb_proto.Uuid.offline_player("OtherPlayer")
+        assert access_login_denial(mut srv_i, "OtherPlayer", other, "192.0.2.44:25565").is_some()
+        assert srv_i.access.banned_ips.len() == 1u64
+        srv_i.unix_millis += 1i64
+        let first_ip = access_login_denial(mut srv_i, "OtherPlayer", other, "192.0.2.44:25565")
+        assert first_ip is .Some(msg) && msg.contains("expired-ip")
+        assert srv_i.access.banned_ips.is_empty()
+        let disk_i = std.sys.Fs.read_text("$dir_i/banned-ips.json")?
+        assert !disk_i.contains("192.0.2.44")
+        assert access_login_denial(mut srv_i, "OtherPlayer", other, "192.0.2.44:25565").is_none()
+    }
+}
+
+test "P0 wave9a N04 expired bans prune in memory when protected or disk fails" {
+    provide { std.sys.MemFs } {
+        let expiry_sec: i64 = 1577836800i64 // 2020-01-01 00:00:00 +0000
+        let stamp = "2020-01-01 00:00:00 +0000"
+        let now_ms = expiry_sec * 1000i64 + 1i64
+
+        // Protected (unreadable) list: memory still prunes the expired entry and
+        // the second login is admitted while the protected file stays untouched.
+        let dir_p = "/w9a_ac_prot"
+        std.sys.Fs.make_dir_all(dir_p)?
+        let bad = "{not-an-array"
+        std.sys.write_text("$dir_p/banned-players.json", bad)?
+        std.sys.write_text("$dir_p/banned-ips.json", "[]\n")?
+        let srv = p0w9_ac_server(dir_p, now_ms)
+        access_ensure_loaded(mut srv)
+        assert srv.access.bans_protected && srv.access.banned_players.is_empty()
+        let pu = xb_proto.Uuid.offline_player("ProtectedBan")
+        srv.access.banned_players.push(AcBanEntry {
+            raw: "",
+            uuid: pu.to_dashed_str(),
+            name: "ProtectedBan",
+            ip: "",
+            created: "",
+            source: "Console",
+            expires: stamp.clone(),
+            reason: "protected-expired",
+        })
+        let first = access_login_denial(mut srv, "ProtectedBan", pu, "127.0.0.1:25565")
+        assert first is .Some(msg) && msg.contains("protected-expired")
+        assert srv.access.banned_players.is_empty()
+        assert access_login_denial(mut srv, "ProtectedBan", pu, "127.0.0.1:25565").is_none()
+        assert std.sys.Fs.read_text("$dir_p/banned-players.json")? == bad
+
+        // Disk save failure: in-memory player and IP prunes still commit, so the
+        // next attempt succeeds instead of looping forever.
+        let dir_f = "/w9a_ac_fail"
+        std.sys.Fs.make_dir_all(dir_f)?
+        let fu = xb_proto.Uuid.offline_player("DiskFailBan")
+        let fkey = fu.to_dashed_str()
+        let pjson = "[{\"uuid\":\"$fkey\",\"name\":\"DiskFailBan\",\"created\":\"2019-01-01 00:00:00 +0000\",\"source\":\"Console\",\"expires\":\"$stamp\",\"reason\":\"disk-fail-player\"}]\n"
+        let ijson = "[{\"ip\":\"198.51.100.9\",\"created\":\"2019-01-01 00:00:00 +0000\",\"source\":\"Console\",\"expires\":\"$stamp\",\"reason\":\"disk-fail-ip\"}]\n"
+        std.sys.write_text("$dir_f/banned-players.json", pjson)?
+        std.sys.write_text("$dir_f/banned-ips.json", ijson)?
+        let srv_f = p0w9_ac_server(dir_f, now_ms)
+        access_ensure_loaded(mut srv_f)
+        assert srv_f.access.banned_players.len() == 1u64
+        assert srv_f.access.banned_ips.len() == 1u64
+        // Make writes fail by replacing both target files with directories.
+        std.sys.Fs.remove("$dir_f/banned-players.json")?
+        std.sys.Fs.remove("$dir_f/banned-ips.json")?
+        std.sys.Fs.make_dir_all("$dir_f/banned-players.json")?
+        std.sys.Fs.make_dir_all("$dir_f/banned-ips.json")?
+        let ffirst = access_login_denial(mut srv_f, "DiskFailBan", fu, "198.51.100.9:25565")
+        assert ffirst is .Some(msg) && msg.contains("disk-fail-player")
+        assert srv_f.access.banned_players.is_empty()
+        assert srv_f.access.banned_ips.is_empty()
+        assert access_login_denial(mut srv_f, "DiskFailBan", fu, "198.51.100.9:25565").is_none()
+    }
+}
+
+test "P0 wave9a N04 banlist does not prune expired bans on read" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let dir = "/w9a_ac_banlist"
+        let expiry_sec: i64 = 1577836800i64
+        let stamp = "2020-01-01 00:00:00 +0000"
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        let admin_u = xb_proto.Uuid.offline_player("Admin").to_dashed_str()
+        let ban_u = xb_proto.Uuid.offline_player("ExpiredBan").to_dashed_str()
+        let _ = try std.sys.write_text("$dir/ops.json", "[{\"uuid\":\"$admin_u\",\"name\":\"Admin\",\"level\":4}]\n")
+        let pjson = "[{\"uuid\":\"$ban_u\",\"name\":\"ExpiredBan\",\"created\":\"2019-01-01 00:00:00 +0000\",\"source\":\"Console\",\"expires\":\"$stamp\",\"reason\":\"expired-readonly\"}]\n"
+        let _ = try std.sys.write_text("$dir/banned-players.json", pjson)
+        let _ = try std.sys.write_text("$dir/banned-ips.json", "[]\n")
+        let srv = p0w9_ac_server(dir, expiry_sec * 1000i64 + 1i64)
+        let admin = p0w9_join_player(mut srv, hub, "Admin", 4u8)
+        srv.access.loaded = true
+        assert srv.access.banned_players.len() == 1u64
+        let listed = p0w9_run_extra(mut srv, admin, "Admin", "banlist players")
+        assert listed.contains("ExpiredBan")
+        assert srv.access.banned_players.len() == 1u64
+        let disk_ban = try { std.sys.Fs.read_text("$dir/banned-players.json")? } catch { _ => "".clone() }
+        assert disk_ban == pjson
+        // First login still sees the expired entry, refuses, and prunes for retry.
+        let bu = xb_proto.Uuid.offline_player("ExpiredBan")
+        let first = access_login_denial(mut srv, "ExpiredBan", bu, "127.0.0.1:25565")
+        assert first is .Some(msg) && msg.contains("expired-readonly")
+        assert srv.access.banned_players.is_empty()
+        assert access_login_denial(mut srv, "ExpiredBan", bu, "127.0.0.1:25565").is_none()
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 wave9a M16 ghast blaze vex live real inputs" {
+    // Pure environmental/owner helpers.
+    assert xb_mobs.blaze_environment_damage(1u8, false, true) == 0.0f32
+    assert xb_mobs.blaze_environment_damage(0u8, false, true) == 1.0f32
+    assert xb_mobs.blaze_environment_damage(0u8, true, false) == 1.0f32
+    assert xb_mobs.vex_owner_link_valid(true, 1u8, 1u8)
+    assert !xb_mobs.vex_owner_link_valid(true, 1u8, 0u8)
+    assert xb_mobs.vex_should_copy_owner_target(0u32, 7u32, true)
+    assert !xb_mobs.vex_should_copy_owner_target(3u32, 7u32, true)
+    assert xb_mobs.vex_should_recenter(33.0 * 33.0, 32.0)
+    assert !xb_mobs.vex_should_recenter(10.0, 32.0)
+
+    let ghost_store = xb_mobs.HostileMobStore.new()
+    let gs0 = xb_mobs.GhastState.new(1u8)
+    gs0.charge_ticks = 19i16
+    ghost_store.ghasts.insert(77u32, gs0)
+    let rng = xb_rng.LegacyRandom.new(5)
+    let evs: Vec<xb_mobs.HostileMobEvent> = []
+    ghost_store.tick_all_with(true, false, false, true, true, true, mut rng, mut evs)
+    let gs_after = ghost_store.ghasts.lookup(77u32) ?? xb_mobs.GhastState.new(1u8)
+    assert gs_after.charge_ticks == 19i16
+    assert evs.is_empty()
+
+    provide { std.sys.Host } {
+        let root = p0w9_mob_root()
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let cfg = ServerConfig.default()
+        cfg.world_dir = .None
+        let srv = ServerState.new_live(move cfg, xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay) } {
+            p0w9_new_chunk(mut srv, 0, 0)
+            p0w9_new_nether_chunk(mut srv, 0, 0)
+            p0w9_floor(mut srv, 63)
+            let _ = p0w9_set_block(mut srv, 4, 64, 4, "minecraft:water")
+            let cid = xb_net.client_connect(hub, "loopback")
+            p0w9_add_player(mut srv, cid, 1, 12.5, 64.0, 4.5)
+
+            // Blaze in real water takes water damage and its active volley is interrupted.
+            let .Ok((_, b0)) = summon_mob_raw(mut srv, "minecraft:blaze", 4.5, 64.0, 4.5) else { assert false; return }
+            let bid = b0
+            srv.stage8.mobs.blaze_shots.insert(bid, 1u8)
+            srv.tick = 1u64
+            s8_smp_tick(mut srv)
+            let bhp = srv.stage8.mobs.hp_of(bid) ?? 20.0f32
+            assert bhp < 20.0f32
+            assert !srv.stage8.mobs.blaze_shots.contains(bid)
+            let .Some(bs) = srv.stage8.hostile_store.blazes.get_view(bid) else { assert false; return }
+            assert !bs.charged
+            // A dry Nether blaze takes no rain/water damage.
+            let .Ok((_, b1)) = summon_mob_raw(mut srv, "minecraft:blaze", 8.5, 64.0, 4.5) else { assert false; return }
+            let bid_n = b1
+            s8_set_entity_dim_u8(mut srv, bid_n.cast_signed(), 1u8)
+            srv.stage8.mobs.blaze_shots.insert(bid_n, 0u8)
+            srv.tick = 2u64
+            s8_smp_tick(mut srv)
+            assert (srv.stage8.mobs.hp_of(bid_n) ?? 0.0f32) == 20.0f32
+            assert srv.stage8.mobs.blaze_shots.contains(bid_n)
+
+            // Plain `/summon` Vex has no owner and never starves; an idle nearby Evoker
+            // must not be adopted.
+            let .Ok((_, ev0)) = summon_mob_raw(mut srv, "minecraft:evoker", 5.5, 64.0, 8.5) else { assert false; return }
+            let evid = ev0
+            let .Ok((_, vx0)) = summon_mob_raw(mut srv, "minecraft:vex", 7.5, 64.0, 8.5) else { assert false; return }
+            let vid = vx0
+            let .Some(vs0) = srv.stage8.hostile_store.vexes.get_view(vid) else { assert false; return }
+            assert vs0.owner_id == 0u32
+            assert vs0.bound_origin is .None
+            assert vs0.limited_life_ticks == 0i32
+            if srv.stage8.mobs.row_of(vid) is .Some(vrow) {
+                let hv = srv.stage8.mobs.hot.view_of_mut()
+                hv.target_entity_id[vrow] = 0u32
+            }
+            srv.tick = 3u64
+            s8_smp_tick(mut srv)
+            assert (srv.stage8.mobs.hp_of(vid) ?? 14.0f32) == 14.0f32
+            let .Some(vs_plain) = srv.stage8.hostile_store.vexes.get_view(vid) else { assert false; return }
+            assert vs_plain.limited_life_ticks == 0i32
+
+            // Evoker-summoned Vexes receive owner, fixed bound origin, and
+            // `20 * (30 + nextInt(90))` limited life.
+            et_summon_vexes(mut srv, evid)
+            let evoked_id: u32 = 0u32
+            {
+                let keys = srv.stage8.hostile_store.vexes.keys_view()
+                for ki in 0..keys.len() {
+                    let id = keys[ki]
+                    if id == vid { continue }
+                    if srv.stage8.hostile_store.vexes.get_view(id) is .Some(vst) {
+                        if vst.owner_id == evid { evoked_id = id }
+                    }
+                }
+            }
+            assert evoked_id != 0u32
+            let .Some(evs0) = srv.stage8.hostile_store.vexes.get_view(evoked_id) else { assert false; return }
+            let life0 = evs0.limited_life_ticks
+            assert evs0.owner_id == evid
+            assert evs0.limited_life_ticks >= 600i32 && evs0.limited_life_ticks <= 2380i32
+            assert evs0.limited_life_ticks % 20i32 == 0i32
+            assert evs0.bound_origin is .Some(ebp) && ebp.x == 5 && ebp.y == 64 && ebp.z == 8
+            // Absent/dead owner target must not be copied.
+            if srv.stage8.mobs.row_of(evid) is .Some(erow) {
+                let hv = srv.stage8.mobs.hot.view_of_mut()
+                hv.target_entity_id[erow] = 999999u32
+            }
+            if srv.stage8.mobs.row_of(evoked_id) is .Some(vrow) {
+                let hv = srv.stage8.mobs.hot.view_of_mut()
+                hv.target_entity_id[vrow] = 0u32
+            }
+            srv.tick = 4u64
+            s8_smp_tick(mut srv)
+            if srv.stage8.mobs.row_of(evoked_id) is .Some(vrow) {
+                assert srv.stage8.mobs.hot.view_of().target_entity_id[vrow] == 0u32
+            }
+            // Live owner target is copied and updates cur_target on the same tick.
+            if srv.stage8.mobs.row_of(evid) is .Some(erow) {
+                let hv = srv.stage8.mobs.hot.view_of_mut()
+                hv.target_entity_id[erow] = 1u32
+            }
+            srv.tick = 5u64
+            s8_smp_tick(mut srv)
+            if srv.stage8.mobs.row_of(evoked_id) is .Some(vrow) {
+                assert srv.stage8.mobs.hot.view_of().target_entity_id[vrow] == 1u32
+            }
+            let .Some(evs1) = srv.stage8.hostile_store.vexes.get_view(evoked_id) else { assert false; return }
+            assert evs1.limited_life_ticks == life0 - 2i32
+            // Limited-life starvation applies only to Evoker-summoned Vexes.
+            let .Some(evs_cur) = srv.stage8.hostile_store.vexes.remove(evoked_id) else { assert false; return }
+            evs_cur.limited_life_ticks = 0i32
+            srv.stage8.hostile_store.vexes.insert(evoked_id, move evs_cur)
+            srv.tick = 6u64
+            s8_smp_tick(mut srv)
+            assert (srv.stage8.mobs.hp_of(evoked_id) ?? 14.0f32) < 14.0f32
+            let .Some(evs2) = srv.stage8.hostile_store.vexes.get_view(evoked_id) else { assert false; return }
+            assert evs2.limited_life_ticks == 20i32
+            assert (srv.stage8.mobs.hp_of(vid) ?? 14.0f32) == 14.0f32
+
+            // Ghast store state seeds the active controller and is not corrupted by
+            // the constant-input helper on the live server path.
+            let .Ok((_, g0)) = summon_mob_raw(mut srv, "minecraft:ghast", 10.5, 70.0, 11.5) else { assert false; return }
+            let ghid = g0
+            let _ = srv.stage8.mobs.floaters.remove(ghid)
+            let _ = srv.stage8.hostile_store.ghasts.remove(ghid)
+            let ginj = xb_mobs.GhastState.new(2u8)
+            ginj.charge_ticks = 17i16
+            srv.stage8.hostile_store.ghasts.insert(ghid, ginj)
+            srv.tick = 4u64
+            s8_smp_tick(mut srv)
+            let .Some(gstore) = srv.stage8.hostile_store.ghasts.get_view(ghid) else { assert false; return }
+            assert gstore.charge_ticks == 17i16
+            let .Some(gcon) = srv.stage8.mobs.floaters.get_view(ghid) else { assert false; return }
+            assert gcon.charge_ticks == 17i16
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "P0 wave9a M22 village proximity helpers" {
+    let a = xb_math.BlockPos.new(4, 64, 4)
+    let b = xb_math.BlockPos.new(5, 64, 4)
+    let c = xb_math.BlockPos.new(4, 64, 4)
+    let d = xb_math.BlockPos.new(6, 64, 4)
+    assert xb_mobs.village_beds_conflict(a, b)
+    assert xb_mobs.village_beds_conflict(a, c)
+    assert !xb_mobs.village_beds_conflict(a, d)
+    assert xb_mobs.village_bed_part_is_head("head")
+    assert xb_mobs.village_bed_part_is_head("")
+    assert !xb_mobs.village_bed_part_is_head("foot")
+    assert xb_mobs.village_is_bed_head_block("minecraft:red_bed", "head")
+    assert !xb_mobs.village_is_bed_head_block("minecraft:red_bed", "foot")
+    assert xb_mobs.village_is_bell_block("minecraft:bell")
+    assert !xb_mobs.village_is_bell_block("minecraft:composter")
+    assert xb_mobs.village_golem_sleeper_eligible(100u64, 24099u64, 24000u64)
+    assert !xb_mobs.village_golem_sleeper_eligible(100u64, 24100u64, 24000u64)
+    assert xb_mobs.village_golem_count_enough(3u64)
+    assert !xb_mobs.village_golem_count_enough(2u64)
+    assert xb_mobs.village_golem_cooldown_ready(100u64, 700u64)
+    assert !xb_mobs.village_golem_cooldown_ready(100u64, 699u64)
+    assert xb_mobs.village_golem_box_contains(0.5, 64.0, 0.5, 10.5, 74.0, -9.5)
+    assert !xb_mobs.village_golem_box_contains(0.5, 64.0, 0.5, 10.6, 64.0, 0.5)
+    assert xb_mobs.village_gossip_in_range(100.0)
+    assert !xb_mobs.village_gossip_in_range(100.01)
+    assert xb_mobs.village_bell_in_range(48.0 * 48.0)
+    assert !xb_mobs.village_bell_in_range(48.1 * 48.1)
+    assert xb_mobs.village_poi_in_range(0, 64, 0, 30, 64, 0, 48)
+    assert !xb_mobs.village_poi_in_range(0, 64, 0, 30, 64, 0, 8)
+    // Negative village cells floor toward -infinity (truncating `/` collides).
+    assert xb_mobs.village_golem_cooldown_key(0u8, -1.0, 0.0) == "0:-1:0"
+    assert xb_mobs.village_golem_cooldown_key(0u8, -33.0, -32.0) == "0:-2:-1"
+    assert xb_mobs.village_golem_cooldown_key(0u8, 31.9, 32.0) == "0:0:1"
+    // Default Vex has no limited life; Ghast power clamps to 1..=255.
+    let vdef = xb_mobs.vex_default_state()
+    assert vdef.owner_id == 0u32 && vdef.bound_origin is .None && vdef.limited_life_ticks == 0i32
+    assert !xb_mobs.vex_has_limited_life(vdef)
+    assert xb_mobs.ghast_clamp_explosion_power(-50) == 1u8
+    assert xb_mobs.ghast_clamp_explosion_power(0) == 1u8
+    assert xb_mobs.ghast_clamp_explosion_power(300) == 255u8
+
+    // Gossip merge helper propagates the higher reputation only.
+    let from = xb_mobs.VillagerData.new(.Farmer)
+    xb_mobs.villager_hurt_by(mut from, "p1")
+    xb_mobs.add_villager_minor_gossip(mut from, "p1", 12)
+    let to = xb_mobs.VillagerData.new(.Farmer)
+    xb_mobs.village_share_gossip(mut to, from)
+    assert xb_mobs.villager_trade_reputation(to, "p1") == -13
+    // A single gossip exchange transfers at most 10 topics.
+    let big_from = xb_mobs.VillagerData.new(.Farmer)
+    let big_to = xb_mobs.VillagerData.new(.Farmer)
+    for i in 0..12u64 {
+        xb_mobs.add_villager_minor_gossip(mut big_from, "topic-${i}", 1)
+    }
+    xb_mobs.village_share_gossip(mut big_to, big_from)
+    assert big_to.gossip_minor_positive.len() == 10u64
+}
+
+test "P0 wave9a M22 poi bell gossip and golem live queries" {
+    provide { std.sys.Host } {
+        let root = p0w9_mob_root()
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let cfg = ServerConfig.default()
+        cfg.world_dir = .None
+        let srv = ServerState.new_live(move cfg, xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay) } {
+            p0w9_new_chunk(mut srv, 0, 0)
+            p0w9_new_chunk(mut srv, 1, 0)
+            p0w9_new_nether_chunk(mut srv, 0, 0)
+            p0w9_floor(mut srv, 63)
+
+            // Beds: only the head POI registers; claims are dimension-gated and
+            // conflicting head/foot claims reserve the pair.
+            let bed_base = p0w9_set_block(mut srv, 4, 64, 4, "minecraft:red_bed")
+            let .Some(bed_head) = s6_state_with_prop(srv, bed_base, "part", "head") else { assert false; return }
+            let _ = srv.world.set_block(xb_math.BlockPos.new(4, 64, 4), bed_head)
+            let foot_base = p0w9_set_block(mut srv, 6, 64, 4, "minecraft:red_bed")
+            let .Some(bed_foot) = s6_state_with_prop(srv, foot_base, "part", "foot") else { assert false; return }
+            let _ = srv.world.set_block(xb_math.BlockPos.new(6, 64, 4), bed_foot)
+
+            let v_ow = srv.stage8.mobs.spawn_villager(.Farmer, 8.5, 64.0, 8.5)
+            let v_nether = srv.stage8.mobs.spawn_villager(.Farmer, 8.5, 64.0, 8.5)
+            s8_set_entity_dim_u8(mut srv, v_nether.cast_signed(), 1u8)
+            // Nether villager claims the same coordinates: must not block Overworld.
+            if srv.stage8.mobs.villagers.remove(v_nether) is .Some(vd0) {
+                let vd = vd0
+                vd.bed_pos = .Some(xb_math.BlockPos.new(4, 64, 4))
+                srv.stage8.mobs.villagers.insert(v_nether, vd)
+            }
+            assert smp_find_free_bed(srv, 0u8, 8, 64, 8) is .Some(bp0) && bp0.x == 4 && bp0.y == 64 && bp0.z == 4
+            // Overworld claim blocks the head and the adjacent foot.
+            if srv.stage8.mobs.villagers.remove(v_ow) is .Some(vd0) {
+                let vd = vd0
+                vd.bed_pos = .Some(xb_math.BlockPos.new(4, 64, 4))
+                srv.stage8.mobs.villagers.insert(v_ow, vd)
+            }
+            assert smp_find_free_bed(srv, 0u8, 8, 64, 8).is_none()
+            // Foot-only block is not a home POI.
+            let _ = srv.world.set_block(xb_math.BlockPos.new(4, 64, 4), 0u32)
+            if srv.stage8.mobs.villagers.remove(v_ow) is .Some(vd0) {
+                let vd = vd0
+                vd.bed_pos = .None
+                srv.stage8.mobs.villagers.insert(v_ow, vd)
+            }
+            assert smp_find_free_bed(srv, 0u8, 6, 64, 4).is_none()
+
+            // Job site scan uses the vanilla 48-block range and ignores Nether claims.
+            let _ = p0w9_set_block(mut srv, 30, 64, 4, "minecraft:composter")
+            let v_ow2 = srv.stage8.mobs.spawn_villager(.None, 8.5, 64.0, 8.5)
+            s8_set_entity_dim_u8(mut srv, v_ow2.cast_signed(), 0u8)
+            if srv.stage8.mobs.villagers.remove(v_nether) is .Some(vd0) {
+                let vd = vd0
+                vd.job_site = .None
+                vd.potential_job_site = .Some(xb_math.BlockPos.new(30, 64, 4))
+                srv.stage8.mobs.villagers.insert(v_nether, vd)
+            }
+            let found_far = smp_scan_job_site(srv, 0u8, 8, 64, 8, .Farmer)
+            assert found_far is .Some(jp0) && jp0.0.x == 30 && jp0.0.y == 64 && jp0.0.z == 4
+            if srv.stage8.mobs.villagers.remove(v_ow2) is .Some(vd0) {
+                let vd = vd0
+                vd.potential_job_site = .Some(xb_math.BlockPos.new(30, 64, 4))
+                srv.stage8.mobs.villagers.insert(v_ow2, vd)
+            }
+            assert smp_scan_job_site(srv, 0u8, 8, 64, 8, .Farmer).is_none()
+
+            // Bell POI: same-dimension 48-block query, never the other dimension's bell.
+            let _ = p0w9_set_block(mut srv, 10, 64, 10, "minecraft:bell")
+            let _ = p0w9_set_nether_block(mut srv, 12, 64, 12, "minecraft:bell")
+            assert smp_find_nearest_bell(srv, 0u8, 4, 64, 4) is .Some(bell0) && bell0.x == 10 && bell0.z == 10
+            assert smp_find_nearest_bell(srv, 1u8, 8, 64, 8) is .Some(bell1) && bell1.x == 12 && bell1.z == 12
+            assert smp_find_nearest_bell(srv, 0u8, -40, 64, -40).is_none()
+
+            // Gossip spreads within 10 blocks in the same dimension only,
+            // honoring the 1200-tick cooldown and 16-pair-per-tick cap.
+            srv.stage8.mobs.villagers.clear()
+            let gv_a = srv.stage8.mobs.spawn_villager(.Farmer, 4.5, 64.0, 20.5)
+            let gv_b = srv.stage8.mobs.spawn_villager(.Farmer, 7.5, 64.0, 20.5)
+            let gv_far = srv.stage8.mobs.spawn_villager(.Farmer, 20.5, 64.0, 20.5)
+            let gv_nether = srv.stage8.mobs.spawn_villager(.Farmer, 5.5, 64.0, 20.5)
+            s8_set_entity_dim_u8(mut srv, gv_nether.cast_signed(), 1u8)
+            if srv.stage8.mobs.villagers.remove(gv_a) is .Some(vd0) {
+                let vd = vd0
+                xb_mobs.villager_hurt_by(mut vd, "player-key")
+                srv.stage8.mobs.villagers.insert(gv_a, vd)
+            }
+            srv.tick = 1200u64
+            smp_tick_village_gossip(mut srv)
+            assert srv.extra.village_gossip_checks <= 16u64
+            let b_rep = match srv.stage8.mobs.villagers.get_view(gv_b) {
+                .Some(vd) => xb_mobs.villager_trade_reputation(vd, "player-key"),
+                .None => 0,
+            }
+            let far_rep = match srv.stage8.mobs.villagers.get_view(gv_far) {
+                .Some(vd) => xb_mobs.villager_trade_reputation(vd, "player-key"),
+                .None => 0,
+            }
+            let nether_rep = match srv.stage8.mobs.villagers.get_view(gv_nether) {
+                .Some(vd) => xb_mobs.villager_trade_reputation(vd, "player-key"),
+                .None => 0,
+            }
+            assert b_rep == -25 && far_rep == 0 && nether_rep == 0
+            // Same-tick second exchange is blocked by the 1200-tick cooldown.
+            if srv.stage8.mobs.villagers.remove(gv_a) is .Some(vd0) {
+                let vd = vd0
+                xb_mobs.villager_hurt_by(mut vd, "second-key")
+                srv.stage8.mobs.villagers.insert(gv_a, vd)
+            }
+            smp_tick_village_gossip(mut srv)
+            let b_second_blocked = match srv.stage8.mobs.villagers.get_view(gv_b) {
+                .Some(vd) => xb_mobs.villager_trade_reputation(vd, "second-key"),
+                .None => 0,
+            }
+            assert b_second_blocked == 0
+            srv.tick = 2400u64
+            smp_tick_village_gossip(mut srv)
+            let b_second = match srv.stage8.mobs.villagers.get_view(gv_b) {
+                .Some(vd) => xb_mobs.villager_trade_reputation(vd, "second-key"),
+                .None => 0,
+            }
+            assert b_second == -25
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "P0 wave9a M22 poi scan budget claimed set mask and map pruning" {
+    provide { std.sys.Host } {
+        let root = p0w9_mob_root()
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let cfg = ServerConfig.default()
+        cfg.world_dir = .None
+        let srv = ServerState.new_live(move cfg, xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay) } {
+            p0w9_new_chunk(mut srv, 0, 0)
+            p0w9_floor(mut srv, 63)
+            // Build a multi-state Indirect section palette containing non-POI blocks.
+            let decor = [
+                "minecraft:dirt", "minecraft:oak_planks", "minecraft:sand", "minecraft:gravel",
+                "minecraft:glass", "minecraft:cobblestone", "minecraft:oak_log", "minecraft:stone_bricks",
+            ]
+            for i in 0..decor.len() {
+                let _ = p0w9_set_block(mut srv, (2 + i.to_i32()), 64, 2, decor[i].clone())
+            }
+            let _ = p0w9_set_block(mut srv, 11, 64, 11, "minecraft:composter")
+            let v0 = srv.stage8.mobs.spawn_villager(.Nitwit, 4.5, 64.0, 18.5)
+            if srv.stage8.mobs.villagers.remove(v0) is .Some(vd0) {
+                let vd = vd0
+                vd.job_site = .Some(xb_math.BlockPos.new(11, 64, 11))
+                srv.stage8.mobs.villagers.insert(v0, vd)
+            }
+            // Claimed POIs are collected once before scanning and skip the composter.
+            let claimed = smp_poi_claimed_set(srv, 0u8, 0u8)
+            assert claimed.contains(xb_math.BlockPos.new(11, 64, 11).pack_long())
+            assert smp_scan_job_site(srv, 0u8, 4, 64, 4, .Farmer).is_none()
+            if srv.stage8.mobs.villagers.remove(v0) is .Some(vd0) {
+                let vd = vd0
+                vd.job_site = .None
+                srv.stage8.mobs.villagers.insert(v0, vd)
+            }
+            let found = smp_scan_job_site(srv, 0u8, 4, 64, 4, .Farmer)
+            assert found is .Some(jp) && jp.0.x == 11 && jp.0.y == 64 && jp.0.z == 11
+
+            // Global POI scan budget: at most 4 villager scans per tick, round-robin.
+            for i in 0..8u64 {
+                let _ = srv.stage8.mobs.spawn_villager(
+                    .Nitwit, 2.5 + i.to_f64() * 1.5, 64.0, 22.5,
+                )
+            }
+            srv.stage7.world_time.day_time = 9500i64
+            srv.tick = 2000u64
+            s8_smp_tick(mut srv)
+            assert srv.extra.village_poi_scan_count == 4u32
+            assert srv.extra.village_bell_scan_ticks.len() == 4u64
+            srv.tick = 2001u64
+            s8_smp_tick(mut srv)
+            assert srv.extra.village_poi_scan_count == 4u32
+            assert srv.extra.village_bell_scan_ticks.len() == 8u64
+
+            // Dead villager map entries and >600-tick golem cooldowns are pruned.
+            srv.extra.village_bell_scan_ticks.insert(999999u32, 10u64)
+            srv.extra.village_last_gossip_ticks.insert(999998u32, 10u64)
+            srv.tick = 3000u64
+            srv.extra.village_golem_cooldowns.insert("old-cell".clone(), 2300u64)
+            srv.extra.village_golem_cooldowns.insert("fresh-cell".clone(), 2800u64)
+            s8_smp_tick(mut srv)
+            assert !srv.extra.village_bell_scan_ticks.contains(999999u32)
+            assert !srv.extra.village_last_gossip_ticks.contains(999998u32)
+            assert !srv.extra.village_golem_cooldowns.contains("old-cell".clone())
+            assert srv.extra.village_golem_cooldowns.contains("fresh-cell".clone())
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "P0 wave9a M22 iron golem spawn dimension cooldown and nearby check" {
+    provide { std.sys.Host } {
+        let root = p0w9_mob_root()
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let cfg = ServerConfig.default()
+        cfg.world_dir = .None
+        let srv = ServerState.new_live(move cfg, xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay) } {
+            p0w9_new_chunk(mut srv, 0, 0)
+            p0w9_new_nether_chunk(mut srv, 0, 0)
+            let v1 = srv.stage8.mobs.spawn_villager(.Farmer, 7.5, 64.0, 8.5)
+            let v2 = srv.stage8.mobs.spawn_villager(.Farmer, 8.5, 64.0, 8.5)
+            let v3 = srv.stage8.mobs.spawn_villager(.Farmer, 9.5, 64.0, 8.5)
+            let _ = srv.stage8.mobs.spawn_mob(.Zombie, 12.5, 64.0, 8.5)
+            // A Nether golem at the same coordinates must not suppress Overworld spawning.
+            let nether_golem0 = srv.stage8.mobs.spawn_mob(.IronGolem, 8.5, 64.0, 8.5)
+            s8_set_entity_dim_u8(mut srv, nether_golem0.cast_signed(), 1u8)
+            // No support block yet: spot search fails and MUST NOT arm the cooldown.
+            srv.tick = 100u64
+            srv.stage8.villager_slept.insert(v1, 100u64)
+            srv.stage8.villager_slept.insert(v2, 100u64)
+            srv.stage8.villager_slept.insert(v3, 100u64)
+            s8_smp_tick(mut srv)
+            assert p0w9_golems(srv, 0u8).is_empty()
+            let ow_key = xb_mobs.village_golem_cooldown_key(0u8, 7.5, 8.5)
+            assert !srv.extra.village_golem_cooldowns.contains(ow_key.clone())
+
+            // With a floor, Overworld spawns despite the Nether golem, and a distinct
+            // Nether village cell can spawn on the same pulse (no blanket `break`).
+            p0w9_floor(mut srv, 63)
+            for x in 0i32..16 {
+                for z in 0i32..16 {
+                    let _ = p0w9_set_nether_block(mut srv, x, 63, z, "minecraft:stone")
+                }
+            }
+            let nv1 = srv.stage8.mobs.spawn_villager(.Farmer, 7.5, 64.0, 8.5)
+            let nv2 = srv.stage8.mobs.spawn_villager(.Farmer, 8.5, 64.0, 8.5)
+            let nv3 = srv.stage8.mobs.spawn_villager(.Farmer, 9.5, 64.0, 8.5)
+            s8_set_entity_dim_u8(mut srv, nv1.cast_signed(), 1u8)
+            s8_set_entity_dim_u8(mut srv, nv2.cast_signed(), 1u8)
+            s8_set_entity_dim_u8(mut srv, nv3.cast_signed(), 1u8)
+            let nz = srv.stage8.mobs.spawn_mob(.Zombie, 12.5, 64.0, 8.5)
+            s8_set_entity_dim_u8(mut srv, nz.cast_signed(), 1u8)
+            // Remove the pre-existing Nether golem so the Nether village can spawn too.
+            let _ = srv.stage8.mobs.despawn_mob(nether_golem0)
+            s8_cleanup_entity_state(mut srv, nether_golem0.cast_signed())
+            srv.tick = 200u64
+            for id in [v1, v2, v3, nv1, nv2, nv3] {
+                srv.stage8.villager_slept.insert(id, 200u64)
+            }
+            s8_smp_tick(mut srv)
+            let ow_golems = p0w9_golems(srv, 0u8)
+            let nether_golems = p0w9_golems(srv, 1u8)
+            assert ow_golems.len() == 1u64
+            assert nether_golems.len() == 1u64
+            assert srv.extra.village_golem_cooldowns.contains(ow_key.clone())
+            let nether_key = xb_mobs.village_golem_cooldown_key(1u8, 7.5, 8.5)
+            assert srv.extra.village_golem_cooldowns.contains(nether_key)
+            let spawned_id = ow_golems[0]
+            let spawned_nid = nether_golems[0]
+            let _ = srv.stage8.mobs.despawn_mob(spawned_id)
+            s8_cleanup_entity_state(mut srv, spawned_id.cast_signed())
+            let _ = srv.stage8.mobs.despawn_mob(spawned_nid)
+            s8_cleanup_entity_state(mut srv, spawned_nid.cast_signed())
+            // Same-sleeper sets within the 600-tick cooldown cannot spawn again.
+            srv.tick = 300u64
+            for id in [v1, v2, v3, nv1, nv2, nv3] {
+                srv.stage8.villager_slept.insert(id, 300u64)
+            }
+            s8_smp_tick(mut srv)
+            assert p0w9_golems(srv, 0u8).is_empty()
+            assert p0w9_golems(srv, 1u8).is_empty()
+            // After 600 ticks the cooldown expires and fresh golems can spawn.
+            srv.tick = 800u64
+            for id in [v1, v2, v3, nv1, nv2, nv3] {
+                srv.stage8.villager_slept.insert(id, 800u64)
+            }
+            s8_smp_tick(mut srv)
+            assert p0w9_golems(srv, 0u8).len() == 1u64
+            assert p0w9_golems(srv, 1u8).len() == 1u64
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}

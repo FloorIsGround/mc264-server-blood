@@ -218,12 +218,15 @@ pub fn ac_parse_stamp(text: str) -> Option<i64> {
     .Some(days * 86400i64 + hh * 3600i64 + mm * 60i64 + ss - offset_secs)
 }
 
-priv fn ac_ban_expired(expires: str, now: i64) -> bool {
+/// `BanListEntry.hasExpired`: `expires.before(new Date())` with millisecond precision.
+/// The expiry stamp has zero milliseconds, so it expires at the first millisecond after
+/// the stored second, not while the wall clock is still inside that second.
+priv fn ac_ban_expired(expires: str, now_ms: i64) -> bool {
     if expires.is_empty() || expires == AC_FOREVER {
         return false
     }
     if ac_parse_stamp(expires) is .Some(t) {
-        t < now
+        t * 1000i64 < now_ms
     } else {
         false
     }
@@ -951,44 +954,47 @@ pub fn access_ensure_loaded(mut srv: ServerState) needs { std.sys.Fs } {
     // then apply TOML `srv.config.white_list` override when set.
     ac_load_properties(mut srv)
 
-    ac_prune_expired(mut srv)
+    // Expired bans are retained until the first matching login attempt. Java's
+    // `StoredUserList.load()` does not prune; `PlayerList.canPlayerLogin()` checks
+    // membership first and only then prunes through `StoredUserList.get()`.
 }
 
-/// Drops expired bans from disk and memory (committing in memory only on write success).
+/// Drops expired bans from memory unconditionally (MC `StoredUserList.removeExpired`
+/// never blocks in-memory pruning on disk I/O) and best-effort persists writable lists.
+/// A protected list is pruned in memory only; a failed disk save is logged without
+/// rolling back the in-memory prune so expired bans cannot loop on every login.
 pub fn ac_prune_expired(mut srv: ServerState) needs { std.sys.Fs } {
-    let now = ac_now_secs(srv)
+    let now = srv.unix_millis
     let dir = ac_dir(srv)
-    if !srv.access.bans_protected {
-        let p_kept: Vec<AcBanEntry> = []
-        for i in 0..srv.access.banned_players.len() {
-            let e = srv.access.banned_players[i]
-            if !ac_ban_expired(e.expires, now) {
-                p_kept.push(e.clone())
-            }
-        }
-        if p_kept.len() != srv.access.banned_players.len() {
-            let entries = ac_serialize_banned_players(p_kept.view_of())
-            let path = ac_path(srv, AC_BANNED_PLAYERS_FILE)
-            if ac_write_array_ok(dir, path, entries, false, mut srv) {
-                srv.access.banned_players = move p_kept
-            }
+    let p_kept: Vec<AcBanEntry> = []
+    for i in 0..srv.access.banned_players.len() {
+        let e = srv.access.banned_players[i]
+        if !ac_ban_expired(e.expires, now) {
+            p_kept.push(e.clone())
         }
     }
-    if !srv.access.ip_bans_protected {
-        let i_kept: Vec<AcBanEntry> = []
-        for i in 0..srv.access.banned_ips.len() {
-            let e = srv.access.banned_ips[i]
-            if !ac_ban_expired(e.expires, now) {
-                i_kept.push(e.clone())
-            }
+    if p_kept.len() != srv.access.banned_players.len() {
+        if !srv.access.bans_protected {
+            let entries = ac_serialize_banned_players(p_kept.view_of())
+            let path = ac_path(srv, AC_BANNED_PLAYERS_FILE)
+            let _ = ac_write_array_ok(dir, path, entries, false, mut srv)
         }
-        if i_kept.len() != srv.access.banned_ips.len() {
+        srv.access.banned_players = move p_kept
+    }
+    let i_kept: Vec<AcBanEntry> = []
+    for i in 0..srv.access.banned_ips.len() {
+        let e = srv.access.banned_ips[i]
+        if !ac_ban_expired(e.expires, now) {
+            i_kept.push(e.clone())
+        }
+    }
+    if i_kept.len() != srv.access.banned_ips.len() {
+        if !srv.access.ip_bans_protected {
             let entries = ac_serialize_banned_ips(i_kept.view_of())
             let path = ac_path(srv, AC_BANNED_IPS_FILE)
-            if ac_write_array_ok(dir, path, entries, false, mut srv) {
-                srv.access.banned_ips = move i_kept
-            }
+            let _ = ac_write_array_ok(dir, path, entries, false, mut srv)
         }
+        srv.access.banned_ips = move i_kept
     }
 }
 
@@ -1032,21 +1038,18 @@ priv fn ac_is_op_identity(srv: ServerState, uuid_key: str, name: str) -> bool {
 /// legacy `srv.ops` only before `access_ensure_loaded` has run.
 pub fn ac_op_level(srv: ServerState, s: Session) -> u8 {
     let key = ac_uuid_norm(s.uuid.to_dashed_str())
-    let best = ac_op_level_for(srv, key, s.name)
-    if best > 0u8 {
-        return best
-    }
-    if srv.access.loaded {
-        return 0u8
-    }
-    if s.op_level > 0u8 {
-        return s.op_level
-    }
-    if srv.ops.contains(s.name) || srv.ops.contains(s.uuid.to_dashed_str()) {
+    let base: u8 = if ac_op_level_for(srv, key, s.name) > 0u8 {
+        ac_op_level_for(srv, key, s.name)
+    } else if srv.access.loaded {
+        0u8
+    } else if s.op_level > 0u8 {
+        s.op_level
+    } else if srv.ops.contains(s.name) || srv.ops.contains(s.uuid.to_dashed_str()) {
         4u8
     } else {
         0u8
     }
+    if srv.extra.debug_permission_capped && base > 2u8 { 2u8 } else { base }
 }
 
 // A name can change hands. A stored UUID is authoritative whenever it
@@ -1085,7 +1088,7 @@ pub fn ac_whitelisted(srv: ServerState, uuid_key: str, name: str) -> bool {
 }
 
 pub fn ac_player_banned(srv: ServerState, uuid_key: str, name: str) -> bool {
-    let now = ac_now_secs(srv)
+    let now = srv.unix_millis
     for i in 0..srv.access.banned_players.len() {
         let b = srv.access.banned_players[i]
         if ac_ban_expired(b.expires, now) {
@@ -1102,7 +1105,7 @@ pub fn ac_ip_banned(srv: ServerState, ip: str) -> bool {
     if want.is_empty() {
         return false
     }
-    let now = ac_now_secs(srv)
+    let now = srv.unix_millis
     for i in 0..srv.access.banned_ips.len() {
         let b = srv.access.banned_ips[i]
         if ac_ban_expired(b.expires, now) {
@@ -1131,6 +1134,12 @@ pub fn ac_ban_message(ip: bool, reason: str, expires: str) -> str {
 }
 
 /// Login gate (vanilla `PlayerList.canPlayerLogin`): `.Some(text)` refuses.
+///
+/// Java checks membership before `StoredUserList.get()` prunes expired entries.
+/// An already-expired matching entry therefore still refuses the very first login
+/// attempt (Java fails while loading its reason message and closes the connection),
+/// and the expired entry is pruned for the retry. BAM returns the normal ban text and
+/// persists the cleanup so the next attempt is admitted.
 pub fn access_login_denial(
     mut srv: ServerState,
     name: str,
@@ -1138,19 +1147,24 @@ pub fn access_login_denial(
     peer: str,
 ) -> Option<str> needs { std.sys.Fs } {
     access_ensure_loaded(mut srv)
-    ac_prune_expired(mut srv)
-    let now = ac_now_secs(srv)
+    let now = srv.unix_millis
     let key = ac_uuid_norm(uuid.to_dashed_str())
+    let expired_player: Option<AcBanEntry> = .None
     for i in 0..srv.access.banned_players.len() {
         let b = srv.access.banned_players[i]
-        if ac_ban_expired(b.expires, now) {
+        let bk = ac_uuid_norm(b.uuid)
+        if !ac_profile_matches(bk, b.name, key, name) {
             continue
         }
-        let bk = ac_uuid_norm(b.uuid)
-        let hit = ac_profile_matches(bk, b.name, key, name)
-        if hit {
-            return .Some(ac_ban_message(false, b.reason, b.expires))
+        if ac_ban_expired(b.expires, now) {
+            expired_player = .Some(b.clone())
+            break
         }
+        return .Some(ac_ban_message(false, b.reason, b.expires))
+    }
+    if expired_player is .Some(b) {
+        ac_prune_expired(mut srv)
+        return .Some(ac_ban_message(false, b.reason, b.expires))
     }
     if srv.access.whitelist_enabled {
         if !ac_is_op_identity(srv, key, name) && !ac_whitelisted(srv, key, name) {
@@ -1159,15 +1173,22 @@ pub fn access_login_denial(
     }
     let ipk = ac_ip_key(ac_peer_ip(peer))
     if !ipk.is_empty() {
+        let expired_ip: Option<AcBanEntry> = .None
         for i in 0..srv.access.banned_ips.len() {
             let b = srv.access.banned_ips[i]
-            if ac_ban_expired(b.expires, now) {
+            let bk = ac_ip_key(b.ip)
+            if bk.is_empty() || bk != ipk {
                 continue
             }
-            let bk = ac_ip_key(b.ip)
-            if !bk.is_empty() && bk == ipk {
-                return .Some(ac_ban_message(true, b.reason, b.expires))
+            if ac_ban_expired(b.expires, now) {
+                expired_ip = .Some(b.clone())
+                break
             }
+            return .Some(ac_ban_message(true, b.reason, b.expires))
+        }
+        if expired_ip is .Some(b) {
+            ac_prune_expired(mut srv)
+            return .Some(ac_ban_message(true, b.reason, b.expires))
         }
     }
     .None
@@ -1270,11 +1291,12 @@ pub fn access_ban_player(
         srv.log_line("access list: $path was unreadable; not overwriting it")
         return false
     }
+    let now_ms = srv.unix_millis
     let now_secs = ac_now_secs(srv)
     let next: Vec<AcBanEntry> = []
     for i in 0..srv.access.banned_players.len() {
         let b = srv.access.banned_players[i]
-        if ac_ban_expired(b.expires, now_secs) {
+        if ac_ban_expired(b.expires, now_ms) {
             continue
         }
         let bk = ac_uuid_norm(b.uuid)
@@ -1355,11 +1377,12 @@ pub fn access_ban_ip(mut srv: ServerState, ip: str, source: str, reason: str) ->
     if ac_ip_banned(srv, ip) {
         return false
     }
+    let now_ms = srv.unix_millis
     let now_secs = ac_now_secs(srv)
     let next: Vec<AcBanEntry> = []
     for i in 0..srv.access.banned_ips.len() {
         let b = srv.access.banned_ips[i]
-        if ac_ban_expired(b.expires, now_secs) {
+        if ac_ban_expired(b.expires, now_ms) {
             continue
         }
         next.push(b.clone())
@@ -1749,6 +1772,11 @@ test "access_control level escalation guards, expiry, timezone stamps, and empty
         assert ac_player_banned(srv, "00000000000030008000000000000022", "ActiveTz")
         assert ac_player_banned(srv, "00000000000030008000000000000023", "BadDate")
         assert !ac_ip_banned(srv, "")
+        // Java loads expired entries as-is; pruning happens through the first matching
+        // login check or an explicit prune, never during file load.
+        let bp_loaded = std.sys.Fs.read_text("$dir/banned-players.json")?
+        assert bp_loaded.contains("OldUtc") && bp_loaded.contains("OldTz")
+        ac_prune_expired(mut srv)
         let bp_disk = std.sys.Fs.read_text("$dir/banned-players.json")?
         assert !bp_disk.contains("OldUtc")
         assert !bp_disk.contains("OldTz")
