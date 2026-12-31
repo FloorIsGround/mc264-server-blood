@@ -1,0 +1,68 @@
+namespace xb_server
+
+priv fn station_resume_devices(mut srv: ServerState, p: xb_math.BlockPos)
+    needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let owner = p.chunk_pos()
+    let target = p.offset(-1, 0, 4)
+    let composter = p.offset(1, 0, 4)
+    let shrieker = p.offset(3, 0, 4)
+    station_put(mut srv, target, "target")
+    station_put(mut srv, composter, "composter[level=7]")
+    station_put(mut srv, shrieker, "sculk_shrieker[shrieking=true,can_summon=false]")
+    let power = es_target_block_hit(mut srv, target, .North, target.x.to_f64() + 0.5,
+        target.y.to_f64() + 0.5, target.z.to_f64(), false, 0, S8_EXTRA_SNOWBALL)
+    assert power == 15
+    srv.stage6.composter_ready.insert(composter.pack_long(), srv.tick + 20)
+    let address = s10_dim_key(srv, shrieker)
+    srv.stage8.shriekers.insert(address, (89u32, 2u8))
+    set_shrieker_warning(mut srv.stage6, shrieker, 2u8)
+    let .Some(tag) = shrieker_tag(srv.stage6, shrieker) else { assert false; return }
+    tag.put_str("fixture", "retained")
+    store_shrieker(mut srv.stage6, shrieker, move tag)
+    assert flush_chunk_list_sync(mut srv, [owner]).is_ok()
+    mine_reload(mut srv, owner)
+    assert srv.stage6.target_reset.is_empty() && srv.stage6.composter_ready.is_empty()
+    assert !srv.stage8.shriekers.contains(address)
+    let .Some(saved) = shrieker_tag(srv.stage6, shrieker) else { assert false; return }
+    assert saved.get_str("fixture") == .Some("retained")
+    assert saved_warning(srv.stage6, shrieker) == 2u8
+    let .Some(queued) = srv.stage6.deferred_ticks.get_view(owner.pack_long()) else { assert false; return }
+    assert queued.blocks.len() == 3
+    srv.tick += 1000
+    s9_wake_visible_timers(mut srv, 1)
+    s9_wake_visible_timers(mut srv, 1)
+    assert srv.stage8.shriekers.lookup(address) == .Some((89u32, 2u8))
+    assert srv.stage6.target_reset.len() == 1 && srv.stage6.composter_ready.len() == 1
+    for i in 0..91 {
+        if i > 0 {
+            fluid_test_tick(mut srv, 1)
+            s8_smp_tick_shriekers(mut srv)
+        }
+        assert s6_prop_i32(srv, srv.world.get_block(target), "power") == (if i < 8 { 15 } else { 0 })
+        assert s6_prop_i32(srv, srv.world.get_block(composter), "level") == (if i < 20 { 7 } else { 8 })
+        assert s6_prop_bool(srv, srv.world.get_block(shrieker), "shrieking") == (i < 89)
+    }
+    assert !s6_prop_bool(srv, srv.world.get_block(shrieker), "can_summon")
+    assert saved_warning(srv.stage6, shrieker) == 2u8
+    let .Some(after) = snapshot_save_chunk_input(srv, owner) else { assert false; return }
+    assert !after.extra_root.contains("block_ticks")
+    station_put(mut srv, shrieker, "stone")
+    assert shrieker_tag(srv.stage6, shrieker).is_none()
+}
+
+test "779 control schedules reject stale callbacks and isolate dimension unloads" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let p = xb_math.BlockPos.new(-9, 13, 64)
+    let home = S10DimKey { dim: 0u8, pos: p.pack_long() }
+    let lower = S10DimKey { dim: 1u8, pos: p.pack_long() }
+    srv.stage8.shriekers.insert(home, (73u32, 2u8))
+    srv.stage8.shriekers.insert(lower, (11u32, 1u8))
+    set_shrieker_warning(mut srv.stage6, p, 2u8)
+    srv.stage6.target_reset.insert(p.pack_long(), 4u64)
+    control_replaced(mut srv, p, "minecraft:target", "minecraft:air")
+    assert srv.stage6.target_reset.is_empty()
+    unload_control_timers(mut srv, p.chunk_pos())
+    assert srv.stage8.shriekers.lookup(home).is_none()
+    assert srv.stage8.shriekers.lookup(lower) == .Some((11u32, 1u8))
+    assert shrieker_tag(srv.stage6, p).is_none()
+}

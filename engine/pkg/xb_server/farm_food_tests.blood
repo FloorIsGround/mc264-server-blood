@@ -1,0 +1,76 @@
+namespace xb_server
+
+priv fn lure_walk(
+    mut srv: ServerState, cid: xb_net.ConnId, kind: xb_mobs.MobKind, food: str,
+    mode: xb_player.GameMode, offhand: bool,
+) needs { std.sys.Fs, xb_net.NetTransport } {
+    let .Some(s) = srv.sessions.remove(cid.raw) else { assert false; return }
+    let .Some(item) = new_item_stack_by_name(srv, food, 3) else { assert false; return }
+    let .Some(wrong) = new_item_stack_by_name(srv, "minecraft:iron_ingot", 1) else { assert false; return }
+    s.vitals.gamemode = mode
+    s.x = 11.5
+    let main = xb_menu.selected_slot_index(s.inventory)
+    let slot = if offhand { xb_menu.SLOT_OFFHAND } else { main }
+    s.inventory.slots[main] = move wrong
+    s.inventory.slots[xb_menu.SLOT_OFFHAND] = xb_menu.ItemStack.empty()
+    assert farm_lure(srv, s, 0).is_none()
+    s.inventory.slots[slot] = move item
+    assert farm_lure(srv, s, 0) is .Some(a) && (a.food & xb_mobs.farm_food_bit(kind)) != 0
+    srv.sessions.insert(cid.raw, move s)
+    s8_sync_next_id_in(mut srv)
+    let id = srv.stage8.mobs.spawn_mob(kind, 4.5, 64.0, 4.0)
+    s8_sync_next_id_out(mut srv)
+    ns_face_mob(mut srv, id, -90.0f32)
+    let biggest = 0.0f64
+    for _ in 0..46 {
+        srv.tick += 1
+        let before = srv.stage8.mobs.pos_of(id) ?? (0.0, 0.0, 0.0)
+        step_stage8_tick(mut srv)
+        let .Some((x, y, z)) = srv.stage8.mobs.pos_of(id) else { assert false; return }
+        assert y == 64.0 && (z - 4.0).abs() < 0.1
+        biggest = std.f64.max(biggest, x - before.0)
+    }
+    let .Some((first, _, _)) = srv.stage8.mobs.pos_of(id) else { assert false; return }
+    assert first >= 8.75 && first < 10.5
+    let expected = match kind { .Sheep => 0.141f64, .Pig => 0.198f64, _ => 0.138f64 }
+    assert (biggest - expected).abs() < 0.004
+    let .Some(leader) = srv.sessions.remove(cid.raw) else { assert false; return }
+    leader.x = 3.5
+    srv.sessions.insert(cid.raw, move leader)
+    for _ in 0..45 { srv.tick += 1; step_stage8_tick(mut srv) }
+    let .Some((last, _, _)) = srv.stage8.mobs.pos_of(id) else { assert false; return }
+    assert last <= 6.25 && last > 3.5
+    let .Some(back) = srv.sessions.remove(cid.raw) else { assert false; return }
+    assert back.inventory.slots[slot].count == 3
+    back.vitals.gamemode = .Spectator
+    assert farm_lure(srv, back, 0).is_none()
+    srv.sessions.insert(cid.raw, move back)
+    srv.tick += 1
+    step_stage8_tick(mut srv)
+    assert srv.stage8.mobs.farm_lures.is_empty()
+    s8_remove_live_mob(mut srv, id, last, 4.0)
+}
+
+test "779 farm animals approach and turn back for the right item in either hand" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        srv.stage7.gamerules.do_mob_spawning = false
+        srv.difficulty = 0
+        srv.stage8.difficulty = 0
+        srv.world.insert_chunk(family_pen())
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay) } {
+            let actor = xb_net.client_connect(hub, "127.0.0.1:46835")
+            family_viewer(mut srv, actor, 11.5)
+            lure_walk(mut srv, actor, .Cow, "minecraft:wheat", .Creative, false)
+            lure_walk(mut srv, actor, .Sheep, "minecraft:wheat", .Survival, false)
+            lure_walk(mut srv, actor, .Pig, "minecraft:carrot", .Survival, false)
+            lure_walk(mut srv, actor, .Chicken, "minecraft:wheat_seeds", .Survival, true)
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}

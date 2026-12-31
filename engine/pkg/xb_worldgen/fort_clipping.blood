@@ -1,0 +1,236 @@
+/// Slice immutable bridge plans on the worker that owns decoration.
+/// Storage and gameplay see the same completed column, never a partial room.
+namespace xb_worldgen
+
+priv const FORT_CACHE_LIMIT: u64 = 32
+
+@derive(Copy)
+priv struct FortStrip {
+    x: i32, end_x: i32, y: i32, z: i32, state: u32, role: u8,
+}
+
+priv struct FortWork {
+    bounds: Vec<BoundingBox> = [],
+    index: i32,
+    rows: Vec<FortStrip> = [],
+    fences: [u32; 16],
+    edge: Map<i64, u32> = Map.new(),
+}
+
+// A complex grid chooses one structure. Fortresses can also use places
+// rejected by the bastion biome filter, notably in basalt deltas.
+priv fn fort_select(data: VanillaPipelineData, mut scratch: VanillaChunkScratch,
+    cache: view std.sync.Mutex<TerrainMemo>, pos: xb_math.ChunkPos,
+) -> bool {
+    let roll = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
+    roll.set_large_feature_seed(data.structure_state.level_seed, pos.x, pos.z)
+    if roll.next_int_bounded(5) < 2 { return true }
+    // The rejected-bastion fallback uses the rotated first piece's
+    // midpoint, which can sample a neighboring climate column.
+    let at = if data.bastions.shapes.is_empty() {
+        xb_math.BlockPos.new(pos.x << 4, 33, pos.z << 4)
+    } else {
+        roll.set_large_feature_seed(data.structure_state.level_seed, pos.x, pos.z)
+        bast_center(bast_start(data.bastions, mut roll, pos))
+    }
+    let tile = surface_tile(data, mut scratch, cache, at.x >> 4, at.z >> 4)
+    let index = (((at.y - data.rs.min_y) >> 2)*16 + ((at.z & 15) >> 2)*4 + ((at.x & 15) >> 2)).to_u64()
+    index < tile.samples.len() && tile.samples[index].to_u32() == BIOME_BASALT_DELTAS
+}
+
+priv fn fort_root(
+    data: VanillaPipelineData, mut scratch: VanillaChunkScratch,
+    cache: view std.sync.Mutex<TerrainMemo>, pos: xb_math.ChunkPos,
+) -> Option<FortPlan> {
+    let key = pos.pack_long()
+    let hit = cache.with { mut memo => memo.fortresses.get_cloned(key) }
+    if hit is .Some(saved) { return move saved }
+    let next: Option<FortPlan> = if fort_select(data, mut scratch, cache, pos) {
+        .Some(fort_plan(data.structure_state.level_seed, pos.x, pos.z))
+    } else { .None }
+    cache.with { mut memo =>
+        if !memo.fortresses.contains(key) {
+            if memo.fortresses.len() >= FORT_CACHE_LIMIT {
+                if memo.fort_keys.pop_front() is .Some(old) { let _ = memo.fortresses.remove(old) }
+            }
+            memo.fort_keys.push_back(key)
+            memo.fortresses.insert(key, next.clone())
+        }
+    }
+    next
+}
+
+priv fn fort_strip(
+    mut work: FortWork, ox: i32, oz: i32, x: i32, width: i32, y: i32, z: i32, state: u32, role: u8,
+) {
+    if z < oz-1 || z > oz+16 || x > ox+16 || x+width <= ox-1 { return }
+    // The fence shape on a seam reads the far side of the bridge.
+    // Keep a one-cell halo, never write in the neighboring column.
+    if z == oz-1 || z == oz+16 || x < ox || x+width > ox+16 {
+        for u in std.num.max(ox-1, x)..std.num.min(ox+17, x+width) {
+            if z < oz || z >= oz+16 || u < ox || u >= ox+16 {
+                work.edge.insert(xb_math.BlockPos.new(u, y, z).pack_long(), state)
+            }
+        }
+    }
+    if z < oz || z >= oz + 16 || x >= ox + 16 || x + width <= ox { return }
+    work.rows.push(FortStrip { x: std.num.max(ox, x), end_x: std.num.min(ox + 16, x + width),
+        y, z, state, role })
+}
+
+// Broken ends depend on their own signed seed. Clip after drawing each
+// length so both sides of a chunk seam see exactly the same missing bricks.
+priv fn fort_cap(
+    mut work: FortWork, ox: i32, oz: i32, part: FortPart, bricks: u32,
+) {
+    let rng = xb_rng.LegacyRandom.new(part.extra.to_i64())
+    let box = part.box
+    for band in 0i32..4i32 {
+        let base = if band == 0 { 3 } else if band == 1 { 5 } else if band == 2 { 2 } else { 0 }
+        let span = if band == 0 || band == 3 { 2 } else { 1 }
+        let limit = if band < 2 { 8 } else if band == 2 { 5 } else { 3 }
+        for x in 0i32..5i32 {
+            if band == 1 && x != 0 && x != 4 { continue }
+            for row in 0i32..span {
+                let y = box.min_y + base + row
+                let length = rng.next_int_bounded(limit)
+                for z in 0i32..=length {
+                    let wx = if part.facing == .West { box.max_x - z }
+                        else if part.facing == .East { box.min_x + z } else { box.min_x + x }
+                    let wz = if part.facing == .North { box.max_z - z }
+                        else if part.facing == .South { box.min_z + z } else { box.min_z + x }
+                    fort_strip(mut work, ox, oz, wx, 1, y, wz, bricks, 0)
+                }
+            }
+        }
+    }
+}
+
+priv fn fort_slices(
+    data: VanillaPipelineData, mut scratch: VanillaChunkScratch, cache: view std.sync.Mutex<TerrainMemo>,
+    cx: i32, cz: i32,
+) -> Option<FortWork> {
+    if data.fort.templates.is_empty() { return .None }
+    let state = data.structure_state
+    let .Some(idx) = state.set_index_by_id.get_cloned("minecraft:nether_complexes") else { return .None }
+    let .RandomSpread(grid) = state.sets[idx].placement else { return .None }
+    if grid.spacing <= 0 { return .None }
+    let ox = cx * 16
+    let oz = cz * 16
+    let work = FortWork { index: data.fort.step_index, fences: data.fort.fences }
+    let gx0 = st_floor_div_i32(cx - 8, grid.spacing)
+    let gx1 = st_floor_div_i32(cx + 8, grid.spacing)
+    let gz0 = st_floor_div_i32(cz - 8, grid.spacing)
+    let gz1 = st_floor_div_i32(cz + 8, grid.spacing)
+    for gx in gx0..=gx1 {
+        for gz in gz0..=gz1 {
+            let pos = grid.potential_chunk_in_grid(state.level_seed, gx, gz)
+            if (pos.x - cx).abs() > 8 || (pos.z - cz).abs() > 8 { continue }
+            let .Some(plan) = fort_root(data, mut scratch, cache, pos) else { continue }
+            if !plan.bounds.intersects_xz(ox - 1, oz - 1, ox + 16, oz + 16) { continue }
+            for part in plan.parts {
+                let box = part.box
+                if !box.intersects_xz(ox - 1, oz - 1, ox + 16, oz + 16) { continue }
+                if box.intersects_xz(ox,oz,ox+15,oz+15) { work.bounds.push(box) }
+                if part.kind == FORT_END {
+                    fort_cap(mut work, ox, oz, part, data.blocks.nether_bricks)
+                    continue
+                }
+                let kind = if part.kind == FORT_ROOT { FORT_CROSSING } else { part.kind }
+                let key = kind * 8 + fort_orientation(part.facing).to_u64() * 2 + part.extra.to_u64()
+                for run in data.fort.templates[key] {
+                    let offset = run.offset.to_i32()
+                    let x = box.min_x + (offset & 31)
+                    let z = box.min_z + ((offset >> 5) & 31)
+                    let y = box.min_y + (offset >> 10) - 1
+                    let role = if offset < 1024 { 3u8 } else { run.role }
+                    fort_strip(mut work, ox, oz, x, run.length.to_i32(), y, z, run.state, role)
+                }
+            }
+        }
+    }
+    if work.rows.is_empty() { .None } else { .Some(move work) }
+}
+
+// Structure chests normally face away from their only solid neighbor.
+// At a corner the initial direction is north. Try the opposite, then
+// turn clockwise if both ends are blocked, then try the other side.
+// The face table follows the registry order north, south, west, east.
+priv fn fort_facing_index(mask: u32) -> u64 {
+    for i in 0..4u64 {
+        if mask == (1u32 << i.to_u32()) { return i ^ 1u64 }
+    }
+    for i in 0..3u64 {
+        if (mask & (1u32 << i.to_u32())) == 0 { return i }
+    }
+    3u64
+}
+
+priv fn fort_chest_state(r: Region3x3, work: FortWork, x: i32, y: i32, z: i32) -> u32 {
+    let sides = [(0i32, -1i32), (0, 1), (-1, 0), (1, 0)]
+    let mask = 0u32
+    for i in 0..4u64 {
+        let p = r.get_block(x + sides[i].0, y, z + sides[i].1)
+        if dungeon_chest(r, p) { return r.resolver.dungeon_faces[0] }
+        let fence = for state in work.fences { if state == p { break true } } else { false }
+        if !fence && !r.resolver.is_fluid(p) && r.is_solid_state(p) { mask = mask | (1u32 << i.to_u32()) }
+    }
+    r.resolver.dungeon_faces[fort_facing_index(mask)]
+}
+
+priv fn fort_draw(mut r: Region3x3, work: FortWork, decoration: i64) {
+    let random = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(0))
+    random.set_feature_seed(decoration, work.index, 7)
+    for b in work.bounds { mark_location_piece(mut r,xb_world_core.FOUND_FORTRESS,b) }
+    for row in work.rows {
+        for x in row.x..row.end_x {
+            let y = row.y
+            let z = row.z
+            if row.role == 3 {
+                while y > r.min_y + 1 {
+                    let old = r.get_block(x, y, z)
+                    if !r.resolver.is_air(old) && !r.resolver.is_fluid(old) { break }
+                    let _ = r.set_block(x, y, z, row.state)
+                    y -= 1
+                }
+                continue
+            }
+            let _ = r.set_block(x, y, z, row.state)
+            if row.role == 1 {
+                r.dungeon_markers.push(.Spawner(xb_math.BlockPos.new(x, y, z), "minecraft:blaze"))
+            } else if row.role == 2 {
+                r.dungeon_markers.push(.Chest(xb_math.BlockPos.new(x, y, z), random.next_long()))
+            }
+        }
+    }
+    // Chests get their orientation during construction.
+    for row in work.rows {
+        if row.role != 2 { continue }
+        for x in row.x..row.end_x {
+            if r.get_block(x,row.y,row.z) != row.state { continue }
+            let face = fort_chest_state(r, work, x, row.y, row.z)
+            if face != row.state { let _ = r.set_block(x, row.y, row.z, face) }
+        }
+    }
+}
+
+// A later pass joins fortress fences. Other decorations first see
+// exactly the states placed by the structure templates.
+priv fn finish_fort_fences(mut r:Region3x3,work:FortWork) {
+    let sides = [(0i32,-1i32),(1,0),(0,1),(-1,0)]
+    for row in work.rows {
+        if row.role != 0 { continue }
+        let fence = for state in work.fences { if state == row.state { break true } } else { false }
+        if !fence { continue }
+        for x in row.x..row.end_x {
+            if r.get_block(x, row.y, row.z) != row.state { continue }
+            let mask = 0u64
+            for side in 0..4u64 {
+                let q = xb_math.BlockPos.new(x + sides[side].0, row.y, row.z + sides[side].1)
+                let state = work.edge.lookup(q.pack_long()) ?? r.get_block(q.x, q.y, q.z)
+                if r.is_solid_state(state) { mask = mask | (1u64 << side) }
+            }
+            let _ = r.set_block(x, row.y, row.z, work.fences[mask])
+        }
+    }
+}

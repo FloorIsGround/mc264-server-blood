@@ -1,0 +1,142 @@
+test "incoming copies have independent boundaries" {
+    let edges = LightFaces { west: [1,2,3] }
+    let copy = edges.clone()
+    copy.west[1] = 0
+    assert edges.west[1] == 2 && copy.west[1] == 0
+}
+
+test "a neighboring sunlit column reaches underneath a roof across its west edge" {
+    let air = Vec.filled<u8>(98304, AIR)
+    let bright = outgoing_light(local_light(air, 0, 0), air)
+    let roof = Vec.filled<u8>(98304, AIR)
+    for xz in 0..256 { roof[17 * 256 + xz] = STONE }
+    roof = light_fields(roof, [], populated_sections(roof))
+    let indoor = local_light(roof, 2, 0)
+    let shadow = outgoing_light(indoor, roof)
+    assert light_spills(bright.east, shadow.west)
+    assert !light_spills(shadow.west, bright.east)
+    assert !light_spills(bright.east, bright.west)
+    join_light(mut indoor, roof, LightFaces { west: bright.east.clone() })
+    assert indoor.sky[16 * 256] == 14
+    assert indoor.sky[16 * 256 + 13] == 1
+    assert indoor.sky[16 * 256 + 14] == 0
+    assert indoor.sky[17 * 256] == 0
+    let wall = Vec.filled<u8>(98304, STONE)
+    wall = light_fields(wall, [], populated_sections(wall))
+    let sealed = outgoing_light(local_light(wall, 24, 0), wall)
+    assert !light_spills(bright.east, sealed.west)
+}
+
+priv fn unpack_light_test(frame_bytes: std.bytes.Bytes) -> Vec<u8> {
+    let r = std.bytes.Reader.new(frame_bytes)
+    let size = get_var(mut r) ?? 0
+    assert size.to_u64() == r.remaining()
+    let raw = get_var(mut r) ?? 0
+    assert raw >= THRESHOLD
+    let opts = std.compress.deflate.Options { max_out: raw.to_u64(), max_blocks: 1024 }
+    let body = std.compress.deflate.inflate_zlib(frame_bytes.view_of()[r.pos()..], opts) ?? []
+    assert body.len() == raw.to_u64()
+    move body
+}
+
+test "light packet carries a neighboring emitter and clears after removal" {
+    let cells = Vec.filled<u8>(98304, AIR)
+    let biomes = Vec.filled<u8>(1536, 0)
+    let encoder = new_compressor()
+    let raw = std.bytes.Bytes.new()
+    let frames = std.bytes.Bytes.new()
+    let west = LightFaces {}
+    cells[256 + 3 * 16 + 15] = LAVA
+    send_chunk_lit(mut raw, -6, 7, cells, biomes, [], LightFaces {}, mut west, mut frames, false, mut encoder)
+    assert frames.is_empty() && !raw.is_empty()
+    cells[256 + 3 * 16 + 15] = AIR
+    let incoming = LightFaces { west: west.east.clone() }
+    let target = LightFaces {}
+    raw.clear()
+    send_chunk_lit(mut raw, -5, 7, cells, biomes, [], incoming, mut target, mut frames, false, mut encoder)
+    assert light_spills(west.east, target.west)
+    // Imported light is never sent back out as intrinsic light.
+    assert !light_spills(target.west, target.east)
+    let fix = std.bytes.Bytes.new()
+    relight(mut fix, -5, 7, cells, [], incoming, mut encoder)
+    assert std.bytes.eq(fix, frames)
+    let body = unpack_light_test(fix)
+    let r = std.bytes.Reader.new(body)
+    assert r.u8() == .Some(50)
+    assert get_var(mut r) == .Some(0xfffffffb)
+    assert get_var(mut r) == .Some(7)
+    assert r.u16_be() == .Some(0x0102)
+    assert r.u16_be() == .Some(0x0102)
+    assert r.u16_be() == .Some(0x0101)
+    assert r.u8() == .Some(4)
+    assert r.u32_le() == .Some(0x03fffffd)
+    assert r.u8() == .Some(1)
+    assert get_var(mut r) == .Some(2048)
+    assert r.skip(2048) is .Some(_)
+    assert r.u8() == .Some(1)
+    assert get_var(mut r) == .Some(2048)
+    assert r.skip(128 + 3 * 8) is .Some(_)
+    assert r.u8() == .Some(0xde)
+    fix.clear()
+    relight(mut fix, -5, 7, cells, [], LightFaces {}, mut encoder)
+    let reset = unpack_light_test(fix)
+    let clear = std.bytes.Reader.new(reset)
+    assert clear.skip(9) is .Some(_)
+    assert clear.u8() == .Some(0)
+    assert clear.u16_be() == .Some(0x0101)
+    assert clear.u8() == .Some(4)
+    assert clear.u32_le() == .Some(0x03ffffff)
+}
+
+test "forced edit correction clears stale sky above removed blocks" {
+    let cells = Vec.filled<u8>(98304, AIR)
+    let biomes = Vec.filled<u8>(1536, 0)
+    let encoder = new_compressor()
+    let raw = std.bytes.Bytes.new()
+    let frames = std.bytes.Bytes.new()
+    let faces = LightFaces {}
+    send_chunk_lit(mut raw, 2, 3, cells, biomes, [], LightFaces {}, mut faces, mut frames, true, mut encoder)
+    let body = unpack_light_test(frames)
+    let r = std.bytes.Reader.new(body)
+    assert r.u8() == .Some(50)
+    assert r.u8() == .Some(2)
+    assert r.u8() == .Some(3)
+    assert r.u8() == .Some(4)
+    assert r.u32_le() == .Some(0x03fffffe)
+    assert r.u8() == .Some(0)
+    assert r.u16_be() == .Some(0x0101)
+    assert r.u8() == .Some(4)
+    assert r.u32_le() == .Some(0x03ffffff)
+    assert r.u8() == .Some(25)
+    for _ in 0..25 {
+        assert get_var(mut r) == .Some(2048)
+        assert r.u8() == .Some(255)
+        assert r.skip(2047) is .Some(_)
+    }
+    assert r.u8() == .Some(0)
+    assert r.is_empty()
+}
+
+test "all four incoming edges keep the correct axis and orientation" {
+    let cells = Vec.filled<u8>(98304, AIR)
+    cells[2] = LAVA
+    cells[15 * 16 + 9] = LAVA
+    cells[4 * 16] = LAVA
+    cells[12 * 16 + 15] = LAVA
+    cells = light_fields(cells, [], populated_sections(cells))
+    let source = outgoing_light(local_light(cells, 1, 1), cells)
+    let incoming = LightFaces {
+        north: source.south.clone()
+        south: source.north.clone()
+        west: source.east.clone()
+        east: source.west.clone()
+    }
+    let air = Vec.filled<u8>(98304, AIR)
+    let data = local_light(air, 0, 0)
+    join_light(mut data, air, incoming)
+    assert data.block[9] == 14
+    assert data.block[15 * 16 + 2] == 14
+    assert data.block[12 * 16] == 14
+    assert data.block[4 * 16 + 15] == 14
+    assert data.block[256 + 9] == 13
+}

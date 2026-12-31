@@ -1,0 +1,198 @@
+// Persistent block-entity payloads. The owning block and its private
+// records share a revision, a durable file and an eviction decision.
+pub const TILE_SIGN: u8 = 1
+pub const TILE_CONTAINER: u8 = 2
+priv const TILE_LIMIT: u64 = 128
+priv const TILE_BYTES: u64 = 65536
+priv const RECORD_LIMIT: u64 = 8192
+priv const MEMORY_TILE_BYTES: u64 = 8 * 1024 * 1024
+
+pub struct Tile {
+    pub index: u32
+    pub kind: u8
+    pub data: Vec<u8>
+}
+
+pub struct SavedColumn {
+    pub edits: Vec<Edit> = []
+    pub tiles: Vec<Tile> = []
+}
+
+priv fn tile_matches(id: u16, kind: u8, data: [u8]) -> bool {
+    if data.is_empty() || data.len() > RECORD_LIMIT { return false }
+    match kind {
+        TILE_SIGN => data.len() >= 2 && sign_type(id) == .Some(data[1]) && valid_sign(data)
+        TILE_CONTAINER => container_kind(id) && valid_container(data)
+        _ => false
+    }
+}
+
+priv fn attach_tiles(move col: Column, move tiles: Vec<Tile>) -> Option<Column> {
+    for t in tiles {
+        if t.index.to_u64() >= CHUNK_CELLS || !tile_matches(cell_value(col, t.index.to_u64()), t.kind, t.data) {
+            return .None
+        }
+    }
+    col.tiles = move tiles
+    .Some(move col)
+}
+
+priv fn tile_index(c: Column, index: u32) -> Option<u64> {
+    for i in 0..c.tiles.len() {
+        if c.tiles[i].index == index { return .Some(i) }
+    }
+    .None
+}
+
+priv fn tile_size(c: Column) -> u64 {
+    let n: u64 = 0
+    for t in c.tiles { n += t.data.len() }
+    n
+}
+
+pub fn tile_data(w: World, p: Block, kind: u8) -> Vec<u8> {
+    if !in_bounds(p) { return [] }
+    let .Some(c) = w.chunks.get_view(block_chunk(p)) else { return [] }
+    let .Some(i) = tile_index(c, local_cell(p.x, p.y, p.z).to_u32()) else { return [] }
+    if c.tiles[i].kind != kind { return [] }
+    c.tiles[i].data.clone()
+}
+
+pub fn set_tile_data(mut w: World, p: Block, kind: u8, bytes: [u8]) -> bool {
+    if !in_bounds(p) { return false }
+    let .Some(i) = w.chunks.index_of_opt(block_chunk(p)) else { return false }
+    let index = local_cell(p.x, p.y, p.z).to_u32()
+    let values = w.chunks.values_view()
+    let c: view Column = values[i]
+    let slot = tile_index(c, index)
+    let prior: u64 = 0
+    if slot is .Some(j) {
+        if c.tiles[j].kind != kind { return false }
+        if std.bytes.eq(c.tiles[j].data, bytes) { return true }
+        prior = c.tiles[j].data.len()
+    } else {
+        if bytes.is_empty() { return true }
+        if c.tiles.len() >= TILE_LIMIT { return false }
+    }
+    if !bytes.is_empty() && !tile_matches(cell_value(c, index.to_u64()), kind, bytes) { return false }
+    if c.version == c.saved && w.dirty >= 256 { return false }
+    if tile_size(c) - prior + bytes.len() > TILE_BYTES { return false }
+    if w.path == "" {
+        let n = w.memory_tile_bytes - prior + bytes.len()
+        if n > MEMORY_TILE_BYTES { return false }
+        w.memory_tile_bytes = n
+    }
+    if c.version == c.saved { w.dirty += 1 }
+    let records = w.chunks.values_view_mut()
+    let tile_bytes = Vec.filled<u8>(bytes.len(), 0)
+    tile_bytes.copy_from_slice(0, bytes, 0, bytes.len())
+    if slot is .Some(j) {
+        if bytes.is_empty() {
+            let _ = records[i].tiles.swap_remove(j) ?? Tile { index, kind, data: [] }
+        } else { records[i].tiles[j].data = move tile_bytes }
+    } else {
+        records[i].tiles.push(Tile { index, kind, data: move tile_bytes })
+    }
+    // An in-flight lighting pass may observe the prior revision. Retry
+    // that pass without invalidating an unchanged compressed block frame.
+    records[i].version += 1
+    if records[i].encoding && !records[i].frame_bytes.is_empty() { let _ = w.relights.insert(block_chunk(p)) }
+    true
+}
+
+// BCE3 wraps a complete BCE1/BCE2 state snapshot and the tile payloads
+// for the same revision. The final checksum covers the whole envelope.
+priv const COLUMN_LIMIT: u64 = FILE_LIMIT + 22 + TILE_LIMIT * 6 + TILE_BYTES
+
+priv fn encode_record(cx: i32, cz: i32, edits: [Edit], tiles: [Tile]) -> Option<Vec<u8>> {
+    if tiles.is_empty() { return encode_edits(cx, cz, edits) }
+    if tiles.len() > TILE_LIMIT { return .None }
+    let data = std.bytes.Bytes.new()
+    data.push_str("BCE3")
+    data.push_u32_be(cx.cast_unsigned())
+    data.push_u32_be(cz.cast_unsigned())
+    if edits.is_empty() {
+        data.push_u32_be(0)
+    } else {
+        let .Some(base) = encode_edits(cx, cz, edits) else { return .None }
+        data.push_u32_be(base.len().to_u32())
+        data.push_bytes(base)
+    }
+    data.push_u16_be(tiles.len().to_u16())
+    let seen: [u64; 1536] = [0; 1536]
+    let total: u64 = 0
+    for t in tiles {
+        if !first_edit(mut seen, t.index) || t.data.is_empty() || t.data.len() > RECORD_LIMIT { return .None }
+        if t.kind != TILE_SIGN && t.kind != TILE_CONTAINER { return .None }
+        total += t.data.len()
+        if total > TILE_BYTES { return .None }
+        data.push_u24_be(t.index)
+        data.push_byte(t.kind)
+        data.push_u16_be(t.data.len().to_u16())
+        data.push_bytes(t.data)
+    }
+    let crc = std.hash.crc32(data)
+    data.push_u32_be(crc)
+    .Some(std.bytes.Bytes.into_vec(move data))
+}
+
+priv fn decode_record(raw: [u8], cx: i32, cz: i32) -> Option<SavedColumn> {
+    if raw.len() < 4 || raw.len() > COLUMN_LIMIT { return .None }
+    if !std.bytes.eq(raw[..4], "BCE3") {
+        let .Some(edits) = decode_edits(raw, cx, cz) else { return .None }
+        return .Some(SavedColumn { edits: move edits })
+    }
+    let end = raw.len() - 4
+    if end < 18 || std.hash.crc32(raw[..end]) != std.bytes.load_u32_be(raw, end) { return .None }
+    let r = std.bytes.Reader.new(raw[4..end])
+    if r.i32_be() != .Some(cx) || r.i32_be() != .Some(cz) { return .None }
+    let .Some(n) = r.u32_be() else { return .None }
+    if n.to_u64() > FILE_LIMIT { return .None }
+    let result = SavedColumn {}
+    if n > 0 {
+        let .Some(bytes) = r.take(n.to_u64()) else { return .None }
+        let .Some(edits) = decode_edits(bytes, cx, cz) else { return .None }
+        result.edits = move edits
+    }
+    let .Some(count) = r.u16_be() else { return .None }
+    if count == 0 || count.to_u64() > TILE_LIMIT { return .None }
+    let seen: [u64; 1536] = [0; 1536]
+    let total: u64 = 0
+    for _ in 0..count.to_u64() {
+        let .Some(head) = r.take(6) else { return .None }
+        let index = std.bytes.load_u24_be(head, 0)
+        let kind = head[3]
+        let size = std.bytes.load_u16_be(head, 4).to_u64()
+        if !first_edit(mut seen, index) || size == 0 || size > RECORD_LIMIT { return .None }
+        if kind != TILE_SIGN && kind != TILE_CONTAINER { return .None }
+        total += size
+        if total > TILE_BYTES { return .None }
+        let .Some(bytes) = r.take(size) else { return .None }
+        let data = Vec.filled<u8>(size, 0)
+        data.copy_from_slice(0, bytes, 0, size)
+        result.tiles.push(Tile { index, kind, data: move data })
+    }
+    if !r.is_empty() { return .None }
+    .Some(move result)
+}
+
+priv fn tile_position(pos: ChunkPos, index: u32) -> Block {
+    Block { x: pos.x * 16 + (index & 15).to_i32(),
+        y: MIN_Y + (index >> 8).to_i32(), z: pos.z * 16 + ((index >> 4) & 15).to_i32() }
+}
+
+// Only schedule when a containing chunk enters the view. Resolve the
+// latest value after the enclosing batch end and drop stale deliveries.
+priv fn send_visible_signs(mut p: Peer, w: World) {
+    let start = p.out.len()
+    let n: u64 = 0
+    while !p.view.signs.is_empty() && p.out.len() < MAX_QUEUE / 2 && p.out.len() - start < 32768 && n < 64 {
+        let key = p.view.signs.items_view()[0]
+        let _ = p.view.signs.remove(key)
+        n += 1
+        let pos = unpack(key)
+        if !p.view.seen.contains(block_chunk(pos)) { continue }
+        let data = tile_data(w, pos, TILE_SIGN)
+        if !data.is_empty() { send_saved_sign(mut p.out, pos, data) }
+    }
+}

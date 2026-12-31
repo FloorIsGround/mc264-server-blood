@@ -1,0 +1,161 @@
+namespace xb_worldgen
+
+priv fn mine_fixture(cx: i32, cz: i32) -> Region3x3 {
+    let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let r = Region3x3.empty(cx, cz, .Overworld, BIOME_PLAINS, move resolver)
+    let stone = r.resolver.blocks.stone
+    for ch in mut r.chunks {
+        for i in 0..5 { ch.sections[i] = xb_world_core.ChunkSection.uniform(stone, BIOME_PLAINS) }
+    }
+    r
+}
+
+priv fn mine_fixture_blocks(r: Region3x3) -> MineBlocks {
+    MineBlocks {
+        air: r.resolver.cave_air, wood: 510, chain: 511, planks: 512,
+        fence: 520, fences: [521, 522, 523, 524], torches: [525, 526, 527, 528],
+        rails: [530, 531], web: 540, spawner: r.resolver.blocks.spawner,
+    }
+}
+
+test "mineshaft switches to a ceiling chain when carpet blocks the pillar" {
+    let r = mine_fixture(0, 0)
+    let b = mine_fixture_blocks(r)
+    let tags = BlockTagTable.empty()
+    tags.sturdy = Vec.filled<u8>(600,0)
+    tags.sturdy[r.resolver.blocks.air.to_u64()] = MINE_OPEN
+    tags.sturdy[r.resolver.blocks.stone.to_u64()] = MINE_HANG | 63
+    let p = xb_math.BlockPos.new(9, 20, 5)
+    assert r.set_block(p.x, p.y, p.z, b.planks)
+    assert r.set_block(p.x, 18, p.z, 542)
+    assert r.set_block(p.x, 26, p.z, r.resolver.blocks.stone)
+    mine_trestle(mut r, b, tags, p)
+    assert r.get_block(p.x, 18, p.z) == 542 && r.is_air(p.x, 19, p.z)
+    assert r.get_block(p.x, 21, p.z) == b.fence
+    assert r.get_block(p.x, 25, p.z) == b.chain
+}
+
+test "mineshaft rails skip the random draw over a sturdy azalea" {
+    let piece = MinePiece {
+        kind: .Corridor, bbox: BoundingBox.new(6, -40, 6, 8, -38, 10),
+        facing: .South, depth: 1, rails: true,
+    }
+    let draws = 0i32
+    for opaque in [false, true] {
+        let r = mine_fixture(0, 0)
+        let b = mine_fixture_blocks(r)
+        let tags = BlockTagTable.empty()
+        let stone = r.resolver.blocks.stone.to_u64()
+        let bed = 543u32
+        tags.sturdy = Vec.filled<u8>(600, 0)
+        tags.sturdy[stone] = 63
+        // A planted azalea supports its top face but does not render
+        // as a solid block. An opaque control has the same top support.
+        tags.sturdy[bed.to_u64()] = 2
+        r.resolver.tree_categories = Vec.filled<u8>(600, 0)
+        r.resolver.tree_categories[stone] = 4 | 32
+        if opaque { r.resolver.tree_categories[bed.to_u64()] = 32 }
+        assert r.set_block(7, -41, 7, bed)
+        let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(27))
+        mine_corridor(mut r, b, tags, piece, mut rng)
+        assert r.get_block(7, -41, 7) == bed
+        if opaque {
+            assert rng.count == draws + 1
+        } else {
+            assert r.is_air(7, -40, 7)
+            draws = rng.count
+        }
+    }
+}
+
+test "room floor survives and the upper dome has solid outside corners" {
+    let r = mine_fixture(0, 0)
+    let b = mine_fixture_blocks(r)
+    let empty: Vec<BoundingBox> = []
+    let room = BoundingBox.new(2, -53, 2, 11, -49, 11)
+    assert !mine_blocked(r, room)
+    mine_room(mut r, b, room, empty.view_of())
+    for x in 2..12i32 {
+        for z in 2..12i32 {
+            assert r.get_block(x, -53, z) == r.resolver.blocks.stone
+            assert r.get_block(x, -52, z) == b.air
+        }
+    }
+    assert r.get_block(7, -49, 7) == b.air
+    assert r.get_block(2, -49, 2) == r.resolver.blocks.stone
+    assert r.set_block(2, -54, 2, r.resolver.blocks.lava)
+    assert mine_blocked(r, room)
+}
+
+test "a spider corridor crossing two boundaries owns one spawner in either traversal order" {
+    let piece = MinePiece {
+        kind: .Corridor, bbox: BoundingBox.new(15, -52, -86, 17, -50, -77),
+        facing: .North, depth: 1, spiders: true,
+    }
+    for reverse in [false, true] {
+        let count = 0i32
+        for q in 0..4i32 {
+            let i = if reverse { 3 - q } else { q }
+            let r = mine_fixture(i % 2, i / 2 - 6)
+            let b = mine_fixture_blocks(r)
+            let random = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(150 + i.to_i64()))
+            mine_corridor(mut r, b, BlockTagTable.empty(), piece, mut random)
+            for marker in r.mine_markers {
+                if marker is .Spawner(p) {
+                    assert p.x == 16 && p.y == -52 && p.z >= -80 && p.z <= -78
+                    assert r.get_block(p.x, p.y, p.z) == b.spawner
+                    assert mine_inside(r, p)
+                    count += 1
+                }
+            }
+            assert r.modified_mask == 16
+        }
+        assert count == 1
+    }
+}
+
+test "streamed spider corridors remember a successful far visit and consume failed draws" {
+    let piece = MinePiece {
+        kind: .Corridor, bbox: BoundingBox.new(15, -52, 2, 34, -50, 4),
+        facing: .East, depth: 1, spiders: true,
+    }
+    let r = mine_fixture(0,0)
+    let b = mine_fixture_blocks(r)
+    r.projected_deltas = true
+    let random = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(29))
+    mine_corridor(mut r,b,BlockTagTable.empty(),piece,mut random)
+    assert r.mine_markers.is_empty()
+    let covered = mine_fixture(0,0)
+    covered.projected_deltas = true
+    covered.earlier_spawners.push(xb_math.BlockPos.new(32,-52,3))
+    let other = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(29))
+    mine_corridor(mut covered,b,BlockTagTable.empty(),piece,mut other)
+    assert covered.mine_markers.is_empty()
+    assert random.count == other.count + 4
+    let mid = mine_fixture(1,0)
+    mid.projected_deltas = true
+    mine_corridor(mut mid,b,BlockTagTable.empty(),piece,mut random)
+    let cages = 0i32
+    for marker in mid.mine_markers { if marker is .Spawner(_) { cages += 1 } }
+    assert cages == 1
+}
+
+test "mine beams face the outer wall and lose the connection after an intersecting cut" {
+    for d in [Direction.North, .South, .West, .East] {
+        let r = mine_fixture(0, 0)
+        let b = mine_fixture_blocks(r)
+        let piece = MinePiece {
+            kind: .Corridor, bbox: BoundingBox.orient_box(7, -40, 7, 0, 0, 0, 3, 3, 5, d),
+            facing: d, depth: 1,
+        }
+        let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(27))
+        mine_corridor(mut r, b, BlockTagTable.empty(), piece, mut rng)
+        let fence = mine_local(piece, 0, 0, 2)
+        let wall = mine_local(piece, -1, 0, 2)
+        let axis = if d.step_x() == 0 { 2u64 } else { 0u64 }
+        assert mine_read(r, fence) == b.fences[axis]
+        let _ = r.set_block(wall.x, wall.y, wall.z, b.air)
+        mine_finish_supports(mut r, b, piece)
+        assert mine_read(r, fence) == b.fence
+    }
+}

@@ -1,0 +1,164 @@
+namespace xb_server
+
+// Measure the larger displacement in the plane of the struck face. The
+// coordinate normal to that face never changes the redstone signal.
+priv fn target_hit_power(face: xb_math.Direction, x: f64, y: f64, z: f64) -> i32 {
+    let dx = (x - 0.5).abs()
+    let dy = (y - 0.5).abs()
+    let dz = (z - 0.5).abs()
+    let offset = match face {
+        .Up | .Down => std.f64.max(dx, dz),
+        .East | .West => std.f64.max(dy, dz),
+        .North | .South => std.f64.max(dx, dy),
+    }
+    if offset >= 0.5 { return 1 }
+    let score = xb_math.ceil_f64(15.0 * (1.0 - 2.0 * offset))
+    if score < 1 { 1 } else { score }
+}
+
+priv fn impact_kind_default(kind: u8) -> bool {
+    s8_is_arrow(kind) || match kind {
+        S8_EXTRA_FIREWORK | S8_EXTRA_ICE_BALL | S8_EXTRA_SNOWBALL | S8_EXTRA_FIREBALL |
+        S8_EXTRA_SMALL_FIREBALL | S8_EXTRA_EGG | S8_EXTRA_TRIDENT | S8_EXTRA_DRAGON_FIREBALL |
+        S8_EXTRA_WITHER_SKULL | S8_EXTRA_WIND_CHARGE | S8_EXTRA_BREEZE_WIND_CHARGE => true,
+        _ => false,
+    }
+}
+
+priv fn impact_kind(srv: ServerState, kind: u8) -> bool {
+    if srv.tags is .Some(tags) && tags.tag_ids("minecraft:entity_type", "minecraft:impact_projectiles").is_some() {
+        let id = s8_extra_type_id(srv, kind)
+        return id >= 0 && tags.tag_contains("minecraft:entity_type", "minecraft:impact_projectiles", id.cast_unsigned())
+    }
+    impact_kind_default(kind)
+}
+
+priv fn impact_allowed(srv: ServerState, pos: xb_math.BlockPos, owner: i32, breaking: bool) -> bool {
+    if owner == 0 {
+        return !breaking || extra_default_gamemode(srv) != .Adventure
+    }
+    if find_conn_by_entity_id(srv, owner) is .Some(cid) {
+        if srv.active_dim == 0u8 && is_under_spawn_protection(srv, cid, pos) { return false }
+        let .Some(s) = srv.sessions.get_view(cid) else { return false }
+        return s.vitals.gamemode != .Spectator && (!breaking || s.vitals.gamemode != .Adventure)
+    }
+    srv.stage7.gamerules.mob_griefing
+}
+
+priv fn drop_impact_loot(mut srv: ServerState, pos: xb_math.BlockPos, name: str) needs { xb_net.NetTransport } {
+    if new_item_stack_by_name(srv, name, 1u8) is .Some(stack) {
+        wi_drop_at_pos(mut srv, pos, move stack)
+    }
+}
+
+priv fn shatter_block(
+    mut srv: ServerState, pos: xb_math.BlockPos, state: u32, pot: bool, eid: i32,
+) needs { xb_net.NetTransport } {
+    let parts: Vec<str> = match srv.stage6.block_entities.get_view(pos) {
+        .Some(.DecoratedPot(be)) => be.sherds.clone(),
+        _ => [],
+    }
+    let next = if pot && s6_prop_bool(srv, state, "waterlogged") {
+        srv.stage6.fluids.table.state_for_fluid(xb_fluids.FluidState.source(.Water))
+    } else { srv.stage6.blocks.ids.air }
+    if !set_block_and_propagate(mut srv, pos, next) { return }
+    // Removing the block entity spills its stored stack exactly once.
+    stage6_on_block_mutated(mut srv, pos, state, next)
+    wi_apply_neighbor_shape_updates(mut srv, pos)
+    let broken = if pot { s6_state_with_prop(srv, state, "cracked", "true") ?? state } else { state }
+    broadcast_level_event(mut srv, 2001, pos, broken.cast_signed(), false, .None)
+    game_event_dispatch(mut srv, srv.active_dim, GE_BLOCK_DESTROY,
+        pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5, eid)
+    if !srv.stage7.gamerules.do_tile_drops { return }
+    if !pot {
+        drop_impact_loot(mut srv, pos, "minecraft:chorus_flower")
+        return
+    }
+    let order: [u64; 4] = [1u64, 0u64, 3u64, 2u64]
+    for i in 0..4u64 {
+        let j = order[i]
+        let part = if j < parts.len() && !parts[j].is_empty() { parts[j] } else { "minecraft:brick" }
+        drop_impact_loot(mut srv, pos, part)
+    }
+}
+
+priv fn projectile_impact(
+    mut srv: ServerState, pos: xb_math.BlockPos, face: xb_math.Direction,
+    x: f64, y: f64, z: f64, eid: i32, kind: u8, burning: bool,
+) needs { xb_net.NetTransport } {
+    let entered = dim_enter(mut srv, dim_of_code(srv.stage8.phys_dim))
+    apply_projectile_contact(mut srv, pos, face, x, y, z, eid, kind, burning)
+    if entered { dim_leave(mut srv) }
+}
+
+priv fn apply_projectile_contact(
+    mut srv: ServerState, pos: xb_math.BlockPos, face: xb_math.Direction,
+    x: f64, y: f64, z: f64, eid: i32, kind: u8, burning: bool,
+) needs { xb_net.NetTransport } {
+    let st = srv.world.get_block(pos)
+    let name = s6_block_name_for_state(srv, st)
+    let arrow = s8_is_arrow(kind) || kind == S8_EXTRA_TRIDENT
+    if name == "minecraft:target" {
+        let _ = es_target_block_hit(mut srv, pos, face, x, y, z, arrow, eid, kind)
+        return
+    }
+    if name == "minecraft:bell" {
+        s6_bell_ring(mut srv, pos, srv.tick)
+        return
+    }
+    if name.ends_with("_button") {
+        if !arrow || name == "minecraft:stone_button" || name == "minecraft:polished_blackstone_button" { return }
+        srv.stage6.arrow_buttons.insert(pos.pack_long(), srv.tick + 30u64)
+        if s6_state_with_prop(srv, st, "powered", "true") is .Some(next) {
+            if set_block_and_propagate(mut srv, pos, next) {
+                stage6_on_block_mutated(mut srv, pos, st, next)
+                broadcast_sound(mut srv, "minecraft:block.wooden_button.click_on", xb_proto.SOUND_SRC_BLOCKS,
+                    pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5, 1.0f32, 1.0f32, .None)
+            }
+        }
+        return
+    }
+    if name == "minecraft:tnt" && burning && srv.stage7.gamerules.tnt_explodes {
+        let owner = s8_extra_owner_eid(srv, eid, kind)
+        if !impact_allowed(srv, pos, owner, false) { return }
+        let air = srv.stage6.blocks.ids.air
+        if set_block_and_propagate(mut srv, pos, air) {
+            stage6_on_block_mutated(mut srv, pos, st, air)
+            s8_prime_tnt(mut srv, srv.active_dim, pos, owner, 80)
+            tr_reconcile_all_now(mut srv)
+        }
+        return
+    }
+    if name == "minecraft:decorated_pot" || name == "minecraft:chorus_flower" {
+        if !srv.stage7.gamerules.projectiles_can_break_blocks || !impact_kind(srv, kind) { return }
+        if !impact_allowed(srv, pos, s8_extra_owner_eid(srv, eid, kind), true) { return }
+        shatter_block(mut srv, pos, st, name == "minecraft:decorated_pot", eid)
+        return
+    }
+    es_big_dripleaf_projectile_tilt(mut srv, pos)
+}
+
+// Preserve the public entry point for callers without a tracked projectile.
+pub fn projectile_hit_block(
+    mut srv: ServerState, pos: xb_math.BlockPos, face: xb_math.Direction, kind_name: str, on_fire: bool,
+) needs { xb_net.NetTransport } {
+    let .Some(kind) = s8_extra_kind_from_name(kind_name) else { return }
+    projectile_impact(mut srv, pos, face, pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5,
+        pos.z.to_f64() + 0.5, 0, kind, on_fire)
+}
+
+test "779 impact power follows both axes of each target face" {
+    assert target_hit_power(.Down, 0.5, 0.0, 0.5) == 15
+    assert target_hit_power(.Up, 0.25, 1.0, 0.5) == 8
+    assert target_hit_power(.East, 1.0, 0.5, 0.125) == 4
+    assert target_hit_power(.West, 0.0, 0.875, 0.5) == 4
+    assert target_hit_power(.North, 0.125, 0.25, 0.0) == 4
+    assert target_hit_power(.South, 0.5, 0.0, 1.0) == 1
+}
+
+test "779 impact default membership excludes bottles and pearls" {
+    assert impact_kind_default(S8_EXTRA_SNOWBALL) && impact_kind_default(S8_EXTRA_ARROW)
+    assert impact_kind_default(S8_EXTRA_BREEZE_WIND_CHARGE) && impact_kind_default(S8_EXTRA_TRIDENT)
+    assert !impact_kind_default(S8_EXTRA_ENDER_PEARL) && !impact_kind_default(S8_EXTRA_XP_BOTTLE)
+    assert !impact_kind_default(S8_EXTRA_LINGERING_POTION)
+}

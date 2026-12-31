@@ -1,0 +1,146 @@
+// Only authored plants have clocks. A loading worker builds this sparse
+// index while replaying overrides, without searching terrain or base data.
+priv const FARM_PLOTS_PER_STEP: u64 = 8
+priv const FARM_INTERVAL: u64 = 20
+priv const FARMLAND_BLOCK: u32 = 252
+
+@derive(Copy)
+priv struct PlantTime {
+    priv due: u64
+    priv credit: u8 = 0
+}
+
+pub struct Cultivation {
+    priv cells: Map<u32, PlantTime> = Map.new()
+    priv clock: u64 = 0
+    priv cursor: u64 = 0
+}
+
+pub struct FarmIndex {
+    priv columns: Set<ChunkPos> = Set.new()
+    priv turn: u64 = 0
+    priv cursor: u64 = 0
+}
+
+priv fn crop_limit(block: u32) -> u32 {
+    match block {
+        251 | 418 | 419 | 497 | 498 => 7
+        438 | 732 | 961 => 3
+        729 => 1
+        _ => 0
+    }
+}
+
+priv fn sapling_block(block: u32) -> bool {
+    (block >= 26 && block <= 31) || block == 35
+}
+
+priv fn farm_block(block: u32) -> bool {
+    block == FARMLAND_BLOCK || crop_limit(block) != 0 || sapling_block(block) ||
+        block == 416 || block == 417
+}
+
+priv fn growing_plant(id: u16) -> bool {
+    if id.to_u64() < BLOCK_COUNT { return false }
+    let block = state_block(id)
+    if !farm_block(block) { return false }
+    let limit = crop_limit(block)
+    // A mature stem can bear fruit, and a torchflower crop can bloom.
+    if limit == 0 || block == 418 || block == 419 || block == 729 { return true }
+    raw_state(id) < BLOCK_FIRST[block.to_u64()].to_u32() + limit
+}
+
+priv fn index_plant(mut plot: Cultivation, index: u32, id: u16) {
+    if growing_plant(id) {
+        plot.cells.insert(index, PlantTime { due: plot.clock + FARM_INTERVAL })
+    } else if !plot.cells.is_empty() { let _ = plot.cells.remove(index) }
+}
+
+pub fn register_farm(mut w: World, key: ChunkPos) {
+    if w.chunks.get_view(key) is .Some(c) && !c.farm.cells.is_empty() {
+        let _ = w.farms.columns.insert(key)
+    } else { let _ = w.farms.columns.remove(key) }
+}
+
+pub fn remove_farm(mut w: World, key: ChunkPos) {
+    let _ = w.farms.columns.remove(key)
+}
+
+priv fn farm_visible(w: World, peers: Vec<Peer>, key: ChunkPos) -> bool {
+    // Same simulation radius as the play login packet, without the extra
+    // render margin. One nearby player advances the plot exactly once.
+    let limit = std.num.min(5, w.radius)
+    for peer in peers {
+        if peer.phase != .Play || peer.waiting || peer.travel.is_some() ||
+           !peer.view.seen.contains(key) { continue }
+        let center = pose_chunk(peer.pose)
+        if (center.x - key.x).abs() <= limit && (center.z - key.z).abs() <= limit { return true }
+    }
+    false
+}
+
+priv fn farm_next(mut plot: Cultivation) -> Option<(u32, u8, u64)> {
+    if plot.cells.is_empty() { return .None }
+    plot.clock += 1
+    let i = plot.cursor % plot.cells.len()
+    plot.cursor = i + 1
+    let prior = plot.cells.values_view()[i]
+    if prior.due > plot.clock { return .None }
+    let index = plot.cells.keys_view()[i]
+    let clocks = plot.cells.values_view_mut()
+    clocks[i].due = plot.clock + FARM_INTERVAL
+    .Some((index, prior.credit, i))
+}
+
+pub fn tick_farms(mut w: World, mut peers: Vec<Peer>) {
+    if w.farms.columns.is_empty() { return }
+    // Take a snapshot because maturing crops may remove their own entry.
+    let keys: [ChunkPos; 8] = [ORIGIN; 8]
+    let n = std.num.min(FARM_PLOTS_PER_STEP, w.farms.columns.len())
+    for i in 0..n {
+        let j = w.farms.cursor % w.farms.columns.len()
+        keys[i] = w.farms.columns.items_view()[j]
+        w.farms.cursor = j + 1
+    }
+    let trees: [Block; 8] = [Block { x: 0, y: 0, z: 0 }; 8]
+    let ready: u64 = 0
+    for i in 0..n {
+        let key = keys[i]
+        if !farm_visible(w, peers, key) { continue }
+        let .Some(column) = w.chunks.index_of_opt(key) else { continue }
+        let cols = w.chunks.values_view_mut()
+        let .Some((index, credit, slot)) = farm_next(mut cols[column].farm) else { continue }
+        let .Some(change) = w.chunks.values_view()[column].changes.lookup(index) else { continue }
+        let p = tile_position(key, index)
+        if protected_floor(p) || !in_bounds(p) { continue }
+        let id = change.value
+        let block = state_block(id)
+        if block == FARMLAND_BLOCK {
+            water_soil(mut w, mut peers, p, id)
+            continue
+        }
+        let speed = growth_speed(w, p, id, block)
+        if speed == 0 { continue }
+        let target: u8 = if sapling_block(block) { 30 } else { 15 }
+        if credit + speed < target {
+            let entries = w.chunks.values_view_mut()
+            let clocks = entries[column].farm.cells.values_view_mut()
+            clocks[slot].credit = credit + speed
+            continue
+        }
+        if sapling_block(block) && state_property(id, "stage") == .Some("1") {
+            trees[ready] = p
+            ready += 1
+        } else {
+            grow_plant(mut w, mut peers, p, id, block)
+        }
+    }
+    // Even synchronized saplings get a turn if a neighboring tree is blocked.
+    if ready != 0 {
+        let choice = w.farms.turn % ready
+        w.farms.turn = choice + 1
+        let p = trees[choice]
+        let id = block_at(p, w)
+        grow_tree(mut w, mut peers, p, id)
+    }
+}

@@ -1,0 +1,82 @@
+/// Coordinate player movement with chunk delivery and teleport confirmations.
+/// A stock client will otherwise fall through an empty, unloaded world.
+namespace xb_server
+
+priv struct Landing {
+    target: xb_math.ChunkPos,
+    token: i32,
+    packet: Vec<u8>,
+    sent: bool,
+    expire: u64,
+}
+
+
+// A dimension switch sends the new position before its terrain. Keep
+// accepting chunk batches, but reject movement from the previous world
+// until the client acknowledges this exact teleport. Install the token
+// after dim_begin_view has discarded the previous view's pending jump.
+priv fn await_dimension_landing(
+    mut srv: ServerState, cid: u64, tid: i32, x: f64, z: f64,
+) {
+    if !srv.play_conns.contains(cid) { return }
+    srv.landings.insert(cid, Landing {
+        target: xb_math.ChunkPos.new(floor_to_i32(x) >> 4, floor_to_i32(z) >> 4),
+        token: tid, packet: [], sent: true, expire: chunk_batch_clock(srv) + 100,
+    })
+}
+
+priv fn send_after_terrain(
+    mut srv: ServerState, player: Session, teleport_id: i32,
+) needs { xb_net.NetTransport } {
+    let cid = player.conn_id.raw
+    let target = xb_math.ChunkPos.new(floor_to_i32(player.x) >> 4, floor_to_i32(player.z) >> 4)
+    // A more recent jump supersedes both queued packets and old acknowledgements.
+    let _ = srv.landings.remove(cid)
+    // Both the flat and generated Overworld finish landings in the
+    // chunk sender. Only an active play connection can drain its queue.
+    if !srv.play_conns.contains(cid) || stage10_player_dim(srv.stage10, cid) != .Overworld
+        || srv.streamer.get_player_view(cid).is_none() || srv.streamer.has_chunk_loaded(cid, target) {
+        let _ = send_packet_from_writer(mut srv, player.conn_id, xb_proto.PLAY_CB_PLAYER_POSITION)
+        return
+    }
+    let wire = std.bytes.Bytes.with_capacity(72)
+    xb_compat.encode_varint(xb_proto.PLAY_CB_PLAYER_POSITION.cast_unsigned(), mut wire)
+    wire.push_bytes(srv.writer.view_of())
+    srv.landings.insert(cid, Landing {
+        target, token: teleport_id, packet: std.bytes.Bytes.into_vec(move wire), sent: false, expire: 0,
+    })
+}
+
+priv fn complete_landing(
+    mut srv: ServerState, conn: xb_net.ConnId, batch: [xb_math.ChunkPos],
+) needs { xb_net.NetTransport } {
+    if srv.landings.is_empty() { return }
+    let key = conn.raw
+    let .Some(job) = srv.landings.get_view(key) else { return }
+    if job.sent { return }
+    let found = false
+    for pos in batch {
+        if job.target == pos { found = true; break }
+    }
+    if !found { return }
+    let .Some(landing) = srv.landings.remove(key) else { return }
+    if !send_raw_packet(mut srv, conn, landing.packet.view_of()) { return }
+    landing.sent = true
+    landing.expire = chunk_batch_clock(srv) + 100
+    srv.landings.insert(key, move landing)
+}
+
+priv fn acknowledge_landing(mut srv: ServerState, cid: u64, token: i32) {
+    if srv.landings.get_view(cid) is .Some(landing) {
+        if landing.sent && landing.token == token { let _ = srv.landings.remove(cid) }
+    }
+}
+
+priv fn landing_blocks_move(mut srv: ServerState, cid: u64) -> bool {
+    let .Some(landing) = srv.landings.get_view(cid) else { return false }
+    if landing.sent && chunk_batch_clock(srv) >= landing.expire {
+        let _ = srv.landings.remove(cid)
+        return false
+    }
+    true
+}

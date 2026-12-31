@@ -1,0 +1,185 @@
+// A tree has a single world-space root. Every overlapping chunk evaluates
+// the same small set of nearby roots, writing only its own part of the crown.
+@derive(Copy)
+priv struct Plot {
+    priv bx: i32
+    priv bz: i32
+    priv x: i32
+    priv z: i32
+    priv ground_y: i32
+}
+
+priv fn tree_cell(mut cells: [u8], plot: Plot, dx: i32, up: i32, dz: i32, id: u8) {
+    let x = dx + plot.x
+    let z = dz + plot.z
+    if (x >> 4) != (plot.bx >> 4) || (z >> 4) != (plot.bz >> 4) { return }
+    let i = local_cell(x, plot.ground_y + up, z)
+    let old = cells[i]
+    if old == AIR || leaf(old) || replaceable(old) && !is_fluid(old) {
+        cells[i] = id
+    }
+}
+
+priv fn crown(mut cells: [u8], plot: Plot, dx: i32, up: i32, dz: i32,
+              radius: i32, id: u8, variant: u64) {
+    let z = -radius
+    while z <= radius {
+        let x = -radius
+        while x <= radius {
+            let r2 = x * x + z * z
+            let bit = (x + 3 + (z + 3) * 7).to_u64()
+            let margin = ((variant >> bit) & 1).to_i32() * radius
+            if r2 <= radius * radius + margin {
+                tree_cell(mut cells, plot, x + dx, up, z + dz, id)
+            }
+            x += 1
+        }
+        z += 1
+    }
+}
+
+priv fn pine(mut cells: [u8], plot: Plot, hash: u64) {
+    let h = 7 + ((hash >> 16) & 7).to_i32()
+    let size = if h >= 10 { 3 } else { 2 }
+    let up = h
+    let r = 1
+    while up > 2 {
+        crown(mut cells, plot, 0, up, 0, r, SPRUCE_LEAVES, hash >> up.to_u64())
+        r = if r == size { 1 } else { r + 1 }
+        up -= 1
+    }
+    tree_cell(mut cells, plot, 0, h + 1, 0, SPRUCE_LEAVES)
+    for y in 1..h.to_u64() { tree_cell(mut cells, plot, 0, y.to_i32(), 0, SPRUCE_LOG) }
+}
+
+priv fn acacia(mut cells: [u8], plot: Plot, hash: u64) {
+    let h = 4 + ((hash >> 20) % 3).to_i32()
+    let dx = if hash & 16 == 0 { 1 } else { -1 }
+    let dz = if hash & 32 == 0 { 1 } else { -1 }
+    crown(mut cells, plot, dx * 2, h + 1, dz, 3, ACACIA_LEAVES, hash)
+    crown(mut cells, plot, dx * 2, h + 2, dz, 2, ACACIA_LEAVES, hash)
+    crown(mut cells, plot, -dx * 2, h, -dz, 2, ACACIA_LEAVES, hash)
+    for y in 1..h.to_u64() { tree_cell(mut cells, plot, 0, y.to_i32(), 0, ACACIA_LOG) }
+    tree_cell(mut cells, plot, dx, h, 0, ACACIA_LOG)
+    tree_cell(mut cells, plot, dx * 2, h + 1, dz, ACACIA_LOG)
+    tree_cell(mut cells, plot, -dx, h - 1, -dz, ACACIA_LOG)
+    tree_cell(mut cells, plot, -dx * 2, h, -dz, ACACIA_LOG)
+}
+
+priv fn hardwood(mut cells: [u8], plot: Plot, hash: u64, birch: bool) {
+    let h = 4 + ((hash >> 16) & 3).to_i32() + if birch { 1 } else { 0 }
+    let leaves = if birch { BIRCH_LEAVES } else { OAK_LEAVES }
+    let trunk = if birch { BIRCH_LOG } else { OAK_LOG }
+    let wide = !birch && hash & 128 != 0
+    if wide {
+        crown(mut cells, plot, 1, h - 1, 0, 2, leaves, hash)
+        crown(mut cells, plot, -1, h, 0, 2, leaves, hash >> 7)
+    }
+    crown(mut cells, plot, 0, h - 2, 0, 2, leaves, hash >> 9)
+    crown(mut cells, plot, 0, h - 1, 0, 2, leaves, hash >> 13)
+    crown(mut cells, plot, 0, h, 0, if wide { 2 } else { 1 }, leaves, hash >> 4)
+    crown(mut cells, plot, 0, h + 1, 0, 1, leaves, hash >> 11)
+    for y in 1..=h.to_u64() { tree_cell(mut cells, plot, 0, y.to_i32(), 0, trunk) }
+    if wide { tree_cell(mut cells, plot, 1, h - 1, 0, trunk) }
+}
+
+priv fn tree_chance(biome: u8) -> u64 {
+    match biome {
+        TAIGA | SNOWY_TAIGA | GROVE => 155
+        FOREST => 136
+        BIRCH_FOREST => 123
+        FLOWER_FOREST => 66
+        SWAMP => 56
+        SAVANNA => 23
+        PLAINS | MEADOW | SNOWY_PLAINS => 6
+        _ => 0
+    }
+}
+
+priv fn trees(mut cells: [u8], seed: u64, bx: i32, bz: i32, legacy: bool, columns: [Surface]) {
+    for iz in 0..8 {
+        let gz = (bz >> 2) + iz.to_i32() - 2
+        for ix in 0..8 {
+            let gx = (bx >> 2) + ix.to_i32() - 2
+            let hash = scatter(seed ^ 0x5da3339, gx, gz)
+            if ((hash >> 8) & 255) >= 155 { continue }
+            let x = gx * 4 + 1 + (hash & 1).to_i32()
+            let z = gz * 4 + 1 + ((hash >> 1) & 1).to_i32()
+            if x < bx - 5 || x > bx + 20 || z < bz - 5 || z > bz + 20 { continue }
+            if site_distance(x, z, legacy) <= 5 { continue }
+            let s = if x >= bx && x < bx + 16 && z >= bz && z < bz + 16 {
+                columns[((z - bz) * 16 + x - bx).to_u64()]
+            } else { surface(seed, x, z, legacy) }
+            if ((hash >> 8) & 255) >= tree_chance(s.biome) || open_roof(s) { continue }
+            let plot = Plot { bx, bz, x, z, ground_y: s.height }
+            if s.biome is TAIGA | SNOWY_TAIGA | GROVE | SNOWY_PLAINS {
+                pine(mut cells, plot, hash)
+            } else if s.biome == SAVANNA {
+                acacia(mut cells, plot, hash)
+            } else {
+                hardwood(mut cells, plot, hash, s.biome == BIRCH_FOREST || (hash & 28) == 0)
+            }
+        }
+    }
+}
+
+priv fn flower(n: u64) -> u8 {
+    let choices = [DANDELION, POPPY, OXEYE_DAISY, CORNFLOWER, RED_TULIP, PINK_TULIP, ALLIUM, LILY_OF_THE_VALLEY]
+    choices[n & 7]
+}
+
+priv fn vegetation(mut cells: [u8], seed: u64, x: i32, z: i32, s: Surface) {
+    if s.clear { return }
+    let base = local_cell(x, s.height, z)
+    if cells[base] != s.top { return }
+    let hash = scatter(seed ^ 0xa3794ed, x, z)
+    let n = hash & 255
+    if s.height < SEA {
+        if s.biome is FROZEN_RIVER | FROZEN_OCEAN { return }
+        if n < 16 && s.height >= SEA - 10 && cells[base + 256] == WATER { cells[base + 256] = SEAGRASS }
+        if s.height == SEA - 1 && s.wet > 1800 && n > 220 { cells[base + 512] = LILY_PAD }
+        return
+    }
+    if cells[base + 256] != AIR { return }
+    let patch = (hash >> 12) & 31
+    let plant = match s.biome {
+        DESERT | BADLANDS => {
+            if n < 2 {
+                cells[base + 512] = CACTUS
+                if patch & 1 != 0 { cells[base + 768] = CACTUS }
+                CACTUS
+            } else if n < 8 { DEAD_BUSH } else { AIR }
+        }
+        BEACH => {
+            if s.height == SEA && n < 20 {
+                cells[base + 512] = SUGAR_CANE
+                if (hash & 1024) != 0 { cells[base + 768] = SUGAR_CANE }
+                SUGAR_CANE
+            } else { AIR }
+        }
+        SNOWY_TAIGA | SNOWY_PLAINS | GROVE | SNOWY_SLOPES | FROZEN_PEAKS => SNOW
+        JAGGED_PEAKS => if s.top == SNOW_BLOCK { SNOW } else { AIR }
+        SWAMP => if n < 6 { BLUE_ORCHID } else if n < 23 { FIREFLY_BUSH } else if n < 55 { FERN } else { AIR }
+        TAIGA => if n < 3 { RED_MUSHROOM } else if n < 8 { BROWN_MUSHROOM } else if n < 55 { FERN } else { AIR }
+        MEADOW | FLOWER_FOREST => {
+            if n < 52 { flower((scatter(seed, x >> 3, z >> 3) & 7) + patch / 23) }
+            else if n < 115 { SHORT_GRASS } else { AIR }
+        }
+        SAVANNA => if n < 84 { SHORT_DRY_GRASS } else { AIR }
+        _ => {
+            if n < 9 { flower(hash >> 8) }
+            else if n < 14 && s.biome == FOREST { BUSH }
+            else if n < 72 { SHORT_GRASS }
+            else if n == 199 && patch == 1 { PUMPKIN }
+            else { AIR }
+        }
+    }
+    cells[base + 256] = plant
+}
+
+pub fn decorate(mut cells: [u8], seed: u64, bx: i32, bz: i32, legacy: bool, columns: [Surface]) {
+    trees(mut cells, seed, bx, bz, legacy, columns)
+    for col in 0..256 {
+        vegetation(mut cells, seed, bx + (col & 15).to_i32(), bz + (col / 16).to_i32(), columns[col])
+    }
+}

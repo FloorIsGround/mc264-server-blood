@@ -1,0 +1,201 @@
+/// Surface adaptation is a sum of rigid foundation and junction kernels.
+/// Build only the overlapping x/z ranges in the affected vertical slab.
+namespace xb_worldgen
+
+priv const VILLAGE_LIMIT: u64 = 64
+
+@derive(Copy)
+pub struct VillageMob {
+    pub pos: xb_math.BlockPos,
+    pub origin: xb_math.BlockPos,
+    pub rotation: u8,
+    pub template: u32,
+    pub entity: u32,
+    pub yaw: f32 = 0.0f32,
+}
+
+priv fn village_library(
+    root: str, dim: DimensionKind, pack: StructureDataPack,
+) -> VillageLibrary needs { std.sys.Fs } fails { xb_worldgen_noise.WorldgenDataError } {
+    if dim != .Overworld { return VillageLibrary {} }
+    let path = std.path.join(root, VILLAGE_PATH)
+    let found = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => fail xb_worldgen_noise.WorldgenDataError.Io("cannot read $path"),
+    }
+    if !found { return VillageLibrary {} }
+    let lib = village_read(path)?
+    for i in 0..lib.variants.len() {
+        let .Some(spec) = pack.get_structure(lib.variants[i].id) else { fail village_invalid("settlement") }
+        if spec.size < 1 || spec.size > 7 || spec.max_distance_from_center != 80 ||
+           !spec.use_expansion_hack || spec.terrain_adaptation != .BeardThin {
+            fail village_invalid("settlement bounds")
+        }
+        lib.variants[i].max_depth = spec.size
+        for entry in pack.structures {
+            if entry.step == "surface_structures" && entry.id < lib.variants[i].id {
+                lib.variants[i].step_index += 1
+            }
+        }
+    }
+    lib
+}
+
+priv fn settlement_key(pos: xb_math.ChunkPos, first: u64) -> i64 {
+    // One coordinate can be a candidate in more than one structure set.
+    (pos.x.to_i64() & 0xfffffff) | ((pos.z.to_i64() & 0xfffffff) << 28) | (first.to_i64() << 56)
+}
+
+priv fn village_root(
+    data: VanillaPipelineData, mut scratch: VanillaChunkScratch, cache: view std.sync.Mutex<TerrainMemo>,
+    pos: xb_math.ChunkPos, first: u64,
+) -> Option<VillagePlan> {
+    let key = settlement_key(pos, first)
+    let hit = cache.with { mut m => m.villages.get_cloned(key) }
+    if hit is .Some(v) { return move v }
+    let next = surface_select(data.villages, data, mut scratch, pos, first, false)
+    cache.with { mut m =>
+        if !m.villages.contains(key) {
+            if m.villages.len() >= VILLAGE_LIMIT {
+                if m.village_keys.pop_front() is .Some(old) { let _ = m.villages.remove(old) }
+            }
+            m.village_keys.push_back(key)
+            m.villages.insert(key, next.clone())
+        }
+    }
+    next
+}
+
+priv fn village_near(
+    data: VanillaPipelineData, mut scratch: VanillaChunkScratch, cache: view std.sync.Mutex<TerrainMemo>,
+    cx: i32, cz: i32, margin: i32,
+) -> Vec<VillagePlan> {
+    let plans: Vec<VillagePlan> = []
+    if data.villages.variants.is_empty() { return plans }
+    let state = data.structure_state
+    for first in [0u64, 5u64, 23u64] {
+        if first >= data.villages.variants.len() { break }
+        let group = data.villages.variants[first].group
+        let .Some(index) = state.set_index_by_id.get_cloned(group) else { continue }
+        let .RandomSpread(grid) = state.sets[index].placement else { continue }
+        if grid.spacing <= 0 { continue }
+        // 80 blocks about a rotated root midpoint, plus 12 blocks of terrain influence.
+        for gx in st_floor_div_i32(cx-7, grid.spacing)..=st_floor_div_i32(cx+7, grid.spacing) {
+            for gz in st_floor_div_i32(cz-7, grid.spacing)..=st_floor_div_i32(cz+7, grid.spacing) {
+                let pos = grid.potential_chunk_in_grid(state.level_seed, gx, gz)
+                if (pos.x-cx).abs() > 7 || (pos.z-cz).abs() > 7 { continue }
+                if !state.is_structure_chunk_at(index, pos.x, pos.z) { continue }
+                let .Some(plan) = village_root(data, mut scratch, cache, pos, first) else { continue }
+                if plan.box.is_close_to_chunk(cx, cz, margin) { plans.push(move plan) }
+            }
+        }
+    }
+    plans
+}
+
+priv fn village_entities(
+    lib: VillageLibrary, piece: VillagePiece, cx: i32, cz: i32, mut mobs: Vec<VillageMob>,
+) {
+    let entries = lib.shapes[piece.id].mobs
+    for j in 0..(entries.len()/4) {
+        let k = j * 4
+        let local = xb_math.BlockPos.new(entries[k], entries[k+1], entries[k+2])
+        let pos = bast_transform(piece.origin, piece.rot, local)
+        if pos.x >> 4 == cx && pos.z >> 4 == cz {
+            mobs.push(VillageMob {
+                pos, origin: piece.origin, rotation: piece.rot.to_index().to_u8(),
+                template: piece.id.to_u32(), entity: j.to_u32(),
+            })
+        }
+    }
+}
+
+priv fn village_force(
+    kernel: Vec<f32>, mut offsets: Vec<f32>, ox: i32, oz: i32, lo: i32, height: i32,
+    b: BoundingBox, floor: i32, point: bool,
+) {
+    let x0 = std.num.max(ox, b.min_x-12)
+    let x1 = std.num.min(ox+15, b.max_x+11)
+    let z0 = std.num.max(oz, b.min_z-12)
+    let z1 = std.num.min(oz+15, b.max_z+11)
+    let y0 = std.num.max(lo, floor-12)
+    let y1 = std.num.min(lo+height, floor+12)
+    let scale = if point { 0.4f32 } else { 0.8f32 }
+    for x in x0..=x1 {
+        let dx = if point { x-b.min_x } else { std.num.max(0, std.num.max(b.min_x-x, x-b.max_x)) }
+        for z in z0..=z1 {
+            let dz = if point { z-b.min_z } else { std.num.max(0, std.num.max(b.min_z-z, z-b.max_z)) }
+            let base = ((x-ox)*16 + z-oz) * height
+            for y in y0..y1 {
+                let dy = y - floor
+                let force = get_beard_contribution_k(kernel, dx, dy, dz, dy)
+                offsets[(base + y - lo).to_u64()] += force * scale
+            }
+        }
+    }
+}
+
+priv fn village_density(
+    data: VanillaPipelineData, mut scratch: VanillaChunkScratch, cache: view std.sync.Mutex<TerrainMemo>,
+    cx: i32, cz: i32, mut mobs: Vec<VillageMob>,
+) -> BeardifierGrid264 {
+    let plans = village_near(data, mut scratch, cache, cx, cz, 12)
+    let villages = plans.len()
+    underground_near(data, mut scratch, cache, cx, cz, 12, mut plans)
+    let stone = stronghold_near(data, cache, cx, cz, 12)
+    if plans.is_empty() && stone.is_empty() { return BeardifierGrid264.none() }
+    let ox = cx * 16
+    let oz = cz * 16
+    let lo = data.rs.min_y + data.rs.height
+    let hi = data.rs.min_y
+    let rigids: Vec<(VillagePiece, TerrainAdaptation)> = []
+    let points: Vec<JigsawJunction> = []
+    for p in 0..plans.len() {
+        let plan = plans[p]
+        let kind = if p < villages { TerrainAdaptation.BeardThin } else { data.underground.variants[plan.variant].adaptation }
+        for i in 0..plan.parts.len() {
+            let part = plan.parts[i]
+            if !part.box.is_close_to_chunk(cx, cz, 12) { continue }
+            if p < villages { village_entities(data.villages, part, cx, cz, mut mobs) }
+            if part.rigid {
+                rigids.push((part, kind))
+                let y = part.box.min_y + (if kind == .Encapsulate { 0 } else { part.ground })
+                lo = std.num.min(lo, y-12)
+                let ceiling = if kind == .BeardBox || kind == .Encapsulate { part.box.max_y } else { y }
+                hi = std.num.max(hi, ceiling+12)
+            }
+            for link in plan.links[i] {
+                if link.source_x <= ox-12 || link.source_x >= ox+27 ||
+                    link.source_z <= oz-12 || link.source_z >= oz+27 { continue }
+                lo = std.num.min(lo, link.source_ground_y-12)
+                hi = std.num.max(hi, link.source_ground_y+12)
+                points.push(link)
+            }
+        }
+    }
+    for p in stone {
+        lo = std.num.min(lo, p.box.min_y-12)
+        hi = std.num.max(hi, p.box.min_y+12)
+    }
+    lo = std.num.max(lo, data.rs.min_y)
+    hi = std.num.min(hi, data.rs.min_y + data.rs.height)
+    if lo >= hi { return BeardifierGrid264.none() }
+    let height = hi - lo
+    let offsets = Vec.filled<f32>(height.to_u64() * 256, 0.0f32)
+    let kernel = if data.villages.kernel.is_empty() { data.underground.kernel } else { data.villages.kernel }
+    for (part, kind) in rigids {
+        let floor = part.box.min_y + part.ground
+        if kind == .BeardThin {
+            village_force(kernel, mut offsets, ox, oz, lo, height, part.box, floor, false)
+        } else {
+            underground_force(kernel, mut offsets, ox, oz, lo, height, part.box, floor, kind)
+        }
+    }
+    for p in stone {
+        underground_force(kernel, mut offsets, ox, oz, lo, height, p.box, p.box.min_y, .Bury)
+    }
+    for link in points {
+        let b = BoundingBox.from_pos(link.source_x, link.source_ground_y, link.source_z)
+        village_force(kernel, mut offsets, ox, oz, lo, height, b, link.source_ground_y, true)
+    }
+    BeardifierGrid264 { active: true, min_bx: ox, min_bz: oz, min_y: lo, height, offsets }
+}

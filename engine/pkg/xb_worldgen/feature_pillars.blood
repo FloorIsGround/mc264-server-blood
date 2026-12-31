@@ -1,0 +1,188 @@
+/// Geometry and data-driven sampling for wide cave columns.
+namespace xb_worldgen
+
+@derive(Copy, Show)
+pub struct PillarConfig {
+    block: u32,
+    supports: u32 = 0xffffffffu32,
+    range: i32 = 30,
+    min_radius: i32 = 3,
+    max_radius: i32 = 16,
+    ratio: f32 = 0.33f32,
+    upper: FloatProvider = .Uniform(0.3f32, 0.9f32),
+    lower: FloatProvider = .Uniform(0.4f32, 1.0f32),
+    scale: FloatProvider = .Uniform(0.4f32, 2.0f32),
+    speed: FloatProvider = .Uniform(0.0f32, 0.3f32),
+    wind_radius: i32 = 4,
+    wind_blunt: f32 = 0.6f32,
+}
+
+priv fn pillar_field(c: std.json.Cursor, name: str, fallback: FloatProvider) -> FloatProvider {
+    let .Some(f) = st_opt_cursor_field(c,name) else { return fallback }
+    if (try f.as_f64()) is .Ok(v) { return .Constant(v.to_f32()) }
+    let lo = drip_float(f,"min_inclusive",0.0).to_f32()
+    let hi = drip_float(f,"max_exclusive",1.0).to_f32()
+    .Uniform(lo,hi)
+}
+
+priv fn pillar_config(c: std.json.Cursor, tags: BlockTagTable, r: BlockStateResolver) -> PillarConfig {
+    let base = ft_cursor_str_or_opt(c,"base_block") ?? "minecraft:dripstone_block"
+    let cfg = PillarConfig { block: r.resolve(base) }
+    if st_opt_cursor_field(c,"column_radius") is .Some(rc) {
+        cfg.min_radius = std.num.clamp(st_opt_i64_field(rc,"min_inclusive") ?? 3,1,16).to_i32()
+        cfg.max_radius = std.num.clamp(st_opt_i64_field(rc,"max_inclusive") ?? 16,cfg.min_radius.to_i64(),16).to_i32()
+    }
+    if ft_cursor_str_or_opt(c,"replaceable_blocks") is .Some(tag) {
+        cfg.supports = tags.find_tag(tag) ?? 0xffffffffu32
+    }
+    cfg.range = std.num.clamp(st_opt_i64_field(c,"floor_to_ceiling_search_range") ?? 30,1,512).to_i32()
+    cfg.ratio = drip_float(c,"max_column_radius_to_cave_height_ratio",0.33).to_f32()
+    cfg.upper = pillar_field(c,"stalactite_bluntness",cfg.upper)
+    cfg.lower = pillar_field(c,"stalagmite_bluntness",cfg.lower)
+    cfg.scale = pillar_field(c,"height_scale",cfg.scale)
+    cfg.speed = pillar_field(c,"wind_speed",cfg.speed)
+    cfg.wind_radius = std.num.clamp(st_opt_i64_field(c,"min_radius_for_wind") ?? 4,0,100).to_i32()
+    cfg.wind_blunt = drip_float(c,"min_bluntness_for_wind",0.6).to_f32()
+    cfg
+}
+
+@derive(Copy)
+priv struct PillarHalf {
+    root: xb_math.BlockPos,
+    dir: i32,
+    radius: i32,
+    blunt: f64,
+    scale: f64,
+}
+
+@derive(Copy)
+priv struct PillarWind {
+    level: i32,
+    limit: i32 = 0,
+    x: f64 = 0.0,
+    z: f64 = 0.0,
+}
+
+priv fn pillar_shift(w: PillarWind, pos: xb_math.BlockPos) -> xb_math.BlockPos {
+    if w.limit == 0 { return pos }
+    let d = (w.level-pos.y).to_f64()
+    pos.offset(std.num.clamp(xb_math.floor_f64(d*w.x),-w.limit,w.limit),0,
+        std.num.clamp(xb_math.floor_f64(d*w.z),-w.limit,w.limit))
+}
+
+priv fn pillar_length(half: PillarHalf, distance: f32) -> i32 {
+    let t = std.num.max(half.blunt,distance.to_f64()) / half.radius.to_f64() * 0.384
+    if t <= 0.0 { return 0 }
+    let wall = 0.75 * std.f64.pow(t,4.0/3.0) - std.f64.pow(t,2.0/3.0) - (1.0/3.0)*std.f64.ln(t)
+    (std.num.max(0.0,wall*half.scale) / 0.384 * half.radius.to_f64()).to_i32()
+}
+
+priv fn pillar_open(r: Region3x3, p: xb_math.BlockPos) -> bool {
+    let st = r.get_block(p.x,p.y,p.z)
+    r.resolver.is_air(st) || r.resolver.is_fluid(st)
+}
+
+priv fn pillar_ring(r: Region3x3, p: xb_math.BlockPos, radius: i32) -> bool {
+    if pillar_open(r,p) { return false }
+    let scale = radius.to_f32()
+    let angle = 0.0f32
+    while angle < 6.2831855f32 {
+        let x = (xb_math.cos_f32(angle) * scale).to_i32()
+        let z = (xb_math.sin_f32(angle) * scale).to_i32()
+        if pillar_open(r,p.offset(x,0,z)) { return false }
+        angle += 6.0f32/scale
+    }
+    true
+}
+
+priv fn pillar_anchor(r: Region3x3, mut half: PillarHalf, wind: PillarWind) -> bool {
+    while half.radius > 1 {
+        let steps = std.num.min(10, pillar_length(half,0.0f32))
+        for h in 0i32..steps {
+            let here = half.root.offset(0,-h*half.dir,0)
+            if r.get_block(here.x,here.y,here.z) == r.resolver.blocks.lava { return false }
+            if pillar_ring(r,pillar_shift(wind,here),half.radius) {
+                half.root = here
+                return true
+            }
+        }
+        half.radius /= 2
+    }
+    false
+}
+
+priv fn pillar_draw(
+    mut r: Region3x3, half: PillarHalf, wind: PillarWind, cfg: PillarConfig, tags: BlockTagTable,
+    mut rng: xb_rng.WorldgenRandom,
+) {
+    let stone = tags.find_tag("minecraft:base_stone_overworld") ?? 0xffffffffu32
+    let rad = half.radius
+    for x in (-rad)..=rad {
+        for z in (-rad)..=rad {
+            let dist = (x*x + z*z).to_f32().sqrt()
+            if dist > rad.to_f32() { continue }
+            let size = pillar_length(half,dist)
+            if size <= 0 { continue }
+            if rng.next_float().to_f64() < 0.2 {
+                size = (size.to_f32() * (0.8f32 + rng.next_float()*(1.0f32-0.8f32))).to_i32()
+            }
+            let start = half.root.offset(x,0,z)
+            let top = if half.dir > 0 { r.get_heightmap(.WorldSurfaceWg,start.x,start.z) } else { r.max_y }
+            let emerged = false
+            for h in 0i32..size {
+                let py = start.y+h*half.dir
+                if py >= top || py < r.min_y { break }
+                let p = pillar_shift(wind,xb_math.BlockPos.new(start.x,py,start.z))
+                if pillar_open(r,p) {
+                    emerged = true
+                    let _ = r.set_block(p.x,p.y,p.z,cfg.block)
+                } else if emerged && tags.contains_id(stone,r.get_block(p.x,p.y,p.z)) { break }
+            }
+        }
+    }
+}
+
+priv fn pillar_place(
+    mut r: Region3x3, origin: xb_math.BlockPos, cfg: PillarConfig, tags: BlockTagTable,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    if !r.is_in_bounds(origin.x,origin.y,origin.z) || !drip_open(r,origin) { return false }
+    let .Some(bottom) = drip_anchor(r,origin,-1,cfg.range) else { return false }
+    let .Some(top) = drip_anchor(r,origin,1,cfg.range) else { return false }
+    let span = top - bottom - 1
+    if span < 4 { return false }
+    for y in [bottom,top] {
+        let state = r.get_block(origin.x,y,origin.z)
+        if state != cfg.block && state != r.resolver.blocks.lava && !tags.contains_id(cfg.supports,state) &&
+            !(cfg.supports == 0xffffffffu32 && ft_ug_is_rock_host(r,state)) { return false }
+    }
+    let limit = std.num.clamp((span.to_f32() * cfg.ratio).to_i32(), cfg.min_radius, cfg.max_radius)
+    let radius = cfg.min_radius + rng.next_int_bounded(limit - cfg.min_radius + 1)
+    let roof = PillarHalf { root: xb_math.BlockPos.new(origin.x,top-1,origin.z), dir: -1, radius,
+        blunt: cfg.upper.sample(mut rng).to_f64(), scale: cfg.scale.sample(mut rng).to_f64() }
+    let floor = PillarHalf { root: xb_math.BlockPos.new(origin.x,bottom+1,origin.z), dir: 1, radius,
+        blunt: cfg.lower.sample(mut rng).to_f64(), scale: cfg.scale.sample(mut rng).to_f64() }
+    let wind = PillarWind { level: origin.y }
+    if radius >= cfg.wind_radius && std.num.min(roof.blunt,floor.blunt) >= cfg.wind_blunt.to_f64() {
+        let speed = cfg.speed.sample(mut rng)
+        let angle = rng.next_float() * 3.1415927f32
+        wind.limit = 16-radius
+        wind.x = (xb_math.cos_f32(angle)*speed).to_f64()
+        wind.z = (xb_math.sin_f32(angle)*speed).to_f64()
+    }
+    let descending = pillar_anchor(r,mut roof,wind)
+    let ascending = pillar_anchor(r,mut floor,wind)
+    if descending { pillar_draw(mut r,roof,wind,cfg,tags,mut rng) }
+    if ascending { pillar_draw(mut r,floor,wind,cfg,tags,mut rng) }
+    true
+}
+
+pub fn place_large_speleothem_feature(
+    mut r: Region3x3, origin: xb_math.BlockPos, config: SpeleothemConfigDef,
+    int_arena: IntProviderArena, mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let _ = int_arena
+    let cfg = PillarConfig { block: config.base_block, range: config.floor_to_ceiling_search_range }
+    let tags = BlockTagTable.default_fallback(r.resolver)
+    pillar_place(mut r,origin,cfg,tags,mut rng)
+}

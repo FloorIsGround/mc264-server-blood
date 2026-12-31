@@ -1,0 +1,202 @@
+namespace xb_worldgen
+
+// Direction.index() supplies the six low bits. The seventh is waterlogging.
+// Build the codec at load time so worker regions need no registry access.
+pub struct MultifaceGrowthDef {
+    priv first: u32,
+    priv masks: Vec<u8>,
+    priv states: Vec<u32>,
+    priv supports: Vec<(u32, u32)>,
+    priv active: u8,
+    priv search: bool,
+    priv vein: bool = false,
+    priv catalyst: u32 = 0,
+    priv piston: u32 = 0,
+    priv chance: f32,
+}
+
+priv fn ft_growth_definition(
+    c: std.json.Cursor, resolver: BlockStateResolver, base: u32, search: i32, chance: f32,
+    floor: bool, ceiling: bool, walls: bool,
+) -> MultifaceGrowthDef {
+    let mask = 0u8
+    if floor { mask = mask | 1 }
+    if ceiling { mask = mask | 2 }
+    if walls { mask = mask | 60 }
+    let cfg = MultifaceGrowthDef {
+        first: base, masks: [], states: [], supports: [], active: mask, search: search > 0, chance,
+    }
+    let .Some(reg) = resolver.registry else { return cfg }
+    let .Some(st) = reg.state_by_id(base) else { return cfg }
+    let .Some(block) = reg.block_by_id(st.block_id) else { return cfg }
+    if block.max_state_id - block.min_state_id != 127 { return cfg }
+    if block.name == "minecraft:sculk_vein" {
+        cfg.vein = true
+        cfg.catalyst = resolver.resolve("minecraft:sculk_catalyst")
+        cfg.piston = resolver.resolve("minecraft:moving_piston")
+    }
+    cfg.first = block.min_state_id
+    for _ in 0..128 { cfg.states.push(0u32) }
+    for id in block.min_state_id..=block.max_state_id {
+        let bits = 0u8
+        if reg.state_props(id) is .Some(properties) {
+            for entry in properties {
+                if entry.1 != "true" { continue }
+                let flag: u8 = match entry.0 {
+                    "down" => 1, "up" => 2, "north" => 4, "south" => 8,
+                    "west" => 16, "east" => 32, "waterlogged" => 64,
+                    _ => 0,
+                }
+                bits = bits | flag
+            }
+        }
+        cfg.masks.push(bits)
+        cfg.states[bits.to_u64()] = id
+    }
+    if (try { c.opt_field("can_be_placed_on")? } catch { std.json.Bad { .. } => .None }) is .Some(list) {
+        let entries = list
+        loop () {
+            let item = try { entries.next_elem()? } catch { std.json.Bad { .. } => .None }
+            let .Some(element) = item else { break }
+            if ft_cursor_as_str(element) is .Some(name) && reg.block_by_name(name) is .Some(host) {
+                cfg.supports.push((host.min_state_id, host.max_state_id))
+            }
+            continue()
+        }
+    }
+    cfg
+}
+
+priv fn MultifaceGrowthDef.contains(cfg: MultifaceGrowthDef, state: u32) -> bool {
+    state >= cfg.first && (state - cfg.first).to_u64() < cfg.masks.len()
+}
+
+priv fn MultifaceGrowthDef.host(cfg: MultifaceGrowthDef, state: u32) -> bool {
+    for range in cfg.supports {
+        if state >= range.0 && state <= range.1 { return true }
+    }
+    false
+}
+
+priv struct GrowthOrder {
+    priv faces: [xb_math.Direction; 6],
+    priv count: u64,
+}
+
+priv fn growth_order(active: u8, spread: bool, mut rng: xb_rng.WorldgenRandom) -> GrowthOrder {
+    let list = GrowthOrder { faces: [xb_math.Direction.Down; 6], count: 0 }
+    // Search starts with ceiling, floor and the horizontal plane.
+    // The subsequent spread uses the direction enum's index order.
+    let ordinals: [u8; 6] = [1, 0, 2, 5, 3, 4]
+    for i in 0..6u64 {
+        let f = if spread { i.to_u8() } else { ordinals[i] }
+        if (active & (1u8 << f)) == 0 { continue }
+        list.faces[list.count] = xb_math.Direction.from_index(f) ?? xb_math.Direction.Down
+        list.count += 1
+    }
+    let n = list.count
+    while n > 1 {
+        let target = rng.next_int_bounded(n.to_i32()).to_u64()
+        n -= 1
+        let tmp = list.faces[n]
+        list.faces[n] = list.faces[target]
+        list.faces[target] = tmp
+    }
+    list
+}
+
+priv fn growth_face(
+    mut r: Region3x3, cfg: MultifaceGrowthDef, p: xb_math.BlockPos, dir: xb_math.Direction, spreading: bool,
+    faces: [u8],
+) -> bool {
+    let cur = r.get_block(p.x, p.y, p.z)
+    let bits = if cfg.contains(cur) {
+        cfg.masks[(cur - cfg.first).to_u64()]
+    } else if cur == r.resolver.blocks.water {
+        64u8
+    } else if r.resolver.is_air(cur) {
+        0u8
+    } else {
+        return false
+    }
+    let flag = 1u8 << dir.index()
+    if (bits & flag) != 0 { return false }
+    let q = p.offset_dir(dir, 1)
+    let host = r.get_block(q.x, q.y, q.z)
+    let supported = if host.to_u64()<faces.len() {
+        (faces[host.to_u64()] & (1u8 << (dir.index() ^ 1)))!=0
+    } else { r.is_solid_state(host) }
+    if spreading {
+        if cfg.contains(host) || !supported { return false }
+        if cfg.vein && (host == r.resolver.blocks.sculk || host == cfg.catalyst ||
+            host == cfg.piston) { return false }
+    } else if !cfg.host(host) || (host.to_u64()<faces.len() && !supported) { return false }
+    let id = cfg.states[(bits | flag).to_u64()]
+    id != 0 && r.set_block(p.x, p.y, p.z, id)
+}
+
+priv fn growth_spread(
+    mut r: Region3x3, cfg: MultifaceGrowthDef, p: xb_math.BlockPos, attached: xb_math.Direction,
+    mut rng: xb_rng.WorldgenRandom, faces:[u8],
+) {
+    let order = growth_order(63, true, mut rng)
+    for dir in order.faces {
+        if dir == attached || dir == attached.opposite() { continue }
+        // The patch can turn into a corner, follow a plane or wrap an edge.
+        if growth_face(mut r, cfg, p, dir, true, faces) { return }
+        let q = p.offset_dir(dir, 1)
+        if growth_face(mut r, cfg, q, attached, true, faces) { return }
+        if cfg.vein {
+            let side = sc_read(r,q)
+            if side.to_u64() < faces.len() && (faces[side.to_u64()] & (1u8 << dir.opposite().index())) != 0 {
+                continue
+            }
+        }
+        if growth_face(mut r, cfg, q.offset_dir(attached, 1), dir.opposite(), true, faces) { return }
+    }
+}
+
+priv fn try_growth(
+    mut r: Region3x3, cfg: MultifaceGrowthDef, p: xb_math.BlockPos, order: GrowthOrder, mut rng: xb_rng.WorldgenRandom, faces:[u8],
+) -> bool {
+    for i in 0..order.count {
+        let face = order.faces[i]
+        let q = p.offset_dir(face,1)
+        if !cfg.host(r.get_block(q.x,q.y,q.z)) { continue }
+        // The first eligible support ends this attempt even when
+        // the face is occupied and no replacement can be made.
+        if growth_face(mut r, cfg, p, face, false, faces) {
+            if rng.next_float() < cfg.chance { growth_spread(mut r, cfg, p, face, mut rng, faces) }
+            return true
+        }
+        return false
+    }
+    false
+}
+
+pub fn place_multiface_growth_feature(
+    mut r: Region3x3, origin: xb_math.BlockPos, cfg: MultifaceGrowthDef, mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    place_growth_with_faces(mut r,origin,cfg,mut rng,[])
+}
+
+priv fn place_growth_with_faces(
+    mut r:Region3x3, origin:xb_math.BlockPos, cfg:MultifaceGrowthDef,
+    mut rng:xb_rng.WorldgenRandom, faces:[u8],
+) -> bool {
+    let start = r.get_block(origin.x, origin.y, origin.z)
+    if cfg.states.is_empty() || (!r.resolver.is_air(start) && start != r.resolver.blocks.water) { return false }
+    let order = growth_order(cfg.active, false, mut rng)
+    if try_growth(mut r, cfg, origin, order, mut rng, faces) { return true }
+    if !cfg.search { return false }
+    // The reference stream retries the same adjacent candidate without
+    // advancing it or drawing again. One check gives the complete answer.
+    for i in 0..order.count {
+        let dir = order.faces[i]
+        let allowed = cfg.active & (63u8 ^ (1u8 << dir.opposite().index()))
+        let filtered = growth_order(allowed, false, mut rng)
+        let q = origin.offset_dir(dir, 1)
+        if try_growth(mut r, cfg, q, filtered, mut rng, faces) { return true }
+    }
+    false
+}

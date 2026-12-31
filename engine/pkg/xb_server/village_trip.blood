@@ -1,0 +1,119 @@
+/// A village search uses the Overworld worker pool. The locator only
+/// returns coordinates. The ordinary ticket and storage path decides
+/// which terrain the player will stand on, including existing edits.
+namespace xb_server
+
+priv struct VillageTrip {
+    request: Option<BamOuting> = .None,
+    searching: bool = false,
+    arrival: Option<(BamOuting, xb_math.BlockPos)> = .None,
+}
+
+priv fn bam_village_current(srv: ServerState, route: BamOuting) -> bool {
+    let .Some(player) = srv.sessions.get_view(route.cid) else { return false }
+    player.entity_id == route.eid && player.phase == .Play && srv.config.workshop_tools &&
+        player.village_requested && player.next_wild_tick == route.token && srv.tick <= route.token + 400 &&
+        !player.vitals.dead && player.vitals.gamemode == .Creative &&
+        srv.stage8.rider_vehicle.lookup(route.eid).is_none() &&
+        stage10_player_dim(srv.stage10, route.cid) == .Overworld
+}
+
+priv fn bam_village_landing(srv: ServerState, center: xb_math.BlockPos) -> Option<(xb_math.BlockPos, f32)> {
+    let cp = center.chunk_pos()
+    let .Some(col) = srv.world.get_chunk_view(cp) else { return .None }
+    let chosen: Option<(xb_math.BlockPos, f32)> = .None
+    let best = 10000i32
+    for z in 0..16u64 {
+        for x in 0..16u64 {
+            let dx = x.to_i32() - (center.x & 15)
+            let dz = z.to_i32() - (center.z & 15)
+            let distance = dx * dx + dz * dz
+            if distance > 144 { continue }
+            let y = col.world_surface.first_available(x, z)
+            if y <= col.min_y || y + 1 >= col.min_y + col.sections.len().to_i32() * 16 { continue }
+            if col.get_block(x, y, z) != 0 || col.get_block(x, y+1, z) != 0 { continue }
+            let floor = col.get_block(x, y-1, z)
+            let name = smp_state_block_name(srv, floor)
+            let path = name == "minecraft:dirt_path"
+            if !path && (!srv.stage6.blocks.meta(floor).solid_support || ns_is_non_full_shape(name) ||
+                name.ends_with("_leaves") || ns_is_dangerous(name, floor, srv)) { continue }
+            // Prefer paths and level ground a few blocks away from the
+            // central structure. Avoid landing on the roof of a tower.
+            let diff = (y - center.y).abs()
+            if diff > 12 { continue }
+            let score = (distance - 25).abs() + 22 * diff + (if path { 0 } else { 80 })
+            if score >= best { continue }
+            let angle = if dx.abs() > dz.abs() { if dx < 0 { -90.0f32 } else { 90.0f32 } }
+                else { if dz < 0 { 0.0f32 } else { 180.0f32 } }
+            best = score
+            chosen = .Some((xb_math.BlockPos.new(center.x + dx, y, center.z + dz), angle))
+        }
+    }
+    chosen
+}
+
+priv fn bam_village_finish(mut srv: ServerState, route: BamOuting, center: Option<xb_math.BlockPos>)
+    needs { std.sys.Fs, xb_net.NetTransport } {
+    if !bam_village_current(srv, route) { return }
+    let target: Option<(xb_math.BlockPos, f32)> = if center is .Some(p) {
+        bam_village_landing(srv, p)
+    } else { .None }
+    let .Some(s) = srv.sessions.remove(route.cid) else { return }
+    let conn = xb_net.ConnId { raw: route.cid }
+    s.village_requested = false
+    let .Some((p, yaw)) = target else {
+        srv.sessions.insert(route.cid, move s)
+        let _ = send_system_chat(mut srv, conn, "No safe village landing found nearby", .None, false)
+        return
+    }
+    let x = p.x.to_f64() + 0.5
+    let y = p.y.to_f64()
+    let z = p.z.to_f64() + 0.5
+    s.fall_distance = 0.0
+    let _ = srv.stage10.doorways.waiting.remove(route.cid)
+    extra_teleport_session(mut srv, mut s, x, y, z, yaw, 3.0f32)
+    sync_session_to_entity_table(mut srv, s)
+    players_cache_update_pose(mut srv.players_cache, route.cid, x, y, z, yaw, 3.0f32, false)
+    srv.sessions.insert(route.cid, move s)
+    handle_player_chunk_center_change(mut srv, conn, x, y, z)
+    broadcast_player_move_diff(mut srv, route.cid, route.eid, x, y, z, yaw, 3.0f32, false, true, false)
+    let _ = send_system_chat(mut srv, conn, "Village at ${p.x} ${p.y} ${p.z} | /spawn to return", .None, false)
+}
+
+priv fn bam_village_reply(mut srv: ServerState, user: BamOuting, point: Option<xb_math.BlockPos>)
+    needs { std.sys.Fs, xb_net.NetTransport } {
+    srv.stage9.visit.searching = false
+    if !bam_village_current(srv, user) { return }
+    let .Some(p) = point else {
+        bam_village_finish(mut srv, user, .None)
+        return
+    }
+    let _ = srv.tickets.add_ticket(p.chunk_pos(), .PlayerView, .None)
+    srv.stage9.visit.arrival = .Some((user, p))
+}
+
+priv fn bam_pump_village(mut srv: ServerState, pool: GenPool) needs { std.sys.Fs, xb_net.NetTransport } {
+    if srv.stage9.visit.request is .Some(trip) {
+        if !bam_village_current(srv, trip) {
+            srv.stage9.visit.request = .None
+        } else {
+            let job = S9Job { pos: trip.near, disk: .None, memory: false, village: .Some(trip) }
+            if pool.jobs.try_send(move job) is .Ok(_) {
+                srv.stage9.visit.searching = true
+                srv.stage9.visit.request = .None
+            }
+        }
+    }
+    let .Some((route, point)) = srv.stage9.visit.arrival else { return }
+    let cp = point.chunk_pos()
+    if bam_village_current(srv, route) && !srv.world.contains_chunk(cp) {
+        if srv.stage9.in_flight_gen_set.contains(cp.pack_long()) { return }
+        if srv.stage9.in_flight_gen_set.len() >= S9_PIPELINE_MAX_CHUNKS { return }
+        let reads = 0u64
+        let _ = s9_offer_job(mut srv, pool, cp, mut reads)
+        return
+    }
+    srv.stage9.visit.arrival = .None
+    let _ = srv.tickets.remove_ticket(cp, .PlayerView)
+    bam_village_finish(mut srv, route, .Some(point))
+}

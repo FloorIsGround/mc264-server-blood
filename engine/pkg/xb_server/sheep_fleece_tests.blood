@@ -1,0 +1,176 @@
+namespace xb_server
+
+priv fn fleece_viewer(mut srv: ServerState, cid: xb_net.ConnId, owner: xb_math.ChunkPos) {
+    let player = Session.new(cid, "loopback")
+    player.phase = .Play
+    player.loaded = true
+    player.name = "Farmer"
+    player.vitals.gamemode = .Survival
+    player.entity_id = srv.next_entity_id
+    srv.next_entity_id += 1
+    player.x = 0.5
+    player.y = 64.0
+    player.z = 0.5
+    srv.sessions.insert(cid.raw, move player)
+    let _ = srv.play_conns.insert(cid.raw)
+    let entered: Vec<xb_math.ChunkPos> = []
+    srv.streamer.add_player(cid.raw, owner, 2, mut entered)
+}
+
+priv fn fleece_equip(mut srv: ServerState, cid: xb_net.ConnId, move stack: xb_menu.ItemStack) {
+    let .Some(player) = srv.sessions.remove(cid.raw) else { assert false; return }
+    let slot = xb_menu.selected_slot_index(player.inventory)
+    player.inventory.slots[slot] = move stack
+    srv.sessions.insert(cid.raw, move player)
+}
+
+priv fn fleece_drops(srv: ServerState, wanted: u32) -> u32 {
+    let count = 0u32
+    for stack in srv.ground_stacks.values_view() {
+        assert stack.item_id == wanted
+        count += stack.count.to_u32()
+    }
+    count
+}
+
+priv fn fleece_packet(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>, cid: xb_net.ConnId, id: u32, expected: u8,
+) {
+    let hits = 0u64
+    for frame in drain_s2c(hub, cid) {
+        let .Ok((pid, r)) = try read_pkt_id(frame.view_of()) else { assert false; return }
+        if pid != xb_proto.PLAY_CB_SET_ENTITY_DATA { continue }
+        let .Ok(meta) = try xb_proto.SetEntityData.decode(mut r) else { assert false; return }
+        if meta.entity_id != id.cast_signed() { continue }
+        if meta.raw_entries.len() != 3 || meta.raw_entries[0] != 18 { continue }
+        assert meta.raw_entries[1] == 0 && meta.raw_entries[2] == expected
+        hits += 1
+    }
+    assert hits == 1
+}
+
+priv fn fleece_reload(
+    mut srv: ServerState, owner: xb_math.ChunkPos, elapsed: u64,
+) -> u32 needs { std.sys.Fs, xb_net.NetTransport } {
+    persistence_suspend_chunk_entities(mut srv, 0, [owner.pack_long()])
+    assert srv.stage8.mobs.is_empty()
+    assert persistence_save_entities(mut srv).is_ok()
+    srv.tick += elapsed
+    persistence_on_chunk_loaded(mut srv, .Overworld, owner)
+    tr_reconcile_all_now(mut srv)
+    assert srv.stage8.mobs.len() == 1
+    srv.stage8.mobs.hot.view_of().entity_id[0]
+}
+
+priv fn fleece_roundtrip(
+    mut srv: ServerState, hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    green: u32, dye: u32, tool: u32, grass: u32, dirt: u32,
+) needs { std.sys.Fs, xb_net.NetTransport } {
+    let .Ok(store) = try xb_anvil.AnvilWorldStore.open("/fleece") else { assert false; return }
+    srv.anvil = .Some(move store)
+    let owner = xb_math.ChunkPos.new(0, 0)
+    let col = xb_world_core.ChunkColumn.empty(owner, -64, 24, 0)
+    let _ = col.set_block(2, 63, 0, grass)
+    srv.world.insert_chunk(move col)
+    srv.tickets.mark_loaded(owner, false)
+    let cid = xb_net.client_connect(hub, "127.0.0.1:46010")
+    fleece_viewer(mut srv, cid, owner)
+    let .Ok((_, first)) = summon_mob_raw(mut srv, "minecraft:sheep", 2.5, 64.0, 0.5) else { assert false; return }
+    let id = first.cast_signed()
+    fleece_equip(mut srv, cid, xb_menu.ItemStack.new(dye, 2, 64))
+    assert !handle_stage8_mob_interact(mut srv, cid.raw, id, 0)
+    srv.streamer.restore_loaded_keys(cid.raw, [owner.pack_long()])
+    tr_reconcile_all_now(mut srv)
+    let _ = drain_s2c(hub, cid)
+    srv.stage10.player_dims.insert(cid.raw, .TheEnd)
+    assert !handle_stage8_mob_interact(mut srv, cid.raw, id, 0)
+    let _ = srv.stage10.player_dims.remove(cid.raw)
+    let .Some(player) = srv.sessions.remove(cid.raw) else { assert false; return }
+    player.x = 12.5
+    srv.sessions.insert(cid.raw, move player)
+    assert !handle_stage8_mob_interact(mut srv, cid.raw, id, 0)
+    let .Some(near) = srv.sessions.remove(cid.raw) else { assert false; return }
+    near.x = 0.5
+    assert near.inventory.slots[xb_menu.selected_slot_index(near.inventory)].count == 2
+    srv.sessions.insert(cid.raw, move near)
+    assert handle_stage8_mob_interact(mut srv, cid.raw, id, 0)
+    assert sheep_color(srv, first) == 13
+    fleece_packet(hub, cid, first, 13)
+    assert !handle_stage8_mob_interact(mut srv, cid.raw, id, 0)
+    fleece_equip(mut srv, cid, xb_menu.ItemStack.new_tool(tool, 238))
+    assert handle_stage8_mob_interact(mut srv, cid.raw, id, 0)
+    assert mob_extra_bool(srv, first, "Sheared")
+    fleece_packet(hub, cid, first, 29)
+    let count = fleece_drops(srv, green)
+    assert count >= 1 && count <= 3
+    assert !handle_stage8_mob_interact(mut srv, cid.raw, id, 0)
+    let .Some(held) = srv.sessions.get_view(cid.raw) else { assert false; return }
+    assert held.inventory.slots[xb_menu.selected_slot_index(held.inventory)].damage == 1
+    assert fleece_drops(srv, green) == count
+    srv.tick += 180
+    let next = fleece_reload(mut srv, owner, 4000)
+    assert sheep_color(srv, next) == 13 && mob_extra_bool(srv, next, "Sheared")
+    assert fleece_drops(srv, green) == count
+    let .Some(extra) = srv.stage8.mob_nbt_extra.get_view(next) else { assert false; return }
+    let ready = extra.get_long(FLEECE_READY) ?? 0
+    assert ready == srv.tick.to_i64() + FLEECE_DELAY.to_i64() - 180
+    assert !handle_stage8_mob_interact(mut srv, cid.raw, next.cast_signed(), 0)
+    srv.tick = ready.to_u64()
+    for _ in 0..20 {
+        sheep_start_grazing(mut srv)
+        srv.tick += 1
+    }
+    for _ in 0..15 { srv.tick += 1; s8_smp_tick_parity_stores(mut srv) }
+    let last = fleece_reload(mut srv, owner, 700)
+    let .Some(state) = srv.stage8.passive_store.sheep.lookup(last) else { assert false; return }
+    assert state.sheared && state.color == 13 && state.eat_grass_ticks == 25
+    let _ = drain_s2c(hub, cid)
+    for _ in 0..25 { srv.tick += 1; s8_smp_tick_parity_stores(mut srv) }
+    assert !mob_extra_bool(srv, last, "Sheared")
+    assert srv.world.get_block(xb_math.BlockPos.new(2, 63, 0)) == dirt
+    fleece_packet(hub, cid, last, 13)
+    assert handle_stage8_mob_interact(mut srv, cid.raw, last.cast_signed(), 0)
+    assert fleece_drops(srv, green) > count
+}
+
+test "779 sheep dye, shearing, gated interaction, grass, delayed regrowth and Anvil loot" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let .Some(grass) = data.blocks.default_state_id("minecraft:grass_block") else { assert false; return }
+        let .Some(dirt) = data.blocks.default_state_id("minecraft:dirt") else { assert false; return }
+        let .Ok(bytes) = try std.sys.Fs.read("$root/loot/shearing/sheep/green.json") else { assert false; return }
+        let .Some(loot) = xb_loot.parse_loot_table_json("minecraft:shearing/sheep/green", bytes.view_of()) else { assert false; return }
+        let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        srv.stage7.loot_reg.insert(move loot)
+        let .Some(green) = new_item_stack_by_name(srv, "minecraft:green_wool", 1) else { assert false; return }
+        let .Some(dye) = new_item_stack_by_name(srv, "minecraft:green_dye", 1) else { assert false; return }
+        let .Some(tool) = new_item_stack_by_name(srv, "minecraft:shears", 1) else { assert false; return }
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay) } {
+            fleece_roundtrip(mut srv, hub, green.item_id, dye.item_id, tool.item_id, grass, dirt)
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "sheep saves store only remaining simulation ticks and sanitize old records" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let raw = xb_nbt.NbtCompound.new()
+    raw.put_byte("Color", 5)
+    raw.put_bool("Sheared", true)
+    raw.put_int(FLEECE_WAIT.clone(), 99999)
+    raw.put_byte(FLEECE_CHEW.clone(), 33)
+    srv.tick = 10000
+    srv.stage8.mob_nbt_extra.insert(9, move raw)
+    sheep_restore(mut srv, 9)
+    let .Some(sh) = srv.stage8.passive_store.sheep.lookup(9) else { assert false; return }
+    assert sh.sheared && sh.color == 5 && sh.eat_grass_ticks == 0
+    srv.tick += 35
+    let .Some(saved) = srv.stage8.mob_nbt_extra.get_cloned(9) else { assert false; return }
+    sheep_save(mut saved, srv, 9)
+    assert !saved.contains(FLEECE_READY) && !saved.contains(FLEECE_CHEW)
+    assert saved.get_int(FLEECE_WAIT) == .Some(FLEECE_DELAY - 35)
+}

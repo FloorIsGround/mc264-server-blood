@@ -1,0 +1,145 @@
+priv fn link_test_column(mut w: World, key: ChunkPos) {
+    let c = Column {
+        pos: key, layout: Layout { compact: true }, data: Landscape { cells: [], biomes: [] },
+        frame_bytes: std.bytes.Bytes.new(), correction: std.bytes.Bytes.new(), faces: LightFaces {},
+        changes: Map.new(),
+    }
+    w.chunks.insert(key, move c)
+}
+
+priv fn link_fixture() -> World {
+    let w = new_world(WorldMeta { seed: 34, legacy: false }, "", 2)
+    link_test_column(mut w, ORIGIN)
+    move w
+}
+
+priv fn link_id(label: str) -> u16 {
+    let .Some(value) = named_state(label) else { assert false; return 0 }
+    value
+}
+
+priv fn link_set(mut w: World, center: Block, side: u32, name: str) {
+    let id = link_id(name)
+    let p = offset(center, side)
+    let _ = set_block(mut w, p, id)
+    assert block_at(p, w) == id
+}
+
+test "connection profiles cover all registered states and bypass the base palette" {
+    assert NEIGHBOR_BLOCKS.len() == BLOCK_NAMES.len()
+    for i in 0..BLOCK_COUNT { assert link_family(i.to_u16()) == 0 }
+    for i in 0..STATE_COUNT { assert link_profile(i.to_u16()) < 0x800000 }
+    assert link_profile(link_id("stone")) == 0x0fffff
+    assert link_profile(link_id("air")) == 0
+}
+
+test "wood and brick fences check the other family, post alignment, and partial faces" {
+    let w = link_fixture()
+    let p = Block { x: 5, y: 80, z: 5 }
+    link_set(mut w, p, 2, "birch_fence")
+    link_set(mut w, p, 3, "nether_brick_fence")
+    link_set(mut w, p, 4, "oak_fence_gate[facing=north]")
+    link_set(mut w, p, 5, "oak_slab[type=bottom]")
+    let wet = link_id("oak_fence[waterlogged=true]")
+    let wood = connected_state(w, p, wet)
+    assert wood == link_id("oak_fence[north=true,west=true,waterlogged=true]")
+    assert connected_state(w, p, wood) == wood
+    let brick = connected_state(w, p, link_id("nether_brick_fence"))
+    assert brick == link_id("nether_brick_fence[south=true,west=true]")
+    link_set(mut w, p, 4, "oak_fence_gate[facing=east]")
+    link_set(mut w, p, 5, "oak_slab[type=double]")
+    link_set(mut w, p, 2, "oak_leaves")
+    assert connected_state(w, p, wood) == link_id("oak_fence[east=true,waterlogged=true]")
+}
+
+test "panes and bars join walls and glass, ignoring gates and fence posts" {
+    let w = link_fixture()
+    let p = Block { x: 5, y: 80, z: 5 }
+    link_set(mut w, p, 2, "iron_bars")
+    link_set(mut w, p, 3, "glass")
+    link_set(mut w, p, 4, "cobblestone_wall")
+    link_set(mut w, p, 5, "oak_fence_gate[facing=north]")
+    let pane = connected_state(w, p, link_id("red_stained_glass_pane"))
+    assert pane == link_id("red_stained_glass_pane[north=true,south=true,west=true]")
+    link_set(mut w, p, 2, "oak_fence")
+    link_set(mut w, p, 3, "glass_pane")
+    assert connected_state(w, p, link_id("iron_bars")) == link_id("iron_bars[south=true,west=true]")
+}
+
+test "wall caps raise arms independently of the post and lower gate ends" {
+    let w = link_fixture()
+    let p = Block { x: 5, y: 80, z: 5 }
+    link_set(mut w, p, 4, "cobblestone_wall")
+    link_set(mut w, p, 5, "iron_bars")
+    let wall = connected_state(w, p, link_id("cobblestone_wall"))
+    assert wall == link_id("cobblestone_wall[east=low,west=low,up=false]")
+    link_set(mut w, p, 1, "stone")
+    assert connected_state(w, p, wall) == link_id("cobblestone_wall[east=tall,west=tall,up=false]")
+    link_set(mut w, p, 1, "torch")
+    assert connected_state(w, p, wall) == link_id("cobblestone_wall[east=low,west=low,up=true]")
+    link_set(mut w, p, 5, "air")
+    assert connected_state(w, p, wall) == link_id("cobblestone_wall[west=low,up=true]")
+    let gate = link_id("oak_fence_gate[facing=north,open=true]")
+    assert connected_state(w, p, gate) == link_id("oak_fence_gate[facing=north,open=true,in_wall=true]")
+    let parallel = link_id("oak_fence_gate[facing=east]")
+    assert connected_state(w, p, parallel) == parallel
+}
+
+test "stairs resolve outer and inner bends with side guards and matching halves" {
+    let w = link_fixture()
+    let p = Block { x: 5, y: 80, z: 5 }
+    let base = link_id("oak_stairs[facing=north,waterlogged=true]")
+    link_set(mut w, p, 2, "quartz_stairs[facing=west]")
+    link_set(mut w, p, 3, "quartz_stairs[facing=east]")
+    let outer = connected_state(w, p, base)
+    assert outer == link_id("oak_stairs[shape=outer_left,waterlogged=true,facing=north]")
+    link_set(mut w, p, 5, "oak_stairs[facing=north]")
+    assert connected_state(w, p, outer) == base
+    link_set(mut w, p, 5, "air")
+    link_set(mut w, p, 2, "quartz_stairs[facing=west,half=top]")
+    assert connected_state(w, p, outer) == link_id("oak_stairs[shape=inner_right,facing=north,waterlogged=true]")
+    link_set(mut w, p, 3, "air")
+    link_set(mut w, p, 4, "quartz_stairs[facing=south]")
+    let west = link_id("oak_stairs[facing=west]")
+    assert connected_state(w, p, west) == link_id("oak_stairs[shape=outer_left,facing=west]")
+}
+
+test "missing columns preserve saved connections until the unknown side loads" {
+    let w = link_fixture()
+    let p = Block { x: 0, y: 12, z: 5 }
+    let gate = link_id("oak_fence_gate[facing=south,in_wall=true]")
+    let stair = link_id("oak_stairs[facing=west,shape=outer_right]")
+    let pane = link_id("glass_pane[west=true,east=true]")
+    assert connected_state(w, p, gate) == gate
+    assert connected_state(w, p, stair) == stair
+    assert connected_state(w, p, pane) == link_id("glass_pane[west=true]")
+    link_test_column(mut w, ChunkPos { x: -1, z: 0 })
+    assert connected_state(w, p, pane) == link_id("glass_pane")
+    assert connected_state(w, p, gate) == link_id("oak_fence_gate[facing=south]")
+    assert connected_state(w, p, stair) == link_id("oak_stairs[facing=west]")
+    link_set(mut w, p, 4, "iron_bars")
+    assert connected_state(w, p, pane) == link_id("glass_pane[west=true]")
+}
+
+test "all 52488 stair contexts agree with the release shape checksum" {
+    let states: [u16; 9] = [0; 9]
+    for k in 0..8 {
+        let half = if k < 4 { "bottom" } else { "top" }
+        let facing = DIRECTION_KEYS[2 + k % 4]
+        states[k + 1] = link_id("oak_stairs[half=$half,facing=$facing]")
+    }
+    let w = link_fixture()
+    let p = Block { x: 3, y: 80, z: 5 }
+    let actual = std.bytes.Bytes.with_capacity(52488 * 2)
+    for neighborhood in 0..6561 {
+        let code = neighborhood
+        for i in 0..4 {
+            let _ = set_block(mut w, offset(p, (2 + i).to_u32()), states[code % 9])
+            code = code / 9
+        }
+        for k in 1..9 {
+            actual.push_u16_be(raw_state(connected_state(w, p, states[k])).to_u16())
+        }
+    }
+    assert std.hash.crc32(actual) == STAIR_SHAPES_CRC
+}

@@ -1,0 +1,99 @@
+/// Check only marked solids against the aquifer. The material rule still
+/// needs the original water level and the uncut ceiling below each block.
+namespace xb_worldgen
+
+priv struct SurfaceCuts {
+    floors: CarvingMask = CarvingMask.new(0, -1),
+    mask: CarvingMask = CarvingMask.new(0, -1),
+    bedrock: u32 = std.u32.MAX,
+    dirt: u32 = std.u32.MAX,
+    edits: Vec<(u32, u32)> = [],
+}
+
+priv fn apply_cut_fills(cuts: SurfaceCuts, mut ch: xb_world_core.ChunkColumn) {
+    for (pos, state) in cuts.edits {
+        let x = (pos & 15).to_u64()
+        let z = ((pos >> 4) & 15).to_u64()
+        let y = ((pos >> 8) & 15).to_u64()
+        let section = (pos >> 12).to_u64()
+        if ch.sections[section].get_block(x, y, z) != cuts.bedrock {
+            let _ = ch.sections[section].set_block(x, y, z, state)
+        }
+    }
+}
+
+@inline
+priv fn material_after_cut(
+    cuts: SurfaceCuts, rule: CompiledSurfaceRule, mut ctx: SurfaceEvalContext,
+    sys: SurfaceSystem264, ch: xb_world_core.ChunkColumn,
+) -> Option<u32> {
+    let first = rule.try_apply_ctx(mut ctx, sys, ch)
+    if first is .Some(id) && id == cuts.dirt &&
+       cuts.floors.is_carved(ctx.local_x.to_i32(), ctx.block_y, ctx.local_z.to_i32()) {
+        ctx.stone_depth_above = 1
+        return rule.try_apply_ctx(mut ctx, sys, ch)
+    }
+    first
+}
+
+priv fn plan_aquifer_cuts(
+    data: VanillaPipelineData, seed: i64, chunk: xb_world_core.ChunkColumn, mut aq: NoiseAquifer,
+) -> SurfaceCuts {
+    let ctx = CarverContext {
+        min_gen_y: chunk.min_y,
+        gen_depth: data.rs.height,
+        sea_level: data.rs.sea_level,
+    }
+    let mask = CarvingMask.new(ctx.min_gen_y + 1, ctx.min_gen_y + ctx.gen_depth - 8)
+    generate_carving_mask(seed, .Overworld, chunk.pos.x, chunk.pos.z, ctx, data.carver_pack, mut mask)
+    let h = mask.height.to_u64()
+    let x0 = chunk.pos.x * 16
+    let z0 = chunk.pos.z * 16
+    let barrier = data.rs.aquifer_fields.get_view("barrier")
+    let flooded = data.rs.aquifer_fields.get_view("fluid_level_floodedness")
+    let spread = data.rs.aquifer_fields.get_view("fluid_level_spread")
+    let lava = data.rs.aquifer_fields.get_view("lava")
+    let exclusion = data.rs.aquifer_fields.get_view("exclusion")
+    let surface: Option<view xb_worldgen_noise.CompiledDensity264> = match data.rs.aquifer_fields.get_view("surface_level") {
+        .Some(df) => .Some(df),
+        .None => data.rs.router_fields.get_view("chunk_surface_level"),
+    }
+    let edits: Vec<(u32, u32)> = []
+    let previous = std.u64.MAX
+    let floor = mask.min_y - 1
+    // A column ascends through contiguous bits. Track the last uncut solid.
+    let floors = CarvingMask.new(0, -1)
+    for wi in 0..mask.bits.len() {
+        let word = mask.bits[wi]
+        while word != 0 {
+            let idx = wi * 64 + word.trailing_zeros()
+            word &= word - 1
+            let column = idx / h
+            let x = column >> 4
+            let z = column & 15
+            let y = mask.min_y + (idx % h).to_i32()
+            if y == mask.min_y || previous != idx - 1 { floor = y - 1 }
+            previous = idx
+            let state = chunk.get_block(x, y, z)
+            if data.resolver.is_air(state) || data.blocks.is_fluid(state) { continue }
+            let candidate = aq.compute_substance_resolved(
+                x0 + x.to_i32(), y, z0 + z.to_i32(), 0.0,
+                barrier, flooded, spread, lava, exclusion, surface,
+            )
+            if candidate is .Some(fill) {
+                let pos = (((y - chunk.min_y).to_u32() << 8) | (z.to_u32() << 4)) | x.to_u32()
+                edits.push((pos, fill))
+                let top = y + 1
+                while data.blocks.is_fluid(chunk.get_block(x, top, z)) { top += 1 }
+                if data.resolver.is_air(chunk.get_block(x, top, z)) {
+                    if floors.bits.is_empty() { floors = CarvingMask.new(mask.min_y - 1, mask.max_y) }
+                    floors.carve(x.to_i32(), floor, z.to_i32())
+                }
+            } else {
+                floor = y
+            }
+        }
+    }
+    SurfaceCuts { floors: move floors, mask: move mask, bedrock: data.blocks.bedrock,
+        dirt: data.blocks.dirt, edits: move edits }
+}

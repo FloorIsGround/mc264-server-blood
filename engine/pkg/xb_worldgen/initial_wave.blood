@@ -1,0 +1,110 @@
+namespace xb_worldgen
+
+priv const VEGETATION_STEP: u64 = 9
+priv const WAVE_SLOTS: [u64; 9] = [0, 3, 6, 1, 4, 7, 2, 5, 8]
+
+priv fn in_first_wave(p: xb_math.ChunkPos, q: xb_math.ChunkPos) -> bool {
+    (p.x - q.x).abs() <= 1 && (p.z - q.z).abs() <= 1
+}
+
+// The first FULL request at the climate origin depends on a radius of
+// one FEATURES chunk. Its layer runs synchronously in ascending X, then
+// ascending Z. Retain these nine owners in the normal feature cache.
+// A concurrent miss can independently produce the same ordered prefix.
+priv fn first_wave(
+    data: VanillaPipelineData, seed: i64, mut scratch: VanillaChunkScratch,
+    cache: view std.sync.Mutex<TerrainMemo>, cx: i32, cz: i32,
+) -> Option<xb_math.ChunkPos> {
+    let (seen, ready) = cache.with { mut m => (m.first_center, m.first_ready) }
+    let p = match seen {
+        .Some(hit) => hit,
+        .None => {
+            let (x, z) = data.rs.spawn_origin()
+            let center = xb_math.ChunkPos.new(x >> 4, z >> 4)
+            cache.with { mut m => m.first_center = .Some(center) }
+            center
+        },
+    }
+    // Only receivers one more column away can see any of these entries.
+    if (cx - p.x).abs() > 2 || (cz - p.z).abs() > 2 { return .None }
+    if !ready {
+        let markers: Vec<MineMarker> = []
+        let rooms: Vec<DungeonMarker> = []
+        let residents: Vec<BastionMob> = []
+        for x in (p.x - 1)..=(p.x + 1) {
+            for z in (p.z - 1)..=(p.z + 1) {
+                let _ = origin_changes(data, seed, .Overworld, mut scratch, cache, x, z,
+                    4, .Some(p), mut markers, mut rooms, mut residents)
+            }
+        }
+        cache.with { mut m => m.first_ready = true }
+    }
+    .Some(p)
+}
+
+// Owners already decorated by the initial task precede ordinary owners.
+// Preserve the previous order between all other sources.
+priv fn wave_order(col: xb_math.ChunkPos, initial: Option<xb_math.ChunkPos>) -> [u64; 9] {
+    let result: [u64; 9] = [0, 1, 2, 3, 4, 5, 6, 7, 8]
+    let .Some(p) = initial else { return result }
+    let early: [bool; 9] = [false; 9]
+    let i = 0u64
+    for k in WAVE_SLOTS {
+        let src = xb_math.ChunkPos.new(col.x + (k % 3).to_i32() - 1, col.z + (k / 3).to_i32() - 1)
+        if in_first_wave(p, src) {
+            early[k] = true
+            result[i] = k
+            i += 1
+        }
+    }
+    for k in 0..9u64 {
+        if !early[k] {
+            result[i] = k
+            i += 1
+        }
+    }
+    result
+}
+
+// A tree near an edge tests both its own soil and the neighboring crown.
+// Only four earlier owners can be adjacent in this scan. Copy the shared
+// journals while protected, then perform all projection outside the lock.
+priv fn wave_inputs(
+    cache: view std.sync.Mutex<TerrainMemo>, r: Region3x3, p: xb_math.ChunkPos,
+) -> Vec<(u64, Vec<FeatureWrite>)> {
+    let out: Vec<(u64, Vec<FeatureWrite>)> = []
+    for neighbor in [0u64, 3, 6, 1] {
+        let src = r.chunks[neighbor].pos
+        if !in_first_wave(p, src) { continue }
+        cache.with { mut m =>
+            if m.features.get_view(src.pack_long()) is .Some(record) {
+                for s in 0..9u64 {
+                    let x = neighbor % 3 + s % 3
+                    let z = neighbor / 3 + s / 3
+                    if x < 1 || x > 3 || z < 1 || z > 3 || record.slots[s].is_empty() { continue }
+                    out.push((x - 1 + (z - 1) * 3, record.slots[s].clone()))
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn project_wave(mut r: Region3x3) {
+    // Input changes have already been recorded by the preceding owner.
+    let preceding = std.mem.replace(mut r.prior_plants, [])
+    let journal = std.mem.replace(mut r.journal, [])
+    for (slot, entries) in preceding {
+        let pos = r.chunks[slot].pos
+        for e in entries {
+            if (e.local >> 24) != VEGETATION_STEP.to_u32() { continue }
+            let x = pos.x * 16 + (e.local & 15).to_i32()
+            let y = r.min_y + ((e.local >> 8) & 511).to_i32()
+            let z = pos.z * 16 + ((e.local >> 4) & 15).to_i32()
+            if r.get_block(x, y, z) == e.previous {
+                let _ = r.set_block(x, y, z, e.state)
+            }
+        }
+    }
+    r.journal = move journal
+}

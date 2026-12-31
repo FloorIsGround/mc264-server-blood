@@ -1,0 +1,139 @@
+/// Evaluate permissions against the actual block at interaction time.
+/// The stack and the world may both change while a player is digging.
+namespace xb_server
+
+priv fn allow_block_kind(srv: ServerState, state: u32, query: xb_nbt.NbtTag) -> bool {
+    let .Some(reg) = srv.block_registry else { return false }
+    let .Some(row) = reg.state_by_id(state) else { return false }
+    match query {
+        .String(s) => {
+            if s.starts_with("#") {
+                let .Some(tags) = srv.tags else { return false }
+                return tags.tag_contains("minecraft:block", normalize_mc_name(s[1..s.len()].clone()), row.block_id)
+            }
+            normalize_mc_name(s) == s6_block_name_for_state(srv, state)
+        },
+        .List(names) => {
+            let name = s6_block_name_for_state(srv, state)
+            for i in 0..names.len() {
+                if names.get_str(i) is .Some(s) && normalize_mc_name(s) == name { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn block_property_permits(actual: str, value: xb_nbt.NbtTag) -> bool {
+    if value is .String(expected) { return actual == expected }
+    let .Compound(range) = value else { return false }
+    if !range.contains("min") && !range.contains("max") { return true }
+    let .Some(number) = parse_i32_arg(actual) else { return false }
+    if range.contains("min") {
+        let .Some(bound) = range.get_str("min") else { return false }
+        let .Some(minimum) = parse_i32_arg(bound) else { return false }
+        if number < minimum { return false }
+    }
+    if range.contains("max") {
+        let .Some(bound) = range.get_str("max") else { return false }
+        let .Some(maximum) = parse_i32_arg(bound) else { return false }
+        if number > maximum { return false }
+    }
+    true
+}
+
+priv fn block_tag_matches(condition: xb_nbt.NbtTag, found: xb_nbt.NbtCompound) -> bool {
+    let desired = if condition is .String(text) {
+        let .Ok(tag) = try xb_nbt.parse_snbt(text) else { return false }
+        move tag
+    } else { xb_nbt.clone_tag(condition) }
+    if !(desired is .Compound(_)) { return false }
+    let actual = xb_nbt.NbtTag.Compound(xb_nbt.clone_compound(found))
+    xb_nbt.compare_nbt(desired, .Some(actual))
+}
+
+priv fn block_entity_permits(
+    srv: ServerState, pos: xb_math.BlockPos, rule: xb_nbt.NbtCompound,
+) -> bool {
+    let has_test = rule.contains("nbt") || rule.contains("components") || rule.contains("predicates")
+    if !has_test { return true }
+    if srv.stage6.block_entities.get_view(pos).is_none() { return false }
+    let actual = s7_data_block_compound(srv, s8_u8_to_dim(srv.active_dim), pos)
+    if rule.get_cloned("nbt") is .Some(want) && !block_tag_matches(want, actual) { return false }
+    if !rule.contains("components") && !rule.contains("predicates") { return true }
+    let .Some(components) = actual.get_compound("components") else { return false }
+    if rule.contains("components") {
+        let .Some(expected) = rule.get_compound("components") else { return false }
+        let fields = expected.keys_view()
+        for field in fields {
+            let .Some(left) = expected.get_view(field) else { return false }
+            let .Some(right) = components.get_view(normalize_mc_name(field)) else { return false }
+            if !xb_nbt.eq_tag(left, right) { return false }
+        }
+    }
+    if rule.contains("predicates") {
+        let .Some(partial) = rule.get_compound("predicates") else { return false }
+        let fields = partial.keys_view()
+        for field in fields {
+            let key = normalize_mc_name(field)
+            let .Some(check) = partial.get_cloned(field) else { return false }
+            if key == "minecraft:custom_data" {
+                let .Some(data) = components.get_compound(key) else { return false }
+                if !block_tag_matches(check, data) { return false }
+            } else {
+                // Never grant permission for an unimplemented constraint.
+                if !components.contains(key) { return false }
+                let .Compound(test_fields) = check else { return false }
+                if !test_fields.is_empty() { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn block_rule_permits(
+    srv: ServerState, pos: xb_math.BlockPos, state: u32, rule: xb_nbt.NbtCompound,
+) -> bool {
+    if rule.get_cloned("blocks") is .Some(kinds) && !allow_block_kind(srv, state, kinds) { return false }
+    if rule.contains("state") {
+        let .Some(properties) = rule.get_compound("state") else { return false }
+        let keys = properties.keys_view()
+        for key in keys {
+            let .Some(expected) = properties.get_cloned(key) else { return false }
+            let .Some(found) = s6_prop_value(srv, state, key) else { return false }
+            if !block_property_permits(found, expected) { return false }
+        }
+    }
+    block_entity_permits(srv, pos, rule)
+}
+
+priv fn adventure_permits(
+    srv: ServerState, s: Session, slot: u64, pos: xb_math.BlockPos, key: str,
+) -> bool {
+    if s.vitals.gamemode != .Adventure { return true }
+    if slot >= s.inventory.slots.len() || xb_menu.is_empty(s.inventory.slots[slot]) { return false }
+    let .Some(condition) = item_component_tag(srv, s.inventory.slots[slot], key) else { return false }
+    let state = srv.world.get_block(pos)
+    match condition {
+        .Compound(rule) => block_rule_permits(srv, pos, state, rule),
+        .List(options) => {
+            for i in 0..options.len() {
+                if options.get_cloned(i) is .Some(.Compound(rule)) && block_rule_permits(srv, pos, state, rule) {
+                    return true
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn refuse_dig(mut srv: ServerState, mut s: Session, pos: xb_math.BlockPos) needs { xb_net.NetTransport } {
+    s.dig_active = false
+    wi_clear_dig_cracks(mut srv, mut s)
+    if srv.world.contains_chunk(pos.chunk_pos()) {
+        srv.writer.clear()
+        xb_proto.BlockUpdate { pos, state_id: srv.world.get_block(pos) }.encode(mut srv.writer)
+        let _ = send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_BLOCK_UPDATE)
+    }
+}

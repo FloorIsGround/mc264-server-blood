@@ -1,0 +1,160 @@
+// Steering proposals never move the waterline. Check a dry, two-block
+// space over the entire hull and require water under its center.
+priv fn water_clear(w: World, p: Peer, pos: Pose, y: i32) -> bool {
+    if y < MIN_Y || y + 2 > MAX_Y || pos.x.abs() >= BORDER.to_f64() || pos.z.abs() >= BORDER.to_f64() {
+        return false
+    }
+    let cx = pos.x.floor().to_i32()
+    let cz = pos.z.floor().to_i32()
+    let half = entity_spec(.Boat).width * 0.5
+    let x = (pos.x - half).floor().to_i32()
+    let max_x = (pos.x + half).ceil().to_i32()
+    let min_z = (pos.z - half).floor().to_i32()
+    let max_z = (pos.z + half).ceil().to_i32()
+    while x < max_x {
+        let z = min_z
+        while z < max_z {
+            let key = chunk_of(x, z)
+            if !p.view.seen.contains(key) || x < -BORDER || z < -BORDER || x >= BORDER || z >= BORDER {
+                return false
+            }
+            let .Some(column) = w.chunks.get_view(key) else { return false }
+            let idx = local_cell(x, y, z)
+            let surface = cell_value(column, idx)
+            let fluid = state_fluid(surface)
+            if fluid == 2 || x == cx && z == cz && fluid != 1 || state_traits(surface) & 512 != 0 ||
+                state_traits(cell_value(column, idx + 256)) & 768 != 0 ||
+                state_traits(cell_value(column, idx + 512)) & 768 != 0 { return false }
+            z += 1
+        }
+        x += 1
+    }
+    true
+}
+
+priv fn hull_clear(w: World, pos: Pose, id: u32) -> bool {
+    let width = entity_spec(.Boat).width
+    for other in w.entities.boats {
+        if other.body.id == id || !other.body.alive { continue }
+        let at = other.body.pose
+        if (at.y - pos.y).abs() < 1.0 && (at.x - pos.x).abs() < width && (at.z - pos.z).abs() < width {
+            return false
+        }
+    }
+    true
+}
+
+priv fn launch_site(w: World, p: Peer) -> Option<Pose> {
+    let yaw = p.pose.yaw.to_f64() * std.f64.PI / 180.0
+    for angle in [0.0f64, 0.85, -0.85, 1.7, -1.7, 2.45, -2.45, std.f64.PI] {
+        let (s, c) = (yaw + angle).sin_cos()
+        let x = (p.pose.x - s * 2.5).floor().to_i32()
+        let z = (p.pose.z + c * 2.5).floor().to_i32()
+        if !p.view.seen.contains(chunk_of(x, z)) { continue }
+        for dy in [0i32, -1, 1, -2, -3] {
+            let y = p.pose.y.floor().to_i32() + dy
+            if state_fluid(block_at(Block { x, y, z }, w)) != 1 { continue }
+            let pos = Pose { x: x.to_f64() + 0.5, z: z.to_f64() + 0.5, y: y.to_f64() + 0.6, yaw: p.pose.yaw }
+            if water_clear(w, p, pos, y) && hull_clear(w, pos, 0) { return .Some(pos) }
+        }
+    }
+    .None
+}
+
+// Prefer an adjacent shore. Open water is a safe landing if the shore
+// is out of reach. Fall back to the current cell only as a last resort.
+priv fn boat_exit(w: World, p: Peer, y: i32) -> Option<Pose> {
+    let water: Option<Pose> = .None
+    for (dx, dz) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, 1), (1, -1), (-1, -1), (0, 0)] {
+        let x = p.pose.x.floor().to_i32() + dx
+        let z = p.pose.z.floor().to_i32() + dz
+        if !p.view.seen.contains(chunk_of(x, z)) { continue }
+        let floor = Block { x, y, z }
+        let ground = block_at(floor, w)
+        let feet = offset(floor, 1)
+        if state_traits(block_at(feet, w)) & 768 != 0 || state_traits(block_at(offset(feet, 1), w)) & 768 != 0 {
+            continue
+        }
+        let pos = Pose {
+            x: x.to_f64() + 0.5, y: feet.y.to_f64(), z: z.to_f64() + 0.5,
+            yaw: p.pose.yaw, pitch: p.pose.pitch,
+        }
+        if dry_floor(ground) { return .Some(pos) }
+        if water.is_none() && state_fluid(ground) == 1 && state_traits(ground) & 512 == 0 { water = .Some(pos) }
+    }
+    water
+}
+
+priv fn read_boat_motion(mut r: std.bytes.Reader) -> Option<Pose> {
+    let .Some(x) = r.u64_be() else { return .None }
+    let .Some(y) = r.u64_be() else { return .None }
+    let .Some(z) = r.u64_be() else { return .None }
+    let .Some(yaw) = r.u32_be() else { return .None }
+    let .Some(pitch) = r.u32_be() else { return .None }
+    if r.bool().is_none() || !r.is_empty() { return .None }
+    let position = Pose {
+        x: std.f64.from_bits(x), y: std.f64.from_bits(y), z: std.f64.from_bits(z),
+        yaw: std.f32.from_bits(yaw), pitch: std.f32.from_bits(pitch),
+    }
+    if !position.x.is_finite() || !position.y.is_finite() || !position.z.is_finite() ||
+        !position.yaw.is_finite() || !position.pitch.is_finite() ||
+        position.yaw.abs() > 10000000.0 || position.pitch.abs() > 90.1 { return .None }
+    .Some(position)
+}
+
+// Resolve the full segment at intervals of at most a quarter block.
+// The allowance limits this to eight tests even after an input burst.
+priv fn can_row(w: World, p: Peer, boat: Boat, goal: Pose) -> Option<f64> {
+    let start = boat.body.pose
+    let dx = goal.x - start.x
+    let dz = goal.z - start.z
+    if dx.abs() > boat.allowance || dz.abs() > boat.allowance ||
+        (goal.y - boat.water_y.to_f64() - 0.6).abs() > 0.65 { return .None }
+    let travel = (dx * dx + dz * dz).sqrt()
+    if travel > boat.allowance { return .None }
+    let checks = std.num.max(1u64, (travel * 4.0).ceil().to_u64())
+    for i in 1..=checks {
+        let t = i.to_f64() / checks.to_f64()
+        let probe = Pose { x: start.x + t * dx, y: goal.y, z: start.z + t * dz }
+        if !water_clear(w, p, probe, boat.water_y) || !hull_clear(w, probe, boat.body.id) { return .None }
+    }
+    .Some(travel)
+}
+
+priv fn correct_boat(mut p: Peer, mut boat: Boat) {
+    if boat.corrected { return }
+    let b = packet(59)
+    put_position(mut b, boat.body.pose)
+    b.push_u32_be(boat.body.pose.yaw.to_bits())
+    b.push_u32_be(boat.body.pose.pitch.to_bits())
+    session_frame(mut p.out, b)
+    boat.corrected = true
+}
+
+priv fn boat_packet(mut p: Peer, mut w: World, id: u32, mut r: std.bytes.Reader) -> bool {
+    // Paddle states are cosmetic. The controlling client also submits
+    // its predicted absolute transform, which is the only movement input.
+    if id == 35 { return r.bool().is_some() && r.bool().is_some() && r.is_empty() }
+    let .Some(goal) = read_boat_motion(mut r) else { return false }
+    if p.riding == 0 || p.waiting || p.travel.is_some() || p.load_until > w.age { return true }
+    for i in 0..w.entities.boats.len() {
+        let boat: view Boat = w.entities.boats[i]
+        if boat.body.id != p.riding || boat.body.owner != p.id || !boat.body.alive || boat.trip != p.teleport {
+            continue
+        }
+        if boat.attempts >= 4 {
+            correct_boat(mut p, mut w.entities.boats[i])
+            return true
+        }
+        let distance = can_row(w, p, boat, goal)
+        w.entities.boats[i].attempts += 1
+        if distance is .Some(spent) {
+            w.entities.boats[i].allowance -= spent
+            w.entities.boats[i].body.pose = goal
+            w.entities.boats[i].body.pending = true
+            sit_in_boat(mut p, goal)
+        } else { correct_boat(mut p, mut w.entities.boats[i]) }
+        return true
+    }
+    true
+}

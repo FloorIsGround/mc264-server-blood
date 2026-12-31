@@ -1,0 +1,72 @@
+namespace xb_server
+
+priv fn check_stronghold_room(srv: ServerState) {
+    let spawner = xb_math.BlockPos.new(-141,-16,-1879)
+    let here=adv_structures_at(srv,0,spawner)
+    assert here.contains("minecraft:stronghold")
+    assert !adv_structures_at(srv,0,xb_math.BlockPos.new(-141,80,-1879)).contains("minecraft:stronghold")
+    assert !adv_structures_at(srv,1,spawner).contains("minecraft:stronghold")
+    assert adv_structures_at(srv,0,xb_math.BlockPos.new(-186,-14,-1855)).contains("minecraft:stronghold")
+    let .Some(.Spawner(sp)) = srv.stage6.block_entities.get_view(spawner) else { assert false; return }
+    assert sp.entity_type == "minecraft:silverfish"
+    let pos = xb_math.BlockPos.new(-186,-14,-1855)
+    let .Some(.Chest(box)) = srv.stage6.block_entities.get_view(pos) else { assert false; return }
+    assert box.extra.get_str("LootTable") == .Some("minecraft:chests/stronghold_library")
+    assert box.extra.get_long("LootTableSeed").is_some()
+    for x in -143i32..=-139i32 {
+        for z in -1877i32..=-1873i32 {
+            let a = (x+141).abs()
+            let b = (z+1875).abs()
+            if (a==2 && b<2) || (b==2 && a<2) {
+                let point = xb_math.BlockPos.new(x,-16,z)
+                assert s6_state_name_is(srv,srv.world.get_block(point),"minecraft:end_portal_frame")
+            }
+        }
+    }
+}
+
+test "779 stronghold rings and saved portal room" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        if !std.sys.Fs.exists(std.path.join(root, "worldgen/stronghold-index.json"))? { return }
+        let .Ok(vd) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let .Ok(reg) = try xb_data.BlockRegistry.load(root) else { assert false; return }
+        let resolver = xb_worldgen.BlockStateResolver.from_registry(move reg)
+        let cfg = xb_worldgen.WorldgenConfig.vanilla()
+        let .Ok(data) = try xb_worldgen.VanillaPipelineData.load(root, 34, .Overworld, cfg, move resolver)
+            else { assert false; return }
+        let cache = xb_worldgen.StrongholdLookup {}
+        assert xb_worldgen.nearest_stronghold(data, mut cache, 0, 0) == .Some(xb_math.ChunkPos.new(82,27))
+        assert xb_worldgen.nearest_stronghold(data, mut cache, -141,-1875) == .Some(xb_math.ChunkPos.new(-11,-119))
+        assert xb_worldgen.nearest_stronghold(data, mut cache, 0, 0) == .Some(xb_math.ChunkPos.new(82,27))
+        let scratch = xb_worldgen.VanillaChunkScratch.new(data)
+        let memo = std.sync.Mutex.new(xb_worldgen.TerrainMemo.streaming())
+        let pos = xb_math.ChunkPos.new(-9,-118)
+        let gc = xb_worldgen.generate_with_neighbors(data, 34, .Overworld, cfg, mut scratch, memo, pos.x, pos.z)
+        let second = xb_math.ChunkPos.new(-12,-116)
+        let stash = xb_worldgen.generate_with_neighbors(data, 34, .Overworld, cfg, mut scratch, memo, second.x, second.z)
+        let _ = std.sync.Mutex.into_inner(move memo)
+        let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move vd))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay) } {
+            let .Ok(store) = try xb_anvil.AnvilWorldStore.open("/portal") else { assert false; return }
+            srv.anvil = .Some(move store)
+            srv.stage9.enabled = true
+            srv.stage9.boot_results.insert(pos.pack_long(), s9_prepare_generated_item(move gc, srv.light, pos))
+            srv.stage9.boot_results.insert(second.pack_long(), s9_prepare_generated_item(move stash, srv.light, second))
+            let _ = ensure_chunk_loaded_internal(mut srv, pos)
+            let _ = ensure_chunk_loaded_internal(mut srv, second)
+            check_stronghold_room(srv)
+            assert flush_chunk_list_sync(mut srv, [pos, second]).is_ok()
+            s10_unload_chunk_state(mut srv, pos)
+            s10_unload_chunk_state(mut srv, second)
+            assert s10_export_chunk_block_entities(srv, pos).is_empty()
+            mine_reload(mut srv, pos)
+            mine_reload(mut srv, second)
+            check_stronghold_room(srv)
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}

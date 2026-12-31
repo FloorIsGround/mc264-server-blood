@@ -1,0 +1,170 @@
+namespace xb_server
+
+test "minecart NBT keeps sparse slot numbers and rejects invalid positions" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let tag = xb_nbt.NbtCompound.new()
+    let list = xb_nbt.NbtList.new()
+    for i in [26i8, -1, 27, 3] {
+        let stack = xb_nbt.NbtCompound.new()
+        stack.put_str("id", "minecraft:iron_ingot")
+        stack.put_byte("Slot", i)
+        stack.put_int("count", 2)
+        list.push(.Compound(move stack))
+    }
+    tag.put_list("Items", move list)
+    let slots = pb_parse_vehicle_items(srv, tag)
+    assert slots.len() == 27
+    for i in 0..slots.len() {
+        if i == 3 || i == 26 { assert slots[i].count == 2 }
+        else { assert xb_menu.is_empty(slots[i]) }
+    }
+}
+
+priv fn mine_check_spawner(srv: ServerState, pos: xb_math.BlockPos, delay: i16) {
+    let .Some(.Spawner(sp)) = srv.stage6.block_entities.get_view(pos) else { assert false; return }
+    assert sp.entity_type == "minecraft:cave_spider"
+    assert sp.delay == delay
+    let wires = s6_chunk_block_entity_wires(srv, pos.chunk_pos())
+    assert wires.len() == 1
+    let .Ok(tag) = try xb_nbt.decode_network(wires[0].nbt_bytes.view_of()) else { assert false; return }
+    let .Some(spawn) = tag.get_compound("SpawnData") else { assert false; return }
+    let .Some(entity) = spawn.get_compound("entity") else { assert false; return }
+    assert entity.get_str("id") == .Some("minecraft:cave_spider")
+}
+
+priv fn mine_check_cart(srv: ServerState, pos: xb_math.BlockPos, sealed: bool) -> i32 {
+    assert srv.stage8.mobs.len() == 1
+    let .Some(id) = s6_minecart_eid_at_cell(srv, pos) else { assert false; return 0 }
+    assert s8_veh_is_chest(srv, id.cast_unsigned())
+    let .Some(tag) = pb_live_entity_nbt(srv, id) else { assert false; return 0 }
+    assert tag.get_str("id") == .Some("minecraft:chest_minecart")
+    assert tag.contains("UUID")
+    if sealed {
+        assert tag.get_str("LootTable") == .Some("minecraft:chests/abandoned_mineshaft")
+        assert tag.get_long("LootTableSeed") == .Some(-99173i64)
+        assert !tag.contains("Items")
+    } else {
+        assert !tag.contains("LootTable") && !tag.contains("LootTableSeed")
+        let .Some(items) = tag.get_list("Items") else { assert false; return 0 }
+        assert items.len() > 0
+    }
+    id
+}
+
+priv fn mine_reload(mut srv: ServerState, owner: xb_math.ChunkPos) needs { std.sys.Fs, xb_net.NetTransport } {
+    persistence_suspend_chunk_entities(mut srv, 0, [owner.pack_long()])
+    assert srv.stage8.mobs.is_empty()
+    assert persistence_save_entities(mut srv).is_ok()
+    let _ = srv.world.unload_chunk(owner)
+    stage6_unload_chunk(mut srv, owner)
+    srv.light.unload_chunk(owner)
+    let _ = ensure_chunk_loaded_internal(mut srv, owner)
+}
+
+priv fn mine_lifecycle(
+    mut srv: ServerState, cid: xb_net.ConnId, spawner_state: u32, rail: u32,
+) needs { std.sys.Fs, xb_net.NetTransport } {
+    let .Ok(store) = try xb_anvil.AnvilWorldStore.open("/mines") else { assert false; return }
+    srv.anvil = .Some(move store)
+    let sp = xb_math.BlockPos.new(-33, -15, 21)
+    let cart = sp.offset(-3, 0, 0)
+    let owner = sp.chunk_pos()
+    let col = xb_world_core.ChunkColumn.empty(owner, -64, 24, 0)
+    let _ = col.set_block(15, sp.y, 5, spawner_state)
+    let _ = col.set_block(12, cart.y, 5, rail)
+    let gc = xb_worldgen.GeneratedChunk {
+        chunk: move col, surface_y: [-15i16; 256], primary_biome: 0,
+        structures: [], chest_markers: [], fingerprint: 0,
+        mine_markers: [.Spawner(sp), .Cart(cart, -99173), .Cart(cart, 1),
+            .Cart(sp, 2), .Spawner(cart), .Spawner(sp.offset(1, 0, 0))],
+    }
+    srv.stage9.enabled = true
+    let prep = s9_prepare_generated_item(move gc, srv.light, owner)
+    srv.stage9.boot_results.insert(owner.pack_long(), move prep)
+    assert srv.stage8.mobs.is_empty() && srv.stage6.block_entities.entries.is_empty()
+    let _ = ensure_chunk_loaded_internal(mut srv, owner)
+    assert srv.tickets.phase_of(owner) == .LoadedDirty
+    assert srv.stage6.block_entities.entries.len() == 1
+    mine_check_spawner(srv, sp, 20)
+    let first = mine_check_cart(srv, cart, true)
+    let .Some(initial) = srv.stage8.mobs.pos_of(first.cast_unsigned()) else { assert false; return }
+    assert initial.1 == cart.y.to_f64()+0.5
+    s8_tick_vehicles(mut srv)
+    assert mine_check_cart(srv,cart,true)==first
+    let .Some(rolling) = srv.stage8.mobs.pos_of(first.cast_unsigned()) else { assert false; return }
+    assert rolling.1 == cart.y.to_f64()+0.0625
+    let uuid = entity_uuid(srv, first.cast_unsigned())
+    let s = Session.new(cid, "loopback")
+    s.phase = .Play
+    s.loaded = true
+    s.name = "Miner"
+    s.x = -34.0
+    s.y = -15.0
+    s.z = 20.0
+    srv.sessions.insert(cid.raw, move s)
+    let _ = srv.play_conns.insert(cid.raw)
+    srv.stage7.gamerules.spawner_blocks_work = false
+    step_stage6_tick(mut srv)
+    mine_check_spawner(srv, sp, 20)
+    srv.stage7.gamerules.spawner_blocks_work = true
+    srv.tick += 1
+    step_stage6_tick(mut srv)
+    mine_check_spawner(srv, sp, 19)
+    assert flush_chunk_list_sync(mut srv, [owner]).is_ok()
+    mine_reload(mut srv, owner)
+    mine_check_spawner(srv, sp, 19)
+    let restored = mine_check_cart(srv, cart, true)
+    assert srv.stage8.mobs.pos_of(restored.cast_unsigned()) == .Some(rolling)
+    assert entity_uuid(srv, restored.cast_unsigned()) == uuid
+    assert wi_open_vehicle_menu(mut srv, cid.raw, restored, 27)
+    assert mine_check_cart(srv, cart, false) == restored
+    let mut_slots: Vec<xb_menu.ItemStack> = []
+    for _ in 0..27 { mut_slots.push(xb_menu.ItemStack.empty()) }
+    let .Some(stack) = new_item_stack_by_name(srv, "minecraft:diamond", 3) else { assert false; return }
+    mut_slots[26] = move stack
+    s8_vehicle_menu_apply(mut srv, restored, mut_slots.view_of())
+    mine_reload(mut srv, owner)
+    let opened = mine_check_cart(srv, cart, false)
+    assert wi_open_vehicle_menu(mut srv, cid.raw, opened, 27)
+    let .Some(slots) = srv.stage6.cart_items.get_view(opened) else { assert false; return }
+    for i in 0..26 { assert xb_menu.is_empty(slots[i]) }
+    assert slots[26].count == 3
+    assert item_name_by_id(srv, slots[26].item_id) == "minecraft:diamond"
+
+    // A saved cart can leave the original chunk entirely.
+    assert persistence_save_entities(mut srv).is_ok()
+    let .Some(row) = srv.stage8.mobs.row_of(opened.cast_unsigned()) else { assert false; return }
+    let hot = srv.stage8.mobs.hot.view_of_mut()
+    hot.x[row] += 16.0
+    assert persistence_save_entities(mut srv).is_ok()
+    let .Ok(layout) = try xb_anvil.WorldLayout.resolve("/mines") else { assert false; return }
+    let .Ok(.Some(old)) = try xb_anvil.read_region_chunk_nbt(layout.overworld.entities_dir, owner) else { assert false; return }
+    assert old.root.get_list("Entities") is .Some(empty) && empty.len() == 0
+    let next = cart.offset(16, 0, 0)
+    assert mine_check_cart(srv, next, false) == opened
+    s8_remove_entity_tree(mut srv, opened.cast_unsigned())
+    assert persistence_save_entities(mut srv).is_ok()
+    persistence_on_chunk_loaded(mut srv, .Overworld, next.chunk_pos())
+    assert srv.stage8.mobs.is_empty()
+}
+
+test "779 generated mineshaft markers, cave spider wire data, deferred cart loot and Anvil lifecycle" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let .Some(sp) = data.blocks.default_state_id("minecraft:spawner") else { assert false; return }
+        let .Some(rail) = data.blocks.default_state_id("minecraft:rail") else { assert false; return }
+        let .Ok(bytes) = try std.sys.Fs.read("$root/loot/chests/abandoned_mineshaft.json") else { assert false; return }
+        let .Some(loot) = xb_loot.parse_loot_table_json(MINE_CART_LOOT, bytes.view_of()) else { assert false; return }
+        let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        srv.stage7.loot_reg.insert(move loot)
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay) } {
+            let cid = xb_net.client_connect(hub, "127.0.0.1:45000")
+            mine_lifecycle(mut srv, cid, sp, rail)
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}

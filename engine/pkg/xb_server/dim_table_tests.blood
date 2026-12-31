@@ -1,0 +1,80 @@
+namespace xb_server
+
+test "the active dimension owns the registry tables while mutable world state stays separate" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        assert s6_live_ensure(mut srv)
+        let n = srv.stage6.state_track_flags.len()
+        assert n > 1000 && srv.stage6.obu_facts.is_some()
+        let origin = xb_math.ChunkPos.new(1, -1)
+        let key = origin.pack_long()
+        let original_mask = srv.stage10.scanned_chunks.contains(key)
+        for dim in [xb_survival.SurvivalDim.Nether, xb_survival.SurvivalDim.TheEnd] {
+            assert dim_enter(mut srv, dim)
+            assert srv.stage6.use_real_registry_ids && srv.stage6.state_track_flags.len() == n
+            assert srv.stage6.obu_facts.is_some() && s6_live_ensure(mut srv)
+            assert srv.stage6.obu_level.is_some() && !srv.stage6.scanned_chunks.contains(key)
+            srv.world.insert_chunk(move xb_world_core.ChunkColumn.empty(origin, 0, 16, 0))
+            s9_preindex_chunk_tracking(mut srv, origin)
+            assert srv.stage6.scanned_chunks.contains(key)
+            assert srv.stage10.scanned_chunks.contains(key) == original_mask
+            dim_leave(mut srv)
+            assert srv.stage6.obu_facts.is_some() && srv.stage6.obu_level.is_some()
+            assert srv.stage6.use_real_registry_ids && srv.stage6.state_track_flags.len() == n
+            assert !srv.stage6.scanned_chunks.contains(key)
+            if dim == .Nether {
+                assert srv.stage10.nether_blocks is .Some(stored) && stored.obu_facts.is_none() && stored.obu_level.is_some()
+            } else {
+                assert srv.stage10.end_blocks is .Some(stored) && stored.obu_facts.is_none() && stored.obu_level.is_some()
+            }
+        }
+        for dim in [xb_survival.SurvivalDim.TheEnd, xb_survival.SurvivalDim.Nether] {
+            assert dim_enter(mut srv, dim)
+            assert srv.stage6.scanned_chunks.contains(key) && srv.stage6.obu_facts.is_some()
+            assert s6_live_ensure(mut srv)
+            dim_leave(mut srv)
+        }
+    }
+}
+
+priv fn fake_dim_record(pos: xb_math.ChunkPos) -> xb_anvil.LoadedChunkRecord {
+    let col = xb_world_core.ChunkColumn.empty(pos, 0, 16, 0)
+    let _ = col.set_block(1, 190, 1, 1)
+    xb_anvil.LoadedChunkRecord {
+        chunk: move col, light: .None, inhabited_time: 0, last_update: 0,
+        status: "minecraft:full", block_entities: [], extra_root: xb_nbt.NbtCompound.new(),
+    }
+}
+
+test "only current dimension reads commit and invalid input stays protected" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, std.sys.Clock.Test, xb_net.NetTransport.Loopback(lay) } {
+        let a = xb_math.ChunkPos.new(0, -1)
+        let b = xb_math.ChunkPos.new(1, -1)
+        let c = xb_math.ChunkPos.new(2, -1)
+        let invalid = xb_math.ChunkPos.new(3, -1)
+        for pos in [a, b] {
+            srv.stage10.portal_tickets.insert(S10DimKey { dim: 1, pos: pos.pack_long() }, 10)
+        }
+        let _ = srv.stage9.secondary.superseded.insert(b.pack_long())
+        dim_commit_batch(mut srv, DimReply {
+            code: 1, results: [], first: .None, failed: false,
+            saved: [fake_dim_record(a), fake_dim_record(b), fake_dim_record(c)],
+            errors: [invalid],
+        })
+        assert dim_has_chunk(srv, 1, a) && !dim_has_chunk(srv, 2, a)
+        assert !dim_has_chunk(srv, 1, b) && !dim_has_chunk(srv, 1, c)
+        assert srv.stage9.secondary.stale == 2 && srv.stage9.secondary.restored[0] == 1
+        assert persistence_is_unreadable(srv, .Nether, invalid)
+        assert !persistence_is_unreadable(srv, .TheEnd, invalid)
+        assert srv.stage10.nether_world.get_chunk_view(a) is .Some(current) && !current.dirty
+        assert !dim_take_record(mut srv, .TheEnd, a, fake_dim_record(b))
+        assert !dim_has_chunk(srv, 2, a) && !dim_has_chunk(srv, 2, b)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

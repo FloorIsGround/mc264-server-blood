@@ -1,0 +1,57 @@
+test "VarInts include full-width values and reject overflow" {
+    let b = std.bytes.Bytes.new()
+    for n in [0u32, 127, 128, 779, 16384, 65536, 268435456, std.u32.MAX] {
+        b.clear()
+        put_var(mut b, n)
+        let r = std.bytes.Reader.new(b)
+        assert get_var(mut r) == .Some(n)
+        assert r.is_empty()
+    }
+    let bad = std.bytes.Reader.new(b"\xff\xff\xff\xff\x10")
+    assert get_var(mut bad).is_none()
+    let short = std.bytes.Reader.new(b"\x82")
+    assert get_var(mut short).is_none()
+}
+
+test "fragmented and oversized frame boundaries" {
+    let h: u64 = 0
+    assert next_frame(b"\x81", mut h) == 0
+    assert next_frame(b"\x02\x01", mut h) == 0
+    assert next_frame(b"\x02\x01\x01\x02", mut h) == 2 && h == 1
+    assert next_frame(b"\x00", mut h) == -1
+    assert next_frame(b"\x80\x80\x80", mut h) == -1
+    assert next_frame(b"\x81\x80\x04", mut h) == -1
+}
+
+test "compression boundary, corrupted data and output limit" {
+    let scratch: Vec<u8> = []
+    for n in [1u64, 511, 512, 4096, 65536] {
+        let body = Vec.filled<u8>(n, 42)
+        let b = std.bytes.Bytes.new()
+        session_frame(mut b, body)
+        let h: u64 = 0
+        assert next_frame(b, mut h) == (b.len() - h).to_i32()
+        assert (b.byte(h) == 0) == (n < 512)
+        let .Some(recovered) = read_session_packet(b.view_of()[h..], mut scratch)
+            else { assert false; return }
+        assert std.bytes.eq(recovered, body)
+        if n >= 512 {
+            b.push_byte(0)
+            assert read_session_packet(b.view_of()[h..], mut scratch).is_none()
+        }
+    }
+    assert read_session_packet(b"\x00", mut scratch).is_none()
+    assert read_session_packet(b"\x81\x80\x04", mut scratch).is_none()
+    let oversized = std.bytes.Bytes.zeroed(513)
+    assert read_session_packet(oversized, mut scratch).is_none()
+    let bad = std.bytes.Bytes.new()
+    put_var(mut bad, 512)
+    bad.push_bytes(std.compress.deflate.deflate_zlib(oversized))
+    assert read_session_packet(bad, mut scratch).is_none()
+}
+
+test "network text handles modified UTF-8" {
+    let b = std.bytes.Bytes.new()
+    component(mut b, "A🌲")
+    assert std.bytes.eq(b, b"\x08\x00\x07A\xed\xa0\xbc\xed\xbc\xb2")
+}

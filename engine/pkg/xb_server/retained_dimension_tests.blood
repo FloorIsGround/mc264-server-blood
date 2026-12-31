@@ -1,0 +1,102 @@
+/// Cross-dimension retention of Anvil block entities without a simulation record.
+namespace xb_server
+
+priv fn dim_be_tag(pos: xb_math.BlockPos, mark: str) -> xb_nbt.NbtCompound {
+    let tag = be_wire_test_tag(pos, "minecraft:skull")
+    tag.put_str("note_block_sound", mark.clone())
+    tag.put_str("private_field", "retain on disk")
+    tag
+}
+
+priv fn dim_be_column(pos: xb_math.BlockPos) -> xb_world_core.ChunkColumn {
+    let col = xb_world_core.ChunkColumn.empty(pos.chunk_pos(), 0, 16, 0)
+    let _ = col.set_block((pos.x & 15).to_u64(), pos.y, (pos.z & 15).to_u64(), 1)
+    col
+}
+
+priv fn dim_be_assert_packet(mut srv: ServerState, dim: xb_survival.SurvivalDim, pos: xb_math.BlockPos, mark: str) {
+    assert dim_enter(mut srv, dim)
+    let wires = s6_chunk_block_entity_wires(srv, pos.chunk_pos())
+    assert wires.len() == 1 && wires[0].type_id == 16
+    let .Ok(tag) = try xb_nbt.decode_network(wires[0].nbt_bytes.view_of()) else { assert false; return }
+    assert tag.get_str("note_block_sound") == .Some(mark.clone())
+    assert !tag.contains("private_field")
+    dim_leave(mut srv)
+}
+
+test "Nether and End Anvil records at identical positions survive save and unload" {
+    provide { std.sys.MemFs } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.block_entity_types = [0u8, 17]
+        let root = "/dim-transport"
+        let .Ok(store) = try xb_anvil.AnvilWorldStore.open(root) else { assert false; return }
+        srv.anvil = .Some(move store)
+        let .Ok(layout) = try xb_anvil.WorldLayout.resolve(root) else { assert false; return }
+        let p = xb_math.BlockPos.new(3, 64, -33)
+        let key = p.chunk_pos()
+        for dim in [xb_survival.SurvivalDim.Nether, .TheEnd] {
+            let dirs = layout.dim_dirs(pb_dim_code(dim))
+            let col = dim_be_column(p)
+            let tags: Vec<xb_nbt.NbtCompound> = [dim_be_tag(p, pb_dim_name(dim))]
+            let nbt = xb_anvil.encode_chunk_nbt(col, .None, 0, 1, xb_anvil.DEFAULT_CHUNK_STATUS,
+                tags.view_of(), .None, srv.biome_names.view_of())
+            let written = try xb_anvil.write_region_chunk_nbt(dirs.region_dir, key, "", nbt, 1, xb_anvil.CODEC_ZLIB)
+            assert written.is_ok()
+            assert persistence_load_dim_chunk(mut srv, dim, key)
+        }
+        assert srv.secondary_meta.len() == 2
+        assert s6_retained_meta(srv, key.pack_long()).is_none()
+        let .Ok(read_only) = persistence_save_dimension_chunks(mut srv) else { assert false; return }
+        assert read_only == 0
+        for dim in [xb_survival.SurvivalDim.Nether, .TheEnd] {
+            assert dim_enter(mut srv, dim)
+            let adjacent = p.offset(1, 0, 0)
+            assert srv.world.set_block_checked(adjacent, 2)
+            stage6_mark_chunk_dirty(mut srv, key)
+            dim_leave(mut srv)
+        }
+        let .Ok(saved) = persistence_save_dimension_chunks(mut srv) else { assert false; return }
+        assert saved == 2
+        let .Ok(repeated) = persistence_save_dimension_chunks(mut srv) else { assert false; return }
+        assert repeated == 0
+        for dim in [xb_survival.SurvivalDim.Nether, .TheEnd] {
+            dim_be_assert_packet(mut srv, dim, p, pb_dim_name(dim))
+            let dirs = layout.dim_dirs(pb_dim_code(dim))
+            let .Ok(.Some(named)) = try xb_anvil.read_region_chunk_nbt(dirs.region_dir, key) else { assert false; return }
+            let .Some(list) = named.root.get_list("block_entities") else { assert false; return }
+            assert list.len() == 1
+            let .Some(entry) = list.get_compound(0) else { assert false; return }
+            assert entry.get_str("private_field") == .Some("retain on disk")
+            assert entry.get_str("note_block_sound") == .Some(pb_dim_name(dim))
+            assert dim_enter(mut srv, dim)
+            let _ = srv.world.unload_chunk(key)
+            stage6_unload_chunk(mut srv, key)
+            assert s6_retained_meta(srv, key.pack_long()).is_none()
+            dim_leave(mut srv)
+        }
+        assert srv.secondary_meta.is_empty()
+        assert persistence_load_dim_chunk(mut srv, .TheEnd, key)
+        assert dim_get_block(srv, 2, p.offset(1, 0, 0)) == 2
+        dim_be_assert_packet(mut srv, .TheEnd, p, "minecraft:the_end")
+    }
+}
+
+test "memory-only dimensions keep retained records across suspension" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    srv.block_entity_types = [0u8, 17]
+    let p = xb_math.BlockPos.new(-18, 54, 1)
+    let key = p.chunk_pos()
+    for dim in [xb_survival.SurvivalDim.Nether, .TheEnd] {
+        assert dim_enter(mut srv, dim)
+        srv.world.insert_chunk(dim_be_column(p))
+        pb_retain_secondary(mut srv, dim, key, [dim_be_tag(p, pb_dim_name(dim))])
+        persistence_stash_chunk_memory(mut srv, dim, key)
+        stage6_unload_chunk(mut srv, key)
+        dim_leave(mut srv)
+    }
+    assert srv.secondary_meta.is_empty()
+    for dim in [xb_survival.SurvivalDim.Nether, .TheEnd] {
+        assert persistence_restore_chunk_memory(mut srv, dim, key).0
+        dim_be_assert_packet(mut srv, dim, p, pb_dim_name(dim))
+    }
+}

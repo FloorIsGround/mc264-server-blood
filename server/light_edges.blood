@@ -1,0 +1,258 @@
+// A second crossing only needs the part of an edge improved by the first.
+// One band spans at most 384 rows of 16 sky/block pairs.
+priv struct LightBand {
+    priv start: u64 = 0
+    priv levels: Vec<u8> = []
+}
+
+/// Packed local sky and block levels along four faces. A missing face is
+/// empty. The omitted top of a present face is open sky with no emitters.
+pub struct LightFaces {
+    pub west: Vec<u8> = []
+    pub east: Vec<u8> = []
+    pub north: Vec<u8> = []
+    pub south: Vec<u8> = []
+    priv relay: [LightBand; 4] = [LightBand {}, LightBand {}, LightBand {}, LightBand {}]
+}
+
+// Face data uses one nibble per light channel. Neither level one
+// nor zero can illuminate a neighbor after a boundary crossing, so we
+// reserve 0x11 to mark opaque cells. This leaves 0xff for a transparent
+// full-strength emitter in direct sunlight.
+priv const SEALED_FACE: u8 = 17
+priv const OPEN_FACE: u8 = 240
+
+priv fn boundary(data: LightVolume, cells: [u8], start: u64, step: u64) -> Vec<u8> {
+    let n = std.num.max(1, std.num.max(data.sky.len(), data.block.len()) / 16)
+    let face = Vec.with_capacity_u8(n)
+    for i in 0..n {
+        let p = (i / 16) * 256 + start + (i % 16) * step
+        let block = if p >= data.block.len() { 0 } else { data.block[p] }
+        if block == 0 && (cells[p] & 15) == 15 {
+            face.push(SEALED_FACE)
+        } else {
+            let sky = if p >= data.sky.len() { 15 } else { data.sky[p] }
+            let pair = (sky << 4) | block
+            face.push(if pair == SEALED_FACE { 0 } else { pair })
+        }
+    }
+    move face
+}
+
+priv fn outgoing_light(data: LightVolume, cells: [u8]) -> LightFaces {
+    // These four faces always describe the local sources in isolation.
+    LightFaces {
+        west: boundary(data, cells, 0, 16)
+        east: boundary(data, cells, 15, 16)
+        north: boundary(data, cells, 0, 1)
+        south: boundary(data, cells, 240, 1)
+    }
+}
+
+@inline
+priv fn face_level(face: [u8], i: u64) -> u8 {
+    if i < face.len() { face[i] } else { OPEN_FACE }
+}
+
+@inline
+priv fn brighter_across(source: u8, target: u8) -> bool {
+    if source == SEALED_FACE || target == SEALED_FACE { return false }
+    (source >> 4) > (target >> 4) + 1 || (source & 15) > (target & 15) + 1
+}
+
+/// Can the source face brighten the opposing face after one step of loss?
+pub fn light_spills(from: [u8], into: [u8]) -> bool {
+    if from.is_empty() || into.is_empty() || std.bytes.eq(from, into) { return false }
+    for i in 0..std.num.max(from.len(), into.len()) {
+        let a = face_level(from, i)
+        let b = face_level(into, i)
+        if brighter_across(a, b) { return true }
+    }
+    false
+}
+
+priv fn incoming_layers(face: [u8], offset: u64) -> u64 {
+    let i = face.len()
+    while i != 0 {
+        i -= 1
+        let level = face[i]
+        if level != SEALED_FACE && (level & 15) > 1 {
+            // At most one more section above this emitter is reachable.
+            return std.num.min(24, (i + offset) / 256 + 2)
+        }
+    }
+    0
+}
+
+priv fn edge_cell(side: u64, i: u64) -> u64 {
+    let row = i / 16 * 256
+    let col = i % 16
+    match side {
+        0 => row + col * 16
+        1 => row + col * 16 + 15
+        2 => row + col
+        _ => row + 240 + col
+    }
+}
+
+priv fn side_levels(f: LightFaces, side: u64) -> [u8] from { f } {
+    match side {
+        0 => f.west.view_of()
+        1 => f.east.view_of()
+        2 => f.north.view_of()
+        _ => f.south.view_of()
+    }
+}
+
+priv fn receive_face(mut light: Vec<u8>, mut work: Vec<u32>, cells: [u8], face: [u8],
+                     side: u64, shift: u8, offset: u64, end: u64) {
+    if face.is_empty() || offset >= end { return }
+    for i in offset..end {
+        let v = face_level(face, i - offset)
+        if v == SEALED_FACE { continue }
+        let level = (v >> shift) & 15
+        if level > 1 { light_step(mut light, mut work, cells, edge_cell(side, i), level) }
+    }
+}
+
+priv fn receive_faces(mut light: Vec<u8>, mut work: Vec<u32>, cells: [u8],
+                      incoming: LightFaces, shift: u8, relay: bool) {
+    let n = light.len() / 16
+    for side in 0..4 {
+        if relay {
+            let band = incoming.relay[side]
+            let end = std.num.min(n, band.start + band.levels.len())
+            receive_face(mut light, mut work, cells, band.levels, side, shift, band.start, end)
+        } else {
+            receive_face(mut light, mut work, cells, side_levels(incoming, side), side, shift, 0, n)
+        }
+    }
+    spread_light(mut light, mut work, cells)
+}
+
+priv fn join_light_pass(mut data: LightVolume, cells: [u8], incoming: LightFaces, relay: bool) {
+    let work: Vec<u32> = []
+    receive_faces(mut data.sky, mut work, cells, incoming, 4, relay)
+    let layers: u64 = 0
+    for side in 0..4 {
+        let height = if relay {
+            incoming_layers(incoming.relay[side].levels, incoming.relay[side].start)
+        } else { incoming_layers(side_levels(incoming, side), 0) }
+        layers = std.num.max(layers, height)
+    }
+    if layers == 0 { return }
+    let needed = layers * 4096
+    if data.block.len() < needed {
+        data.block.resize_u8(needed, 0)
+    }
+    receive_faces(mut data.block, mut work, cells, incoming, 0, relay)
+}
+
+priv fn join_light(mut data: LightVolume, cells: [u8], incoming: LightFaces) {
+    join_light_pass(mut data, cells, incoming, false)
+}
+
+priv fn has_direct(incoming: LightFaces) -> bool {
+    !incoming.west.is_empty() || !incoming.east.is_empty() ||
+    !incoming.north.is_empty() || !incoming.south.is_empty()
+}
+
+priv fn has_relay(incoming: LightFaces) -> bool {
+    for band in incoming.relay {
+        if !band.levels.is_empty() { return true }
+    }
+    false
+}
+
+// Export improvements only. The next boundary consumes another level,
+// so a level of one can never contribute to that neighbor.
+priv fn relay_band(data: LightVolume, original: [u8], side: u64) -> LightBand {
+    let n = std.num.max(data.sky.len(), data.block.len()) / 16
+    let band = LightBand {}
+    for i in 0..n {
+        let old = face_level(original, i)
+        if old == SEALED_FACE { continue }
+        let p = edge_cell(side, i)
+        let sky = if p < data.sky.len() { data.sky[p] } else { 15 }
+        let block = if p < data.block.len() { data.block[p] } else { 0 }
+        let delta: u8 = 0
+        if sky > 1 && sky > (old >> 4) { delta = sky << 4 }
+        if block > 1 && block > (old & 15) { delta |= block }
+        if delta == 0 { continue }
+        if band.levels.is_empty() { band.start = i }
+        if band.levels.len() < i - band.start { band.levels.resize_u8(i - band.start, 0) }
+        band.levels.push(delta)
+    }
+    move band
+}
+
+priv fn relay_spills(band: LightBand, into: [u8]) -> bool {
+    if into.is_empty() { return false }
+    for i in 0..band.levels.len() {
+        let a = band.levels[i]
+        if a == 0 { continue }
+        let b = face_level(into, band.start + i)
+        if brighter_across(a, b) { return true }
+    }
+    false
+}
+
+// Two passes let light turn through either loaded side of a corner, or
+// return around an obstacle. The second pass is never exported. A removed
+// source therefore clears its entire contribution in at most two stages.
+priv fn apply_edges(mut data: LightVolume, cells: [u8], incoming: LightFaces,
+                    mut outgoing: LightFaces) {
+    if has_direct(incoming) {
+        join_light(mut data, cells, incoming)
+        for side in 0..4 {
+            let band = relay_band(data, side_levels(outgoing, side), side)
+            outgoing.relay[side] = move band
+        }
+    }
+    if has_relay(incoming) { join_light_pass(mut data, cells, incoming, true) }
+}
+
+priv fn light_update(mut update: std.bytes.Bytes, cx: i32, cz: i32, data: LightVolume, reset: bool, mut encoder: Compressor) {
+    let body = std.bytes.Bytes.with_capacity(16384)
+    body.push_byte(50)
+    put_var(mut body, cx.cast_unsigned())
+    put_var(mut body, cz.cast_unsigned())
+    write_light(mut body, data, reset)
+    encode_frame(mut update, body, mut encoder)
+}
+
+/// Append a raw chunk and return its intrinsic light faces. Supply each
+/// neighbor's opposing face, e.g. incoming.west = western_neighbor.east.
+/// The optional correction is a separate, already compressed session frame.
+pub fn send_chunk_lit(mut raw: std.bytes.Bytes, cx: i32, cz: i32, cells: [u8], biomes: [u8], extra: [Edit],
+                      incoming: LightFaces, mut faces: LightFaces,
+                      mut update: std.bytes.Bytes, force_update: bool, mut encoder: Compressor) {
+    let fields: Vec<u8> = []
+    let .Some(data) = encode_chunk(mut raw, cx, cz, cells, biomes, extra, mut fields) else { return }
+    faces = outgoing_light(data, fields)
+    let adjacent = has_direct(incoming) || has_relay(incoming)
+    if adjacent { apply_edges(mut data, fields, incoming, mut faces) }
+    if force_update || adjacent { light_update(mut update, cx, cz, data, force_update, mut encoder) }
+}
+
+/// Rebuild one cached light correction when neighboring faces change.
+/// Empty inputs restore the standalone lighting after a neighbor unloads.
+/// Only the relay bands need to return to the network thread.
+pub fn relight(mut update: std.bytes.Bytes, cx: i32, cz: i32, cells: [u8], extra: [Edit],
+               incoming: LightFaces, mut encoder: Compressor) -> LightFaces {
+    if cells.len() != 98304 { return LightFaces {} }
+    let top = populated_sections(cells)
+    let fields = light_fields(cells, extra, top)
+    let emit: u32 = 0
+    for s in 0..top {
+        for value in fields[s * 4096..(s + 1) * 4096] {
+            if (value & 240) != 0 { emit |= 1 << s.to_u32() }
+        }
+    }
+    let data = local_light(fields, top, emit)
+    let faces = if has_direct(incoming) { outgoing_light(data, fields) } else { LightFaces {} }
+    apply_edges(mut data, fields, incoming, mut faces)
+    light_update(mut update, cx, cz, data, false, mut encoder)
+    let LightFaces { relay, .. } = move faces
+    LightFaces { relay: move relay }
+}

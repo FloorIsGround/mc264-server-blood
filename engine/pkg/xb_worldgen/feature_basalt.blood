@@ -1,0 +1,105 @@
+namespace xb_worldgen
+
+pub struct SteppedColumnsDef {
+    priv block: u32,
+    priv obstacles: u32,
+    priv through: u32,
+    priv count: i32,
+    priv cluster_reach: i32,
+    priv radius: u32,
+    priv height: u32,
+}
+
+priv fn ft_column_config(c: std.json.Cursor, mut pack: FeatureDataPack, r: BlockStateResolver) -> ConfiguredFeatureKind {
+    let .Some(block) = (try { c.opt_field("block")? } catch { std.json.Bad { .. } => .None }) else { return .NoOp }
+    let .Some(radius) = (try { c.opt_field("column_reach")? } catch { std.json.Bad { .. } => .None }) else { return .NoOp }
+    let .Some(height) = (try { c.opt_field("height")? } catch { std.json.Bad { .. } => .None }) else { return .NoOp }
+    let .Some(tag) = ft_cursor_str_or_opt(c, "cannot_place_on") else { return .NoOp }
+    let .Some(through) = st_opt_cursor_field(c, "continue_through") else { return .NoOp }
+    let count = try { c.i64_or("column_count", 0)? } catch { std.json.Bad { .. } => 0 }
+    let reach = try { c.i64_or("cluster_reach", 0)? } catch { std.json.Bad { .. } => 0 }
+    .SteppedColumns(SteppedColumnsDef {
+        block: ft_parse_block_state_cursor(block, r),
+        obstacles: ft_ensure_tag_index(mut pack.tags, tag),
+        through: ft_parse_block_predicate(through, mut pack.pred_arena, mut pack.tags, r),
+        count: std.num.clamp(count, 0, 256).to_i32(),
+        cluster_reach: std.num.clamp(reach, 0, 16).to_i32(),
+        radius: ft_parse_int_provider(radius, mut pack.int_arena),
+        height: ft_parse_int_provider(height, mut pack.int_arena),
+    })
+}
+
+@inline
+priv fn ft_basalt_open(r: Region3x3, p: xb_math.BlockPos) -> bool {
+    let id = r.get_block(p.x, p.y, p.z)
+    // The Nether generator's sea anchor is one above its top lava layer.
+    let lava = r.resolver.layer_fluids[1]
+    r.resolver.is_air(id) || (id >= lava.0 && id <= lava.1 && p.y >= r.min_y && p.y <= r.dim.sea_level() + 1)
+}
+
+priv fn ft_basalt_can_start(r: Region3x3, p: xb_math.BlockPos, cfg: SteppedColumnsDef, tags: BlockTagTable) -> bool {
+    if !ft_basalt_open(r, p) { return false }
+    let under = r.get_block(p.x, p.y - 1, p.z)
+    !r.resolver.is_air(under) && !tags.contains_id(cfg.obstacles, under)
+}
+
+// Outer sites can bridge a larger vertical step. An occupied starting
+// point climbs to open space, an open one searches down for support.
+priv fn ft_basalt_column(
+    mut r: Region3x3, p: xb_math.BlockPos, cfg: SteppedColumnsDef, pack: FeatureDataPack,
+    height: i32, reach: i32,
+) -> bool {
+    if height < 0 || reach == 0 { return false }
+    let downward = ft_basalt_open(r, p)
+    let foot = p
+    let valid = false
+    for _ in 0..reach {
+        if downward {
+            if foot.y <= r.min_y + 1 { break }
+            if ft_basalt_can_start(r, foot, cfg, pack.tags) { valid = true; break }
+            foot.y -= 1
+        } else {
+            if foot.y >= r.max_y { break }
+            let state = r.get_block(foot.x, foot.y, foot.z)
+            if pack.tags.contains_id(cfg.obstacles, state) { break }
+            if r.resolver.is_air(state) { valid = true; break }
+            foot.y += 1
+        }
+    }
+    if !valid { return false }
+    let changed = false
+    for _ in 0..=height {
+        if foot.y >= r.max_y { break }
+        if ft_basalt_open(r, foot) {
+            if r.set_block(foot.x, foot.y, foot.z, cfg.block) { changed = true }
+        } else if !pack.pred_arena.test(cfg.through, r, pack.tags, foot.x, foot.y, foot.z) { break }
+        foot.y += 1
+    }
+    changed
+}
+
+priv fn place_stepped_columns(
+    mut r: Region3x3, p: xb_math.BlockPos, cfg: SteppedColumnsDef, pack: FeatureDataPack,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    if !ft_basalt_can_start(r, p, cfg, pack.tags) { return false }
+    let height = std.num.clamp(pack.int_arena.sample(cfg.height, mut rng), 0, 64)
+    let reach = std.num.min(height, cfg.cluster_reach)
+    let changed = false
+    for _ in 0..cfg.count {
+        let x = rng.next_int_bounded(2 * reach + 1) - reach
+        let _ = rng.next_int_bounded(1)
+        let z = rng.next_int_bounded(2 * reach + 1) - reach
+        let cap = height - x.abs() - z.abs()
+        if cap < 0 { continue }
+        let radius = std.num.clamp(pack.int_arena.sample(cfg.radius, mut rng), 0, 8)
+        for dz in (-radius)..=radius {
+            for dx in (-radius)..=radius {
+                let depth = dx.abs() + dz.abs()
+                let q = p.offset(x + dx, 0, z + dz)
+                if ft_basalt_column(mut r, q, cfg, pack, cap - depth / 2, depth) { changed = true }
+            }
+        }
+    }
+    changed
+}

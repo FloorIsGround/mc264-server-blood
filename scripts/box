@@ -1,0 +1,268 @@
+#!/usr/bin/env python3
+"""Manage the primary Blood & Metal LAN service. Use --preview only for the retired port."""
+from argparse import ArgumentParser
+from ipaddress import IPv4Address, IPv4Network
+from pathlib import Path
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+root = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(root / 'tests'))
+from beichen_data import install
+from reference import LOCAL, digest
+
+REMOTE = r'''
+set -eu
+umask 077
+action=$1
+ip=$2
+hash=$3
+assets=$4
+vd=$5
+fresh=$6
+role=$7
+snapshot=${8:-1}
+case "$role" in
+    primary) difficulty=normal; port=25565; description="Blood & Metal | Java 26.4.1"; workers="--chunk-workers 4" ;;
+    preview) difficulty=peaceful; port=25566; description="Blood & Metal | LAN preview"; workers="" ;;
+    *) exit 2 ;;
+esac
+base="$HOME/bloodcraft/beichen"
+space="$base/$role"
+pidfile=".$role-pid"
+cd "$base"
+exec 9>."$role"-control.lock
+flock -w 20 9
+if [ ! -d "$space" ]; then
+    if [ "$action" = status ] || [ "$action" = stop ]; then echo "Stopped"; exit 0; fi
+    mkdir "$space"
+    echo "Blood & Metal $port" >"$space/.managed"
+fi
+test ! -L "$space"
+cd "$space"
+test -f .managed && test ! -L .managed
+case "$(cat .managed)" in
+    "Blood & Metal $port"|"Bloody Arm MC $port") ;;
+    *) echo "Unexpected service marker" >&2; exit 1 ;;
+esac
+running() {
+    test -s "$pidfile" || return 1
+    pid=$(cat "$pidfile")
+    case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+    test -d "/proc/$pid" || return 1
+    test "$(readlink "/proc/$pid/cwd")" = "$PWD" || return 1
+    case "$(readlink "/proc/$pid/exe")" in
+        "$base"/bin/*/bam-arm64|"$base"/bin/*/bloody-arm-mc-arm64|"$base"/bin/*/xbeichen-arm64) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+report() {
+    running || { echo "Stopped"; return 1; }
+    sha256sum "/proc/$pid/exe" | cut -d ' ' -f 1
+    grep -E '^(Threads|VmRSS|VmHWM):' "/proc/$pid/status"
+    ss -H -lnpt "sport = :$port" | grep -q "pid=$pid," || { echo "Listener owner mismatch" >&2; return 1; }
+    ss -H -lnt "sport = :$port"
+}
+finish() {
+    running || return 0
+    before=$(wc -c < server.log)
+    kill -TERM "$pid"
+    for n in $(seq 1 400); do
+        if ! running; then break; fi
+        sleep .1
+    done
+    if running; then echo "Still stopping, leaving the world untouched" >&2; return 1; fi
+    tail -c "+$((before + 1))" server.log | grep -E '^Clean shutdown, saved [0-9]+ dirty chunks$' ||
+        { echo "Shutdown save could not be confirmed" >&2; return 1; }
+    test -s world/level.dat
+}
+if [ "$action" = status ]; then report; exit; fi
+if [ "$action" = stop ]; then finish; exit; fi
+bin="$base/bin/$(printf %.12s "$hash")"
+exe="$bin/bam-arm64"
+if [ ! -x "$exe" ]; then exe="$bin/bloody-arm-mc-arm64"; fi
+if [ ! -x "$exe" ]; then exe="$bin/xbeichen-arm64"; fi
+data="$base/data/$assets"
+echo "$hash  $exe" | sha256sum --quiet -c -
+echo "$assets  $data/SHA256SUMS" | sha256sum --quiet -c -
+test -s "$data/worldgen/worldgen/noise_settings/overworld.json"
+test -s "$data/menu/recipes.json"
+help=$("$exe" --help 2>&1)
+tools=
+case "$help" in
+    *--playtest-tools*) tools=--playtest-tools ;;
+    *--workshop-tools*) tools=--workshop-tools ;;
+esac
+# The server has no plugin search directory, external administration or profiler.
+config=$(cat <<TOML
+max_connections = 12
+motd = "$description"
+brand = "Blood & Metal"
+[rcon]
+enabled = false
+[native_plugins]
+enabled = false
+addons = []
+TOML
+)
+# Adopt only the exact previous managed configuration. Keep edits intact.
+migrate_config=no
+if [ -e server.toml ] || [ -L server.toml ]; then
+    test -f server.toml && test ! -L server.toml
+    if [ "$(cat server.toml)" != "$config" ]; then
+        previous=$(printf '%s\n' "$config" | sed 's#Blood & Metal#Bloody Arm MC#g')
+        preview=$(printf '%s\n' "$previous" | sed 's#brand = "Bloody Arm MC"#brand = "Bloody Arm MC / BeichenMC"#;s#| LAN preview#| BeichenMC preview#')
+        current=$(cat server.toml)
+        if [ "$current" != "$previous" ] && [ "$current" != "$preview" ]; then
+            echo "Unexpected server config. Preserving local changes." >&2
+            exit 1
+        fi
+        migrate_config=yes
+    fi
+else
+    migrate_config=new
+fi
+# Retain the last successful radius on restarts and benchmark restores.
+# A new instance has no release marker and uses the role default.
+if [ "$vd" = keep ]; then
+    if [ "$role" = primary ]; then vd=8; else vd=4; fi
+    if [ -s .release ]; then
+        test ! -L .release
+        read -r saved_binary saved_assets saved_ip vd rest <.release
+        case "$vd" in [3-9]|1[0-6]) ;; *) echo "Invalid saved distance" >&2; exit 1 ;; esac
+        test -z "$rest"
+    fi
+fi
+if [ "$action" = pause-current ]; then
+    running || { echo "Expected an active server" >&2; exit 1; }
+    test -f .release
+    test "$(cat .release)" = "$hash $assets $ip $vd"
+    echo "$hash  /proc/$pid/exe" | sha256sum --quiet -c -
+    ss -H -lnpt "sport = :$port" | grep -F "$ip:$port " | grep -q "pid=$pid,"
+    finish
+    exit 0
+fi
+if running; then
+    if [ "$action" = start ]; then echo "Already running"; report; exit; fi
+    finish
+fi
+if [ -n "$(ss -H -lnt "sport = :$port")" ]; then echo "Port already occupied" >&2; exit 1; fi
+if [ -d world ]; then
+    test ! -L world
+    test -s world/level.dat
+    target=snapshots/before-$(printf %.12s "$hash")
+    if [ "$fresh" = 1 ]; then
+        mkdir -p snapshots
+        test ! -L snapshots
+        archive=$(mktemp -d snapshots/fresh.XXXXXXXX)
+        if [ -s .release ]; then cp .release "$archive/"; fi
+        mv -T world "$archive/world"
+        echo "Previous world retained in $archive"
+    elif [ "$snapshot" = 1 ] && [ ! -e "$target" ]; then
+        mkdir -p snapshots
+        test ! -L snapshots
+        need=$(du -sk world | cut -f1)
+        available=$(df -Pk . | awk 'NR==2 {print $4}')
+        test "$available" -gt "$((need + 262144))"
+        stage=$(mktemp -d snapshots/.pending.XXXXXXXX)
+        cp -a --reflink=auto world "$stage/"
+        if [ -s .release ]; then cp .release "$stage/"; fi
+        mv -T "$stage" "$target"
+    fi
+fi
+if [ "$migrate_config" != no ]; then
+    if [ "$migrate_config" = yes ]; then
+        if [ -e server.toml.before-bam-rename ] || [ -L server.toml.before-bam-rename ]; then
+            test ! -L server.toml.before-bam-rename && cmp server.toml server.toml.before-bam-rename
+        else
+            cp -p server.toml server.toml.before-bam-rename
+        fi
+    fi
+    tmp=$(mktemp .server.toml.XXXXXXXX)
+    printf '%s\n' "$config" > "$tmp"
+    mv -T "$tmp" server.toml
+fi
+touch server.log
+before=$(wc -c <server.log)
+export BLOOD_THREADS=4
+if [ "$role" = primary ]; then
+    # Keep glibc arena reservations below the existing address-space limit.
+    export MALLOC_ARENA_MAX=8
+    export BAM_WORKER_SKY=1 BAM_SHARE_TERRAIN=3
+    export BAM_STAGE_REGIONS=1 BAM_SAVE_BATCH_FRAMES=16 BAM_PACE_TICKS=1
+    export BAM_TERRAIN_LANES=8 BAM_FLIGHT_LEAD=2 BAM_BATCH_LIGHT=1 BAM_SMOOTH_UNLOAD=1
+fi
+ulimit -c 0
+ulimit -v 1250000
+nohup setsid "$exe" --accept-eula --bind "$ip" --port "$port" --work-dir . --world-dir world \
+    --threads 4 $workers $tools --forwarding none --online-mode false --vanilla-data "$data" --worldgen vanilla \
+    --seed 34 --view-distance "$vd" --simulation-distance 3 --compression 512 \
+    --max-players 8 --difficulty "$difficulty" --gamemode creative --spawn-protection 0 \
+    >>server.log 2>&1 </dev/null 9>&- &
+echo $! >"$pidfile"
+for n in $(seq 1 600); do
+    sleep .2
+    if ! running; then break; fi
+    if tail -c "+$((before + 1))" server.log | grep -q "^READY port=$port rcon_port=0 forwarding=none vanilla_data=yes"; then
+        if tail -c "+$((before + 1))" server.log | grep -qx 'terrain=data dimension=overworld seed=34' &&
+            ss -H -lnpt "sport = :$port" | grep -F "$ip:$port " | grep -q "pid=$pid,"; then
+            printf '%s\n' "$hash $assets $ip $vd" >.release
+            report
+            exit 0
+        fi
+        break
+    fi
+done
+if running; then finish; fi
+echo "Server did not confirm data-backed terrain on the requested LAN endpoint" >&2
+exit 1
+'''
+
+
+def main():
+    if len(sys.argv)>2 and sys.argv[2]=='test':
+        return sys.exit(subprocess.call([root/'scripts/workshop-box', *sys.argv[1:]]))
+    if len(sys.argv)>2 and sys.argv[2]=='live':
+        del sys.argv[2]
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument('host')
+    parser.add_argument('action', choices=['start', 'restart', 'stop', 'status', 'pause-current'])
+    parser.add_argument('bind', nargs='?', default='127.0.0.1', type=IPv4Address)
+    parser.add_argument('--distance', type=int, choices=range(3, 17),
+                        help='Retain the previous successful view unless specified. New primaries use 8.')
+    parser.add_argument('--preview', action='store_true', help='Manage the separate legacy Anvil preview on 25566')
+    worlds = parser.add_mutually_exclusive_group()
+    worlds.add_argument('--fresh', action='store_true', help='Archive the selected world and restart with a fresh world')
+    worlds.add_argument('--no-snapshot', action='store_true',
+                        help='Reuse the test world without copying it before a new build')
+    args = parser.parse_args()
+    if args.fresh and args.action != 'restart':
+        parser.error('Use --fresh with restart')
+    if args.no_snapshot and args.action not in ('start', 'restart'):
+        parser.error('Use --no-snapshot with start or restart')
+    if not args.host or args.host.startswith('-'):
+        parser.error('Invalid SSH destination')
+    host = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=8', args.host]
+    binary = key = '-'
+    if args.action in ('start', 'restart', 'pause-current'):
+        allowed = ('10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', '127.0.0.1/32')
+        if not any(args.bind in IPv4Network(net) for net in allowed):
+            parser.error('Use a trusted, private LAN address or loopback')
+        accepted = LOCAL / 'eula.txt'
+        if not accepted.is_file() or 'eula=true' not in accepted.read_text().splitlines():
+            parser.error('Requires an existing Minecraft EULA acceptance')
+        path = root / 'build/bam-arm64'
+        if not path.exists():
+            path = root / 'build/bloody-arm-mc-arm64'
+        binary = digest(path)
+        key = install(host)
+        if len(key) != 64 or any(c not in '0123456789abcdef' for c in key):
+            raise RuntimeError('Unexpected runtime identifier')
+    subprocess.run(host + ['sh', '-s', '--', args.action, str(args.bind), binary, key, str(args.distance or 'keep'),
+                           str(int(args.fresh)), 'preview' if args.preview else 'primary', str(int(not args.no_snapshot))],
+                   input=REMOTE, text=True, check=True)
+
+
+if __name__ == '__main__':
+    main()

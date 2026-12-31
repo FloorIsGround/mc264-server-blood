@@ -1,0 +1,181 @@
+priv fn report_change(mut peers: Vec<Peer>, target: Block, value: u16) {
+    close_block_containers(mut peers, target)
+    let key = block_chunk(target)
+    for p in mut peers {
+        invalidate_sign(mut p, target)
+        if p.phase == .Play && p.view.seen.contains(key) && p.out.len() <= MAX_QUEUE {
+            send_block(mut p.out, pack(target), value)
+        }
+    }
+}
+
+priv fn give_block(mut p: Peer, text: str) {
+    let args = text.split(" ")
+    if args.len() == 2 || (args.len() == 3 && args[1] == "@s") {
+        if named_state(args[args.len() - 1]) is .Some(requested) {
+            let item = state_item(requested)
+            if item != 0 {
+                if item_state(item) is .Some(value) {
+                    let slot = p.selected
+                    set_inventory(mut p, slot, value, 1)
+                    send_inventory_slot(mut p, slot)
+                    message(mut p.out, "Selected ${state_name(value)}.")
+                    return
+                }
+            }
+        }
+    }
+    message(mut p.out, "Use /give BLOCK with a creative block item.")
+}
+
+priv fn command_coordinate(arg: str, origin: f64, low: i32, high: i32) -> Option<i32> {
+    let relative = arg.starts_with("~")
+    let start: u64 = if relative { 1 } else { 0 }
+    let delta = if arg == "~" { 0i64 } else { std.num.parse_i64(arg[start..]) ?? std.i64.MAX }
+    if delta < -60000000 || delta > 60000000 { return .None }
+    let value = delta + if relative { origin.floor().to_i64() } else { 0 }
+    if value < low.to_i64() || value > high.to_i64() { return .None }
+    .Some(value.to_i32())
+}
+
+priv fn setblock_command(mut peers: Vec<Peer>, i: u64, mut w: World, text: str) {
+    let args = text.split(" ")
+    let pose = peers[i].pose
+    let usage = "Use /setblock X Y Z BLOCK, e.g. /setblock ~2 ~ ~ oak_log[axis=x]."
+    if args.len() != 5 { message(mut peers[i].out, usage); return }
+    let .Some(x) = command_coordinate(args[1], pose.x, -BORDER, BORDER - 1) else { message(mut peers[i].out, usage); return }
+    let .Some(y) = command_coordinate(args[2], pose.y, MIN_Y, MAX_Y) else { message(mut peers[i].out, usage); return }
+    let .Some(z) = command_coordinate(args[3], pose.z, -BORDER, BORDER - 1) else { message(mut peers[i].out, usage); return }
+    let .Some(value) = named_state(args[4]) else { message(mut peers[i].out, "Unknown block or properties."); return }
+    let target = Block { x, y, z }
+    if !peers[i].view.seen.contains(block_chunk(target)) || peers[i].waiting || peers[i].travel.is_some() {
+        message(mut peers[i].out, "That chunk is outside your loaded view.")
+        return
+    }
+    if (x == 0 && z == 0 && y == 64) || ((state_traits(value) & 512) != 0 && occupied(peers, target)) {
+        message(mut peers[i].out, "The spawn floor and occupied positions are protected.")
+        return
+    }
+    let placed = connected_state(w, target, value)
+    let old = block_at(target, w)
+    let chest = chest_kind(old) || chest_kind(placed)
+    if chest_kind(placed) && !chest_kind(old) && !args[4].contains("type=") {
+        placed = planned_chest(w, peers[i], target, placed, .None)
+    }
+    let changed = if chest { edit_chest(mut peers, i, mut w, target, placed) }
+        else { set_block(mut w, target, placed) }
+    if changed {
+        if !chest {
+            report_change(mut peers, target, placed)
+            refresh_links(mut peers, mut w, target)
+            support_changed(mut w, target)
+        }
+        message(mut peers[i].out, "Set $x $y $z to ${state_name(value)}.")
+    } else { message(mut peers[i].out, "No block changed.") }
+}
+
+priv fn slab_merge(base: u16, held: u16, face: u32, hit_y: f32) -> Option<u16> {
+    if held == 0 || state_block(base) != state_block(held) { return .None }
+    if !state_name(base).ends_with("_slab") { return .None }
+    let top = face == 1 || (face >= 2 && hit_y > 0.5)
+    let bottom = face == 0 || (face >= 2 && hit_y <= 0.5)
+    let kind = state_property(base, "type")
+    if !(top && kind == .Some("bottom") || bottom && kind == .Some("top")) { return .None }
+    let dry = with_property(base, "waterlogged", "false") ?? base
+    with_property(dry, "type", "double")
+}
+
+// A two-block placement has an inverse, so breaking or activating either
+// part can identify the matching half without scanning a whole column.
+priv fn companion(target: Block, value: u16) -> Option<(Block, u16)> {
+    if state_property(value, "half") is .Some(half) {
+        if half != "upper" && half != "lower" { return .None }
+        let lower = half == "lower"
+        let side = if lower { 1u32 } else { 0u32 }
+        let .Some(other) = with_property(value, "half", if lower { "upper" } else { "lower" }) else { return .None }
+        return .Some((offset(target, side), other))
+    }
+    let .Some(part) = state_property(value, "part") else { return .None }
+    if part != "foot" && part != "head" { return .None }
+    let side = match state_property(value, "facing") {
+        .Some("north") => 2u32
+        .Some("south") => 3u32
+        .Some("west") => 4u32
+        .Some("east") => 5u32
+        _ => return .None
+    }
+    let foot = part == "foot"
+    let .Some(other) = with_property(value, "part", if foot { "head" } else { "foot" }) else { return .None }
+    .Some((offset(target, if foot { side } else { side ^ 1 }), other))
+}
+
+priv fn after_break(id: u16) -> u16 {
+    if state_fluid(id) == 1 && pure_fluid(id) == 0 { WATER.to_u16() } else { 0 }
+}
+
+priv fn protected_floor(target: Block) -> bool {
+    target.x == 0 && target.z == 0 && target.y == 64
+}
+
+priv fn refresh_links(mut peers: Vec<Peer>, mut w: World, target: Block) {
+    // A wall immediately below a changed cap also needs a height update.
+    // These shape changes are local and do not trigger another user edit.
+    for face in [0u32, 2, 3, 4, 5] {
+        let neighbor = offset(target, face)
+        let previous = block_at(neighbor, w)
+        if previous.to_u64() < BLOCK_COUNT { continue }
+        let next = connected_state(w, neighbor, previous)
+        if next != previous && set_block(mut w, neighbor, next) {
+            report_change(mut peers, neighbor, next)
+        }
+    }
+}
+
+priv fn user_change(mut peers: Vec<Peer>, i: u64, mut w: World, target: Block, proposed: u16, placing: bool) -> bool {
+    let value = connected_state(w, target, proposed)
+    let old = block_at(target, w)
+    if !in_bounds(target) || protected_floor(target) || old == value { return false }
+    if placing && state_block(old) != state_block(value) && !placement_supported(w, target, value) {
+        return false
+    }
+    if chest_kind(old) || chest_kind(value) {
+        return edit_chest(mut peers, i, mut w, target, value)
+    }
+    let partner = companion(target, if placing { value } else { old })
+    if partner is .Some((other, alternate)) {
+        if !in_bounds(other) || protected_floor(other) || !peers[i].view.seen.contains(block_chunk(other)) {
+            return false
+        }
+        let there = block_at(other, w)
+        let matching = state_block(there) == state_block(old) &&
+            companion(other, there) is .Some((back, _)) && back == target
+        let new_pair = placing && state_block(value) != state_block(old)
+        if new_pair && ((state_traits(there) & 2048) == 0 ||
+            ((state_traits(alternate) & 512) != 0 && occupied(peers, other))) {
+            send_block(mut peers[i].out, pack(other), there)
+            return false
+        }
+        if new_pair || matching {
+            let next = if placing { alternate } else { after_break(there) }
+            if !set_block(mut w, target, value) { return false }
+            if next != there && !set_block(mut w, other, next) {
+                // The second column can hit a dirty limit. Roll back on the
+                // owner thread, before either state is visible to observers.
+                assert set_block(mut w, target, old)
+                return false
+            }
+            report_change(mut peers, target, value)
+            if next != there { report_change(mut peers, other, next) }
+            refresh_links(mut peers, mut w, target)
+            refresh_links(mut peers, mut w, other)
+            support_changed(mut w, target)
+            support_changed(mut w, other)
+            return true
+        }
+    }
+    if !set_block(mut w, target, value) { return false }
+    report_change(mut peers, target, value)
+    refresh_links(mut peers, mut w, target)
+    support_changed(mut w, target)
+    true
+}

@@ -1,0 +1,288 @@
+namespace xb_server
+
+priv fn blaze_viewer(
+    mut srv: ServerState, id: xb_net.ConnId, dim: xb_survival.SurvivalDim, x: f64, mode: xb_player.GameMode,
+) -> i32 {
+    let s = Session.new(id, "loopback")
+    let eid = srv.next_entity_id
+    srv.next_entity_id += 1
+    s.entity_id = eid
+    s.name = "Viewer$eid"
+    s.phase = .Play
+    s.loaded = true
+    s.vitals.gamemode = mode
+    s.x = x
+    s.y = 154.0
+    s.z = 8.5
+    srv.sessions.insert(id.raw, move s)
+    srv.entity_to_conn.insert(eid, id.raw)
+    let _ = srv.play_conns.insert(id.raw)
+    let center = xb_math.ChunkPos.new(0, 0)
+    let entered: Vec<xb_math.ChunkPos> = []
+    if dim == .Overworld {
+        srv.streamer.add_player(id.raw, center, 2, mut entered)
+        srv.streamer.restore_loaded_keys(id.raw, [center.pack_long()])
+    } else {
+        srv.stage10.player_dims.insert(id.raw, dim)
+        srv.stage10.dim_streamer.add_player(id.raw, center, 2, mut entered)
+        srv.stage10.dim_streamer.restore_loaded_keys(id.raw, [center.pack_long()])
+    }
+    eid
+}
+
+priv fn blaze_floor() -> xb_world_core.ChunkColumn {
+    let col = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), 0, 16, 0)
+    for x in 0u64..16u64 {
+        for z in 0u64..16u64 { let _ = col.set_block(x, 153, z, 1) }
+    }
+    col.world_surface.set_uniform(154)
+    col
+}
+
+priv fn blaze_cage_test(
+    mut srv: ServerState, hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+) needs { xb_net.NetTransport } {
+    srv.stage8.difficulty = 2
+    srv.difficulty = 2
+    srv.stage7.gamerules.do_mob_spawning = false
+    let other = xb_net.client_connect(hub, "127.0.0.1:46341")
+    let local = xb_net.client_connect(hub, "127.0.0.1:46342")
+    let _ = blaze_viewer(mut srv, other, .Overworld, 3.5, .Survival)
+    let _ = blaze_viewer(mut srv, local, .Nether, 0.5, .Creative)
+    let pos = xb_math.BlockPos.new(8, 154, 8)
+    let .Some(block) = srv.stage6.blocks.default_state_of("minecraft:spawner") else { assert false; return }
+    let sp = xb_block_entities.SpawnerBe.new("minecraft:blaze")
+    sp.spawn_count = 3
+    sp.max_nearby = 1
+    sp.required_player_range = 7
+    sp.min_delay = 3
+    sp.max_delay = 4
+    sp.delay = 1
+    let entity = xb_nbt.NbtCompound.new()
+    entity.put_str("id", "minecraft:blaze")
+    entity.put_bool("NoAI", true)
+    let at = xb_nbt.NbtList.new()
+    for v in [10.5f64, 154.0, 8.5] { at.push(.Double(v)) }
+    entity.put_list("Pos", move at)
+    sp.spawn_data.put_compound("entity", move entity)
+    srv.stage10.nether_world.insert_chunk(blaze_floor())
+    assert dim_enter(mut srv, .Nether)
+    let _ = srv.world.set_block(pos, block)
+    srv.stage6.block_entities.insert(pos, .Spawner(move sp))
+    dim_leave(mut srv)
+    srv.tick += 1
+    step_other_dimensions(mut srv, true)
+    assert srv.stage8.mobs.is_empty()
+    if srv.sessions.remove(local.raw) is .Some(s) {
+        s.vitals.gamemode = .Spectator
+        s.x = 3.5
+        srv.sessions.insert(local.raw, move s)
+    }
+    srv.tick += 1
+    step_other_dimensions(mut srv, true)
+    assert srv.stage8.mobs.is_empty()
+    if srv.sessions.remove(local.raw) is .Some(s) {
+        s.vitals.gamemode = .Creative
+        srv.sessions.insert(local.raw, move s)
+    }
+    // A blocked head must not produce a mob or spend the whole cooldown.
+    let head = xb_math.BlockPos.new(10, 155, 8)
+    let _ = srv.stage10.nether_world.set_block(head, 1)
+    srv.tick += 1
+    step_other_dimensions(mut srv, true)
+    assert srv.stage8.mobs.is_empty()
+    let _ = srv.stage10.nether_world.set_block(head, 0)
+    for _ in 0..6u64 {
+        srv.tick += 1
+        step_other_dimensions(mut srv, true)
+    }
+    assert srv.stage8.mobs.len() == 1
+    let eid = srv.stage8.mobs.hot.view_of().entity_id[0]
+    assert srv.stage8.mobs.kind_of(eid) is .Some(.Blaze)
+    assert s8_entity_dim_u8(srv, eid.cast_signed()) == 1
+    assert srv.stage7.entity_no_ai.contains(eid.cast_signed())
+    let p = srv.stage8.mobs.pos_of(eid) ?? (0.0, 0.0, 0.0)
+    assert p.0 == 10.5 && p.1 == 154.0 && p.2 == 8.5
+    assert tr_is_tracked(srv, local.raw, eid.cast_signed())
+    assert !tr_is_tracked(srv, other.raw, eid.cast_signed())
+    let effects = 0u32
+    for frame in drain_s2c(hub, local) {
+        let .Ok((pid, r)) = try read_pkt_id(frame.view_of()) else { assert false; return }
+        if pid == xb_proto.PLAY_CB_LEVEL_EVENT {
+            let .Ok(event) = try xb_proto.LevelEvent.decode(mut r) else { assert false; return }
+            if event.event_type == 2004 && event.pos == pos { effects += 1 }
+        }
+    }
+    assert effects == 1
+}
+
+test "Nether cage sees only eligible players and respects obstruction and the live nearby cap" {
+    // Always check the empty-world condition, even without the optional
+    // data pack used by the full cross-dimension spawn scenario below.
+    let empty = ServerState.minimal(ServerConfig.default())
+    assert !s6_spawner_has_nearby_player(empty, xb_math.BlockPos.new(8,154,8), 16)
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(lay) } {
+            blaze_cage_test(mut srv, hub)
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+priv fn blaze_burst(
+    mut srv: ServerState, hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+) needs { std.sys.Fs, xb_net.NetTransport } {
+    let id = xb_net.client_connect(hub, "127.0.0.1:46343")
+    let target = blaze_viewer(mut srv, id, .Nether, 3.5, .Survival)
+    srv.stage10.nether_world.insert_chunk(blaze_floor())
+    srv.difficulty = 2
+    srv.stage8.difficulty = 2
+    srv.stage7.gamerules.do_mob_spawning = false
+    s8_sync_next_id_in(mut srv)
+    let eid = srv.stage8.mobs.spawn_mob(.Blaze, 12.5, 154.0, 8.5)
+    s8_sync_next_id_out(mut srv)
+    s8_set_entity_dim(mut srv, eid.cast_signed(), .Nether)
+    let v = srv.stage8.mobs.hot.view_of_mut()
+    v.target_entity_id[0] = target.cast_unsigned()
+    // Pair before tick 1. The regular three-tick scan can otherwise pair
+    // a later observer with an already-charged snapshot.
+    tr_reconcile_all_now(mut srv)
+    assert tr_is_tracked(srv, id.raw, eid.cast_signed())
+    let _ = drain_s2c(hub, id)
+    let launches: Vec<u64> = []
+    let cues = 0u32
+    let states: Vec<u8> = []
+    let powers = 0u32
+    let fired = 0u32
+    for tick in 1u64..=82u64 {
+        srv.tick = tick
+        step_stage8_tick(mut srv)
+        for frame in drain_s2c(hub, id) {
+            let .Ok((pid, r)) = try read_pkt_id(frame.view_of()) else { assert false; return }
+            if pid == xb_proto.PLAY_CB_ADD_ENTITY {
+                let .Ok(add) = try xb_proto.AddEntity.decode(mut r) else { assert false; return }
+                if add.entity_type == 123 {
+                    assert add.data == eid.cast_signed() && add.vx < 0.0
+                    let speed = (add.vx * add.vx + add.vy * add.vy + add.vz * add.vz).sqrt()
+                    assert (speed - 0.1).abs() < 0.001
+                    launches.push(tick)
+                }
+            }
+            if pid == xb_proto.PLAY_CB_PROJECTILE_POWER {
+                let .Ok(power) = try xb_proto.ProjectilePowerCb.decode(mut r) else { assert false; return }
+                assert (power.power - 0.1).abs() < 0.0001
+                powers += 1
+            }
+            if pid == xb_proto.PLAY_CB_SET_ENTITY_DATA {
+                let .Ok(meta) = try xb_proto.SetEntityData.decode(mut r) else { assert false; return }
+                if meta.entity_id == eid.cast_signed() && meta.raw_entries.len() == 3 && meta.raw_entries[0] == 16 {
+                    states.push(meta.raw_entries[2])
+                }
+                if meta.entity_id != eid.cast_signed() && meta.raw_entries.len() == 3
+                    && meta.raw_entries[0] == 0 && meta.raw_entries[2] == 1 { fired += 1 }
+            }
+            if pid == xb_proto.PLAY_CB_LEVEL_EVENT {
+                let .Ok(fx) = try xb_proto.LevelEvent.decode(mut r) else { assert false; return }
+                if fx.event_type == 1018 { cues += 1 }
+            }
+        }
+    }
+    assert states.len() == 2
+    assert states[0] == 1 && states[1] == 0
+    assert launches.len() == 3
+    assert launches[0] == 61 && launches[1] == 67 && launches[2] == 73
+    assert powers >= 3 && fired == 3
+    assert cues == 3
+    assert !srv.stage8.mobs.blaze_shots.contains(eid)
+}
+
+test "Nether blaze telegraphs and launches three tracked projectiles before recovering" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay) } {
+        blaze_burst(mut srv, hub)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+
+test "BAM specialist guardian beam respects resistance while bypassing armor" {
+    for protected in [false,true] {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay) } {
+            let id = xb_net.client_connect(hub,"127.0.0.1:46347")
+            let target = blaze_viewer(mut srv,id,.Nether,3.5,.Survival)
+            srv.stage10.nether_world.insert_chunk(blaze_floor())
+            srv.difficulty = 2
+            srv.stage8.difficulty = 2
+            srv.stage7.gamerules.do_mob_spawning = false
+            if protected {
+                let .Some(s) = srv.sessions.remove(id.raw) else { assert false; return }
+                xb_player.apply(mut s.vitals.effects,xb_player.EffectInstance.new(.Resistance,4u8,600))
+                srv.sessions.insert(id.raw,move s)
+            }
+            s8_sync_next_id_in(mut srv)
+            let eid = srv.stage8.mobs.spawn_mob(.Guardian,12.5,154.0,8.5)
+            s8_sync_next_id_out(mut srv)
+            s8_set_entity_dim(mut srv,eid.cast_signed(),.Nether)
+            {
+                let v = srv.stage8.mobs.hot.view_of_mut()
+                v.target_entity_id[0] = target.cast_unsigned()
+            }
+            for tick in 1u64..=91u64 {
+                srv.tick = tick
+                step_stage8_tick(mut srv)
+                if tick == 11 { assert xb_mobs.focus_target(srv.stage8.mobs,eid) == target }
+            }
+            assert xb_mobs.focus_target(srv.stage8.mobs,eid) == 0
+            let .Some(player) = srv.sessions.get_view(id.raw) else { assert false; return }
+            assert (player.vitals.health == 20.0f32) == protected
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "a small fireball hits only the closest target in its own dimension" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay) } {
+        srv.stage10.nether_world.insert_chunk(blaze_floor())
+        srv.difficulty = 2
+        srv.stage8.difficulty = 2
+        let remote = xb_net.client_connect(hub, "127.0.0.1:46344")
+        let rear = xb_net.client_connect(hub, "127.0.0.1:46345")
+        let front = xb_net.client_connect(hub, "127.0.0.1:46346")
+        let _ = blaze_viewer(mut srv, remote, .Overworld, 4.5, .Survival)
+        let _ = blaze_viewer(mut srv, rear, .Nether, 5.0, .Survival)
+        let _ = blaze_viewer(mut srv, front, .Nether, 4.5, .Survival)
+        s8_sync_next_id_in(mut srv)
+        let id = srv.stage8.mobs.spawn_mob(.Blaze, 3.5, 154.0, 8.5)
+        s8_sync_next_id_out(mut srv)
+        s8_set_entity_dim(mut srv, id.cast_signed(), .Nether)
+        launch_hostile_fireball(mut srv, id, (3.5, 155.4, 8.5), (5.5, 154.9, 8.5), false)
+        let shot = srv.stage8.extras[0].entity_id
+        srv.stage8.extras[0].vx = 1.5
+        srv.stage8.extras[0].vy = 0.0
+        srv.stage8.extras[0].vz = 0.0
+        s8_tick_extras(mut srv)
+        assert srv.sessions.get_view(front.raw) is .Some(a) && a.vitals.health == 15.0f32 && a.vitals.fire_ticks == 100
+        assert srv.sessions.get_view(rear.raw) is .Some(b) && b.vitals.health == 20.0f32 && b.vitals.fire_ticks == 0
+        assert srv.sessions.get_view(remote.raw) is .Some(c) && c.vitals.health == 20.0f32 && c.vitals.fire_ticks == 0
+        assert srv.stage8.extras.is_empty() && !srv.stage8.entity_dims.contains(shot)
+        assert !srv.stage8.sent_extra_add.contains(shot) && !srv.stage8.extra_meta.contains(shot)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

@@ -1,0 +1,215 @@
+namespace xb_server
+
+priv fn family_viewer(mut srv: ServerState, id: xb_net.ConnId, x: f64) {
+    let p = Session.new(id, "loopback")
+    p.entity_id = srv.next_entity_id
+    srv.next_entity_id += 1
+    p.name = "Keeper${p.entity_id}"
+    p.loaded = true
+    p.phase = .Play
+    p.vitals.gamemode = .Survival
+    p.x = x
+    p.y = 64.0
+    p.z = 4.0
+    let slot = xb_menu.selected_slot_index(p.inventory)
+    p.inventory.slots[slot] = xb_menu.ItemStack.new(S8_FB_WHEAT, 8, 64)
+    srv.entity_to_conn.insert(p.entity_id, id.raw)
+    srv.sessions.insert(id.raw, move p)
+    let _ = srv.play_conns.insert(id.raw)
+    let owner = xb_math.ChunkPos.new(0, 0)
+    let entered: Vec<xb_math.ChunkPos> = []
+    srv.streamer.add_player(id.raw, owner, 2, mut entered)
+    srv.streamer.restore_loaded_keys(id.raw, [owner.pack_long()])
+}
+
+priv fn family_pen() -> xb_world_core.ChunkColumn {
+    let col = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), 0, 16, 0)
+    col.sections[3] = xb_world_core.ChunkSection.uniform(1, 0)
+    col.world_surface.set_uniform(64)
+    col
+}
+
+priv fn family_fields(entries: [u8]) -> (i32, i32) fails { xb_proto.ProtoError } {
+    let r = xb_proto.PacketReader.new(entries)
+    let baby = -1i32
+    let fleece = -1i32
+    while !r.is_empty() {
+        let field = r.read_u8()?
+        let kind = r.read_varint()?
+        if kind == xb_proto.META_SER_BYTE || kind == xb_proto.META_SER_BOOLEAN {
+            let value = r.read_u8()?.to_i32()
+            if field == 16 { baby = value }
+            if field == 18 { fleece = value }
+        } else if kind == xb_proto.META_SER_FLOAT {
+            let _ = r.read_f32_be()?
+        } else {
+            let _ = r.read_varint()?
+        }
+    }
+    (baby, fleece)
+}
+
+priv fn family_check_wire(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>, cid: xb_net.ConnId, child: u32, baby: i32, paired_now: bool,
+) {
+    let paired = 0i32
+    let seen = false
+    let hearts = 0i32
+    for frame in drain_s2c(hub, cid) {
+        let .Ok((pid, r)) = try read_pkt_id(frame.view_of()) else { assert false; return }
+        if pid == xb_proto.PLAY_CB_ADD_ENTITY {
+            let .Ok(spawn) = try xb_proto.AddEntity.decode(mut r) else { assert false; return }
+            if spawn.id == child.cast_signed() { paired += 1 }
+        }
+        if pid == xb_proto.PLAY_CB_ENTITY_EVENT {
+            let .Ok(event) = try xb_proto.EntityEvent.decode(mut r) else { assert false; return }
+            if event.event_id == 18 { hearts += 1 }
+        }
+        if pid != xb_proto.PLAY_CB_SET_ENTITY_DATA { continue }
+        let .Ok(packet) = try xb_proto.SetEntityData.decode(mut r) else { assert false; return }
+        if packet.entity_id != child.cast_signed() { continue }
+        let .Ok((young, color)) = try family_fields(packet.raw_entries.view_of()) else { assert false; return }
+        if young < 0 { continue }
+        assert young == baby
+        assert color == 10
+        seen = true
+    }
+    assert paired == (if paired_now { 1i32 } else { 0i32 }) && seen
+    assert hearts == (if paired_now { 3i32 } else { 0i32 })
+}
+
+priv fn family_ticks(mut srv: ServerState, n: u64) needs { std.sys.Fs, xb_net.NetTransport } {
+    for _ in 0..n {
+        srv.tick += 1
+        step_stage8_tick(mut srv)
+    }
+}
+
+priv fn family_survival(
+    mut srv: ServerState, hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+) needs { std.sys.Fs, xb_net.NetTransport } {
+    let actor = xb_net.client_connect(hub, "127.0.0.1:46331")
+    let witness = xb_net.client_connect(hub, "127.0.0.1:46332")
+    family_viewer(mut srv, actor, 3.5)
+    family_viewer(mut srv, witness, 1.5)
+    srv.world.insert_chunk(family_pen())
+    srv.stage7.gamerules.do_mob_spawning = false
+    let .Ok((_, red)) = summon_mob_raw(mut srv, "minecraft:sheep", 5.5, 64.0, 3.5) else { assert false; return }
+    let .Ok((_, blue)) = summon_mob_raw(mut srv, "minecraft:sheep", 5.5, 64.0, 4.5) else { assert false; return }
+    sheep_write(mut srv, red, 14, false)
+    sheep_write(mut srv, blue, 11, false)
+    tr_reconcile_all_now(mut srv)
+    let _ = drain_s2c(hub, actor)
+    let _ = drain_s2c(hub, witness)
+    assert handle_stage8_mob_interact(mut srv, actor.raw, red.cast_signed(), 0)
+    assert handle_stage8_mob_interact(mut srv, actor.raw, blue.cast_signed(), 0)
+    family_ticks(mut srv, 59)
+    assert srv.stage8.mobs.len() == 2
+    family_ticks(mut srv, 1)
+    assert srv.stage8.mobs.len() == 3
+    let child = srv.stage8.mobs.hot.view_of().entity_id[2]
+    assert sheep_color(srv, child) == 10 && s8_mob_is_baby(srv, child)
+    family_check_wire(hub, actor, child, 1, true)
+    family_check_wire(hub, witness, child, 1, true)
+    assert srv.stage8.xp_orbs.len() == 1
+    assert srv.stage8.xp_orbs[0].value >= 1 && srv.stage8.xp_orbs[0].value <= 7
+    let live = s7_build_entity_compound(srv, red.cast_signed())
+    assert live.get_int("Age") == .Some(6000) && live.get_int("InLove") == .Some(0)
+    assert !handle_stage8_mob_interact(mut srv, actor.raw, blue.cast_signed(), 0)
+    let .Some(saved) = pb_live_entity_nbt(srv, child.cast_signed()) else { assert false; return }
+    assert saved.get_int("Age") == .Some(-24000) && saved.get_byte("Color") == .Some(10)
+    let young = xb_nbt.NbtCompound.new()
+    young.put_int("Age", -2)
+    young.put_bool("AgeLocked", true)
+    s7_apply_summon_nbt(mut srv, child, young)
+    family_ticks(mut srv, 3)
+    assert mob_age_ticks(srv, child) == -2
+    // The first post-spawn refresh still describes a locked baby.
+    family_check_wire(hub, actor, child, 1, false)
+    family_check_wire(hub, witness, child, 1, false)
+    young.put_bool("AgeLocked", false)
+    s7_apply_summon_nbt(mut srv, child, young)
+    family_ticks(mut srv, 2)
+    assert !s8_mob_is_baby(srv, child)
+    family_check_wire(hub, actor, child, 0, false)
+    family_check_wire(hub, witness, child, 0, false)
+}
+
+test "two survival views see inherited fleece breeding hearts cooldown and natural maturity" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay) } {
+        family_survival(mut srv, hub)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "simultaneous births keep each child and XP in the correct world" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay) } {
+        srv.world.insert_chunk(family_pen())
+        srv.stage10.nether_world.insert_chunk(family_pen())
+        srv.stage10.end_world.insert_chunk(family_pen())
+        let ready = xb_nbt.NbtCompound.new()
+        ready.put_int("InLove", 600)
+        ready.put_str("variant", "minecraft:warm")
+        for dim in [0u8, 1, 2] {
+            for z in [3.5f64, 4.5] {
+                let id = srv.stage8.mobs.spawn_mob(.Cow, 5.5, 64.0, z)
+                s8_set_entity_dim_u8(mut srv, id.cast_signed(), dim)
+                s7_apply_summon_nbt(mut srv, id, ready)
+            }
+        }
+        family_ticks(mut srv, 60)
+        assert srv.stage8.mobs.len() == 9
+        let children: [u32; 3] = [0u32; 3]
+        let orbs: [u32; 3] = [0u32; 3]
+        for i in 0..srv.stage8.mobs.hot.len() {
+            let eid = srv.stage8.mobs.hot.view_of().entity_id[i]
+            if !s8_mob_is_baby(srv, eid) { continue }
+            let dim = s8_entity_dim_u8(srv, eid.cast_signed())
+            children[dim.to_u64()] += 1
+            assert srv.stage8.mob_nbt_extra.get_view(eid) is .Some(tag) && tag.get_str("variant") == .Some("minecraft:warm")
+        }
+        for orb in srv.stage8.xp_orbs { orbs[orb.dim.to_u64()] += 1 }
+        for i in 0..3u64 { assert children[i] == 1 && orbs[i] == 1 }
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "a cooldown supplied by command counts down and nearby fed cows seek a visible mate" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    srv.stage7.gamerules.do_mob_spawning = false
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay) } {
+        srv.world.insert_chunk(family_pen())
+        let left = srv.stage8.mobs.spawn_mob(.Cow, 4.5, 64.0, 5.5)
+        let right = srv.stage8.mobs.spawn_mob(.Cow, 9.5, 64.0, 5.5)
+        let cmd = xb_nbt.NbtCompound.new()
+        cmd.put_int("Age", 2)
+        cmd.put_int("InLove", 400)
+        s7_apply_summon_nbt(mut srv, left, cmd)
+        xb_mobs.step_mob_timers(mut srv.stage8.mobs)
+        let first = s7_build_entity_compound(srv, left.cast_signed())
+        assert first.get_int("Age") == .Some(1) && first.get_int("InLove") == .Some(0)
+        xb_mobs.step_mob_timers(mut srv.stage8.mobs)
+        let active = s7_build_entity_compound(srv, left.cast_signed())
+        assert active.get_int("Age") == .Some(0)
+        assert srv.stage8.mobs.set_love(left, 600) && srv.stage8.mobs.set_love(right, 600)
+        family_ticks(mut srv, 25)
+        let west = srv.stage8.mobs.pos_of(left) ?? (0.0, 0.0, 0.0)
+        let east = srv.stage8.mobs.pos_of(right) ?? (0.0, 0.0, 0.0)
+        assert east.0 - west.0 < 5.0 && srv.stage8.mobs.len() == 2
+        family_ticks(mut srv, 40)
+        assert srv.stage8.mobs.len() == 3
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

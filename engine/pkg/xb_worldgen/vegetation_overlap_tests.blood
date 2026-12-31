@@ -1,0 +1,117 @@
+namespace xb_worldgen
+
+test "blocked columns and zero height columns have distinct placement results" {
+    let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let r = Region3x3.empty(0, 0, .Overworld, BIOME_PLAINS, move resolver.without_registry())
+    let ints = IntProviderArena.new()
+    let states = StateProviderArena.new()
+    let tests = BlockPredicateArena.new()
+    let tags = BlockTagTable.empty()
+    let p = xb_math.BlockPos.new(8, 64, 8)
+    tests.states.push(resolver.blocks.air)
+    let column = BlockColumnConfigDef {
+        dir_y: -1, prioritize_tip: true, allowed_pred_idx: tests.push_node(.MatchingBlocks(0, 0, 0, 0, 1)),
+        layers: [BlockColumnLayer { height_ip: ints.push_const(0), provider_idx: states.push_simple(resolver.vine) }],
+    }
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(34))
+    assert !place_block_column_feature(mut r, p, column, ints, states, tests, tags, mut rng)
+    assert r.modified_blocks == 0 && rng.count == 0
+    column.layers[0].height_ip = ints.push_const(1)
+    let _ = r.set_block(8, 63, 8, resolver.blocks.stone)
+    assert place_block_column_feature(mut r, p, column, ints, states, tests, tags, mut rng)
+    assert r.modified_blocks == 1 && r.is_air(8, 64, 8) && rng.count == 0
+}
+
+// Matched TreeCheck proxy worlds with seed 34. The jungle bush, oak and
+// pine attempt to place their trunks through existing birch logs on dirt.
+// A solid block just below a vine consumes its length rolls but no states.
+test "overlapping tree crowns and clipped cave vines match Java 26.4.1" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = generation_test_root()
+        if !std.sys.Fs.exists(std.path.join(root, "worldgen/worldgen/biome"))? { return }
+        let .Ok(blocks) = try xb_data.BlockRegistry.load(root) else { assert false; return }
+        let resolver = BlockStateResolver.from_registry(move blocks)
+        let names = xb_worldgen_noise.BiomeSource264.overworld().climate_biomes()
+        let .Ok(pack) = try FeatureDataPack.load_for_biomes(root, resolver, names.view_of()) else { assert false; return }
+        let p = xb_math.BlockPos.new(8, 64, 8)
+        let birch = resolver.blocks.birch_log
+        let trials: [(str, bool, u64, i32, i32); 4] = [
+            ("jungle_bush", false, 32, 11, 19696518),
+            ("jungle_bush", true, 0, 11, 19696518),
+            ("oak", false, 54, 18, 1504556118),
+            ("pine", false, 12, 4, -876606918),
+        ]
+        for (name, blocked, leaves, draws, next) in trials {
+            let .Some(id) = pack.configured_id_to_idx.lookup("minecraft:$name") else { assert false; return }
+            let r = Region3x3.empty(0, 0, .Overworld, BIOME_FOREST, move resolver.without_registry())
+            let _ = r.set_block(8, 63, 8, resolver.blocks.dirt)
+            let top = if name == "jungle_bush" { 64i32 } else { 73i32 }
+            for y in 64i32..=top { let _ = r.set_block(8, y, 8, birch) }
+            if blocked {
+                for x in 6i32..=10i32 {
+                    for z in 6i32..=10i32 {
+                        for y in 64i32..=66i32 { let _ = r.set_block(x, y, z, birch) }
+                    }
+                }
+            }
+            let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(34))
+            let ok = execute_configured_feature(pack, id, mut r, p, mut rng, 34, 1)
+            assert ok == (leaves != 0)
+            assert rng.count == draws
+            assert rng.next_int() == next
+            assert r.get_block(8, 64, 8) == birch
+            let found = 0u64
+            for x in 0i32..16i32 {
+                for z in 0i32..16i32 {
+                    for y in 64i32..80i32 {
+                        if r.is_leaf_state(r.get_block(x, y, z)) { found += 1 }
+                    }
+                }
+            }
+            assert found == leaves
+        }
+        for name in ["cave_vine", "cave_vine_in_moss"] {
+            let .Some(id) = pack.configured_id_to_idx.lookup("minecraft:$name") else { assert false; return }
+            let r = Region3x3.empty(0, 0, .Overworld, BIOME_FOREST, move resolver.without_registry())
+            let _ = r.set_block(8, 63, 8, resolver.blocks.stone)
+            let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(34))
+            assert execute_configured_feature(pack, id, mut r, p, mut rng, 34, 1)
+            assert rng.count == 2
+            assert rng.next_int() == -2117151083
+            assert r.is_air(8, 64, 8) && r.modified_blocks == 1
+        }
+    }
+}
+
+test "persistent leaves keep their species and flags under overlapping foliage" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = generation_test_root()
+        if !std.sys.Fs.exists(std.path.join(root, "worldgen/worldgen/biome"))? { return }
+        let .Ok(blocks) = try xb_data.BlockRegistry.load(root) else { assert false; return }
+        let reg = BlockStateResolver.from_registry(move blocks)
+        let .Ok(data) = try VanillaPipelineData.load(root, 34, .Overworld, WorldgenConfig.vanilla(), move reg) else { assert false; return }
+        let r = Region3x3.empty(0, 0, .Overworld, BIOME_JUNGLE, move data.resolver.without_registry())
+        let oak = r.resolver.blocks.oak_leaves
+        let jungle = r.resolver.jungle_leaves
+        let placed: Vec<xb_math.BlockPos> = []
+        for flags in 0u32..4u32 {
+            let old = jungle - flags
+            let _ = r.set_block(4, 66, 4, old)
+            assert r.is_valid_tree_pos(old)
+            ft_tree_set_leaf(mut r,4,66,4,oak,false,mut placed)
+            let expected = if flags >= 2 { old } else { oak - flags }
+            assert r.get_block(4,66,4) == expected
+            let near = jungle - 24 - flags
+            assert r.resolver.leaf_with_distance(old,1) == near
+            assert data.resolver.leaf_with_distance(old,1) == near
+            assert ft_leaf_site(r,near) == (flags < 2)
+        }
+        assert placed.len() == 2
+        let water = r.resolver.blocks.water
+        for n in 0u32..2u32 {
+            let _ = r.set_block(4,66,4,water+n)
+            ft_tree_set_leaf(mut r,4,66,4,oak,true,mut placed)
+            assert r.get_block(4,66,4) == oak-1+n
+        }
+    }
+}

@@ -1,0 +1,155 @@
+namespace xb_server
+
+priv fn settlement(
+    x: i32, z: i32, template: u32, member: u32, rotation: u8, bx: i32, by: i32, bz: i32,
+) -> xb_worldgen.VillageMob {
+    xb_worldgen.VillageMob {
+        pos: xb_math.BlockPos.new(x+bx, 63+by, z+bz), origin: xb_math.BlockPos.new(x, 63, z),
+        rotation, template, entity: member,
+    }
+}
+
+priv fn settlement_marker(x: i32, z: i32, template: u32) -> xb_worldgen.VillageMob {
+    settlement(x, z, template, 0, 0, 0, 1, 0)
+}
+
+priv fn settlement_column(mut srv: ServerState, pos: xb_math.ChunkPos) {
+    let .Some(plains) = srv.synced_registries.entry_index("minecraft:worldgen/biome", "minecraft:plains") else { assert false; return }
+    let .Some(grass) = resolve_block_state_arg(srv, "minecraft:grass_block") else { assert false; return }
+    let col = xb_world_core.ChunkColumn.empty(pos, -64, 24, plains)
+    col.sections[7] = xb_world_core.ChunkSection.uniform(grass, plains)
+    col.world_surface.set_uniform(64)
+    col.motion_blocking_no_leaves.set_uniform(64)
+    srv.world.insert_chunk(move col)
+    srv.light.init_chunk(srv.world, pos)
+}
+
+priv fn settlement_status(srv: ServerState, ids: [xb_proto.Uuid]) {
+    let jobs: [xb_mobs.VillagerProfession; 3] = [.None, .Nitwit, .None]
+    let types: [str; 3] = ["minecraft:plains", "minecraft:desert", "minecraft:taiga"]
+    for i in 0..ids.len() {
+        let .Some(entity) = pb_find_mob_by_uuid(srv, ids[i]) else { assert false; continue }
+        let id = entity.cast_unsigned()
+        let .Some(tag) = pb_live_entity_nbt(srv, entity) else { assert false; continue }
+        assert s8_entity_dim_u8(srv, entity) == 0
+        if i < 3 {
+            assert srv.stage8.mobs.kind_of(id) == .Some(.Villager)
+            assert tr_villager_variant(srv, id) == types[i]
+            let .Some(vd) = srv.stage8.mobs.villagers.get_view(id) else { assert false; continue }
+            assert vd.profession == jobs[i] && vd.level == 1 && vd.offers.is_empty()
+            assert s8_mob_is_baby(srv, id) == (i == 2)
+        } else if i == 3 {
+            assert srv.stage8.mobs.kind_of(id) == .Some(.IronGolem)
+            assert tag.get_bool("PlayerCreated") == .Some(false)
+            assert tag.get_bool("PersistenceRequired") == .Some(true)
+        } else {
+            assert srv.stage8.mobs.kind_of(id) == .Some(.Cow)
+        }
+    }
+}
+
+priv fn settlement_mixed(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTransport } {
+    let .Ok(store) = try xb_anvil.AnvilWorldStore.open("/villages") else { assert false; return }
+    srv.anvil = .Some(move store)
+    let owner = xb_math.ChunkPos.new(0, -1)
+    let entries: Vec<xb_worldgen.VillageMob> = [
+        settlement_marker(4, -9, 160),
+        settlement_marker(4, -9, 160),
+        settlement_marker(6, -11, 68),
+        settlement(6, -8, 438, 0, 1, -1, 1, 0),
+        settlement_marker(9, -6, 19),
+        settlement_marker(2, -2, 10),
+        settlement(2, -2, 10, 1, 0, 0, 1, 0),
+        settlement_marker(8, -3, 200),
+        settlement_marker(-1, -6, 160),
+        settlement(3, -4, 160, 1, 0, 0, 1, 0),
+    ]
+    // Prepare real terrain without committing the natural residents yet.
+    srv.stage7.gamerules.do_mob_spawning = false
+    let _ = ensure_chunk_loaded_internal(mut srv, owner)
+    srv.stage7.gamerules.do_mob_spawning = true
+    let plan = herd_for_column(srv, owner, herd_seed(34, owner))
+    assert !plan.is_empty()
+    populate_village_column(mut srv, owner, entries.view_of())
+    let count = plan.len() + 6
+    assert srv.stage8.mobs.len() == count && entity_chunk_is_dirty(srv, 0, owner.pack_long())
+    populate_village_column(mut srv, owner, entries.view_of())
+    assert srv.stage8.mobs.len() == count
+    let ids: Vec<xb_proto.Uuid> = []
+    for i in plan.len()..count {
+        ids.push(entity_uuid(srv, srv.stage8.mobs.hot.view_of().entity_id[i]))
+    }
+    settlement_status(srv, ids.view_of())
+    let .Some(child) = pb_find_mob_by_uuid(srv, ids[2]) else { assert false; return }
+    let .Some((x, y, z)) = srv.stage8.mobs.pos_of(child.cast_unsigned()) else { assert false; return }
+    assert x > 5.0 && x < 6.0 && y == 64.0 && z > -8.0 && z < -7.0
+    assert ids[4].hi != ids[5].hi || ids[4].lo != ids[5].lo
+    assert flush_chunk_list_sync(mut srv, [owner]).is_ok()
+    population_reload(mut srv, owner)
+    assert srv.stage8.mobs.len() == count
+    settlement_status(srv, ids.view_of())
+    let .Some(golem) = pb_find_mob_by_uuid(srv, ids[3]) else { assert false; return }
+    s8_remove_live_mob(mut srv, golem.cast_unsigned(), 9.5, -5.5)
+    population_reload(mut srv, owner)
+    assert pb_find_mob_by_uuid(srv, ids[3]).is_none()
+    assert srv.stage8.mobs.len() + 1 == count
+}
+
+priv fn settlement_animals(mut srv: ServerState) {
+    let owner = xb_math.ChunkPos.new(0, 0)
+    settlement_column(mut srv, owner)
+    let entries: Vec<xb_worldgen.VillageMob> = [
+        settlement(2, 1, 387, 0, 0, 2, 1, 1),
+        settlement(2, 1, 387, 1, 0, 4, 1, 5),
+        settlement(2, 1, 387, 1, 0, 4, 1, 5),
+        settlement_marker(12, 13, 0),
+        settlement_marker(11, 7, 11),
+        settlement(7, 3, 21, 0, 0, 0, 0, 1),
+        settlement_marker(4, 10, 17),
+        settlement_marker(6, 13, 16),
+        settlement_marker(8, 13, 477),
+    ]
+    srv.stage7.gamerules.do_mob_spawning = false
+    srv.difficulty = 2
+    srv.stage8.difficulty = 2
+    let before = srv.stage8.mobs.len()
+    populate_village_column(mut srv, owner, entries.view_of())
+    assert srv.stage8.mobs.len() == before + 6 && srv.stage8.extras.len() == 2
+    let expected: [xb_mobs.MobKind; 6] = [.Cat, .Horse, .Camel, .Sheep, .Pig, .ZombieVillager]
+    for i in 0..6u64 {
+        let id = srv.stage8.mobs.hot.view_of().entity_id[before+i]
+        assert srv.stage8.mobs.kind_of(id) == .Some(expected[i])
+        for e in srv.stage8.extras {
+            assert e.entity_id != id.cast_signed() && e.kind == S8_EXTRA_ARMOR_STAND
+            let .Some(tag) = srv.stage7.extra_summon_nbt.get_view(e.entity_id.cast_unsigned()) else { assert false; continue }
+            assert tag.get_compound("equipment").is_some()
+        }
+    }
+}
+
+test "village residents share an owner with a fresh animal pack and persist without duplicates" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let .Ok(synced) = try xb_synced_reg.SyncedRegistries.load(root) else { assert false; return }
+        let config = ServerConfig.default()
+        config.vanilla_data_dir = .Some(root)
+        config.world_seed = 34
+        let srv = ServerState.new_live(move config, move synced, .Some(move data))
+        srv.stage9.enabled = true
+        srv.stage9.seed = 34
+        srv.difficulty = 0
+        srv.stage8.difficulty = 0
+        s9_load_vanilla_generator(mut srv)
+        ns_ensure_spawn_data(mut srv)
+        assert srv.stage9.vanilla_gen.is_some()
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay) } {
+            settlement_mixed(mut srv)
+            settlement_animals(mut srv)
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}

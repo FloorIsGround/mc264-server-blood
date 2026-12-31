@@ -1,0 +1,105 @@
+// The region reader only needs a few fields. Walk NBT without constructing
+// a tree, retaining byte spans for requested values in any field order.
+@derive(Copy)
+priv struct AnvilField {
+    priv kind: u8 = 0
+    priv start: u64 = 0
+    priv end: u64 = 0
+}
+
+priv fn nbt_kind(mut r: std.bytes.Reader) -> u8 fails { std.Malformed } {
+    let .Some(n) = r.u8() else { fail std.Malformed { at: r.pos() } }
+    if n > 12 { fail std.Malformed { at: r.pos() } }
+    n
+}
+
+priv fn nbt_count(mut r: std.bytes.Reader) -> u64 fails { std.Malformed } {
+    let .Some(n) = r.i32_be() else { fail std.Malformed { at: r.pos() } }
+    if n < 0 { fail std.Malformed { at: r.pos() } }
+    n.to_u64()
+}
+
+priv fn nbt_length(mut r: std.bytes.Reader) -> u64 fails { std.Malformed } {
+    let .Some(n) = r.u16_be() else { fail std.Malformed { at: r.pos() } }
+    n.to_u64()
+}
+
+priv fn nbt_skip(mut r: std.bytes.Reader, kind: u8, depth: u32) fails { std.Malformed } {
+    if depth > 32 { fail std.Malformed { at: r.pos() } }
+    let bytes: u64 = 0
+    match kind {
+        1 => bytes = 1
+        2 => bytes = 2
+        3 | 5 => bytes = 4
+        4 | 6 => bytes = 8
+        7 => bytes = nbt_count(mut r)?
+        8 => bytes = nbt_length(mut r)?
+        9 => {
+            let item = nbt_kind(mut r)?
+            let count = nbt_count(mut r)?
+            if count > 65536 || count > r.remaining() || (item == 0 && count != 0) {
+                fail std.Malformed { at: r.pos() }
+            }
+            for _ in 0..count { nbt_skip(mut r, item, depth + 1)? }
+            return
+        }
+        10 => {
+            loop {
+                let item = nbt_kind(mut r)?
+                if item == 0 { return }
+                let n = nbt_length(mut r)?
+                if r.skip(n).is_none() { fail std.Malformed { at: r.pos() } }
+                nbt_skip(mut r, item, depth + 1)?
+            }
+        }
+        11 => bytes = 4 * nbt_count(mut r)?
+        12 => bytes = 8 * nbt_count(mut r)?
+        _ => fail std.Malformed { at: r.pos() }
+    }
+    if r.skip(bytes).is_none() { fail std.Malformed { at: r.pos() } }
+}
+
+priv fn nbt_fields(mut r: std.bytes.Reader, keys: [str], mut spans: [AnvilField]) -> u64
+    fails { std.Malformed } {
+    let count: u64 = 0
+    loop {
+        let kind = nbt_kind(mut r)?
+        if kind == 0 { return count }
+        count += 1
+        let size = nbt_length(mut r)?
+        let .Some(name) = r.take(size) else { fail std.Malformed { at: r.pos() } }
+        let index = keys.len()
+        for i in 0..keys.len() {
+            if std.bytes.eq(name, keys[i]) { index = i; break }
+        }
+        let start = r.pos()
+        nbt_skip(mut r, kind, 0)?
+        if index != keys.len() {
+            if spans[index].kind != 0 { fail std.Malformed { at: start } }
+            spans[index] = AnvilField { kind, start, end: r.pos() }
+        }
+    }
+}
+
+priv fn nbt_body(data: [u8], field: AnvilField, kind: u8) -> [u8] from { data } fails { std.Malformed } {
+    if field.kind != kind { fail std.Malformed { at: field.start } }
+    data[field.start..field.end]
+}
+
+// Only registry identifiers and property keys/values are decoded. Their
+// ASCII subset is identical in modified UTF-8 and UTF-8.
+priv fn nbt_text(mut r: std.bytes.Reader) -> str fails { std.Malformed } {
+    let size = nbt_length(mut r)?
+    if size > 256 { fail std.Malformed { at: r.pos() } }
+    let .Some(value) = r.take(size) else { fail std.Malformed { at: r.pos() } }
+    std.text.from_utf8_slice(value)?
+}
+
+priv fn nbt_string(data: [u8], field: AnvilField) -> str fails { std.Malformed } {
+    let r = std.bytes.Reader.new(nbt_body(data, field, 8)?)
+    nbt_text(mut r)?
+}
+
+priv fn nbt_int(data: [u8], field: AnvilField) -> i32 fails { std.Malformed } {
+    std.bytes.load_u32_be(nbt_body(data, field, 3)?, 0).to_i32()
+}

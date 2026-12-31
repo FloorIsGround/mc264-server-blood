@@ -1,0 +1,171 @@
+namespace xb_server
+
+priv fn raid_near(state: Stage10State, pos: xb_math.BlockPos) -> Option<u64> {
+    let closest: Option<u64> = .None
+    let limit = 96i64 * 96i64
+    for i in 0..state.raids.len() {
+        if state.raids[i].status != .Ongoing { continue }
+        let center = state.raids[i].center
+        let dx = center.x.to_i64() - pos.x.to_i64()
+        let dy = center.y.to_i64() - pos.y.to_i64()
+        let dz = center.z.to_i64() - pos.z.to_i64()
+        let distance = dx * dx + dy * dy + dz * dz
+        if distance < limit {
+            limit = distance
+            closest = .Some(i)
+        }
+    }
+    closest
+}
+
+priv fn stop_raids(mut state: Stage10State) {
+    if state.raids.is_empty() { return }
+    state.raids.clear()
+    state.raid_pre.clear()
+    state.raid_wave_cd.clear()
+    state.raid_post.clear()
+}
+
+priv fn absorb_omen(mut state: Stage10State, at: xb_math.BlockPos, difficulty: u8, amp: u8) -> bool {
+    let gain = if amp >= 4u8 { 5u8 } else { amp + 1u8 }
+    if raid_near(state, at) is .Some(i) {
+        let previous = state.raids[i].bad_omen_level
+        if previous >= 5u8 { return false }
+        let value = if previous + gain > 5u8 { 5u8 } else { previous + gain }
+        state.raids[i].bad_omen_level = value
+        state.raids[i].total_waves = xb_survival.total_waves_for_difficulty(state.raids[i].difficulty, value)
+        return state.raids[i].current_wave == 0u8
+    }
+    if state.raids.len() >= MAX_S10_ACTIVE_RAIDS { return false }
+    let id = state.next_raid_id
+    state.next_raid_id += 1u32
+    state.raids.push(xb_survival.RaidState.start(id, at, difficulty, gain))
+    state.raid_pre.insert(id, 300u32)
+    true
+}
+
+// Only the final active tick can start a raid. Milk, death and disconnect
+// can also remove the effect without reaching that tick.
+priv fn tick_raid_effect(mut srv: ServerState, mut s: Session) {
+    let .Some(pos) = s.raid_origin else { return }
+    let .Some(omen) = xb_player.get_effect(s.vitals.effects, .RaidOmen) else {
+        s.raid_origin = .None
+        return
+    }
+    if omen.duration_ticks != 1 || s.vitals.gamemode == .Spectator || s.vitals.dead { return }
+    s.raid_origin = .None
+    if !srv.stage7.gamerules.raids || srv.active_dim != 0u8 || srv.difficulty == 0u8 || srv.stage8.difficulty == 0u8 {
+        return
+    }
+    if absorb_omen(mut srv.stage10, pos, srv.stage8.difficulty, omen.amplifier) {
+        award_custom_holder(mut srv, s.name, "minecraft:raid_trigger")
+    }
+}
+
+priv fn raid_view(srv: ServerState, s: Session) -> Option<(u32, f32)> {
+    if srv.active_dim != 0u8 || s.vitals.dead || !srv.stage7.gamerules.raids { return .None }
+    let pos = xb_math.BlockPos.new(floor_to_i32(s.x), floor_to_i32(s.y), floor_to_i32(s.z))
+    let .Some(i) = raid_near(srv.stage10, pos) else { return .None }
+    let raids = srv.stage10.raids.view_of()
+    let id = raids[i].raid_id
+    if raids[i].raiders_alive.is_empty() {
+        let ticks = srv.stage10.raid_pre.lookup(id) ?? 0u32
+        if ticks == 0u32 { ticks = srv.stage10.raid_wave_cd.lookup(id) ?? 0u32 }
+        let progress = if ticks > 300u32 { 0.0f32 } else { (300u32 - ticks).to_f32() / 300.0f32 }
+        return .Some((id, progress))
+    }
+    let remaining = 0.0f32
+    for j in 0..raids[i].raiders_alive.len() {
+        remaining += srv.stage8.mobs.hp_of(raids[i].raiders_alive[j]) ?? 0.0f32
+    }
+    let total = raids[i].total_wave_hp
+    let progress = if total > 0.0f32 { xb_math.clamp_finite_f32(remaining / total, 0.0f32, 1.0f32) } else { 0.0f32 }
+    .Some((id, progress))
+}
+
+priv fn raid_bar_packet(
+    mut srv: ServerState, cid: xb_net.ConnId, id: u32, action: i32, progress: f32,
+) needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    srv.writer.write_uuid(xb_proto.Uuid.new(0x42414d5241494400u64, id.to_u64()))
+    srv.writer.write_varint(action)
+    if action == 0 {
+        let name = xb_nbt.NbtCompound.new()
+        name.put_str("translate", "event.minecraft.raid")
+        srv.writer.write_nbt_network(name) catch {
+            err => {
+                srv.log_line("Raid bar encoding error ${std.text.show(err)}")
+                srv.writer.clear()
+                return
+            },
+        }
+    }
+    if action != 1 { srv.writer.write_f32_be(progress) }
+    if action == 0 {
+        srv.writer.write_varint(2)
+        srv.writer.write_varint(2)
+        srv.writer.write_u8(0u8)
+    }
+    let _ = send_packet_from_writer(mut srv, cid, xb_proto.PLAY_CB_BOSS_EVENT)
+}
+
+priv fn update_raid_view(mut srv: ServerState, mut s: Session) needs { xb_net.NetTransport } {
+    let current = raid_view(srv, s)
+    if s.raid_bar is .Some((old, previous)) {
+        if current is .Some((id, progress)) && id == old {
+            if previous != progress {
+                raid_bar_packet(mut srv, s.conn_id, id, 2, progress)
+                s.raid_bar = current
+            }
+            return
+        }
+        raid_bar_packet(mut srv, s.conn_id, old, 1, 0.0f32)
+    }
+    if current is .Some((id, progress)) {
+        raid_bar_packet(mut srv, s.conn_id, id, 0, progress)
+    }
+    s.raid_bar = current
+}
+
+test "779 raid rule distinguishes removal and expiry and closes active raids" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let s = Session.new(xb_net.ConnId { raw: 1u64 }, "visitor")
+    let pos = xb_math.BlockPos.new(-22, 78, 39)
+    srv.difficulty = 2u8
+    srv.stage8.difficulty = 2u8
+    s.raid_origin = .Some(pos)
+    tick_raid_effect(mut srv, mut s)
+    assert s.raid_origin.is_none() && srv.stage10.raids.is_empty()
+    srv.stage7.gamerules.raids = false
+    s.raid_origin = .Some(pos)
+    xb_player.apply(mut s.vitals.effects, xb_player.EffectInstance.new(.RaidOmen, 2u8, 1))
+    tick_raid_effect(mut srv, mut s)
+    assert s.raid_origin.is_none() && srv.stage10.raids.is_empty()
+    srv.stage7.gamerules.raids = true
+    s.raid_origin = .Some(pos)
+    tick_raid_effect(mut srv, mut s)
+    assert srv.stage10.raids.len() == 1 && srv.stage10.raids[0].bad_omen_level == 3u8
+    assert srv.stage10.raids[0].total_waves == 6u8
+    assert absorb_omen(mut srv.stage10, pos, 2u8, 255u8)
+    assert srv.stage10.raids.len() == 1 && srv.stage10.raids[0].bad_omen_level == 5u8
+    assert !absorb_omen(mut srv.stage10, pos, 2u8, 1u8)
+    assert raid_near(srv.stage10, xb_math.BlockPos.new(-22, 174, 39)).is_none()
+    stop_raids(mut srv.stage10)
+    assert srv.stage10.raids.is_empty() && srv.stage10.raid_pre.is_empty()
+}
+
+test "779 raid origin and warning tracker travel in the player's own save" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let s = Session.new(xb_net.ConnId { raw: 1u64 }, "visitor")
+    let pos = xb_math.BlockPos.new(-82, 79, -900)
+    s.raid_origin = .Some(pos)
+    s.warnings = CaveWarnings { level: 4u8, age: 3, cooldown: 197 }
+    let root = xb_nbt.NbtCompound.new()
+    pb_build_player_root(srv, s, mut root)
+    let t = Session.new(xb_net.ConnId { raw: 7u64 }, "return")
+    pb_load_score_and_death(root, mut t)
+    assert t.raid_origin == .Some(pos) && t.warnings.cooldown == 197 && t.warnings.level == 4u8
+    t.raid_origin = .None
+    pb_build_player_root(srv, t, mut root)
+    assert !root.contains("raid_omen_position")
+}

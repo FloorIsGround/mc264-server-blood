@@ -1,0 +1,237 @@
+namespace xb_server
+
+// The tracker belongs to a player. A shrieker remembers only the level of
+// its current response, so the warning follows the player across blocks.
+@derive(Copy)
+pub struct CaveWarnings {
+    pub level: u8,
+    pub age: i32,
+    pub cooldown: i32,
+}
+
+pub fn CaveWarnings.new() -> CaveWarnings {
+    CaveWarnings { level: 0u8, age: 0, cooldown: 0 }
+}
+
+pub fn CaveWarnings.valid(w: CaveWarnings) -> bool {
+    w.level <= 4u8 && w.age >= 0 && w.age <= 12000 && w.cooldown >= 0 && w.cooldown <= 200
+}
+
+pub fn CaveWarnings.advance(mut w: CaveWarnings) {
+    if w.age >= 12000 {
+        if w.level > 0u8 { w.level -= 1u8 }
+        w.age = 0
+    } else {
+        w.age += 1
+    }
+    if w.cooldown > 0 { w.cooldown -= 1 }
+}
+
+pub fn CaveWarnings.to_tag(w: CaveWarnings) -> xb_nbt.NbtCompound {
+    let tag = xb_nbt.NbtCompound.new()
+    tag.put_int("warning_level", w.level.to_i32())
+    tag.put_int("ticks_since_last_warning", w.age)
+    tag.put_int("cooldown_ticks", w.cooldown)
+    tag
+}
+
+priv fn read_cave_warnings(p: xb_nbt.NbtCompound) -> CaveWarnings {
+    let .Some(t) = p.get_compound("warden_spawn_tracker") else { return CaveWarnings.new() }
+    let level = t.get_int("warning_level") ?? 0
+    let age = t.get_int("ticks_since_last_warning") ?? 0
+    let delay = t.get_int("cooldown_ticks") ?? 0
+    CaveWarnings {
+        level: if level < 0 { 0u8 } else if level > 4 { 4u8 } else { level.to_u8() },
+        age: if age < 0 { 0 } else if age > 12000 { 12000 } else { age },
+        cooldown: if delay < 0 { 0 } else if delay > 200 { 200 } else { delay },
+    }
+}
+
+priv fn shrieker_can_respond(srv: ServerState, state: u32) -> bool {
+    srv.stage7.gamerules.spawn_wardens && srv.difficulty != 0u8 && srv.stage8.difficulty != 0u8
+        && es_prop_true(srv, state, "can_summon")
+}
+
+priv fn nearby_warden(srv: ServerState, pos: xb_math.BlockPos) -> bool {
+    let x = pos.x.to_f64() + 0.5
+    let y = pos.y.to_f64() + 0.5
+    let z = pos.z.to_f64() + 0.5
+    let v = srv.stage8.mobs.hot.view_of()
+    // A 48-block box intersects the Warden's hitbox, not a radius of 48.
+    for i in 0..srv.stage8.mobs.hot.len() {
+        if !v.alive[i] || v.kind_id[i] != xb_mobs.MobKind.Warden.to_id() { continue }
+        if (srv.stage8.entity_dims.lookup(v.entity_id[i].cast_signed()) ?? 0u8) != srv.active_dim { continue }
+        if (v.x[i] - x).abs() < 24.45 && (v.z[i] - z).abs() < 24.45
+            && v.y[i] < y + 24.0 && v.y[i] + 2.9 > y - 24.0 { return true }
+    }
+    false
+}
+
+priv fn warning_neighbor(s: Session, pos: xb_math.BlockPos) -> bool {
+    if s.vitals.dead || s.vitals.gamemode == .Spectator { return false }
+    let x = s.x - pos.x.to_f64() - 0.5
+    let y = s.y - pos.y.to_f64() - 0.5
+    let z = s.z - pos.z.to_f64() - 0.5
+    x * x + y * y + z * z < 256.0
+}
+
+// The source session is outside the table while handling a step. Check
+// cooldowns before changing any tracker, then share the highest warning.
+priv fn raise_warning(mut srv: ServerState, mut player: Session, pos: xb_math.BlockPos) -> u8 {
+    if player.warnings.cooldown > 0 || nearby_warden(srv, pos) { return 0u8 }
+    let others: Vec<u64> = []
+    let level = player.warnings.level
+    {
+        let ids = srv.play_conns.items_view()
+        for i in 0..ids.len() {
+            let cid = ids[i]
+            if cid == player.conn_id.raw || s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != srv.active_dim { continue }
+            let .Some(other) = srv.sessions.get_view(cid) else { continue }
+            if !warning_neighbor(other, pos) { continue }
+            if other.warnings.cooldown > 0 { return 0u8 }
+            if other.warnings.level > level { level = other.warnings.level }
+            others.push(cid)
+        }
+    }
+    if level < 4u8 { level += 1u8 }
+    player.warnings = CaveWarnings { level, age: 0, cooldown: 200 }
+    for i in 0..others.len() {
+        let cid = others[i]
+        if srv.sessions.remove(cid) is .Some(other) {
+            other.warnings = CaveWarnings { level, age: 0, cooldown: 200 }
+            srv.sessions.insert(cid, move other)
+        }
+    }
+    level
+}
+
+priv fn shriek_on_contact(
+    mut srv: ServerState, mut player: Session, pos: xb_math.BlockPos, st: u32,
+) needs { xb_net.NetTransport } {
+    if player.vitals.dead || player.vitals.gamemode == .Spectator || es_prop_true(srv, st, "shrieking") { return }
+    if s8_dim_to_u8(stage10_player_dim(srv.stage10, player.conn_id.raw)) != srv.active_dim { return }
+    let .Some(next) = es_with_prop(srv, st, "shrieking", "true") else { return }
+    let level = 0u8
+    if shrieker_can_respond(srv, st) {
+        level = raise_warning(mut srv, mut player, pos)
+        if level == 0u8 { return }
+    }
+    if !es_set_state(mut srv, pos, next) { return }
+    set_shrieker_warning(mut srv.stage6, pos, level)
+    srv.stage8.shriekers.insert(s10_dim_key(srv, pos), (SMP_SHRIEKING_TICKS, level))
+    broadcast_level_event(mut srv, 3007, pos, 0, false, .None)
+    game_event_dispatch(mut srv, srv.active_dim, GE_SHRIEK, pos.x.to_f64() + 0.5,
+        pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5, player.entity_id)
+}
+
+priv fn summon_from_shrieker(mut srv: ServerState, pos: xb_math.BlockPos) -> bool needs { xb_net.NetTransport } {
+    if nearby_warden(srv, pos) { return false }
+    for _ in 0..20u64 {
+        let x = pos.x + srv.stage8.rng.next_int_bounded(11) - 5
+        let z = pos.z + srv.stage8.rng.next_int_bounded(11) - 5
+        for i in 0i32..=12i32 {
+            let y = pos.y + 6 - i
+            let below = srv.world.get_block(xb_math.BlockPos.new(x, y - 1, z))
+            if below == 0u32 || !s8_state_is_solid(srv, below) { continue }
+            if srv.world.get_block(xb_math.BlockPos.new(x, y, z)) != 0u32 { continue }
+            if srv.world.get_block(xb_math.BlockPos.new(x, y + 1, z)) != 0u32
+                || srv.world.get_block(xb_math.BlockPos.new(x, y + 2, z)) != 0u32 { break }
+            let cx = x.to_f64() + 0.5
+            let cy = y.to_f64()
+            let cz = z.to_f64() + 0.5
+            s8_sync_next_id_in(mut srv)
+            let eid = srv.stage8.mobs.spawn_mob(.Warden, cx, cy, cz)
+            s8_sync_next_id_out(mut srv)
+            s8_set_entity_dim_u8(mut srv, eid.cast_signed(), srv.active_dim)
+            srv.stage8.last_sent_pos.insert(eid, (cx, cy, cz))
+            s8_broadcast_mob_add(mut srv, eid, .Warden, cx, cy, cz, 0.0f32, 0.0f32)
+            return true
+        }
+    }
+    false
+}
+
+priv fn finish_shriek(mut srv: ServerState, pos: xb_math.BlockPos, level: u8) needs { xb_net.NetTransport } {
+    let st = srv.world.get_block(pos)
+    if (es_mask(srv, st) & xb_blocks.SENSOR_SCULK_SHRIEKER) == 0u32 || !es_prop_true(srv, st, "shrieking") { return }
+    let .Some(next) = es_with_prop(srv, st, "shrieking", "false") else { return }
+    if !es_set_state(mut srv, pos, next) || level == 0u8 || !shrieker_can_respond(srv, next) { return }
+    if level < 4u8 || !summon_from_shrieker(mut srv, pos) {
+        let sound = match level {
+            1u8 => "minecraft:entity.warden.nearby_close",
+            2u8 => "minecraft:entity.warden.nearby_closer",
+            3u8 => "minecraft:entity.warden.nearby_closest",
+            _ => "minecraft:entity.warden.listening_angry",
+        }
+        let sx = pos.x + srv.stage8.rng.next_int_bounded(21) - 10
+        let sy = pos.y + srv.stage8.rng.next_int_bounded(21) - 10
+        let sz = pos.z + srv.stage8.rng.next_int_bounded(21) - 10
+        broadcast_sound(mut srv, sound, xb_proto.SOUND_SRC_HOSTILE,
+            sx.to_f64(), sy.to_f64(), sz.to_f64(), 5.0f32, 1.0f32, .None)
+    }
+    smp_apply_effect_to_players_near(mut srv, srv.active_dim, pos.x.to_f64() + 0.5,
+        pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5, SMP_DARKNESS_RADIUS,
+        .Darkness, 0u8, SMP_DARKNESS_TICKS, false)
+}
+
+priv fn s8_smp_tick_shriekers(mut srv: ServerState) needs { xb_net.NetTransport } {
+    if srv.stage8.shriekers.is_empty() { return }
+    let pending: Vec<S10DimKey> = []
+    {
+        let keys = srv.stage8.shriekers.keys_view()
+        for i in 0..keys.len() { pending.push(keys[i]) }
+    }
+    for i in 0..pending.len() {
+        let key = pending[i]
+        let .Some((ticks, level)) = srv.stage8.shriekers.lookup(key) else { continue }
+        if ticks > 1u32 {
+            srv.stage8.shriekers.insert(key, (ticks - 1u32, level))
+            continue
+        }
+        let _ = srv.stage8.shriekers.remove(key)
+        let entered = dim_enter(mut srv, dim_of_code(key.dim))
+        finish_shriek(mut srv, xb_math.BlockPos.unpack_long(key.pos), level)
+        if entered { dim_leave(mut srv) }
+    }
+}
+
+test "779 warnings survive a player save and decay independently of server uptime" {
+    let tracker = CaveWarnings { level: 3u8, age: 0, cooldown: 200 }
+    for _ in 0..199u64 { tracker.advance() }
+    let p = xb_nbt.NbtCompound.new()
+    p.put_compound("warden_spawn_tracker", tracker.to_tag())
+    let copy = read_cave_warnings(p)
+    assert copy.valid() && copy.cooldown == 1 && copy.level == 3u8 && copy.age == 199
+    copy.advance()
+    assert copy.cooldown == 0
+    for _ in 0..11800u64 { copy.advance() }
+    assert copy.level == 3u8 && copy.age == 12000
+    copy.advance()
+    assert copy.level == 2u8 && copy.age == 0
+    assert read_cave_warnings(xb_nbt.NbtCompound.new()).level == 0u8
+}
+
+test "779 warnings share the highest level only within the listener radius" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let pos = xb_math.BlockPos.new(0, 10, 0)
+    let s = Session.new(xb_net.ConnId { raw: 1u64 }, "visitor")
+    let other = Session.new(xb_net.ConnId { raw: 2u64 }, "companion")
+    other.x = 16.5
+    other.y = 10.5
+    other.z = 0.5
+    assert !warning_neighbor(other, pos)
+    other.x = 16.49
+    assert warning_neighbor(other, pos)
+    other.warnings = CaveWarnings { level: 3u8, age: 3, cooldown: 1 }
+    srv.sessions.insert(2u64, move other)
+    let _ = srv.play_conns.insert(2u64)
+    assert raise_warning(mut srv, mut s, pos) == 0u8
+    assert s.warnings.level == 0u8
+    let .Some(near) = srv.sessions.remove(2u64) else { assert false; return }
+    near.warnings.advance()
+    srv.sessions.insert(2u64, move near)
+    assert raise_warning(mut srv, mut s, pos) == 4u8
+    assert s.warnings.cooldown == 200
+    let .Some(peer) = srv.sessions.get_view(2u64) else { assert false; return }
+    assert peer.warnings.level == 4u8 && peer.warnings.cooldown == 200 && peer.warnings.age == 0
+}

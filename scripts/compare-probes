@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# Interleave two standalone probes to reduce clock and temperature bias.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if [[ $# != 4 || $1 == -* || ! $2 =~ ^[0-9a-f]{12}$ || ! $3 =~ ^(local|[0-9a-f]{12})$ || ! $4 =~ ^[1-4]$ ]]; then
+    echo "Usage: scripts/compare-probes host installed-hash installed-hash|local workers" >&2
+    exit 2
+fi
+b=$3
+if [[ $b == local ]]; then
+    exec 8>build/.arm64.lock
+    flock 8
+    hash=$(sha256sum build/terrain-probe | cut -d' ' -f1)
+    b=${hash:0:12}
+    ssh -o BatchMode=yes "$1" "
+        set -eu
+        cd ~/bloodcraft/probes
+        umask 077
+        f=\$(mktemp ./probe.XXXXXXXX)
+        cat > \"\$f\"
+        echo \"$hash  \$f\" | sha256sum -c - --quiet
+        chmod 700 \"\$f\"
+        mv \"\$f\" probe-$b
+    " < build/terrain-probe
+fi
+ssh -o BatchMode=yes "$1" sh -s -- "$2" "$b" "$4" <<'REMOTE'
+set -eu
+cd ~/bloodcraft/probes
+a=$1
+b=$2
+pid=$(cat ../live/pid)
+for p in "$a" "$b"; do
+    sha=$(sha256sum "./probe-$p"|cut -c1-12)
+    test "$p" = "$sha"
+done
+echo 'build,workers,threads,chunks,wall_us,generate_us,encode_us,compress_us,wire_bytes,crc,temp_mC,live_cpu_ticks'
+for h in "$a" "$b" "$b" "$a" "$b" "$a" "$a" "$b"; do
+    t=$(cat /sys/class/thermal/thermal_zone0/temp)
+    if [ "$t" -gt 76000 ]; then exit 1; fi
+    before=$(awk '{print $14 + $15}' /proc/"$pid"/stat)
+    line=$(BLOOD_THREADS=$3 timeout 12s "./probe-$h" 2>&1)
+    after=$(awk '{print $14 + $15}' /proc/"$pid"/stat)
+    echo "$h,$line,$t,$((after-before))"
+done
+REMOTE

@@ -1,0 +1,274 @@
+// Components here are literal network NBT strings. Encode supplementary
+// characters as UTF-16 surrogate pairs in modified UTF-8.
+priv fn push_unit(mut b: std.bytes.Bytes, unit: u32) {
+    b.push_byte((224 | (unit >> 12)).to_u8())
+    b.push_byte((128 | ((unit >> 6) & 63)).to_u8())
+    b.push_byte((128 | (unit & 63)).to_u8())
+}
+
+pub fn component(mut b: std.bytes.Bytes, text: str) {
+    b.push_byte(8)
+    let start = b.len()
+    b.push_u16_be(0)
+    for c in text.chars() {
+        if c > 0xffff {
+            push_unit(mut b, 0xd800 + ((c - 65536) >> 10))
+            push_unit(mut b, 0xdc00 + (c & 1023))
+        } else if c >= 2048 {
+            push_unit(mut b, c)
+        } else if c == 0 || c >= 128 {
+            b.push_byte((192 | (c >> 6)).to_u8())
+            b.push_byte((128 | (c & 63)).to_u8())
+        } else {
+            b.push_byte(c.to_u8())
+        }
+    }
+    b.put_u16_be(start, (b.len() - start - 2).to_u16())
+}
+
+pub fn message(mut out: std.bytes.Bytes, text: str) {
+    let b = packet(125)
+    component(mut b, text)
+    b.push_byte(0)
+    session_frame(mut out, b)
+}
+
+pub fn broadcast(mut peers: Vec<Peer>, except: u32, data: std.bytes.Bytes) {
+    for p in mut peers {
+        if p.phase == .Play && p.id != except && p.out.len() <= MAX_QUEUE {
+            p.out.push_bytes(data)
+        }
+    }
+}
+
+priv fn put_position(mut b: std.bytes.Bytes, pose: Pose) {
+    b.push_u64_be(pose.x.to_bits())
+    b.push_u64_be(pose.y.to_bits())
+    b.push_u64_be(pose.z.to_bits())
+}
+
+priv fn put_pose(mut b: std.bytes.Bytes, pose: Pose) {
+    put_position(mut b, pose)
+    b.resize(b.len() + 24, 0)
+    b.push_u32_be(pose.yaw.to_bits())
+    b.push_u32_be(pose.pitch.to_bits())
+    b.push_u32_be(0) // absolute coordinates
+}
+
+pub fn spawn(mut p: Peer, w: World) {
+    teleport(mut p, 0, landing_height(w, 0, 0), 0)
+}
+
+pub fn teleport(mut p: Peer, x: i32, y: i32, z: i32) {
+    teleport_exact(mut p, Pose { x: x.to_f64() + 0.5, z: z.to_f64() + 0.5, y: y.to_f64(), pitch: 7.0 })
+}
+
+priv fn teleport_exact(mut p: Peer, pos: Pose) {
+    leave_boat(mut p)
+    p.travel = .None
+    p.scenic = false
+    p.pose = pos
+    p.teleport += 1
+    p.waiting = true
+    p.moved = p.teleport > 1
+    p.movement_warp = true
+    let b = packet(74)
+    put_var(mut b, p.teleport)
+    put_pose(mut b, p.pose)
+    session_frame(mut p.out, b)
+}
+
+priv fn movement_packet(mut data: std.bytes.Bytes, p: Peer) {
+    let b = packet(129)
+    put_var(mut b, p.id)
+    put_pose(mut b, p.pose)
+    b.push_byte(if p.pose.ground { 1 } else { 0 })
+    session_frame(mut data, b)
+    let head = packet(86)
+    put_var(mut head, p.id)
+    head.push_byte(angle(p.pose.yaw))
+    session_frame(mut data, head)
+}
+
+priv fn remove_entity(mut out: std.bytes.Bytes, id: u32) {
+    let remove = packet(79)
+    remove.push_byte(1)
+    put_var(mut remove, id)
+    session_frame(mut out, remove)
+}
+
+// Keep the tab list global. Create an entity only after its column has
+// reached the observer, and remove it as soon as it leaves that view.
+pub fn sync_movement(mut peers: Vec<Peer>) {
+    for i in 0..peers.len() {
+        if peers[i].phase != .Play { continue }
+        let id = peers[i].id
+        let pos = pose_chunk(peers[i].pose)
+        let current = visible_player(peers[i])
+        let dirty = peers[i].moved || peers[i].swing != 0 || peers[i].shown != current
+        let ready = false
+        let data = std.bytes.Bytes.new()
+        let add = std.bytes.Bytes.new()
+        for j in 0..peers.len() {
+            if i == j || peers[j].phase != .Play || peers[j].out.len() > MAX_QUEUE { continue }
+            let nearby = peers[j].view.seen.contains(pos) && peers[i].travel.is_none()
+            if !nearby {
+                if peers[j].visible.remove(id) { remove_entity(mut peers[j].out, id) }
+            } else if peers[j].visible.insert(id) {
+                if add.is_empty() {
+                    add_entity(mut add, peers[i])
+                    present_player(mut add, peers[i], current, true)
+                }
+                peers[j].out.push_bytes(add)
+            } else if dirty {
+                if !ready {
+                    if peers[i].moved { relative_move(mut data, peers[i]) }
+                    present_player(mut data, peers[i], current, false)
+                    ready = true
+                }
+                peers[j].out.push_bytes(data)
+            }
+        }
+        peers[i].previous_pose = peers[i].pose
+        peers[i].movement_warp = false
+        peers[i].shown = current
+        peers[i].swing = 0
+        peers[i].moved = false
+    }
+}
+
+priv fn angle(degrees: f32) -> u8 {
+    ((degrees * (256.0f32 / 360.0f32)).floor().to_i32() & 255).to_u8()
+}
+
+priv fn player_info(mut out: std.bytes.Bytes, p: Peer) {
+    let info = packet(72)
+    info.push_byte(13) // add, game mode, listed
+    info.push_byte(1)
+    put_uuid(mut info, p.uuid)
+    put_text(mut info, p.name)
+    info.push_byte(0)
+    info.push_byte(1)
+    info.push_byte(1)
+    session_frame(mut out, info)
+}
+
+priv fn add_entity(mut out: std.bytes.Bytes, p: Peer) {
+    let b = packet(1)
+    put_var(mut b, p.id)
+    put_uuid(mut b, p.uuid)
+    put_var(mut b, 161)
+    put_position(mut b, p.pose)
+    b.push_byte(0)
+    b.push_byte(angle(p.pose.pitch))
+    b.push_byte(angle(p.pose.yaw))
+    b.push_byte(angle(p.pose.yaw))
+    b.push_byte(0)
+    session_frame(mut out, b)
+}
+
+priv fn join_packets(mut out: std.bytes.Bytes, id: u32, w: World, selected: u32, flying: bool) {
+    let radius = w.radius
+    let b = packet(51)
+    b.push_u32_be(id)
+    b.push_byte(0)
+    b.push_byte(1)
+    put_text(mut b, "minecraft:overworld")
+    put_var(mut b, PLAYER_LIMIT)
+    put_var(mut b, radius.to_u32())
+    put_var(mut b, std.num.min(5, radius).to_u32())
+    b.push_bytes([0u8, 1, 0, 0])
+    put_text(mut b, "minecraft:overworld")
+    // Creative, no prior mode, normal terrain, no death, no cooldown, sea level,
+    // offline, no signed chat requirement.
+    b.push_bytes([1u8, 0, 0, 0, 0, 63, 0, 0])
+    session_frame(mut out, b)
+    let difficulty = packet(11)
+    difficulty.push_u16_be(0) // peaceful, unlocked
+    session_frame(mut out, difficulty)
+    let held = packet(108)
+    put_var(mut held, selected)
+    session_frame(mut out, held)
+    let border = packet(45)
+    border.push_u64_be(0)
+    border.push_u64_be(0)
+    let diameter = (2 * BORDER).to_f64().to_bits()
+    border.push_u64_be(diameter)
+    border.push_u64_be(diameter)
+    border.push_byte(0)
+    put_var(mut border, BORDER.to_u32())
+    put_var(mut border, 5)
+    put_var(mut border, 300)
+    session_frame(mut out, border)
+    let origin = packet(100)
+    put_text(mut origin, "minecraft:overworld")
+    origin.push_u64_be(pack(Block { x: 0, y: landing_height(w, 0, 0), z: 0 }))
+    origin.push_u32_be(0)
+    origin.push_u32_be(0)
+    session_frame(mut out, origin)
+    send_time(mut out, w.age, w.daytime)
+    send_commands(mut out)
+    let abilities = packet(66)
+    abilities.push_byte(if flying { 15 } else { 13 })
+    abilities.push_u32_be(0.05f32.to_bits())
+    abilities.push_u32_be(0.1f32.to_bits())
+    session_frame(mut out, abilities)
+    let start = packet(40)
+    start.push_byte(13)
+    start.push_u32_be(0)
+    session_frame(mut out, start)
+}
+
+pub fn enter_world(mut peers: Vec<Peer>, i: u64, mut w: World, now: u64) {
+    let id = peers[i].id
+    // The client's cache capacity is set at login. Only the player's
+    // tracking window should shrink with the render-distance preference.
+    let saved = returning_player(mut peers[i], w)
+    let selected = peers[i].selected.to_u32()
+    let flying = peers[i].flying
+    join_packets(mut peers[i].out, id, w, selected, flying)
+    send_inventory(mut peers[i])
+    if peers[i].offhand.count != 0 { send_offhand(mut peers[i]) }
+    give_xp(mut peers[i], 0)
+    let health = packet(107)
+    health.push_u32_be(20.0f32.to_bits())
+    health.push_byte(20)
+    health.push_u32_be(5.0f32.to_bits())
+    session_frame(mut peers[i].out, health)
+    let list = std.bytes.Bytes.new()
+    for j in 0..peers.len() {
+        if j == i || peers[j].phase == .Play { player_info(mut list, peers[j]) }
+    }
+    peers[i].out.push_bytes(list)
+    if saved is .Some(pos) { teleport_exact(mut peers[i], pos) } else { spawn(mut peers[i], w) }
+    if peers[i].guest { message(mut peers[i].out, "Profile storage is full. This session will not be saved.") }
+    message(mut peers[i].out, "$BRAND | /wild to explore, /spawn to return, /help for commands")
+    if w.region_path != "" {
+        message(mut peers[i].out, "Read-only region preview. Edits last this session. New terrain uses $BRAND generation.")
+    }
+    peers[i].phase = .Play
+    remember_player(mut w, peers[i])
+    peers[i].load_until = w.age + 60
+    peers[i].next_ping = now + 10000
+    peers[i].deadline = now + 40000
+    let added = std.bytes.Bytes.new()
+    player_info(mut added, peers[i])
+    message(mut added, "${peers[i].name} joined.")
+    broadcast(mut peers, id, added)
+}
+
+pub fn leave_world(mut peers: Vec<Peer>, i: u64) {
+    if peers[i].phase != .Play { return }
+    leave_container(mut peers, i)
+    let id = peers[i].id
+    let out = std.bytes.Bytes.new()
+    for p in mut peers {
+        if p.visible.remove(id) { remove_entity(mut p.out, id) }
+    }
+    let unlist = packet(71)
+    unlist.push_byte(1)
+    put_uuid(mut unlist, peers[i].uuid)
+    session_frame(mut out, unlist)
+    message(mut out, "${peers[i].name} left.")
+    broadcast(mut peers, id, out)
+}

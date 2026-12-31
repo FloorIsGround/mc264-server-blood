@@ -1,0 +1,196 @@
+namespace xb_worldgen
+
+priv const SITE_PORTAL:u64 = 3
+priv const SITE_IGLOO:u64 = 4
+priv const SITE_HUT:u64 = 5
+priv const SITE_DESERT:u64 = 6
+priv const SITE_JUNGLE:u64 = 7
+priv const SITE_MONUMENT:u64 = 8
+
+@derive(Copy)
+priv struct PortalSetup {
+    cold: bool = false,
+    vines: bool = false,
+    overgrown: bool = false,
+    black: bool = false,
+    pocket: bool = false,
+    ocean: bool = false,
+    surface: bool = false,
+    underground: bool = false,
+    moss: f32 = 0.0f32,
+}
+
+// A portal needs three occupied corners at one common elevation.
+// Jump to the third-highest available corner, then recheck to account
+// for caves under the higher corners. At most four column probes are
+// needed per descent, including on steep slopes.
+priv fn portal_footing(
+    data:VanillaPipelineData, mut sc:NoiseChunkScratch, mut survey:VillageSurvey, b:BoundingBox,
+    target:i32, ocean:bool, minimum:i32,
+) -> i32 {
+    let y = target
+    while y>minimum {
+        let heights: [i32;4] = [0;4]
+        for i in 0..4u64 {
+            let x = if (i&1)==0 { b.min_x } else { b.max_x }
+            let z = if i<2 { b.min_z } else { b.max_z }
+            let h = structure_ceiling(data,mut sc,mut survey,x,z,ocean,y)-1
+            let j = i
+            while j>0 && heights[j-1]>h { heights[j] = heights[j-1];j-=1 }
+            heights[j] = h
+        }
+        if heights[1]>=y { break }
+        y = std.num.max(heights[1],minimum)
+    }
+    y
+}
+
+priv fn portal_range(mut rng:xb_rng.WorldgenRandom,lo:i32,hi:i32) -> i32 {
+    if lo>=hi { hi } else { lo+rng.next_int_bounded(hi-lo+1) }
+}
+
+priv fn portal_layout(
+    data:VanillaPipelineData, mut scratch:VanillaChunkScratch, at:xb_math.ChunkPos, k:u64,
+) -> Option<ScatterLayout> {
+    let lib = data.feature_pack.scattered
+    let entry = lib.variants[k]
+    let underworld = data.rs.min_y==0
+    if underworld!=(entry.id=="minecraft:ruined_portal_nether") { return .None }
+    let .Some(index) = data.structure_pack.structure_index_by_id.get_cloned(entry.id) else { return .None }
+    let setups = data.structure_pack.structures[index].ruined_portal_setups
+    if setups.is_empty() { return .None }
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
+    rng.set_large_feature_seed(data.structure_state.level_seed,at.x,at.z)
+    let selected = 0u64
+    if setups.len()>1 {
+        let sum = 0.0f32
+        for setup in setups { sum+=setup.weight }
+        if sum<=0.0f32 { return .None }
+        let pick = rng.next_float()
+        for i in 0..setups.len() {
+            pick -= setups[i].weight/sum
+            if pick<0.0f32 { selected=i; break }
+        }
+    }
+    let mode = setups[selected]
+    let pocket = mode.air_pocket_probability>=1.0f32 ||
+        (mode.air_pocket_probability>0.0f32 && rng.next_float()<mode.air_pocket_probability)
+    let names = lib.choices[if rng.next_float()<0.05f32 { 11u64 } else { 10u64 }]
+    let id = names[rng.next_int_bounded(names.len().to_i32()).to_u64()].to_u64()
+    let rot = Rotation.random(mut rng)
+    let flip = if rng.next_float()<0.5f32 { 0u64 } else { 2u64 }
+    let extent = lib.shapes[id].extent
+    let pos = xb_math.BlockPos.new(at.x*16,0,at.z*16)
+    let piece = scatter_part(lib,id,pos,rot,flip,(extent.x+1)/2,(extent.z+1)/2)
+    let (x,_,z) = piece.box.center()
+    let ocean = mode.placement=="on_ocean_floor"
+    let survey = VillageSurvey {}
+    let top = if underworld { 0i32 } else { structure_height(data,mut scratch.noise_scratch,mut survey,x,z,ocean)-1 }
+    let limit = top-extent.y-1
+    let bottom = data.rs.min_y+15
+    let start = match mode.placement {
+        "underground" => portal_range(mut rng,bottom,limit),
+        "in_mountain" => portal_range(mut rng,70,limit),
+        "partly_buried" => limit+2+rng.next_int_bounded(7),
+        "in_nether" => if pocket { portal_range(mut rng,32,100) }
+            else if rng.next_float()<0.5f32 { portal_range(mut rng,27,29) }
+            else { portal_range(mut rng,29,100) },
+        _ => top,
+    }
+    let y = portal_footing(data,mut scratch.noise_scratch,mut survey,piece.box,start,ocean,bottom)
+    let biome = scratch.biome_source.get_noise_biome_name(pos.x>>2,y>>2,pos.z>>2,data.rs)
+    if !entry.biomes.contains(biome) { return .None }
+    let cold = false
+    if mode.can_be_cold && data.feature_pack.biome_data(biome_id_from_name(biome)) is .Some(info) {
+        cold = ft_cold_at(data.feature_pack,info.climate,pos.x,y,pos.z,data.rs.sea_level)
+    }
+    piece.portal = PortalSetup {
+        cold,ocean,pocket, vines:mode.vines,overgrown:mode.overgrown,black:mode.replace_with_blackstone,
+        surface:mode.placement=="on_land_surface",underground:mode.placement=="underground",moss:mode.mossiness,
+    }
+    piece.pos = pos.offset(0,y,0)
+    piece.base = piece.base.offset(0,y,0)
+    piece.box.min_y += y
+    piece.box.max_y += y
+    .Some(ScatterLayout { kind:k, center:piece.pos, pieces:[piece] })
+}
+
+priv fn igloo_parts(
+    lib:ScatterPack, p:xb_math.BlockPos, mut rng:xb_rng.WorldgenRandom, mut out:Vec<ScatterPart>,
+) {
+    let .Some(bottom) = lib.by_name.get_cloned("igloo/bottom") else { return }
+    let .Some(ladder) = lib.by_name.get_cloned("igloo/middle") else { return }
+    let .Some(hut) = lib.by_name.get_cloned("igloo/top") else { return }
+    let turn = Rotation.random(mut rng)
+    if rng.next_double()<0.5 {
+        let depth = 4+rng.next_int_bounded(8)
+        out.push(scatter_part(lib,bottom,p.offset(0,-3-3*depth,-2),turn,0,3,7))
+        for i in 1i32..depth {
+            out.push(scatter_part(lib,ladder,p.offset(2,-3*i,4),turn,0,1,1))
+        }
+    }
+    out.push(scatter_part(lib,hut,p,turn,0,3,5))
+}
+
+priv fn monument_waters(data:VanillaPipelineData,mut scratch:VanillaChunkScratch,x:i32,z:i32) -> bool {
+    let sea = data.rs.sea_level
+    for qz in ((z-29)>>2)..=((z+29)>>2) {
+        for qx in ((x-29)>>2)..=((x+29)>>2) {
+            for qy in ((sea-29)>>2)..=((sea+29)>>2) {
+                let biome = scratch.biome_source.get_noise_biome_name(qx,qy,qz,data.rs)
+                if !biome.ends_with("ocean") && !biome.ends_with("river") { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn surface_landmark(
+    data:VanillaPipelineData,mut scratch:VanillaChunkScratch,at:xb_math.ChunkPos,k:u64,
+) -> Option<ScatterLayout> {
+    let lib = data.feature_pack.scattered
+    let variant = lib.variants[k]
+    let group = variant.group
+    let survey = VillageSurvey {}
+    let x = at.x*16
+    let z = at.z*16
+    let y = structure_height(data,mut scratch.noise_scratch,mut survey,x+8,z+8,group==SITE_MONUMENT)-1
+    let biome = scratch.biome_source.get_noise_biome_name((x+8)>>2,y>>2,(z+8)>>2,data.rs)
+    if !variant.biomes.contains(biome) { return .None }
+    let center = xb_math.BlockPos.new(x+8,y,z+8)
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
+    rng.set_large_feature_seed(data.structure_state.level_seed,at.x,at.z)
+    let layout = ScatterLayout { kind:k, center }
+    if group==SITE_IGLOO {
+        igloo_parts(lib,xb_math.BlockPos.new(x,90,z),mut rng,mut layout.pieces)
+        return .Some(move layout)
+    }
+    let (w,h,d) = match group {
+        SITE_DESERT => (21i32,15i32,21i32),
+        SITE_JUNGLE => (12i32,10i32,15i32),
+        SITE_HUT => (7i32,7i32,9i32),
+        SITE_MONUMENT => (58i32,23i32,58i32),
+        _ => { return .None },
+    }
+    if group==SITE_DESERT || group==SITE_JUNGLE {
+        for bx in [x,x+w] {
+            for bz in [z,z+d] {
+                if village_height(data,mut scratch.noise_scratch,mut survey,bx,bz)-1<data.rs.sea_level {
+                    return .None
+                }
+            }
+        }
+    }
+    if group==SITE_MONUMENT && !monument_waters(data,mut scratch,x+9,z+9) { return .None }
+    let dir = rng.next_int_bounded(4)
+    let turn = Rotation.from_index(dir&1)
+    let width = if (dir&1)==0 { w } else { d }
+    let depth = if (dir&1)==0 { d } else { w }
+    let pos = if group==SITE_MONUMENT { xb_math.BlockPos.new(x-29,39,z-29) } else { xb_math.BlockPos.new(x,64,z) }
+    let bounds = BoundingBox.new(pos.x,pos.y,pos.z,pos.x+width-1,pos.y+h-1,pos.z+depth-1)
+    layout.pieces.push(ScatterPart {
+        id:std.u64.MAX, base:pos, pos:xb_math.BlockPos.new(0,0,0), box:bounds,turn, direction:dir,
+    })
+    if group==SITE_MONUMENT { layout.chambers=sea_rooms(layout.pieces[0],mut rng) }
+    .Some(move layout)
+}

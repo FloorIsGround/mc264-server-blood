@@ -1,0 +1,380 @@
+// Animals share packet delivery, identity and collision with loose objects.
+// Natural candidates are independent of worker completion and map order.
+priv const ANIMAL_LIMIT: u64 = 32
+priv const SUMMON_LIMIT: u64 = 4
+priv const NATURAL_LIMIT: u64 = 24
+priv const NEARBY_LIMIT: u64 = 8
+
+// Offline profiles can present a nil UUID. Retain the validated, folded
+// login name only for that case. Case changes do not grant another quota.
+@derive(Copy, Eq)
+priv struct Summoner {
+    priv uuid: std.Uuid
+    priv name: [u8; 16] = [0; 16]
+}
+
+priv fn summon_profile(p: Peer) -> Summoner {
+    let profile = Summoner { uuid: p.uuid }
+    if p.uuid == std.Uuid.nil() {
+        let name = std.text.ascii_lower_str(p.name)
+        for i in 0..std.num.min(16, name.len()) { profile.name[i] = name.byte(i) }
+    }
+    profile
+}
+
+priv struct Animal {
+    priv body: Body
+    // Connection IDs are short lived. Natural candidates have no owner.
+    priv summoner: Option<Summoner>
+    priv paused_at: Option<u64> = .None
+    priv home: ChunkPos
+    priv anchor: Pose
+    priv target: Pose
+    priv route: AnimalRoute = AnimalRoute {}
+    priv decision: u64 = 0
+    priv hurt_until: u64 = 0
+    priv calm_until: u64 = 0
+    priv remove_at: u64 = 0
+    priv salt: u64
+}
+
+@derive(Copy)
+priv struct Candidate {
+    priv kind: EntityKind
+    priv x: i32
+    priv z: i32
+    priv salt: u64
+}
+
+priv fn candidate(seed: u64, pos: ChunkPos) -> Option<Candidate> {
+    let h = scatter(seed ^ 0x17ea05, pos.x, pos.z)
+    if h & 3 != 0 { return .None }
+    let kind = [EntityKind.Sheep, .Cow, .Pig, .Chicken][(h >> 8) & 3]
+    .Some(Candidate {
+        kind, salt: h,
+        x: pos.x * 16 + 3 + ((h >> 12) % 10).to_i32(),
+        z: pos.z * 16 + 3 + ((h >> 20) % 10).to_i32(),
+    })
+}
+
+priv fn animal_biome(c: Candidate, w: World, y: i32) -> u8 {
+    let .Some(col) = w.chunks.get_view(chunk_of(c.x, c.z)) else { return PLAINS }
+    if col.direct.source {
+        return plane_get(col.direct.zones, col.data.biomes, local_cell(c.x, y, c.z))
+    }
+    let idx = ((y - MIN_Y) / 4 * 16 + (c.z & 15) / 4 * 4 + (c.x & 15) / 4).to_u64()
+    if idx >= col.data.biomes.len() { return PLAINS }
+    col.data.biomes[idx]
+}
+
+// Species selection uses the loaded surface, so imported terrain and player
+// edits have the same effect as the blocks in a generated column.
+priv fn habitat(c: Candidate, biome: u8, below: u16) -> Option<EntityKind> {
+    let grass = below == GRASS_BLOCK.to_u16()
+    let snow = below == SNOW_BLOCK.to_u16()
+    if biome is FROZEN_PEAKS | JAGGED_PEAKS | SNOWY_SLOPES {
+        if snow || grass || below == STONE.to_u16() { return .Some(.Goat) }
+        return .None
+    }
+    if biome == DESERT && below == SAND.to_u16() { return .Some(.Rabbit) }
+    let roll = (c.salt >> 32) & 7
+    if grass && biome == MEADOW && roll == 0 { return .Some(.Goat) }
+    if (grass || snow) && biome is SNOWY_PLAINS | SNOWY_TAIGA | GROVE {
+        if snow || roll < 4 { return .Some(.Rabbit) }
+    }
+    if !grass { return .None }
+    if roll < 2 && biome is PLAINS | MEADOW | TAIGA | FLOWER_FOREST { return .Some(.Rabbit) }
+    .Some(c.kind)
+}
+
+priv fn appearance(c: Candidate, w: World, y: i32) -> u16 {
+    if c.kind == .Sheep {
+        return [0u16, 0, 0, 0, 0, 8, 12, 15][(c.salt >> 16) & 7]
+    }
+    if c.kind == .Goat { return if (c.salt >> 22) & 31 == 0 { 1 } else { 0 } }
+    let biome = animal_biome(c, w, y)
+    if c.kind == .Rabbit {
+        if biome == DESERT { return 4 }
+        if biome is SNOWY_PLAINS | SNOWY_TAIGA | GROVE | FROZEN_PEAKS | JAGGED_PEAKS | SNOWY_SLOPES {
+            return if c.salt & 16 == 0 { 1 } else { 3 }
+        }
+        return [0u16, 0, 2, 5][(c.salt >> 18) & 3]
+    }
+    if biome is TAIGA | SNOWY_TAIGA | GROVE | SNOWY_PLAINS | SNOWY_SLOPES { 0 }
+    else if biome is SAVANNA | DESERT | BADLANDS { 2 }
+    else { 1 }
+}
+
+priv fn spawn_animal(mut w: World, c: Candidate, summoner: Option<Summoner>) -> bool {
+    if w.entities.animals.len() >= ANIMAL_LIMIT ||
+        full_pool(w.entities) { return false }
+    let home = chunk_of(c.x, c.z)
+    let x = c.x.to_f64() + 0.5
+    let z = c.z.to_f64() + 0.5
+    for a in w.entities.animals {
+        if summoner.is_none() && a.home == home { return false }
+        if (a.body.pose.x - x).abs() < 1.5 && (a.body.pose.z - z).abs() < 1.5 { return false }
+    }
+    let y = landing_height(w, c.x, c.z)
+    if y <= MIN_Y || y >= MAX_Y { return false }
+    let below = block_at(Block { x: c.x, y: y - 1, z: c.z }, w)
+    if below == SNOW.to_u16() && state_traits(below) & 512 == 0 {
+        y -= 1
+        if y <= MIN_Y { return false }
+        below = block_at(Block { x: c.x, y: y - 1, z: c.z }, w)
+    }
+    if state_traits(below) & 512 == 0 || state_fluid(below) != 0 || below == CACTUS.to_u16() { return false }
+    let pick = c
+    if summoner.is_none() {
+        let .Some(species) = habitat(c, animal_biome(c, w, y), below) else { return false }
+        pick.kind = species
+    }
+    let pose = Pose { x, y: y.to_f64(), z, ground: true }
+    let spec = entity_spec(pick.kind)
+    if intersects(pose, spec, w, true) { return false }
+    let value = appearance(pick, w, y)
+    let id = allocate_id(mut w.entities)
+    let body = Body {
+        id, owner: 0, born: w.age, kind: pick.kind, value, pose, hp: spec.health,
+        vx: 0.0, vy: 0.0, vz: 0.0,
+    }
+    w.entities.animals.push(Animal { body: move body, summoner, home, anchor: pose, target: pose, salt: c.salt })
+    true
+}
+
+priv fn spawn_clear(c: Candidate, peers: Vec<Peer>) -> bool {
+    for p in peers {
+        if p.phase != .Play { continue }
+        let dx = p.pose.x - c.x.to_f64() - 0.5
+        let dz = p.pose.z - c.z.to_f64() - 0.5
+        if dx * dx + dz * dz < 144.0 { return false }
+    }
+    true
+}
+
+// Probe three positions per player twice a second. The coprime stride
+// cycles through all 49 nearby columns without a cache scan.
+priv fn populate(mut w: World, peers: Vec<Peer>) {
+    if w.age == 0 || w.age % 10 != 0 { return }
+    for p in peers {
+        if w.entities.animals.len() >= NATURAL_LIMIT { break }
+        if p.phase != .Play || p.waiting || p.travel.is_some() || p.load_until > w.age { continue }
+        let nearby: u64 = 0
+        for a in w.entities.animals {
+            if p.view.seen.contains(a.home) { nearby += 1 }
+        }
+        if nearby >= NEARBY_LIMIT { continue }
+        for offset in 0..3 {
+            let slot = ((w.age / 10 % 49 * 3 + offset) * 17 + 5) % 49
+            let home = ChunkPos {
+                x: p.view.center.x + (slot % 7).to_i32() - 3,
+                z: p.view.center.z + (slot / 7).to_i32() - 3,
+            }
+            if !p.view.seen.contains(home) { continue }
+            let .Some(c) = candidate(w.meta.seed, home) else { continue }
+            if site_distance(c.x, c.z, w.meta.legacy) < 5 || !spawn_clear(c, peers) { continue }
+            if spawn_animal(mut w, c, .None) { break }
+        }
+    }
+}
+
+priv fn summon_animal(mut w: World, mut p: Peer, text: str) {
+    let kind: EntityKind = match text {
+        "summon sheep" => EntityKind.Sheep
+        "summon cow" => .Cow
+        "summon pig" => .Pig
+        "summon chicken" => .Chicken
+        "summon rabbit" => .Rabbit
+        "summon goat" => .Goat
+        _ => { message(mut p.out, "Use /summon sheep, cow, pig, chicken, rabbit, goat or boat."); return }
+    }
+    if p.phase != .Play || p.waiting || p.travel.is_some() || p.load_until > w.age { return }
+    let profile = summon_profile(p)
+    let owned: u64 = 0
+    for a in w.entities.animals { if a.summoner == .Some(profile) { owned += 1 } }
+    if owned >= SUMMON_LIMIT || w.entities.animals.len() >= ANIMAL_LIMIT {
+        message(mut p.out, "Animal limit reached here.")
+        return
+    }
+    let yaw = p.pose.yaw.to_f64() * std.f64.PI / 180.0
+    for shift in [0.0f64, 0.8, -0.8, 1.6, -1.6, 2.4, -2.4, std.f64.PI] {
+        let (s, c) = (yaw + shift).sin_cos()
+        let x = (p.pose.x - s * 3.0).floor().to_i32()
+        let z = (p.pose.z + c * 3.0).floor().to_i32()
+        if !p.view.seen.contains(chunk_of(x, z)) { continue }
+        let proposal = Candidate { kind, x, z, salt: scatter(w.meta.seed, x, z) }
+        if spawn_animal(mut w, proposal, .Some(profile)) {
+            message(mut p.out, "Animal summoned near $x, $z.")
+            return
+        }
+    }
+    message(mut p.out, "No clear dry ground nearby.")
+}
+
+priv fn choose_target(mut a: Animal, age: u64) {
+    let h = scatter(a.salt, (age & 0x7fffffff).to_i32(), a.home.z)
+    let first = a.decision == 0
+    a.decision = age + 55 + (h % 70)
+    if h & 3 == 0 && !first {
+        a.target = a.body.pose
+        return
+    }
+    let yaw = ((h >> 9) & 1023).to_f64() * std.f64.TAU / 1024.0
+    let (s, c) = yaw.sin_cos()
+    let distance = 2.5 + ((h >> 23) & 7).to_f64() * 0.55
+    a.target = Pose { x: a.anchor.x + s * distance, z: a.anchor.z + c * distance }
+}
+
+priv fn steer(mut a: Animal, peers: Vec<Peer>, speed: f64) {
+    let goal = waypoint(mut a)
+    let dx = goal.x - a.body.pose.x
+    let dz = goal.z - a.body.pose.z
+    let pace = speed
+    for p in peers {
+        if p.phase != .Play || p.travel.is_some() { continue }
+        let x = a.body.pose.x - p.pose.x
+        let z = a.body.pose.z - p.pose.z
+        if x * x + z * z < 3.25 && (a.body.pose.y - p.pose.y).abs() < 2.5 {
+            dx = x
+            dz = z
+            a.route.left = 0
+            pace *= 1.45
+            break
+        }
+    }
+    let d = (dx * dx + dz * dz).sqrt()
+    if d < 0.3 && a.route.left == 0 { a.body.vx = 0.0; a.body.vz = 0.0; return }
+    let angle_to = std.f64.atan2(-dx, dz) * 180.0 / std.f64.PI
+    let yaw = a.body.pose.yaw.to_f64()
+    let delta = angle_to - yaw
+    if delta > 180.0 { delta -= 360.0 }
+    if delta < -180.0 { delta += 360.0 }
+    yaw += std.num.clamp(delta, -14.0, 14.0)
+    if yaw > 180.0 { yaw -= 360.0 }
+    if yaw < -180.0 { yaw += 360.0 }
+    a.body.pose.yaw = yaw.to_f32()
+    if a.route.left != 0 {
+        let scale = if delta.abs() > 15.0 { 0.0 } else { std.num.min(d, pace) / d }
+        a.body.vx = dx * scale
+        a.body.vz = dz * scale
+        a.body.pending = true
+        return
+    }
+    let (s, c) = (yaw * std.f64.PI / 180.0).sin_cos()
+    if delta.abs() > 70.0 { pace *= 0.2 }
+    a.body.vx = a.body.vx * 0.35 - s * pace * 0.65
+    a.body.vz = a.body.vz * 0.35 + c * pace * 0.65
+    a.body.pending = true
+}
+
+priv fn walk(mut a: Animal, w: World, spec: EntitySpec) {
+    let probe = a.body.pose
+    probe.x += a.body.vx
+    probe.z += a.body.vz
+    let blocked = intersects(probe, spec, w, true)
+    let y = probe.y.floor().to_i32()
+    let ahead = Block { x: probe.x.floor().to_i32(), y: y - 1, z: probe.z.floor().to_i32() }
+    let ground = block_at(ahead, w)
+    let feet = block_at(offset(ahead, 1), w)
+    let safe = state_fluid(feet) == 0 && feet != CACTUS.to_u16() &&
+        (dry_floor(ground) || (state_traits(ground) & 768 == 0 && dry_floor(block_at(offset(ahead, 0), w))))
+    let site = a.summoner.is_some() || site_distance(ahead.x, ahead.z, w.meta.legacy) >= 2
+    if blocked {
+        probe.y += 1.0
+        if safe && site && !intersects(probe, spec, w, true) {
+            // Commit horizontal progress before gravity resolves the new support.
+            a.body.pose = probe
+            a.body.vx = 0.0
+            a.body.vz = 0.0
+            a.body.pending = true
+            return
+        }
+    } else if safe && site { return }
+    a.body.vx = 0.0
+    a.body.vz = 0.0
+    a.route.left = 0
+    a.route.blocked = true
+}
+
+priv fn animal_delay(until: u64, age: u64) -> u64 {
+    if until > age { until - age } else { 0 }
+}
+
+// Pause simulation, including brief cooldowns, until a player has again
+// received the animal's current column. A distant home never pins a chunk.
+priv fn pause_summon(mut a: Animal, mut peers: Vec<Peer>, age: u64, live: bool) -> bool {
+    if !live {
+        if a.paused_at.is_none() {
+            despawn_body(mut peers, a.body.id, 0)
+            a.paused_at = .Some(age)
+        }
+        return true
+    }
+    if a.paused_at is .Some(at) {
+        a.decision = age + animal_delay(a.decision, at)
+        a.hurt_until = age + animal_delay(a.hurt_until, at)
+        a.calm_until = age + animal_delay(a.calm_until, at)
+        a.paused_at = .None
+    }
+    false
+}
+
+priv fn tick_animals(mut w: World, mut peers: Vec<Peer>) {
+    populate(mut w, peers)
+    if w.entities.animals.is_empty() { return }
+    let rewards: Vec<Pose> = []
+    let animals = std.mem.replace(mut w.entities.animals, [])
+    let added = std.bytes.Bytes.new()
+    let moved = std.bytes.Bytes.new()
+    let cleanup = false
+    let routes = ROUTES_PER_TICK
+    for a in mut animals {
+        let spec = entity_spec(a.body.kind)
+        let here = pose_chunk(a.body.pose)
+        let summoned = a.summoner.is_some()
+        let observed = for p in peers {
+            if p.phase == .Play && (p.view.seen.contains(here) || !summoned && p.view.seen.contains(a.home)) { break true }
+        } else { false }
+        let live = observed && w.chunks.contains(here) && (summoned || w.chunks.contains(a.home))
+        if summoned && a.remove_at == 0 && pause_summon(mut a, mut peers, w.age, live) { continue }
+        if a.remove_at != 0 {
+            // Keep the death animation only for observers who saw the hit.
+            // Repeated hits cannot schedule another removal or reward.
+            if live && w.age < a.remove_at {
+                for p in mut peers {
+                    if p.phase == .Play && !p.view.seen.contains(here) && p.visible.remove(a.body.id) {
+                        remove_entity(mut p.out, a.body.id)
+                    }
+                }
+                continue
+            }
+            if live { rewards.push(a.body.pose) }
+            live = false
+        }
+        if live {
+            if a.body.pose.ground && w.age >= a.calm_until {
+                navigate(mut a, w, spec, peers, mut routes)
+            }
+            live = move_body(mut a.body, w, spec)
+        }
+        if !live {
+            despawn_body(mut peers, a.body.id, 0)
+            a.body.alive = false
+            cleanup = true
+        } else {
+            let sync = a.body.pending && ((w.age + a.body.id.to_u64()) & 3) == 0
+            track_body(mut peers, a.body, sync, mut added, mut moved)
+            if sync { a.body.pending = false }
+        }
+    }
+    if cleanup { animals.retain { a => a.body.alive } }
+    w.entities.animals = move animals
+    for position in rewards {
+        if full_pool(w.entities) { break }
+        let id = allocate_id(mut w.entities)
+        let pose = Pose { x: position.x, y: position.y + 0.25, z: position.z }
+        w.entities.active.push(Body {
+            id, owner: 0, born: w.age, kind: .Orb, value: 1, pose, vx: 0.0, vy: 0.12, vz: 0.0,
+        })
+    }
+}

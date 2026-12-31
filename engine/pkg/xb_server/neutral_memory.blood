@@ -1,0 +1,228 @@
+namespace xb_server
+
+// Game time survives restarts. Numeric entity IDs do not, so a remembered
+// player is always identified by UUID and resolved again on every join.
+@derive(Copy)
+pub struct NeutralAnger {
+    pub until: i64,
+    pub subject: Option<xb_proto.Uuid>,
+}
+
+priv fn persistent_anger_kind(kind: xb_mobs.MobKind) -> bool {
+    match kind {
+        .Wolf | .Bee | .IronGolem | .PolarBear | .ZombifiedPiglin | .Enderman => true,
+        _ => false,
+    }
+}
+
+priv fn load_neutral_anger(mut srv: ServerState, id: u32, kind: xb_mobs.MobKind, tag: xb_nbt.NbtCompound) {
+    if !persistent_anger_kind(kind) { return }
+    let now = srv.stage7.world_time.world_age
+    let until = tag.get_long("anger_end_time") ?? -1i64
+    if !tag.contains("anger_end_time") && tag.get_int("AngerTime") is .Some(legacy) && legacy > 0 {
+        until = now + legacy.to_i64()
+    }
+    if until <= now {
+        let _ = srv.stage8.angry.remove(id)
+        return
+    }
+    let subject = pb_uuid_from_ints(tag.get_int_array("angry_at"))
+    if subject.is_none() { subject = pb_uuid_from_ints(tag.get_int_array("AngryAt")) }
+    srv.stage8.angry.insert(id, NeutralAnger { until, subject })
+}
+
+priv fn save_neutral_anger(mut tag: xb_nbt.NbtCompound, srv: ServerState, id: u32, kind: xb_mobs.MobKind) {
+    if !persistent_anger_kind(kind) { return }
+    for key in ["AngerTime", "AngryAt", "angry_at"] { let _ = tag.remove(key) }
+    if srv.stage8.angry.lookup(id) is .Some(memory) && memory.until > srv.stage7.world_time.world_age {
+        tag.put_long("anger_end_time", memory.until)
+        if memory.subject is .Some(who) { pb_put_uuid_named(mut tag, "angry_at", who) }
+    } else {
+        tag.put_long("anger_end_time", -1i64)
+    }
+}
+
+priv fn set_anger_target(mut srv: ServerState, id: u32, target: u32, timer: u16) {
+    let .Some(row) = srv.stage8.mobs.row_of(id) else { return }
+    let old = srv.stage8.mobs.hot.view_of().target_entity_id[row]
+    if target != old {
+        let _ = srv.stage8.mobs.paths.remove(id)
+        let _ = srv.stage8.mobs.lost_sight.remove(id)
+    }
+    let v = srv.stage8.mobs.hot.view_of_mut()
+    v.target_entity_id[row] = target
+    v.anger_ticks[row] = timer
+}
+
+priv fn forget_player_hit(mut srv: ServerState, id: u32) {
+    let _ = srv.stage8.angry.remove(id)
+    set_anger_target(mut srv, id, 0u32, 0u16)
+}
+
+priv fn remember_player_hit(mut srv: ServerState, id: u32, kind: xb_mobs.MobKind, attacker: i32) -> bool {
+    if attacker <= 0 || !persistent_anger_kind(kind) { return false }
+    let .Some(cid) = find_conn_by_entity_id(srv, attacker) else { return false }
+    let .Some(player) = srv.sessions.get_view(cid) else { return false }
+    let subject = player.uuid
+    let player_id = attacker.cast_unsigned()
+    if player.vitals.gamemode == .Creative || player.vitals.gamemode == .Spectator
+        || srv.stage8.difficulty == 0u8 || (srv.stage8.mobs.tame_owners.lookup(id) ?? 0u32) == player_id {
+        forget_player_hit(mut srv, id)
+        return true
+    }
+    let all = srv.stage7.gamerules.universal_anger
+    let dim = srv.stage8.entity_dims.lookup(attacker) ?? s8_dim_to_u8(stage10_player_dim(srv.stage10, cid))
+    let .Some((x, y, z)) = srv.stage8.mobs.pos_of(id) else { return false }
+    let alerted: Vec<u32> = [id]
+    if kind == .Wolf || kind == .ZombifiedPiglin || kind == .Bee {
+        let range = srv.stage8.mobs.follow_range_override.lookup(id) ?? xb_mobs.mob_spec(kind).follow_range
+        let hot = srv.stage8.mobs.hot.view_of()
+        for i in 0..srv.stage8.mobs.hot.len() {
+            let other = hot.entity_id[i]
+            if other == id || !hot.alive[i] || hot.kind_id[i] != kind.to_id() { continue }
+            if (srv.stage8.entity_dims.lookup(other.cast_signed()) ?? 0u8) != dim { continue }
+            if srv.stage8.mobs.tame_owners.contains(other) || srv.stage8.mobs.bee_has_stung.contains(other) { continue }
+            if !all && hot.target_entity_id[i] != 0u32 { continue }
+            if (hot.x[i] - x).abs() <= range && (hot.y[i] - y).abs() <= 10.0
+                && (hot.z[i] - z).abs() <= range { alerted.push(other) }
+        }
+    }
+    let responsible: Option<xb_proto.Uuid> = if all { .None } else { .Some(subject) }
+    for i in 0..alerted.len() {
+        let duration = 400 + srv.stage8.rng.next_int_bounded(381)
+        let until = srv.stage7.world_time.world_age + duration.to_i64()
+        srv.stage8.angry.insert(alerted[i], NeutralAnger { until, subject: responsible })
+        set_anger_target(mut srv, alerted[i], if all { 0u32 } else { player_id }, duration.to_u16())
+    }
+    true
+}
+
+priv fn forgive_nearby(mut srv: ServerState, player: Session) {
+    if !srv.stage7.gamerules.forgive_dead_players || srv.stage8.angry.is_empty() { return }
+    let dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, player.conn_id.raw))
+    let x = floor_to_i32(player.x).to_f64()
+    let y = floor_to_i32(player.y).to_f64()
+    let z = floor_to_i32(player.z).to_f64()
+    let pending: Vec<u32> = []
+    {
+        let keys = srv.stage8.angry.keys_view()
+        for i in 0..keys.len() {
+            let id = keys[i]
+            let .Some(memory) = srv.stage8.angry.lookup(id) else { continue }
+            if memory.subject != .Some(player.uuid) || (srv.stage8.entity_dims.lookup(id.cast_signed()) ?? 0u8) != dim { continue }
+            let .Some((mx, my, mz)) = srv.stage8.mobs.pos_of(id) else { continue }
+            let .Some(kind) = srv.stage8.mobs.kind_of(id) else { continue }
+            let spec = xb_mobs.mob_spec(kind)
+            let r = spec.width * 0.5
+            if mx + r > x - 32.0 && mx - r < x + 33.0 && mz + r > z - 32.0 && mz - r < z + 33.0
+                && my + spec.height > y - 10.0 && my < y + 11.0 { pending.push(id) }
+        }
+    }
+    for i in 0..pending.len() { forget_player_hit(mut srv, pending[i]) }
+}
+
+priv fn remembered_player(srv: ServerState, uuid: xb_proto.Uuid) -> Option<(u32, bool)> {
+    let ids = srv.play_conns.items_view()
+    for i in 0..ids.len() {
+        let .Some(player) = srv.sessions.get_view(ids[i]) else { continue }
+        if player.uuid == uuid {
+            let exempt = player.vitals.gamemode == .Creative || player.vitals.gamemode == .Spectator
+            return .Some((player.entity_id.cast_unsigned(), exempt))
+        }
+    }
+    .None
+}
+
+priv fn tick_neutral_anger(
+    mut srv: ServerState, home: [xb_mobs.PlayerSnapshot], nether: [xb_mobs.PlayerSnapshot], end: [xb_mobs.PlayerSnapshot],
+) {
+    let ids = std.mem.replace(mut srv.stage8.smp_ids_buf, [])
+    ids.clear()
+    {
+        let keys = srv.stage8.angry.keys_view()
+        for i in 0..keys.len() { ids.push(keys[i]) }
+    }
+    let now = srv.stage7.world_time.world_age
+    for i in 0..ids.len() {
+        let id = ids[i]
+        let .Some(memory) = srv.stage8.angry.lookup(id) else { continue }
+        let .Some(kind) = srv.stage8.mobs.kind_of(id) else {
+            let _ = srv.stage8.angry.remove(id)
+            continue
+        }
+        if memory.until <= now || srv.stage8.difficulty == 0u8 || (srv.stage8.mobs.bee_has_stung.lookup(id) ?? false) {
+            forget_player_hit(mut srv, id)
+            continue
+        }
+        let .Some(row) = srv.stage8.mobs.row_of(id) else { continue }
+        let previous = srv.stage8.mobs.hot.view_of().target_entity_id[row]
+        let required: Option<u32> = .None
+        if memory.subject is .Some(uuid) {
+            if remembered_player(srv, uuid) is .Some((pid, exempt)) {
+                if exempt {
+                    forget_player_hit(mut srv, id)
+                    continue
+                }
+                required = .Some(pid)
+            } else {
+                // Keep the UUID across a disconnect. Never let a new player
+                // inherit a target through reuse of a numeric entity ID.
+                set_anger_target(mut srv, id, 0u32, 0u16)
+                continue
+            }
+        } else if !srv.stage7.gamerules.universal_anger {
+            set_anger_target(mut srv, id, 0u32, 0u16)
+            continue
+        }
+        let dim = srv.stage8.entity_dims.lookup(id.cast_signed()) ?? 0u8
+        let .Some(pos) = srv.stage8.mobs.pos_of(id) else { continue }
+        let range = srv.stage8.mobs.follow_range_override.lookup(id) ?? xb_mobs.mob_spec(kind).follow_range
+        let target = match dim {
+            1u8 => xb_mobs.neutral_player_target(srv.stage10.nether_world, srv.stage8.node_table, nether,
+                kind, pos, range, previous, required),
+            2u8 => xb_mobs.neutral_player_target(srv.stage10.end_world, srv.stage8.node_table, end,
+                kind, pos, range, previous, required),
+            _ => xb_mobs.neutral_player_target(srv.world, srv.stage8.node_table, home,
+                kind, pos, range, previous, required),
+        }
+        let left = memory.until - now
+        let timer = if left >= 65534i64 { 65535u16 } else { left.to_u16() + 1u16 }
+        let owner = srv.stage8.mobs.tame_owners.lookup(id) ?? 0u32
+        set_anger_target(mut srv, id, if target == owner { 0u32 } else { target }, timer)
+    }
+    ids.clear()
+    srv.stage8.smp_ids_buf = move ids
+}
+
+priv fn put_neutral_anger(mut b: std.bytes.Bytes, state: Stage8State) {
+    let keys = state.angry.keys_view()
+    put_u32(mut b, keys.len().to_u32())
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let .Some(memory) = state.angry.lookup(key) else { continue }
+        put_u32(mut b, key)
+        put_i64(mut b, memory.until)
+        put_bool(mut b, memory.subject.is_some())
+        if memory.subject is .Some(uuid) {
+            put_u64(mut b, uuid.hi)
+            put_u64(mut b, uuid.lo)
+        }
+    }
+}
+
+priv fn read_neutral_anger(mut r: HotReader, mut state: Stage8State) fails { HotBridgeError } {
+    let n = hr_u32(mut r)?.to_u64()
+    if n > 100_000u64 { fail .BadValue }
+    for _ in 0..n {
+        let id = hr_u32(mut r)?
+        let until = hr_i64(mut r)?
+        let subject: Option<xb_proto.Uuid> = .None
+        if hr_bool(mut r)? {
+            let hi = hr_u64(mut r)?
+            let lo = hr_u64(mut r)?
+            subject = .Some(xb_proto.Uuid.new(hi, lo))
+        }
+        if state.angry.contains(id) { fail .BadValue }
+        state.angry.insert(id, NeutralAnger { until, subject })
+    }
+}

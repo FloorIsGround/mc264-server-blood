@@ -1,0 +1,72 @@
+namespace xb_worldgen
+
+test "spawn wave preserves the ordinary order outside the signed first FULL footprint" {
+    let anchor = xb_math.ChunkPos.new(-2, 1)
+    let center = wave_order(anchor, .Some(anchor))
+    let left = wave_order(xb_math.ChunkPos.new(-4, 1), .Some(anchor))
+    let far = wave_order(xb_math.ChunkPos.new(-5, 1), .Some(anchor))
+    let boot = wave_order(anchor, .None)
+    let entries: [u64; 9] = [2, 5, 8, 0, 1, 3, 4, 6, 7]
+    for i in 0..9u64 {
+        assert center[i] == WAVE_SLOTS[i] && left[i] == entries[i]
+        assert far[i] == i && boot[i] == i
+    }
+}
+
+test "earlier plants affect the next crown without recording duplicate writes" {
+    let rs = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let r = Region3x3.empty(-1, 1, .Overworld, BIOME_PLAINS, move rs)
+    for _ in 0..9 { r.journal.push([]) }
+    let slot = 4u64
+    let y = 68
+    let cell = ((y - r.min_y) << 8).to_u32()
+    let plant = (VEGETATION_STEP.to_u32() << 24) | cell
+    let ore = (6u32 << 24) | cell
+    r.prior_plants.push((slot, [
+        FeatureWrite { local: plant, previous: 0, state: 38 },
+        FeatureWrite { local: plant, previous: 0, state: 39 },
+        FeatureWrite { local: ore + 1, previous: 0, state: 40 },
+    ]))
+    project_wave(mut r)
+    assert r.get_block(-16, y, 16) == 38 && r.get_block(-15, y, 16) == 0
+    assert r.journal[slot].is_empty() && r.prior_plants.is_empty()
+    assert r.set_block(-16, y, 16, 41)
+    assert r.journal[slot].len() == 1 && r.journal[slot][0].previous == 38
+}
+
+test "initial owners survive cache churn and reversed discovery with the supplied registry" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = std.sys.Env.var("XBEICHEN_VANILLA_DATA") ?? "vanilla-data"
+        if !std.sys.Fs.exists(std.path.join(root, "worldgen/worldgen/biome"))? { return }
+        let seed = -903298721i64
+        let .Ok(blocks) = try xb_data.BlockRegistry.load(root) else { assert false; return }
+        let resolver = BlockStateResolver.from_registry(move blocks)
+        let cfg = WorldgenConfig.vanilla()
+        let .Ok(data) = try VanillaPipelineData.load(root, seed, .Overworld, cfg, move resolver) else { assert false; return }
+        let (ox, oz) = data.rs.spawn_origin()
+        let px = ox >> 4
+        let pz = oz >> 4
+        let scratch = VanillaChunkScratch.new(data)
+        let a = std.sync.Mutex.new(TerrainMemo.new())
+        let one = generate_with_neighbors(data, seed, .Overworld, cfg, mut scratch, a, px, pz)
+        assert one.chunk.get_block(0, 69, 0) != 0 && one.chunk.get_block(0, 70, 0) == 0
+        let _ = std.sync.Mutex.into_inner(move a)
+        let b = std.sync.Mutex.new(TerrainMemo.new())
+        let _ = generate_with_neighbors(data, seed, .Overworld, cfg, mut scratch, b, px - 3, pz)
+        let distant = b.with { mut m => m.first_ready }
+        assert !distant
+        let _ = generate_with_neighbors(data, seed, .Overworld, cfg, mut scratch, b, px - 2, pz)
+        b.with { mut m =>
+            loop {
+                let .Some(old) = m.feature_keys.pop_front() else { break }
+                let _ = m.features.remove(old)
+            }
+            assert m.first_ready && m.features.len() == 9
+        }
+        let two = generate_with_neighbors(data, seed, .Overworld, cfg, mut scratch, b, px, pz)
+        assert two.fingerprint == one.fingerprint
+        assert two.mine_markers.len() == one.mine_markers.len()
+        assert two.dungeon_markers.len() == one.dungeon_markers.len()
+        let _ = std.sync.Mutex.into_inner(move b)
+    }
+}

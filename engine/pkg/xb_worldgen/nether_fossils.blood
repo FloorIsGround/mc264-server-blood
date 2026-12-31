@@ -1,0 +1,225 @@
+/// Derive the unmodified Nether floor from a single vertical column,
+/// before the local structure density is added to the nearby rock.
+namespace xb_worldgen
+
+priv const FOSSIL_CACHE: u64 = 224
+
+@derive(Copy)
+priv struct FossilCell {
+    p: xb_math.BlockPos,
+    state: u32,
+    if_air: bool = false,
+}
+
+priv struct FossilShape {
+    bounds: BoundingBox,
+    cells: Vec<FossilCell>,
+}
+
+priv struct FossilData {
+    shapes: Vec<FossilShape> = [],
+    ghast: [u32; 4] = [0; 4],
+    kernel: Vec<f32> = [],
+}
+
+@derive(Copy)
+priv struct FossilStart {
+    pos: xb_math.BlockPos,
+    shape: u64,
+    bounds: BoundingBox,
+}
+
+priv fn fossil_shapes(
+    mut pack: StructureDataPack, resolver: BlockStateResolver, dim: DimensionKind,
+) -> FossilData needs { std.sys.Fs } {
+    let library = FossilData {}
+    if dim != .Nether || resolver.registry.is_none() { return library }
+    for r in 0..4u64 {
+        let name = Rotation.from_index(r.to_i32()).rotate_dir(.North).to_name()
+        library.ghast[r] = mine_prop(resolver, "minecraft:dried_ghast", "facing", name)
+    }
+    for n in 1i32..=14i32 {
+        let .Some(t) = pack.load_template("minecraft:nether_fossils/fossil_$n", resolver) else { return FossilData {} }
+        if t.size_x < 1 || t.size_x > 16 || t.size_z < 1 || t.size_z > 16 || t.size_y < 1 || t.size_y > 32 {
+            return FossilData {}
+        }
+        for i in 0i32..4i32 {
+            let rot = Rotation.from_index(i)
+            let (u, v, w) = rot.rotate_pos(t.size_x - 1, t.size_y - 1, t.size_z - 1)
+            let bb = BoundingBox.new(0, 0, 0, u, v, w)
+            let cells: Vec<FossilCell> = []
+            for block in t.blocks {
+                if block.name != "minecraft:bone_block" { continue }
+                let (x, y, z) = rot.rotate_pos(block.x, block.y, block.z)
+                let state = transform_block_state(resolver, block.name, block.props, rot, .None)
+                cells.push(FossilCell { p: xb_math.BlockPos.new(x, y, z), state })
+            }
+            library.shapes.push(FossilShape { bounds: bb, cells })
+        }
+    }
+    library.kernel = build_beard_kernel()
+    library
+}
+
+priv fn fossil_origin(
+    data: VanillaPipelineData, mut scratch: VanillaChunkScratch, cache: view std.sync.Mutex<TerrainMemo>,
+    at: xb_math.ChunkPos,
+) -> Option<FossilStart> {
+    let rs = data.rs
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
+    rng.set_large_feature_seed(data.structure_state.level_seed, at.x, at.z)
+    let lx = rng.next_int_bounded(16)
+    let lz = rng.next_int_bounded(16)
+    let x = at.x * 16 + lx
+    let z = at.z * 16 + lz
+    let low = rs.sea_level
+    let high = rs.min_y + rs.height - 3
+    if high <= low { return .None }
+    let y = low + rng.next_int_bounded(high - low + 1)
+    // The Nether climate graph is independent of Y in 26.4.1. Most
+    // potential starts can be skipped before sampling any rock density.
+    let tile = surface_tile(data, mut scratch, cache, at.x, at.z)
+    let q = ((lz >> 2) * 4 + (lx >> 2)).to_u64()
+    if tile.samples[q].to_u32() != BIOME_SOUL_SAND_VALLEY { return .None }
+    scratch.noise_scratch.df_cache.reset_graph()
+    let open = rs.eval_final_density_cached(x, y, z, 0.0f32, mut scratch.noise_scratch.df_cache) <= 0.0f32
+    while y > low {
+        y -= 1
+        let solid = rs.eval_final_density_cached(x, y, z, 0.0f32, mut scratch.noise_scratch.df_cache) > 0.0f32
+        if open && solid { break }
+        open = !solid
+    }
+    if y <= low { return .None }
+    let rot = rng.next_int_bounded(4)
+    let shape = (4 * rng.next_int_bounded(14) + rot).to_u64()
+    let bounds = data.fossils.shapes[shape].bounds.moved(x, y, z)
+    .Some(FossilStart { pos: xb_math.BlockPos.new(x, y, z), shape, bounds })
+}
+
+priv fn fossil_root(
+    data: VanillaPipelineData, mut scratch: VanillaChunkScratch, cache: view std.sync.Mutex<TerrainMemo>,
+    at: xb_math.ChunkPos,
+) -> Option<FossilStart> {
+    let key = at.pack_long()
+    let stored = cache.with { mut m => m.fossil_roots.get_cloned(key) }
+    if stored is .Some(value) { return value }
+    let result = fossil_origin(data, mut scratch, cache, at)
+    cache.with { mut m =>
+        if !m.fossil_roots.contains(key) {
+            if m.fossil_roots.len() >= FOSSIL_CACHE {
+                if m.fossil_keys.pop_front() is .Some(old) { let _ = m.fossil_roots.remove(old) }
+            }
+            m.fossil_keys.push_back(key)
+            m.fossil_roots.insert(key, result)
+        }
+    }
+    result
+}
+
+priv fn fossil_neighbors(
+    data: VanillaPipelineData, mut scratch: VanillaChunkScratch, cache: view std.sync.Mutex<TerrainMemo>,
+    cx: i32, cz: i32,
+) -> Vec<FossilStart> {
+    let result: Vec<FossilStart> = []
+    if data.fossils.shapes.is_empty() { return result }
+    let state = data.structure_state
+    let .Some(index) = state.set_index_by_id.get_cloned("minecraft:nether_fossils") else { return result }
+    let .RandomSpread(grid) = state.sets[index].placement else { return result }
+    if grid.spacing <= 0 { return result }
+    let x0 = cx * 16 - 12
+    let z0 = cz * 16 - 12
+    // Each template fits in 16 blocks in either direction. The density
+    // kernel reaches at most another 12 blocks past its box.
+    for gx in st_floor_div_i32(cx - 2, grid.spacing)..=st_floor_div_i32(cx + 2, grid.spacing) {
+        for gz in st_floor_div_i32(cz - 2, grid.spacing)..=st_floor_div_i32(cz + 2, grid.spacing) {
+            let pos = grid.potential_chunk_in_grid(state.level_seed, gx, gz)
+            if (pos.x - cx).abs() > 2 || (pos.z - cz).abs() > 2 { continue }
+            let .Some(piece) = fossil_root(data, mut scratch, cache, pos) else { continue }
+            if piece.bounds.intersects_xz(x0, z0, x0 + 39, z0 + 39) { result.push(piece) }
+        }
+    }
+    result
+}
+
+// Only allocate the affected vertical interval. Caves above and below
+// it retain the normal fast paths in fill_chunk_vanilla_264.
+priv fn fossil_density(
+    data: VanillaPipelineData, parts: [FossilStart], cx: i32, cz: i32,
+) -> BeardifierGrid264 {
+    if parts.is_empty() { return BeardifierGrid264.none() }
+    let ox = cx * 16
+    let oz = cz * 16
+    let lo = data.rs.min_y + data.rs.height
+    let hi = data.rs.min_y
+    for part in parts {
+        lo = std.num.min(lo, part.bounds.min_y - 12)
+        hi = std.num.max(hi, part.bounds.min_y + 12)
+    }
+    lo = std.num.max(lo, data.rs.min_y)
+    hi = std.num.min(hi, data.rs.min_y + data.rs.height)
+    if lo >= hi { return BeardifierGrid264.none() }
+    let height = hi - lo
+    let offsets = Vec.filled<f32>(height.to_u64() * 256, 0.0f32)
+    for part in parts {
+        let b = part.bounds
+        let floor = b.min_y
+        let min_x = std.num.max(ox, b.min_x - 11)
+        let max_x = std.num.min(ox+15, b.max_x + 11)
+        let min_z = std.num.max(oz, b.min_z - 11)
+        let max_z = std.num.min(oz+15, b.max_z + 11)
+        let y0 = std.num.max(lo, floor - 12)
+        let y1 = std.num.min(hi, floor + 12)
+        for x in min_x..=max_x {
+            let dx = std.num.max(0, std.num.max(b.min_x - x, x - b.max_x))
+            for z in min_z..=max_z {
+                let dz = std.num.max(0, std.num.max(b.min_z - z, z - b.max_z))
+                let base = ((x-ox)*16 + z-oz) * height
+                for y in y0..y1 {
+                    let dy = y - floor
+                    let force = get_beard_contribution_k(data.fossils.kernel, dx, dy, dz, dy)
+                    offsets[(base + y - lo).to_u64()] += force * 0.8f32
+                }
+            }
+        }
+    }
+    BeardifierGrid264 { active: true, min_bx: ox, min_bz: oz, min_y: lo, height, offsets }
+}
+
+priv fn fossil_stamp(
+    data: VanillaPipelineData, parts: [FossilStart], cx: i32, cz: i32,
+) -> Vec<FossilCell> {
+    let result: Vec<FossilCell> = []
+    let x0 = cx << 4
+    let z0 = cz << 4
+    for part in parts {
+        let b = part.bounds
+        if !b.intersects_xz(x0, z0, x0 + 15, z0 + 15) { continue }
+        for cell in data.fossils.shapes[part.shape].cells {
+            let p = part.pos.offset(cell.p.x, cell.p.y, cell.p.z)
+            if p.x >> 4 == cx && p.z >> 4 == cz {
+                result.push(FossilCell { p, state: cell.state })
+            }
+        }
+        let (x, y, z) = b.center()
+        let source = xb_rng.LegacyRandom.new(data.structure_state.level_seed)
+        let rng = source.fork_positional().at(x, y, z)
+        if rng.next_float() < 0.5f32 {
+            let u = b.min_x + rng.next_int_bounded(b.x_span())
+            let v = b.min_z + rng.next_int_bounded(b.z_span())
+            if u >> 4 == cx && v >> 4 == cz {
+                let state = data.fossils.ghast[rng.next_int_bounded(4).to_u64()]
+                result.push(FossilCell { p: xb_math.BlockPos.new(u, b.min_y, v), state, if_air: true })
+            }
+        }
+    }
+    result
+}
+
+priv fn fossil_draw(mut r: Region3x3) {
+    let list = std.mem.replace(mut r.fossil_cells, [])
+    for cell in list {
+        let p = cell.p
+        if cell.if_air && !r.is_air(p.x, p.y, p.z) { continue }
+        let _ = r.set_block(p.x, p.y, p.z, cell.state)
+    }
+}

@@ -1,0 +1,123 @@
+namespace xb_server
+
+test "BAM batch2 piglins brutes and hoglins convert and re-pair after 300 ticks" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let center = xb_math.ChunkPos.new(0, 0)
+    let column = xb_world_core.ChunkColumn.empty(center, -64, 24, 0)
+    srv.world.insert_chunk(move column)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let cid = xb_net.client_connect(hub, "loopback")
+    let session = Session.new(cid, "loopback")
+    session.phase = .Play
+    session.loaded = true
+    session.entity_id = 10000
+    session.x = 3.5
+    session.y = 64.0
+    session.z = 3.5
+    srv.sessions.insert(cid.raw, move session)
+    let _ = srv.play_conns.insert(cid.raw)
+    let entered: Vec<xb_math.ChunkPos> = []
+    srv.streamer.add_player(cid.raw, center, 4, mut entered)
+    srv.streamer.restore_loaded_keys(cid.raw, [center.pack_long()])
+
+    let lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(lay) } {
+        let cases: [(str, xb_mobs.MobKind, xb_mobs.MobKind); 3] = [
+            ("minecraft:piglin", .Piglin, .ZombifiedPiglin),
+            ("minecraft:piglin_brute", .PiglinBrute, .ZombifiedPiglin),
+            ("minecraft:hoglin", .Hoglin, .Zoglin),
+        ]
+        for (name, source, target) in cases {
+            let .Ok((_, eid)) = summon_mob_raw(mut srv, name, 4.5, 64.0, 4.5) else { assert false; return }
+            let tag = xb_nbt.NbtCompound.new()
+            tag.put_int("TimeInOverworld", 292)
+            tag.put_float("Health", 5.0f32)
+            s7_apply_summon_nbt(mut srv, eid, tag)
+            tr_reconcile_all_now(mut srv)
+            assert tr_is_tracked(srv, cid.raw, eid.cast_signed())
+            let _ = drain_s2c(hub, cid)
+
+            for _ in 0..8 { smp_tick_piglin_zombify(mut srv) }
+            assert srv.stage8.mobs.kind_of(eid) == .Some(source)
+            assert srv.stage8.mobs.hp_of(eid) == .Some(5.0f32)
+            assert s7_data_entity_compound(srv, eid.cast_signed()).get_int("TimeInOverworld") == .Some(300)
+            assert !has_packet_id(drain_s2c(hub, cid).view_of(), xb_proto.PLAY_CB_REMOVE_ENTITIES)
+            smp_tick_piglin_zombify(mut srv)
+            assert srv.stage8.mobs.kind_of(eid) == .Some(target)
+            let expected_hp = if target == .Zoglin { 40.0f32 } else { 20.0f32 }
+            assert srv.stage8.mobs.hp_of(eid) == .Some(expected_hp)
+            let saved = s7_data_entity_compound(srv, eid.cast_signed())
+            assert !saved.contains("TimeInOverworld") && !saved.contains("IsImmuneToZombification")
+            let .Some(effects) = srv.stage8.mob_effects.get_view(eid) else { assert false; return }
+            let .Some(nausea) = xb_player.get_effect(effects, .Nausea) else { assert false; return }
+            assert nausea.duration_ticks == 200
+
+            let removed = false
+            let added = false
+            for frame in drain_s2c(hub, cid) {
+                let .Ok((pid, r)) = try read_pkt_id(frame.view_of()) else { assert false; return }
+                if pid == xb_proto.PLAY_CB_REMOVE_ENTITIES {
+                    let .Ok(packet) = try xb_proto.RemoveEntities.decode(mut r) else { assert false; return }
+                    if packet.entity_ids.contains(eid.cast_signed()) { removed = true }
+                } else if pid == xb_proto.PLAY_CB_ADD_ENTITY {
+                    let .Ok(packet) = try xb_proto.AddEntity.decode(mut r) else { assert false; return }
+                    if packet.id == eid.cast_signed() {
+                        assert removed && packet.entity_type == s8_entity_type_id(srv.stage8, target)
+                        added = true
+                    }
+                }
+            }
+            assert added
+        }
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "BAM batch2 zombification respects the Nether immunity NoAI and saved timers" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let .Ok((_, nether)) = summon_mob_raw(mut srv, "minecraft:piglin_brute", 0.5, 64.0, 0.5)
+        else { assert false; return }
+    let .Ok((_, immune)) = summon_mob_raw(mut srv, "minecraft:piglin", 0.5, 64.0, 0.5)
+        else { assert false; return }
+    let .Ok((_, frozen)) = summon_mob_raw(mut srv, "minecraft:hoglin", 0.5, 64.0, 0.5)
+        else { assert false; return }
+    srv.stage8.entity_dims.insert(nether.cast_signed(), 1u8)
+
+    let tag = xb_nbt.NbtCompound.new()
+    tag.put_int("TimeInOverworld", 292)
+    s7_apply_summon_nbt(mut srv, nether, tag)
+    tag.put_bool("IsImmuneToZombification", true)
+    s7_apply_summon_nbt(mut srv, immune, tag)
+    let _ = tag.remove("IsImmuneToZombification")
+    tag.put_bool("NoAI", true)
+    s7_apply_summon_nbt(mut srv, frozen, tag)
+    let .Some(saved) = pb_live_entity_nbt(srv, frozen.cast_signed()) else { assert false; return }
+    let loaded = pb_spawn_loaded_mob(mut srv, .Hoglin, saved, 2u8)
+
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(lay) } {
+        for _ in 0..19 { smp_tick_piglin_zombify(mut srv) }
+        assert srv.stage8.mobs.kind_of(nether) == .Some(.PiglinBrute)
+        assert srv.stage8.mobs.kind_of(immune) == .Some(.Piglin)
+        assert srv.stage8.mobs.kind_of(frozen) == .Some(.Hoglin)
+        assert s7_data_entity_compound(srv, nether.cast_signed()).get_int("TimeInOverworld") == .Some(0)
+        assert s7_data_entity_compound(srv, immune.cast_signed()).get_int("TimeInOverworld") == .Some(0)
+        assert s7_data_entity_compound(srv, frozen.cast_signed()).get_int("TimeInOverworld") == .Some(292)
+        let loaded_tag = s7_data_entity_compound(srv, loaded)
+        assert loaded_tag.get_int("TimeInOverworld") == .Some(292)
+        let _ = loaded_tag.remove("NoAI")
+        assert s7_set_data_entity(mut srv, loaded, loaded_tag)
+        for _ in 0..9 { smp_tick_piglin_zombify(mut srv) }
+        assert srv.stage8.mobs.kind_of(loaded.cast_unsigned()) == .Some(.Zoglin)
+        let immune_tag = s7_data_entity_compound(srv, immune.cast_signed())
+        let _ = immune_tag.remove("IsImmuneToZombification")
+        immune_tag.put_int("TimeInOverworld", 300)
+        assert s7_set_data_entity(mut srv, immune.cast_signed(), immune_tag)
+        smp_tick_piglin_zombify(mut srv)
+        assert srv.stage8.mobs.kind_of(immune) == .Some(.ZombifiedPiglin)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

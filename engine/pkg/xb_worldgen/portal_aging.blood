@@ -1,0 +1,114 @@
+namespace xb_worldgen
+
+@derive(Copy)
+priv struct PortalBlocks {
+    gold:u32, crying:u32, bricks:u32, chiseled:u32, cracked:u32, moss:u32,
+    stairs:u32, moss_steps:u32, slabs:u32, smooth:u32, brick_slabs:u32, moss_slabs:u32,
+    walls:u32, moss_walls:u32, ladder:u32, leaves:u32, vines:[u32;4],
+}
+
+priv fn site_block(reg:xb_data.BlockRegistry,key:str) -> u32 {
+    reg.default_state_id("minecraft:$key") ?? 0u32
+}
+
+priv fn site_first(reg:xb_data.BlockRegistry,key:str) -> u32 {
+    if reg.block_by_name("minecraft:$key") is .Some(entry) { entry.min_state_id } else { 0u32 }
+}
+
+priv fn portal_blocks(reg:xb_data.BlockRegistry) -> PortalBlocks {
+    let props: Map<str,str> = Map.new()
+    props.insert("persistent","true")
+    let leaves = reg.state_from_name_and_props("minecraft:jungle_leaves",props) ?? 0u32
+    let vines: [u32;4] = [0;4]
+    let faces = ["south","west","north","east"]
+    for i in 0..4u64 {
+        let flags: Map<str,str> = Map.new()
+        flags.insert(faces[i].clone(),"true")
+        vines[i] = reg.state_from_name_and_props("minecraft:vine",flags) ?? 0u32
+    }
+    PortalBlocks {
+        gold:site_block(reg,"gold_block"), crying:site_block(reg,"crying_obsidian"),
+        bricks:site_block(reg,"stone_bricks"), chiseled:site_block(reg,"chiseled_stone_bricks"),
+        cracked:site_block(reg,"cracked_stone_bricks"), moss:site_block(reg,"mossy_stone_bricks"),
+        stairs:site_first(reg,"stone_brick_stairs"), moss_steps:site_first(reg,"mossy_stone_brick_stairs"),
+        slabs:site_first(reg,"stone_slab"), smooth:site_first(reg,"smooth_stone_slab"),
+        brick_slabs:site_first(reg,"stone_brick_slab"), moss_slabs:site_first(reg,"mossy_stone_brick_slab"),
+        walls:site_first(reg,"stone_brick_wall"), moss_walls:site_first(reg,"mossy_stone_brick_wall"),
+        ladder:site_first(reg,"ladder"), leaves,vines,
+    }
+}
+
+priv fn portal_steps(mut rand:xb_rng.LegacyRandom,part:ScatterPart,first:u32) -> u32 {
+    let compass = rand.next_int_bounded(4)
+    let top = rand.next_int_bounded(2).to_u32()
+    let dirs: [u32;4] = [0,3,1,2]
+    let side = if part.flip==2 { (4-compass)&3 } else { compass }
+    let facing = dirs[((side+part.turn.to_index())&3).to_u64()]
+    first+20*facing+10*top+1
+}
+
+priv fn portal_slab(p:PortalBlocks,state:u32) -> Option<u32> {
+    for id in [p.slabs,p.smooth,p.brick_slabs,p.moss_slabs] {
+        if state>=id && state<id+6 { return .Some(state-id) }
+    }
+    .None
+}
+
+priv fn portal_age(
+    r:Region3x3, palette:PortalBlocks, part:ScatterPart, at:xb_math.BlockPos, material:u32,
+) -> u32 {
+    let roll = xb_rng.LegacyRandom.new(xb_rng.block_seed(at.x,at.y,at.z))
+    let b = palette
+    let moss = part.portal.moss
+    if material==b.bricks || material==b.chiseled || material==r.resolver.blocks.stone {
+        if roll.next_float()>=0.5f32 { return material }
+        // Both weathering alternatives choose orientation before the
+        // moss and block selection. These rolls are local to one cell.
+        let plain = portal_steps(mut roll,part,b.stairs)
+        let green = portal_steps(mut roll,part,b.moss_steps)
+        let aged = roll.next_float()<moss
+        let stair = roll.next_int_bounded(2)!=0
+        if aged { return if stair { green } else { b.moss } }
+        return if stair { plain } else { b.cracked }
+    }
+    if material>=b.stairs && material<b.stairs+80 {
+        if roll.next_float()>=0.5f32 { return material }
+        let aged = roll.next_float()<moss
+        let alt = roll.next_int_bounded(2)!=0
+        if aged { return if alt { b.moss_slabs+3 } else { b.moss_steps+(material-b.stairs) } }
+        return if alt { b.brick_slabs+3 } else { b.slabs+3 }
+    }
+    if portal_slab(b,material) is .Some(delta) && roll.next_float()<moss { return b.moss_slabs+delta }
+    if material>=b.walls && material<b.walls+324 && roll.next_float()<moss { return b.moss_walls+(material-b.walls) }
+    if material==r.resolver.blocks.obsidian && roll.next_float()<0.15f32 { return b.crying }
+    material
+}
+
+priv fn portal_cell(
+    r:Region3x3,pack:FeatureDataPack,b:PortalBlocks,part:ScatterPart,cell:ScatterPixel,protect:u32,
+) -> Option<ScatterPixel> {
+    let p = cell.p
+    let old = sc_read(r,p)
+    if pack.tags.contains_id(protect,old) { return .None }
+    let air = r.resolver.blocks.air
+    let lava = r.resolver.blocks.lava
+    let (low,high) = r.resolver.layer_fluids[1]
+    let rack = r.resolver.blocks.netherrack
+    let state = cell.state
+    if state==air && !part.portal.pocket { return .None }
+    let roll = xb_rng.LegacyRandom.new(xb_rng.block_seed(p.x,p.y,p.z))
+    if state==b.gold && roll.next_float()<0.3f32 { state = air }
+    else if state>=low && state<=high {
+        if part.portal.ocean { state = r.resolver.magma_block }
+        else if part.portal.cold { state = rack }
+        else if roll.next_float()<0.2f32 { state = r.resolver.magma_block }
+    } else if state==rack && !part.portal.cold && roll.next_float()<0.07f32 { state = r.resolver.magma_block }
+    state = portal_age(r,b,part,p,state)
+    if old>=low && old<=high && state.to_u64()<pack.tags.faces.len() && (pack.tags.faces[state.to_u64()]&63)!=63 {
+        state = lava
+    }
+    if part.portal.black && state.to_u64()<pack.scattered.black.len() { state = pack.scattered.black[state.to_u64()] }
+    let filled = if state.to_u64()<pack.scattered.wet.len() { pack.scattered.wet[state.to_u64()] } else { state }
+    if scatter_wet(r,old) { state = filled }
+    .Some(ScatterPixel { p,state,filled,label:cell.label })
+}

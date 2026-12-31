@@ -1,0 +1,126 @@
+/// A tree's first complete chunk may reach a saved frontier hours before
+/// its neighbour. Retain only the unvisited leaf slices in the source
+/// chunk's Anvil metadata. All world writes stay on the simulation thread.
+namespace xb_server
+
+priv const CROWN_TAG: str = "bam:canopy_v1"
+
+priv fn retain_crowns(mut srv: ServerState, pos: xb_math.ChunkPos, move rows: Vec<i64>) {
+    if rows.is_empty() || srv.active_dim != 0 { return }
+    let key = pos.pack_long()
+    let meta = srv.chunk_meta.remove(key) ?? PersistedChunkMeta {
+        block_entities: [], extra_root: xb_nbt.NbtCompound.new(), inhabited_time: 0,
+    }
+    meta.extra_root.put_long_array(CROWN_TAG.clone(), move rows)
+    srv.chunk_meta.insert(key, move meta)
+}
+
+priv fn crown_cell(dest: xb_math.ChunkPos, value: i64) -> xb_math.BlockPos {
+    xb_math.BlockPos.new(dest.x * 16 + (value & 15).to_i32(),
+        ((value >> 8) & 511).to_i32() - 64, dest.z * 16 + ((value >> 4) & 15).to_i32())
+}
+
+priv fn crown_intact(
+    srv: ServerState, source: xb_math.ChunkPos, dest: xb_math.ChunkPos, rows: [i64], start: u64, end: u64,
+) -> bool {
+    let root = xb_math.BlockPos.unpack_long(rows[start])
+    let leaf = xb_math.BlockPos.unpack_long(rows[start+1])
+    if root.chunk_pos() != source || leaf.chunk_pos() != source ||
+        root.y < -64 || root.y >= 320 || leaf.y < -64 || leaf.y >= 320 { return false }
+    let trunk = srv.world.get_block(root)
+    let near = srv.world.get_block(leaf)
+    if trunk.to_i64() != rows[start+2] || near.to_i64() != rows[start+3] { return false }
+    let .Some(gen) = srv.stage9.vanilla_gen else { return false }
+    let resolver = gen.data.resolver
+    let .Some(reg) = resolver.registry else { return false }
+    let .Some(id) = reg.state_by_id(trunk) else { return false }
+    let .Some(block) = reg.block_by_id(id.block_id) else { return false }
+    if !block.name.ends_with("_log") || !resolver.is_leaf_state(near) { return false }
+    // A normal shared wave already has foliage here. Never fill holes in
+    // a partly present crown, replace a build or overwrite a fluid.
+    for i in (start+6)..end {
+        let cell = rows[i]
+        if cell < 0 || (cell >> 17) > 65535 || (cell & 131071) >= 98304 { return false }
+        let pos = crown_cell(dest, cell)
+        if srv.world.get_block(pos) != 0 { return false }
+        let state = (cell >> 17).to_u32()
+        let .Some(info) = reg.state_by_id(state) else { return false }
+        if info.has_fluid || !resolver.is_leaf_state(state) { return false }
+    }
+    true
+}
+
+// Validate the envelope before removing anything. Preserve unknown or
+// malformed metadata. Never follow a saved reference outside the 3x3.
+priv fn crown_ready(srv: ServerState, source: xb_math.ChunkPos, rows: [i64]) -> bool {
+    if rows.is_empty() || rows.len() > xb_worldgen.CROWN_LIMIT { return false }
+    let off = 0u64
+    let ready = false
+    while off < rows.len() {
+        if rows.len() - off < 7 { return false }
+        let slot = rows[off+4]
+        let count = rows[off+5]
+        if slot < 0 || slot > 8 || slot == 4 || count < 1 || count > (rows.len()-off-6).to_i64() {
+            return false
+        }
+        let dest = xb_math.ChunkPos.new(source.x+(slot%3).to_i32()-1, source.z+(slot/3).to_i32()-1)
+        if srv.world.contains_chunk(dest) { ready = true }
+        off += 6 + count.to_u64()
+    }
+    ready
+}
+
+priv fn join_crowns(mut srv: ServerState, source: xb_math.ChunkPos) -> bool {
+    let key = source.pack_long()
+    let .Some(saved) = srv.chunk_meta.get_view(key) else { return false }
+    let .Some(.LongArray(data)) = saved.extra_root.get_view(CROWN_TAG) else { return false }
+    if !crown_ready(srv, source, data.view_of()) { return false }
+    let .Some(meta) = srv.chunk_meta.remove(key) else { return false }
+    let .Some(.LongArray(rows)) = meta.extra_root.remove(CROWN_TAG) else {
+        srv.chunk_meta.insert(key, move meta)
+        return false
+    }
+    let changed = false
+    let pending: Vec<i64> = []
+    let start = 0u64
+    while start < rows.len() {
+        let slot = rows[start+4]
+        let end = start + 6 + rows[start+5].to_u64()
+        let dest = xb_math.ChunkPos.new(source.x+(slot%3).to_i32()-1, source.z+(slot/3).to_i32()-1)
+        if !srv.world.contains_chunk(dest) {
+            for i in start..end { pending.push(rows[i]) }
+        } else if crown_intact(srv, source, dest, rows.view_of(), start, end) {
+            for i in (start+6)..end {
+                let pos = crown_cell(dest, rows[i])
+                let state = (rows[i] >> 17).to_u32()
+                if srv.world.set_block_checked(pos, state) {
+                    srv.light.on_block_changed(srv.world, pos, 0, state)
+                    stage6_broadcast_block_update(mut srv, pos, state)
+                    changed = true
+                }
+            }
+        }
+        // Consume on first contact, including a failed guard. A later
+        // player edit must never cause these leaves to be replayed.
+        start = end
+    }
+    if !pending.is_empty() { meta.extra_root.put_long_array(CROWN_TAG.clone(), move pending) }
+    srv.chunk_meta.insert(key, move meta)
+    stage6_mark_chunk_dirty(mut srv, source)
+    changed
+}
+
+priv fn finish_crowns(mut srv: ServerState, pos: xb_math.ChunkPos) {
+    if srv.active_dim != 0 || srv.stage9.vanilla_gen.is_none() { return }
+    let changed = false
+    for x in (pos.x-1)..=(pos.x+1) {
+        for z in (pos.z-1)..=(pos.z+1) {
+            let source = xb_math.ChunkPos.new(x,z)
+            if srv.world.contains_chunk(source) && join_crowns(mut srv, source) { changed = true }
+        }
+    }
+    if changed {
+        srv.block_mutation_epoch += 1
+        let _ = srv.light.run_updates(srv.world)
+    }
+}

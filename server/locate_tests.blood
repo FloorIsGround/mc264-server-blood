@@ -1,0 +1,68 @@
+test "search samples are actual biome cells, including negative coordinates and the border" {
+    let meta = WorldMeta { seed: 34, legacy: false }
+    let found = Set.new<u8>()
+    for id in SURFACE_TYPES {
+        let name = BIOME_NAMES[id.to_u64()]
+        assert surface_type(name) == .Some(id)
+        assert surface_type("minecraft:$name") == .Some(id)
+        let request = BiomeRequest { peer: 1, serial: 2, travel: false, biome: id, x: -21, z: -109 }
+        let result = locate_surface(meta, request)
+        let .Some(p) = result.site else { continue }
+        let chunk = block_chunk(p)
+        let col = generate(34, chunk.x, chunk.z, false)
+        let i = ((p.x & 15) / 4 + (p.z & 15) / 4 * 4).to_u64()
+        assert col.biomes[95 * 16 + i] == id
+        let _ = found.insert(id)
+    }
+    assert found.len() >= 20 && found.contains(FOREST) && found.contains(RIVER)
+    for x in [BORDER - 1, -BORDER, -1, 0] {
+        let r = BiomeRequest { peer: 10, serial: 20, travel: true, biome: PLAINS, x, z: x }
+        let .Some(b) = locate_surface(meta, r).site else { assert false; return }
+        assert b.x.abs() < BORDER && b.z.abs() < BORDER && b.y == MAX_Y + 1
+        assert (b.x - x).abs() <= 4096 && (b.z - x).abs() <= 4096
+        assert surface(34, b.x, b.z, false).biome == PLAINS
+    }
+}
+
+test "a delayed search cannot override a newer teleport or keep terrain loaded" {
+    let meta = WorldMeta { seed: 34, legacy: false }
+    let w = new_world(meta, "", 2)
+    let p = new_peer(123, 0)
+    p.phase = .Play
+    let peers = [move p].to_vec()
+    let jobs = std.sync.Channel.new<Work>(2)
+    defer std.sync.Channel.release(move jobs)
+    biome_command(mut peers[0], w, "wild river")
+    let .Some(ask) = peers[0].search else { assert false; return }
+    search_tick(mut w, mut peers, jobs)
+    assert w.pending == 1
+    search_tick(mut w, mut peers, jobs)
+    assert w.pending == 1
+    teleport(mut peers[0], 6, 70, 20)
+    peers[0].waiting = false
+    w.search_results.push(locate_surface(meta, ask))
+    search_tick(mut w, mut peers, jobs)
+    assert peers[0].travel.is_none() && peers[0].search.is_none()
+    assert w.loading.is_empty() && w.chunks.is_empty()
+    assert surface_type("forbidden:forest").is_none()
+}
+
+test "seed 34 mountain trips face away from the snow wall without requesting other chunks" {
+    let meta = WorldMeta { seed: 34, legacy: false }
+    let w = new_world(meta, "", 2)
+    let p = Block { x: -78, y: MAX_Y + 1, z: 2 }
+    let key = block_chunk(p)
+    w.chunks.insert(key, create_column(meta, key, []))
+    let y = landing_height(w, p.x, p.z)
+    let dest = arrival_view(w, p, y)
+    // The arrival is just above a snow layer. The player then settles onto it.
+    assert y == 146 && dest.y == y.to_f64() && dest.yaw != 0.0
+    assert dest.x == -77.5 && dest.z == 2.5
+    assert w.loading.is_empty() && w.chunks.len() == 1 && w.pending == 0
+    let peer = new_peer(1, 0)
+    peer.scenic = true
+    teleport_exact(mut peer, dest)
+    assert !peer.scenic && peer.pose.yaw == dest.yaw
+    teleport(mut peer, 1, 68, 1)
+    assert peer.pose.yaw == 0.0 && peer.pose.pitch == 7.0
+}

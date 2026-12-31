@@ -1,0 +1,301 @@
+// Generation version 1. Noise, blends and thresholds use integer arithmetic
+// so a saved seed gives identical terrain on ARM64 and AMD64.
+pub const MIN_Y: i32 = -64
+pub const MAX_Y: i32 = 319
+pub const SEA: i32 = 62
+pub const CHUNK_CELLS: u64 = 98304
+pub const BIOME_CELLS: u64 = 1536
+
+pub struct Landscape {
+    pub cells: Vec<u8>
+    pub biomes: Vec<u8>
+}
+
+// The order is the same as the worldgen/biome registry sent at login.
+pub const PLAINS: u8 = 42
+pub const BADLANDS: u8 = 0
+pub const BEACH: u8 = 3
+pub const BIRCH_FOREST: u8 = 4
+pub const COLD_OCEAN: u8 = 6
+pub const DEEP_OCEAN: u8 = 14
+pub const DESERT: u8 = 15
+pub const DRIPSTONE_CAVES: u8 = 16
+pub const FLOWER_FOREST: u8 = 21
+pub const FOREST: u8 = 22
+pub const FROZEN_OCEAN: u8 = 23
+pub const FROZEN_PEAKS: u8 = 24
+pub const FROZEN_RIVER: u8 = 25
+pub const GROVE: u8 = 26
+pub const JAGGED_PEAKS: u8 = 29
+pub const LUSH_CAVES: u8 = 32
+pub const MEADOW: u8 = 34
+pub const OCEAN: u8 = 37
+pub const RIVER: u8 = 43
+pub const SAVANNA: u8 = 44
+pub const SNOWY_PLAINS: u8 = 48
+pub const SNOWY_SLOPES: u8 = 49
+pub const SNOWY_TAIGA: u8 = 50
+pub const SWAMP: u8 = 57
+pub const TAIGA: u8 = 58
+pub const WARM_OCEAN: u8 = 61
+
+// Coordinates, not call order, select every random value. Each process
+// therefore produces both halves of a feature crossing a chunk boundary.
+@inline
+@overflow(wrap)
+pub fn scatter(seed: u64, x: i32, z: i32) -> u64 {
+    let n = seed + x.to_u64() * 0xd6e8feb86659fd93 + z.to_u64() * 0x9e3779b97f4a7c15
+    n = (n ^ (n >> 30)) * 0xbf58476d1ce4e5b9
+    n = (n ^ (n >> 27)) * 0x94d049bb133111eb
+    n ^ (n >> 31)
+}
+
+@inline
+pub fn blend(a: i32, b: i32, t: i32) -> i32 { a + ((b - a) * t >> 12) }
+
+@inline
+priv fn ease(t: i32) -> i32 {
+    let q = (t * t + 2048) >> 12
+    (q * (12288 - 2 * t) + 2048) >> 12
+}
+
+@inline
+priv fn slope(lo: i32, hi: i32, n: i32) -> i32 {
+    if n <= lo { return 0 }
+    if n >= hi { return 4096 }
+    ease(((n - lo) << 12) / (hi - lo))
+}
+
+@inline
+priv fn lattice(seed: u64, x: i32, z: i32) -> i32 {
+    (scatter(seed, x, z) >> 51).to_i32() - 4096
+}
+
+// Smooth value noise on a grid with spacing 2^scale. Salt-dependent
+// translations keep extrema of different octaves from lining up.
+@inline
+pub fn field(seed: u64, x: i32, z: i32, scale: i32) -> i32 {
+    let u = x + (seed & 2047).to_i32()
+    let v = z + ((seed >> 12) & 2047).to_i32()
+    let mask: i32 = (1 << scale) - 1
+    let tx = ease((u & mask) << (12 - scale))
+    let tz = ease((v & mask) << (12 - scale))
+    let i = u >> scale
+    let j = v >> scale
+    let a = blend(lattice(seed, i, j), lattice(seed, i + 1, j), tx)
+    let b = blend(lattice(seed, i, j + 1), lattice(seed, i + 1, j + 1), tx)
+    blend(a, b, tz)
+}
+
+@derive(Copy, Eq)
+pub struct Surface {
+    pub height: i32
+    pub biome: u8
+    pub top: u8
+    pub soil: u8
+    pub wet: i32
+    pub crag: i32
+    pub clear: bool
+}
+
+priv fn choose_biome(h: i32, heat: i32, wet: i32, channel: i32, woods: i32, ridge: i32) -> u8 {
+    if h < SEA {
+        if channel < 530 && h > SEA - 11 {
+            return if heat < -2100 { FROZEN_RIVER } else { RIVER }
+        }
+        if heat < -2350 { return FROZEN_OCEAN }
+        if heat < -1100 { return COLD_OCEAN }
+        if h < SEA - 18 { return DEEP_OCEAN }
+        return if heat > 1500 { WARM_OCEAN } else { OCEAN }
+    }
+    if h <= SEA + 3 && wet > 2100 && heat > -800 { return SWAMP }
+    if h <= SEA + 1 && heat > -1900 { return BEACH }
+    if h >= 133 && ridge > 1500 { return if heat < -400 { FROZEN_PEAKS } else { JAGGED_PEAKS } }
+    if h >= 108 && heat < -700 { return SNOWY_SLOPES }
+    if heat < -2000 { return if wet > -300 { SNOWY_TAIGA } else { SNOWY_PLAINS } }
+    if heat > 850 && wet < -1450 {
+        return if ridge > 800 || h > 90 { BADLANDS } else { DESERT }
+    }
+    if heat > 1500 && wet < 300 { return SAVANNA }
+    if heat < -950 && wet > -1000 { return if h > 96 { GROVE } else { TAIGA } }
+    if wet + woods / 2 > 480 {
+        if woods > 2200 { return FLOWER_FOREST }
+        if heat > 250 && heat < 1000 { return BIRCH_FOREST }
+        return FOREST
+    }
+    if h > 88 || wet > -350 && woods > 1450 { return MEADOW }
+    PLAINS
+}
+
+priv fn ground(biome: u8, detail: i32) -> (u8, u8) {
+    match biome {
+        BEACH | DESERT | WARM_OCEAN => (SAND, SAND)
+        BADLANDS => (RED_SAND, RED_SANDSTONE)
+        RIVER | FROZEN_RIVER | OCEAN | COLD_OCEAN | DEEP_OCEAN | FROZEN_OCEAN => {
+            if detail < -1500 { (CLAY, CLAY) }
+            else if detail > 350 { (SAND, SAND) }
+            else { (GRAVEL, GRAVEL) }
+        }
+        FROZEN_PEAKS => if detail > 1300 { (PACKED_ICE, PACKED_ICE) } else { (SNOW_BLOCK, STONE) }
+        JAGGED_PEAKS => if detail < -600 { (SNOW_BLOCK, STONE) } else { (STONE, STONE) }
+        SNOWY_SLOPES => (SNOW_BLOCK, SNOW_BLOCK)
+        SWAMP => if detail > 0 { (MUD, DIRT) } else { (GRASS_BLOCK, DIRT) }
+        TAIGA | SNOWY_TAIGA | GROVE => if detail < -350 { (PODZOL, DIRT) } else { (GRASS_BLOCK, DIRT) }
+        _ => (GRASS_BLOCK, DIRT)
+    }
+}
+
+// Distance outside the original stone workshop (or a small, level spawn
+// clearing in a new world). Natural slopes blend into the edge of the site.
+pub fn site_distance(x: i32, z: i32, legacy: bool) -> i32 {
+    if legacy {
+        std.num.max(std.num.max(-32 - x, x - 47), std.num.max(-32 - z, z - 47))
+    } else {
+        std.num.max(x.abs(), z.abs()) - 5
+    }
+}
+
+// Salt, grid spacing exponent and whether the inputs are warped.
+priv const SURFACE_NOISE: [(u64, i32, bool); 17] = [
+    (0x6fe4025, 7, false),
+    (0x19e7557, 5, false),
+    (0xb31fdab, 7, false),
+    (0x990b52c, 5, false),
+    (0x21a463b, 9, true),
+    (0xc77751f, 7, true),
+    (0x48e900b, 8, true),
+    (0x12b009e, 6, true),
+    (0xbe611ab, 5, false),
+    (0x509e62c, 4, false),
+    (0x129ab0b, 3, false),
+    (0x84600ce, 8, true),
+    (0x40dad84, 6, false),
+    (0x55fc33d, 8, true),
+    (0x1306d4f, 6, false),
+    (0x1a95039, 8, true),
+    (0x159931b, 6, true),
+]
+
+priv struct NoiseTile {
+    priv dx: i32
+    priv dz: i32
+    priv values: [i32; 16] = [0; 16]
+}
+
+// Warping moves a sample at most 48 cells along either axis. Warped
+// fields have a spacing of at least 64, while direct fields use at least
+// eight. Four grid points on each axis cover the whole chunk in either case.
+priv fn surface_tiles(seed: u64, bx: i32, bz: i32) -> Vec<NoiseTile> {
+    let tiles = Vec.with_capacity<NoiseTile>(SURFACE_NOISE.len())
+    for (salt, scale, warped) in SURFACE_NOISE {
+        let key = seed ^ salt
+        let xoff = (key & 2047).to_i32()
+        let zoff = ((key >> 12) & 2047).to_i32()
+        let margin = if warped { 48 } else { 0 }
+        let ox = (bx + xoff - margin) >> scale
+        let oz = (bz + zoff - margin) >> scale
+        let tile = NoiseTile { dx: xoff - (ox << scale), dz: zoff - (oz << scale) }
+        for iz in 0..4 {
+            for ix in 0..4 {
+                tile.values[iz * 4 + ix] = lattice(key, ox + ix.to_i32(), oz + iz.to_i32())
+            }
+        }
+        tiles.push(move tile)
+    }
+    move tiles
+}
+
+@inline
+priv fn surface_noise(tiles: [NoiseTile], index: u64, seed: u64, x: i32, z: i32) -> i32 {
+    let (salt, scale, _) = SURFACE_NOISE[index]
+    if tiles.is_empty() { return field(seed ^ salt, x, z, scale) }
+    let tile: view NoiseTile = tiles[index]
+    let u = x + tile.dx
+    let v = z + tile.dz
+    let mask: i32 = (1 << scale) - 1
+    let tx = ease((u & mask) << (12 - scale))
+    let tz = ease((v & mask) << (12 - scale))
+    let k = ((u >> scale) + (v >> scale) * 4).to_u64()
+    let a = blend(tile.values[k], tile.values[k + 1], tx)
+    let b = blend(tile.values[k + 4], tile.values[k + 5], tx)
+    blend(a, b, tz)
+}
+
+pub fn surface(seed: u64, x: i32, z: i32, legacy: bool) -> Surface {
+    sample_surface([], seed, x, z, legacy)
+}
+
+priv fn sample_surface(tiles: [NoiseTile], seed: u64, x: i32, z: i32, legacy: bool) -> Surface {
+    let distance = site_distance(x, z, legacy)
+    if distance <= 0 {
+        return Surface { height: 64, biome: PLAINS, top: if legacy { STONE } else { GRASS_BLOCK },
+            soil: DIRT, wet: 0, crag: 0, clear: true }
+    }
+
+    // Warp the continental, drainage and mountain grids together. Smaller
+    // rock and soil features stay in physical coordinates.
+    let u = x + surface_noise(tiles, 0, seed, x, z) / 98 + surface_noise(tiles, 1, seed, x, z) / 520
+    let v = z + surface_noise(tiles, 2, seed, x, z) / 98 + surface_noise(tiles, 3, seed, x, z) / 520
+    let land = surface_noise(tiles, 4, seed, u, v) + surface_noise(tiles, 5, seed, u, v) / 2
+    let ridge = surface_noise(tiles, 6, seed, u, v)
+    let crag = surface_noise(tiles, 7, seed, u, v)
+    let rough = surface_noise(tiles, 8, seed, x, z)
+    let detail = surface_noise(tiles, 9, seed, x, z)
+    let fine = surface_noise(tiles, 10, seed, x, z)
+    let heat = surface_noise(tiles, 11, seed, u, v) + surface_noise(tiles, 12, seed, x, z) / 3
+    let wet = surface_noise(tiles, 13, seed, u, v) + surface_noise(tiles, 14, seed, x, z) / 2
+    let runoff = surface_noise(tiles, 15, seed, u, v) + surface_noise(tiles, 16, seed, u, v) / 4
+    let mountain = (slope(-450, 3550, ridge) * slope(-1250, 900, land)) >> 12
+    let crest = 4096 - crag.abs()
+    let peaks = 15 + (crest * crest >> 18) + rough / 240 + detail / 590
+    let hills = (crag * 8 + rough * 5 + detail * 2 + fine) >> 12
+    let height = 68 + (land * 27 >> 12) + hills + (mountain * peaks >> 12)
+    if heat > 850 && wet < -1450 && ridge > 800 && height > 73 {
+        // Erosion-resistant beds form stepped mesas.
+        let delta = height - 73
+        height = 73 + (delta / 6) * 6 + std.num.min(delta % 6, 2)
+    }
+    if height > 55 && runoff.abs() < 1380 {
+        let bed = 55 + std.num.min(5, runoff.abs() / 85) + detail / 2000
+        let cut = slope(140, 1200 + mountain / 24, runoff.abs())
+        height = std.num.min(height, blend(bed, height, cut))
+    }
+    let reach = std.num.clamp(22 + (height - 64).abs(), 24, 100)
+    if distance < reach { height = blend(64, height, slope(0, reach, distance)) }
+    height = std.num.clamp(height, 19, 223)
+    let biome = choose_biome(height, heat - std.num.max(0, height - 83) * 39, wet, runoff.abs(), rough, ridge)
+    let (top, soil) = ground(biome, detail)
+    Surface { height, biome, top, soil, wet, crag: detail, clear: false }
+}
+
+pub fn generate(seed: u64, cx: i32, cz: i32, legacy: bool) -> Landscape {
+    let bx = cx * 16
+    let bz = cz * 16
+    let columns = Vec.with_capacity<Surface>(256)
+    let tiles = surface_tiles(seed, bx, bz)
+    let cells = foundation()
+    let biomes = Vec.filled<u8>(BIOME_CELLS, PLAINS)
+    let summit = MIN_Y
+    for i in 0..256 {
+        let x = bx + (i & 15).to_i32()
+        let z = bz + (i >> 4).to_i32()
+        let s = sample_surface(tiles, seed, x, z, legacy)
+        columns.push(s)
+        summit = std.num.max(summit, s.height)
+        rock_column(mut cells.view_of_mut(), seed, x, z, s)
+        if (i & 51) == 34 {
+            let column = ((i & 15) >> 2) + (i >> 6) * 4
+            let underground = if s.wet > 700 { LUSH_CAVES } else { DRIPSTONE_CAVES }
+            for y in 0..96 {
+                let level = y.to_i32() * 4 + MIN_Y + 2
+                biomes[y * 16 + column] = if level + 16 < s.height && level < 28 {
+                    underground
+                } else { s.biome }
+            }
+        }
+    }
+    carve(mut cells.view_of_mut(), seed, bx, bz, columns, summit)
+    deposits(mut cells.view_of_mut(), seed, bx, bz, summit)
+    decorate(mut cells.view_of_mut(), seed, bx, bz, legacy, columns)
+    Landscape { cells: move cells, biomes: move biomes }
+}

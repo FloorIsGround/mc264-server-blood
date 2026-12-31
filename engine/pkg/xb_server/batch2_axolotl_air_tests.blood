@@ -1,0 +1,122 @@
+namespace xb_server
+
+test "BAM batch2 axolotl dry-out ticks once and broadcasts DryOut damage" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let column = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 24, 0)
+    srv.world.insert_chunk(move column)
+    let .Some(index) = srv.synced_registries.find_registry("minecraft:damage_type")
+        else { assert false; return }
+    srv.synced_registries.registries[index].entries.push(
+        xb_synced_reg.SyncedEntry { id: "minecraft:dry_out", nbt_bytes: .None },
+    )
+    assert damage_type_wire_id(srv, .DryOut) == 1
+    let .Ok((_, id)) = summon_mob_raw(mut srv, "minecraft:axolotl", 4.5, 64.0, 4.5)
+        else { assert false; return }
+    let .Some(hp) = srv.stage8.mobs.hp_of(id) else { assert false; return }
+    let .Some(ambient) = srv.stage8.ambient_store.axolotls.lookup(id) else { assert false; return }
+    ambient.air_ticks = 123
+    ambient.play_dead_ticks = 3u16
+    srv.stage8.ambient_store.axolotls.insert(id, ambient)
+    srv.stage8.mobs.air_supply.insert(id, -18)
+
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let cid = xb_net.client_connect(hub, "loopback")
+    let viewer = Session.new(cid, "loopback")
+    viewer.phase = .Play
+    viewer.loaded = true
+    viewer.entity_id = 10000
+    srv.sessions.insert(cid.raw, move viewer)
+    let _ = srv.play_conns.insert(cid.raw)
+    tr_set_insert(mut srv, cid.raw, id.cast_signed())
+    let lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(lay) } {
+        s8_smp_tick(mut srv)
+        assert srv.stage8.mobs.air_supply.lookup(id) == .Some(-19)
+        assert srv.stage8.mobs.hp_of(id) == .Some(hp)
+        let prior = drain_s2c(hub, cid)
+        assert !has_packet_id(prior.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT)
+        srv.tick += 1
+        s8_smp_tick(mut srv)
+        assert srv.stage8.mobs.air_supply.lookup(id) == .Some(0)
+        assert srv.stage8.mobs.hp_of(id) == .Some(hp - 2.0f32)
+        let sent = false
+        for frame in drain_s2c(hub, cid) {
+            let .Ok((pid, r)) = try read_pkt_id(frame.view_of()) else { assert false; continue }
+            if pid != xb_proto.PLAY_CB_DAMAGE_EVENT { continue }
+            let .Ok(hit) = try xb_proto.DamageEvent.decode(mut r) else { assert false; continue }
+            assert !sent && hit.entity_id == id.cast_signed() && hit.source_type == 1
+            sent = true
+        }
+        assert sent
+        let .Some(after) = srv.stage8.ambient_store.axolotls.lookup(id) else { assert false; return }
+        assert after.air_ticks == 123 && after.play_dead_ticks == 1u16
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "BAM batch2 axolotl air uses side contact and flowing water height" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let shallow = srv.stage6.fluids.table.water_state_for_level(7u8)
+    assert shallow != 0u32
+    let column = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 24, 0)
+    let _ = column.set_block(4, 64, 4, shallow)
+    srv.world.insert_chunk(move column)
+    let .Ok((_, touching)) = summon_mob_raw(mut srv, "minecraft:axolotl", 3.8, 64.03, 4.5)
+        else { assert false; return }
+    let .Ok((_, above)) = summon_mob_raw(mut srv, "minecraft:axolotl", 4.5, 64.25, 4.5)
+        else { assert false; return }
+    let .Ok((_, baby)) = summon_mob_raw(mut srv, "minecraft:axolotl", 3.8, 64.03, 4.5)
+        else { assert false; return }
+    let .Some(row) = srv.stage8.mobs.row_of(baby) else { assert false; return }
+    {
+        let rows = srv.stage8.mobs.hot.view_of_mut()
+        rows.age_ticks[row] = -24000
+    }
+    for id in [touching, above, baby] { srv.stage8.mobs.air_supply.insert(id, 10) }
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(lay) } {
+        s8_smp_tick(mut srv)
+        assert srv.stage8.mobs.air_supply.lookup(touching) == .Some(SMP_AXOLOTL_MAX_AIR)
+        assert srv.stage8.mobs.air_supply.lookup(above) == .Some(9)
+        assert srv.stage8.mobs.air_supply.lookup(baby) == .Some(9)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "BAM batch2 axolotl rehydrates in rain and NoAI only refills ordinary air" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let column = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 24, 0)
+    let _ = column.set_block(4, 66, 4, DEFAULT_STONE_STATE_ID)
+    srv.world.insert_chunk(move column)
+    srv.stage7.weather.raining = true
+    srv.stage7.weather.rain_level = 1.0f32
+    srv.stage6.biome_climate.insert(0u32, (true, 0.8f32))
+    let .Ok((_, exposed)) = summon_mob_raw(mut srv, "minecraft:axolotl", 2.5, 64.0, 4.5)
+        else { assert false; return }
+    let .Ok((_, covered)) = summon_mob_raw(mut srv, "minecraft:axolotl", 4.5, 64.0, 4.5)
+        else { assert false; return }
+    let .Ok((_, no_ai)) = summon_mob_raw(mut srv, "minecraft:axolotl", 6.5, 64.0, 4.5)
+        else { assert false; return }
+    let _ = srv.stage7.entity_no_ai.insert(no_ai.cast_signed())
+    for id in [exposed, covered, no_ai] { srv.stage8.mobs.air_supply.insert(id, -19) }
+    let .Some(hp) = srv.stage8.mobs.hp_of(no_ai) else { assert false; return }
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(lay) } {
+        s8_smp_tick(mut srv)
+        assert srv.stage8.mobs.air_supply.lookup(exposed) == .Some(SMP_AXOLOTL_MAX_AIR)
+        assert srv.stage8.mobs.air_supply.lookup(covered) == .Some(0)
+        assert srv.stage8.mobs.air_supply.lookup(no_ai) == .Some(-15)
+        assert srv.stage8.mobs.hp_of(no_ai) == .Some(hp)
+        srv.stage6.biome_climate.insert(0u32, (true, 0.0f32))
+        srv.stage8.mobs.air_supply.insert(exposed, 10)
+        srv.tick += 1
+        s8_smp_tick(mut srv)
+        assert srv.stage8.mobs.air_supply.lookup(exposed) == .Some(9)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

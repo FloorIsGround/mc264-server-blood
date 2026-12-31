@@ -1,0 +1,166 @@
+namespace xb_server
+
+// These blocks have a server-side callback. Keep their remaining time in
+// the same Anvil block_ticks list as the shared block simulation.
+priv fn control_timer_name(name: str) -> bool {
+    name.ends_with("_button") || name == "minecraft:target"
+        || name == "minecraft:composter" || name == "minecraft:sculk_shrieker"
+}
+
+priv fn mark_control_clocks(
+    mut world: xb_world_core.WorldMap, mut tickets: xb_world_sim.ChunkTicketManager,
+    dim: u8, timers: Map<i64, u64>, explicit: bool,
+) {
+    for packed in timers.keys_view() {
+        let key = xb_math.BlockPos.unpack_long(packed).chunk_pos().pack_long()
+        mark_timer_owner(mut world, mut tickets, dim, key, explicit)
+    }
+}
+
+priv fn control_active(srv: ServerState, state: u32, name: str) -> bool {
+    if !s6_state_name_is(srv, state, name) { return false }
+    if name == "minecraft:target" { return s6_prop_i32(srv, state, "power") > 0 }
+    if name == "minecraft:composter" { return s6_prop_i32(srv, state, "level") == 7 }
+    name == "minecraft:sculk_shrieker" && s6_prop_bool(srv, state, "shrieking")
+}
+
+priv fn write_control_queue(
+    srv: ServerState, col: xb_world_core.ChunkColumn, name: str, timers: Map<i64, u64>,
+    mut result: xb_nbt.NbtList,
+) {
+    for packed in timers.keys_view() {
+        let pos = xb_math.BlockPos.unpack_long(packed)
+        if pos.chunk_pos() != col.pos { continue }
+        let st = col.get_block((pos.x & 15).to_u64(), pos.y, (pos.z & 15).to_u64())
+        if !control_active(srv, st, name) { continue }
+        let .Some(due) = timers.lookup(packed) else { continue }
+        let left = std.num.clamp(due.to_i64() - srv.tick.to_i64(), 0i64, 2147483647i64)
+        result.push(timer_entry(name, pos, left.to_i32(), 0))
+    }
+}
+
+priv fn save_control_timers(
+    srv: ServerState, col: xb_world_core.ChunkColumn, mut result: xb_nbt.NbtList,
+) {
+    write_control_queue(srv, col, "minecraft:target", srv.stage6.target_reset, mut result)
+    write_control_queue(srv, col, "minecraft:composter", srv.stage6.composter_ready, mut result)
+    for key in srv.stage8.shriekers.keys_view() {
+        if key.dim != srv.active_dim { continue }
+        let pos = xb_math.BlockPos.unpack_long(key.pos)
+        if pos.chunk_pos() != col.pos { continue }
+        let st = col.get_block((pos.x & 15).to_u64(), pos.y, (pos.z & 15).to_u64())
+        if !control_active(srv, st, "minecraft:sculk_shrieker") { continue }
+        let .Some((ticks, _)) = srv.stage8.shriekers.lookup(key) else { continue }
+        result.push(timer_entry("minecraft:sculk_shrieker", pos, ticks.to_i32(), 0))
+    }
+}
+
+priv fn resume_control_timer(mut srv: ServerState, tick: xb_blocks.LiveBlockTick) {
+    if tick.name.ends_with("_button") { restore_button_timer(mut srv, tick); return }
+    let pos = tick.pos
+    if !control_active(srv, srv.world.get_block(pos), tick.name) { return }
+    let key = pos.pack_long()
+    let wait = std.num.max(tick.delay, 0)
+    if tick.name == "minecraft:target" {
+        if !srv.stage6.target_reset.contains(key) {
+            srv.stage6.target_reset.insert(key, srv.tick + wait.to_u64())
+        }
+    } else if tick.name == "minecraft:composter" {
+        if !srv.stage6.composter_ready.contains(key) {
+            srv.stage6.composter_ready.insert(key, srv.tick + wait.to_u64())
+        }
+    } else {
+        let address = s10_dim_key(srv, pos)
+        if !srv.stage8.shriekers.contains(address) {
+            let warning = saved_warning(srv.stage6, pos)
+            let ticks = std.num.max(wait, 1).cast_unsigned()
+            srv.stage8.shriekers.insert(address, (ticks, warning))
+        }
+    }
+}
+
+// The listener data can contain an outstanding game event and references
+// to its source. Keep it intact when only the warning level changes.
+priv fn shrieker_matches(c: xb_nbt.NbtCompound, pos: xb_math.BlockPos) -> bool {
+    c.get_int("x") == .Some(pos.x) && c.get_int("y") == .Some(pos.y) && c.get_int("z") == .Some(pos.z)
+}
+
+priv fn shrieker_tag(state: Stage6State, pos: xb_math.BlockPos) -> Option<xb_nbt.NbtCompound> {
+    let .Some(rows) = state.shrieker_tags.get_view(pos.chunk_pos().pack_long()) else { return .None }
+    for i in 0..rows.len() {
+        if shrieker_matches(rows[i], pos) { return .Some(xb_nbt.clone_compound(rows[i])) }
+    }
+    .None
+}
+
+priv fn saved_warning(state: Stage6State, pos: xb_math.BlockPos) -> u8 {
+    let .Some(rows) = state.shrieker_tags.get_view(pos.chunk_pos().pack_long()) else { return 0u8 }
+    for i in 0..rows.len() {
+        if !shrieker_matches(rows[i], pos) { continue }
+        return std.num.clamp(rows[i].get_int("warning_level") ?? 0, 0, 4).to_u8()
+    }
+    0u8
+}
+
+priv fn store_shrieker(mut state: Stage6State, pos: xb_math.BlockPos, move tag: xb_nbt.NbtCompound) {
+    let key = pos.chunk_pos().pack_long()
+    let rows: Vec<xb_nbt.NbtCompound> = state.shrieker_tags.remove(key) ?? []
+    for i in 0..rows.len() {
+        if shrieker_matches(rows[i], pos) {
+            rows[i] = move tag
+            state.shrieker_tags.insert(key, move rows)
+            return
+        }
+    }
+    rows.push(move tag)
+    state.shrieker_tags.insert(key, move rows)
+}
+
+priv fn set_shrieker_warning(mut state: Stage6State, pos: xb_math.BlockPos, level: u8) {
+    let tag = shrieker_tag(state, pos) ?? xb_nbt.NbtCompound.new()
+    tag.put_str("id", "minecraft:sculk_shrieker")
+    tag.put_int("x", pos.x)
+    tag.put_int("y", pos.y)
+    tag.put_int("z", pos.z)
+    tag.put_int("warning_level", level.to_i32())
+    if !tag.contains("listener") { tag.put_compound("listener", xb_nbt.NbtCompound.new()) }
+    store_shrieker(mut state, pos, move tag)
+}
+
+priv fn control_replaced(mut srv: ServerState, pos: xb_math.BlockPos, old: str, next: str) {
+    if old == "minecraft:target" { let _ = srv.stage6.target_reset.remove(pos.pack_long()) }
+    if old == "minecraft:composter" { let _ = srv.stage6.composter_ready.remove(pos.pack_long()) }
+    if old == "minecraft:sculk_shrieker" {
+        let _ = srv.stage8.shriekers.remove(s10_dim_key(srv, pos))
+        let key = pos.chunk_pos().pack_long()
+        if srv.stage6.shrieker_tags.remove(key) is .Some(items) {
+            let remaining: Vec<xb_nbt.NbtCompound> = []
+            for item in move items {
+                if !shrieker_matches(item, pos) { remaining.push(move item) }
+            }
+            if !remaining.is_empty() { srv.stage6.shrieker_tags.insert(key, move remaining) }
+        }
+    }
+    if next == "minecraft:sculk_shrieker" { set_shrieker_warning(mut srv.stage6, pos, 0u8) }
+}
+
+priv fn unload_control_queue(mut timers: Map<i64, u64>, owner: xb_math.ChunkPos) {
+    if timers.is_empty() { return }
+    let gone: Vec<i64> = []
+    for k in timers.keys_view() {
+        if xb_math.BlockPos.unpack_long(k).chunk_pos() == owner { gone.push(k) }
+    }
+    for k in gone { let _ = timers.remove(k) }
+}
+
+priv fn unload_control_timers(mut srv: ServerState, owner: xb_math.ChunkPos) {
+    unload_control_queue(mut srv.stage6.target_reset, owner)
+    unload_control_queue(mut srv.stage6.composter_ready, owner)
+    let _ = srv.stage6.shrieker_tags.remove(owner.pack_long())
+    if srv.stage8.shriekers.is_empty() { return }
+    let gone: Vec<S10DimKey> = []
+    for k in srv.stage8.shriekers.keys_view() {
+        if k.dim == srv.active_dim && xb_math.BlockPos.unpack_long(k.pos).chunk_pos() == owner { gone.push(k) }
+    }
+    for k in gone { let _ = srv.stage8.shriekers.remove(k) }
+}

@@ -1,0 +1,121 @@
+/// Update only faces bordering the changed tree, in axis order. A
+/// hanging vine can lose support above while a neighboring branch grows.
+/// Each pass sees earlier edits but does not remove an entire column.
+namespace xb_worldgen
+
+priv fn trim_tree_vine(mut r:Region3x3,arena:StateProviderArena,at:xb_math.BlockPos) {
+    let first = r.resolver.vine_states.0
+    let last = r.resolver.vine_states.1
+    if last-first!=31 { return }
+    let bits: [u32;6] = [0,2,8,4,1,16]
+    let p = at
+    {
+        let old = sc_read(r,p)
+        if old<first || old>last { return }
+        let faces = last-old
+        let above = sc_read(r,p.offset(0,1,0))
+        let hanging = if above>=first && above<=last { last-above } else { 0u32 }
+        for d in 1u8..6u8 {
+            let mask = bits[d.to_u64()]
+            if (faces&mask)==0 || (d!=1 && (hanging&mask)!=0) { continue }
+            let q = sc_side(p,d)
+            let id = sc_read(r,q)
+            if id.to_u64()>=arena.support_faces.len() || !r.is_in_bounds(q.x,q.y,q.z) { continue }
+            if (arena.support_faces[id.to_u64()] & (1u8<<(d^1)))==0 { faces ^= mask }
+        }
+        if faces==last-old { return }
+        let _ = r.set_block(p.x,p.y,p.z,if faces==0 { r.resolver.blocks.air } else { last-faces })
+    }
+}
+
+priv fn queue_tree_edge(
+    r:Region3x3, p:xb_math.BlockPos, axis:u64, mut pending:Vec<u64>,
+) {
+    if !r.is_in_bounds(p.x,p.y,p.z) { return }
+    let x = (p.x-r.center_cx*16+16).to_u64()
+    let z = (p.z-r.center_cz*16+16).to_u64()
+    pending.push((axis<<24) | ((p.y-r.min_y).to_u64()<<12) | (z<<6) | x)
+}
+
+priv fn tree_neighbors(
+    mut r:Region3x3,arena:StateProviderArena,sites:[xb_math.BlockPos],mut pending:Vec<u64>,
+) {
+    for p in sites {
+        let below = r.get_block(p.x,p.y-1,p.z)
+        // A boulder placed between two owners can take away the soil
+        // under a fern. A later leaf above it also updates that plant.
+        let lower = ground_rule(arena.flora.view_of(),below)
+        if ((lower & GROUND_LOWER)!=0 && sc_read(r,p)!=below-1) ||
+            ((lower & GROUND_PLANT)!=0 && (lower & GROUND_UPPER)==0 &&
+             !ground_supported(arena.flora.view_of(),lower,r.get_block(p.x,p.y-2,p.z))) {
+            let _ = r.set_block(p.x,p.y-1,p.z,r.resolver.blocks.air)
+        }
+        let above = r.get_block(p.x,p.y+1,p.z)
+        let rule = ground_rule(arena.flora.view_of(),above)
+        if (rule&GROUND_UPPER)!=0 && sc_read(r,p)!=above+1 {
+            let _ = r.set_block(p.x,p.y+1,p.z,r.resolver.blocks.air)
+        }
+        let lower_grass = r.resolver.tall_seagrass
+        let upper_grass = r.resolver.tall_seagrass_upper
+        if lower_grass != 0 && upper_grass != 0 {
+            if below == lower_grass && sc_read(r,p) != upper_grass {
+                let _ = r.set_block(p.x,p.y-1,p.z,r.resolver.blocks.air)
+            }
+            if above == upper_grass && sc_read(r,p) != lower_grass {
+                let _ = r.set_block(p.x,p.y+1,p.z,r.resolver.blocks.air)
+            }
+        }
+        // A neighboring trunk can replace the lower part of a hanging
+        // strand and leave a new tip directly above the soil.
+        if arena.moss_tip!=0 && above==arena.moss_tip+1 {
+            let support = sc_read(r,p)
+            if support!=above && support!=arena.moss_tip {
+                let _=r.set_block(p.x,p.y+1,p.z,arena.moss_tip)
+            }
+        }
+        let stem = arena.propagule
+        if stem!=0 && below>=stem && below-stem<40 && ((below-stem)&4)==0 &&
+           !wg_matches_leaf_range(r.resolver.mangrove_leaves,sc_read(r,p)) {
+            let _ = r.set_block(p.x,p.y-1,p.z,r.resolver.blocks.air)
+        }
+        if moss_check(arena,below,MOSS_CARPET) { tree_carpet_edge(mut r,arena,p.offset(0,-1,0),below) }
+        if moss_check(arena,above,MOSS_CARPET) { tree_carpet_edge(mut r,arena,p.offset(0,1,0),above) }
+        if r.resolver.is_vine(below) { queue_tree_edge(r,p.offset(0,-1,0),1,mut pending) }
+        if wall_offset(arena,below)!=0 { tree_wall(mut r,arena,p.offset(0,-1,0),below,1) }
+        for d in 2u8..6u8 {
+            let q = sc_side(p,d)
+            let old = sc_read(r,q)
+            let adjacent = ground_rule(arena.flora.view_of(),old)
+            if (adjacent & GROUND_PLANT) != 0 {
+                let floor = sc_read(r,q.offset(0,-1,0))
+                let supported = if (adjacent & GROUND_UPPER) != 0 {
+                    floor == old + 1
+                } else { ground_supported(arena.flora.view_of(),adjacent,floor) }
+                if !supported { let _ = r.set_block(q.x,q.y,q.z,r.resolver.blocks.air) }
+            }
+            if r.resolver.is_vine(old) { queue_tree_edge(r,q,if d<4 { 0u64 } else { 2u64 },mut pending) }
+            if moss_check(arena,old,MOSS_CARPET) { tree_carpet_edge(mut r,arena,q,old) }
+            if wall_offset(arena,old)!=0 { tree_wall(mut r,arena,q,old,d^1) }
+            else { tree_fence(mut r,arena,q,old,d^1) }
+        }
+    }
+}
+
+priv fn tree_edge_updates(
+    mut r:Region3x3,arena:StateProviderArena,logs:[xb_math.BlockPos],foliage:[xb_math.BlockPos],
+) {
+    if arena.flora.is_empty() && arena.support_faces.is_empty() { return }
+    let pending: Vec<u64> = []
+    tree_neighbors(mut r,arena,logs,mut pending)
+    tree_neighbors(mut r,arena,foliage,mut pending)
+    pending.sort()
+    let prev = std.u64.MAX
+    for k in pending {
+        if k==prev { continue }
+        prev = k
+        let x = r.center_cx*16-16+(k&63).to_i32()
+        let z = r.center_cz*16-16+((k>>6)&63).to_i32()
+        let y = r.min_y+((k>>12)&4095).to_i32()
+        trim_tree_vine(mut r,arena,xb_math.BlockPos.new(x,y,z))
+    }
+}

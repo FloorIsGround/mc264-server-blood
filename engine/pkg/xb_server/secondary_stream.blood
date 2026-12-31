@@ -1,0 +1,514 @@
+/// Secondary dimensions share the runtime's task budget with the Overworld.
+/// Each retains a distinct immutable density graph and bounded neighborhood.
+namespace xb_server
+
+priv const SECONDARY_BATCH: u64 = 9
+// Leave headroom for a final column, game simulation and networking.
+// Batches are generated ahead while the tick owner consumes a bounded tail.
+priv const SECONDARY_COMMIT_NS: u64 = 22_000_000
+
+priv struct DimSource {
+    model: xb_worldgen.VanillaWorldGenerator,
+    memo: xb_worldgen.TerrainMemo,
+}
+
+priv struct DimRequest {
+    outing: Option<BamOuting> = .None,
+    code: u8,
+    positions: Vec<xb_math.ChunkPos>,
+    root: str,
+    seed: i64,
+    initial: Option<DimSource>,
+    light: Option<xb_light.LightEngine>,
+    region_dir: Option<str> = .None,
+}
+
+priv struct DimReply {
+    outing: Option<BamOuting> = .None,
+    dest: Option<xb_math.BlockPos> = .None,
+    code: u8,
+    results: Vec<S9PreparedChunk>,
+    saved: Vec<xb_anvil.LoadedChunkRecord> = [],
+    errors: Vec<xb_math.ChunkPos> = [],
+    first: Option<xb_worldgen.VanillaWorldGenerator>,
+    failed: bool,
+}
+
+priv struct DimWorker {
+    source: DimSource,
+    light: xb_light.LightEngine,
+}
+
+priv struct SecondaryGen {
+    queued: Option<BamOuting> = .None,
+    direct: Map<u8, DimSource> = Map.new(),
+    initialized: Set<u8> = Set.new(),
+    failed: Set<u8> = Set.new(),
+    cursor: u64 = 0,
+    // player_dims can already point at the new world on respawn.
+    viewer_world: Map<u64, u8> = Map.new(),
+    released: Set<S10DimKey> = Set.new(),
+    working: u8 = 0,
+    superseded: Set<i64> = Set.new(),
+    generated: [u64; 2] = [0; 2],
+    restored: [u64; 2] = [0; 2],
+    stale: u64 = 0,
+    init_ns: u64 = 0,
+    io_ns: u64 = 0,
+    light_ns: u64 = 0,
+    sync_ns: u64 = 0,
+    notify_ns: u64 = 0,
+    batch_ns: u64 = 0,
+    peak_batch_ns: u64 = 0,
+    peak_light_ns: u64 = 0,
+    pending_code: u8 = 0,
+    pending_light: Vec<S9PreparedChunk> = [],
+    pending_keys: Set<S10DimKey> = Set.new(),
+    deferred: u64 = 0,
+    carry_ticks: u64 = 0,
+}
+
+/// Cumulative tick-thread work, plus worst batch and worst single light commit.
+pub fn secondary_times(stage: Stage9State) -> [u64; 8] {
+    let info = stage.secondary
+    [info.init_ns / 1000, info.io_ns / 1000, info.light_ns / 1000, info.sync_ns / 1000,
+     info.notify_ns / 1000, info.batch_ns / 1000, info.peak_batch_ns / 1000, info.peak_light_ns / 1000]
+}
+
+priv fn dim_uses_dataset(srv: ServerState, code: u8) -> bool {
+    code >= 1 && code <= 2 && srv.stage9.enabled && srv.stage9.vanilla_gen.is_some()
+        && srv.config.vanilla_data_dir.is_some() && !srv.stage9.secondary.failed.contains(code)
+}
+
+// Save workers only need the state palette. A dimension worker also
+// builds generation predicates, including face support and wall shapes.
+priv fn clone_generation_registry(blocks: xb_data.BlockRegistry) -> xb_data.BlockRegistry {
+    let copy = clone_block_registry(blocks)
+    copy.shapes = blocks.shapes.duplicate()
+    copy
+}
+
+priv fn dim_load_data(
+    root: str, seed: i64, code: u8, blocks: xb_data.BlockRegistry,
+) -> Option<DimSource> needs { std.sys.Fs } {
+    let resolver = xb_worldgen.BlockStateResolver.from_registry(move clone_generation_registry(blocks))
+    let kind: xb_worldgen.DimensionKind = if code == 1 { .Nether } else { .TheEnd }
+    let .Ok(model) = try xb_worldgen.VanillaWorldGenerator.load(
+        root, seed, kind, xb_worldgen.WorldgenConfig.vanilla(), move resolver,
+    ) else { return .None }
+    .Some(DimSource { model, memo: xb_worldgen.TerrainMemo.streaming() })
+}
+
+// Some block interactions, especially building the exit pad of a portal,
+// require the destination immediately. Keep that path consistent with travel.
+priv fn dim_fill_direct(mut srv: ServerState, code: u8, pos: xb_math.ChunkPos) -> bool needs { std.sys.Fs } {
+    if !dim_uses_dataset(srv, code) { return false }
+    let .Some(root) = srv.config.vanilla_data_dir else { return false }
+    let .Some(registry) = srv.block_registry else { return false }
+    let src = if srv.stage9.secondary.direct.remove(code) is .Some(existing) {
+        move existing
+    } else {
+        let .Some(loaded) = dim_load_data(root, srv.stage9.seed, code, registry) else {
+            let _ = srv.stage9.secondary.failed.insert(code)
+            srv.log_line("Secondary data unavailable for dimension $code. Using the fallback generator")
+            return false
+        }
+        move loaded
+    }
+    let cache = std.sync.Mutex.new(move src.memo)
+    let scratch = xb_worldgen.VanillaChunkScratch.new(src.model.data)
+    let gc = xb_worldgen.generate_with_neighbors(src.model.data, src.model.seed, src.model.dim,
+        src.model.config, mut scratch, cache, pos.x, pos.z)
+    let memo = std.sync.Mutex.into_inner(move cache)
+    srv.stage9.secondary.direct.insert(code, DimSource { model: move src.model, memo })
+    let col = move gc.chunk
+    col.dirty = false
+    use_registry_biomes(mut col, srv.gen_biome_ids.view_of())
+    srv.world.insert_chunk(move col)
+    s9_record_springs(mut srv.stage6, pos, move gc.open_springs)
+    s9_attach_rooms(mut srv, pos, gc.dungeon_markers.view_of())
+    s9_attach_bastion_mobs(mut srv, pos, gc.bastion_mobs.view_of())
+    s9_attach_city(mut srv, pos, gc.village_mobs.view_of())
+    srv.stage9.secondary.generated[code.to_u64() - 1] += 1
+    true
+}
+
+priv fn prepare_secondary(
+    work: DimWorker, cache: view std.sync.Mutex<xb_worldgen.TerrainMemo>,
+    positions: [xb_math.ChunkPos], ids: [u32], width: u64,
+) -> Vec<S9PreparedChunk> needs { std.tasks.Tasks } {
+    let n = positions.len()
+    cache.with { mut m => for pos in positions { m.admit(pos) } }
+    let w = std.num.min(n, width)
+    if w <= 1 {
+        return s9_generate_slice_vanilla(.None, cache, work.source.model, work.light, ids, positions, 0, n)
+    }
+    let flights = xb_worldgen.TerrainSharing.new(3)
+    let slices = std.tasks.for_n_bounded(w, w) { index =>
+        let lo = (n * index) / w
+        let hi = (n * (index + 1)) / w
+        s9_generate_slice_vanilla(.Some(flights), cache, work.source.model, work.light, ids, positions, lo, hi)
+    }
+    flights.release()
+    let out: Vec<S9PreparedChunk> = Vec.with_capacity(n)
+    for group in move slices {
+        for item in move group { out.push(move item) }
+    }
+    out
+}
+
+priv fn generate_secondary(
+    pool: GenPool, mut workers: Map<u8, DimWorker>, move request: DimRequest, width: u64,
+) -> Option<DimReply> needs { std.tasks.Tasks, std.sys.Fs } {
+    let code = request.code
+    let first: Option<xb_worldgen.VanillaWorldGenerator> = .None
+    let worker = if workers.remove(code) is .Some(existing) {
+        move existing
+    } else {
+        let .Some(light) = request.light else { return .None }
+        let source = if request.initial is .Some(warm) {
+            move warm
+        } else {
+            let .Some(blocks) = pool.decoder.blocks else { return .None }
+            let .Some(loaded) = dim_load_data(request.root, request.seed, code, blocks) else { return .None }
+            first = .Some(loaded.model.clone())
+            move loaded
+        }
+        DimWorker { source, light }
+    }
+    let saved: Vec<xb_anvil.LoadedChunkRecord> = []
+    let errors: Vec<xb_math.ChunkPos> = []
+    let missing: Vec<xb_math.ChunkPos> = []
+    let blocks: Option<view xb_data.BlockRegistry> = match pool.decoder.blocks {
+        .Some(reg) => .Some(reg),
+        .None => .None,
+    }
+    let cache = std.sync.Mutex.new(std.mem.replace(mut worker.source.memo, xb_worldgen.TerrainMemo.new()))
+    let dest: Option<xb_math.BlockPos> = .None
+    if request.outing is .Some(route) {
+        dest = xb_worldgen.bastion_destination(worker.source.model, cache, route.near)
+        if dest is .Some(p) { request.positions.push(p.chunk_pos()) }
+    }
+    for pos in request.positions {
+        if request.region_dir is .Some(dir) {
+            let stored = xb_anvil.read_region_payload(dir, pos) catch {
+                _ => { errors.push(pos); .None },
+            }
+            if stored is .Some(slot) {
+                let decoded = try xb_anvil.decode_stored_chunk(pos, slot, blocks, pool.decoder.biomes.view_of())
+                if decoded is .Ok(record) && dim_record_fits(pos, record) {
+                    if xb_anvil.status_has_blocks(record.status) {
+                        saved.push(move record)
+                        continue
+                    }
+                } else {
+                    errors.push(pos)
+                }
+            }
+        }
+        missing.push(pos)
+    }
+    let results: Vec<S9PreparedChunk> = if missing.is_empty() { [] } else {
+        prepare_secondary(worker, cache, missing.view_of(), pool.gen_biome_ids.view_of(), width)
+    }
+    worker.source.memo = std.sync.Mutex.into_inner(move cache)
+    workers.insert(code, move worker)
+    .Some(DimReply { code, results, first, failed: false, saved, errors, outing: request.outing, dest })
+}
+
+pub fn GenPool.run_secondary(pool: GenPool, requested: u64) needs { std.tasks.Tasks, std.sys.Fs } {
+    let width = s9_worker_count(std.tasks.Tasks.width(), requested)
+    let workers: Map<u8, DimWorker> = Map.new()
+    loop {
+        let request = pool.secondary_in.recv() ?? { break }
+        let code = request.code
+        let outing = request.outing
+        let reply = generate_secondary(pool, mut workers, move request, width)
+            ?? DimReply { code, results: [], first: .None, failed: true, outing }
+        if pool.secondary_out.send(move reply) is .Err(_) { break }
+    }
+    std.sync.Channel.close(pool.secondary_out)
+}
+
+priv fn dim_wanted(srv: ServerState, code: u8, pos: xb_math.ChunkPos) -> bool {
+    for cid in srv.play_conns.items_view() {
+        if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != code { continue }
+        if srv.stage10.dim_streamer.get_player_view(cid) is .Some(p) {
+            if xb_world_sim.stream_contains(p.center, p.view_distance, pos) { return true }
+        }
+    }
+    false
+}
+
+priv fn dim_retained(srv: ServerState, code: u8, pos: xb_math.ChunkPos) -> bool {
+    let key = pos.pack_long()
+    if s10_dim_chunk_ticketed(srv, dim_of_code(code), key) { return true }
+    if srv.stage7.forced_chunks.get_view(code.to_i64()) is .Some(keys) && keys.contains(key) { return true }
+    return dim_wanted(srv, code, pos)
+}
+
+// Disconnection has no filesystem capability. Recheck all outstanding
+// positions on the next tick, after a viewer has installed their new window.
+priv fn dim_finish_departures(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTransport } {
+    if srv.stage9.secondary.released.is_empty() { return }
+    let nether: Vec<i64> = []
+    let end: Vec<i64> = []
+    for item in srv.stage9.secondary.released.items_view() {
+        let pos = xb_math.ChunkPos.unpack_long(item.pos)
+        if !dim_has_chunk(srv, item.dim, pos) || dim_retained(srv, item.dim, pos) { continue }
+        if item.dim == 1 { nether.push(item.pos) } else { end.push(item.pos) }
+    }
+    srv.stage9.secondary.released.clear()
+    dim_unload_chunks(mut srv, .Nether, nether.view_of())
+    dim_unload_chunks(mut srv, .TheEnd, end.view_of())
+}
+
+pub fn secondary_pacing(stage: Stage9State) -> (u64, u64) {
+    (stage.secondary.deferred, stage.secondary.carry_ticks)
+}
+
+priv fn dim_commit_columns(
+    mut srv: ServerState, code: u8, move results: Vec<S9PreparedChunk>, timer: std.time.Timer,
+    carried: bool,
+) needs { std.sys.Fs, std.sys.Clock, xb_net.NetTransport } {
+    let dim = dim_of_code(code)
+    let made_progress = false
+    for item in move results {
+        let pos = item.pos
+        let key = S10DimKey { dim: code, pos: pos.pack_long() }
+        let stale = if carried {
+            !srv.stage9.secondary.pending_keys.contains(key)
+        } else {
+            srv.stage9.secondary.superseded.contains(key.pos)
+        }
+        if carried { let _ = srv.stage9.secondary.pending_keys.remove(key) }
+        if stale || !dim_retained(srv, code, pos) || dim_has_chunk(srv, code, pos) {
+            srv.stage9.secondary.stale += 1
+            continue
+        }
+        if made_progress && timer.elapsed_ns() >= SECONDARY_COMMIT_NS {
+            let _ = srv.stage9.secondary.pending_keys.insert(key)
+            srv.stage9.secondary.pending_code = code
+            srv.stage9.secondary.pending_light.push(move item)
+            if !carried { srv.stage9.secondary.deferred += 1 }
+            continue
+        }
+        made_progress = true
+        if dim_enter(mut srv, dim) {
+            // Decoration touched the scratch copy. Only later simulation
+            // or player edits require a persistent rewrite.
+            item.gc.chunk.dirty = false
+            srv.world.insert_chunk(move item.gc.chunk)
+            s9_record_springs(mut srv.stage6, pos, move item.gc.open_springs)
+            s9_attach_rooms(mut srv, pos, item.gc.dungeon_markers.view_of())
+            s9_attach_bastion_mobs(mut srv, pos, item.gc.bastion_mobs.view_of())
+            s9_attach_city(mut srv, pos, item.gc.village_mobs.view_of())
+            let start = timer.elapsed_ns()
+            srv.light.commit_seed(srv.world, pos, move item.light_seed)
+            let after = timer.elapsed_ns()
+            srv.stage9.secondary.light_ns += after - start
+            srv.stage9.secondary.peak_light_ns = std.num.max(srv.stage9.secondary.peak_light_ns, after - start)
+            let changes = srv.light.take_dirty_chunks()
+            for update in changes {
+                if update.pos != pos { send_light_update_to_viewers(mut srv, update) }
+            }
+            let notified = timer.elapsed_ns()
+            srv.stage9.secondary.notify_ns += notified - after
+            s9_preindex_chunk_tracking(mut srv, pos)
+            game_event_index_chunk(mut srv, pos)
+            dim_leave(mut srv)
+            persistence_on_chunk_loaded(mut srv, dim, pos)
+            srv.stage9.secondary.sync_ns += timer.elapsed_ns() - notified
+            srv.stage9.secondary.generated[code.to_u64() - 1] += 1
+        }
+    }
+}
+
+priv fn dim_note_elapsed(mut state: SecondaryGen, total: u64) {
+    state.batch_ns += total
+    state.peak_batch_ns = std.num.max(state.peak_batch_ns, total)
+}
+
+priv fn dim_finish_light(mut srv: ServerState) needs { std.sys.Fs, std.sys.Clock, xb_net.NetTransport } {
+    let code = srv.stage9.secondary.pending_code
+    let batch = std.mem.replace(mut srv.stage9.secondary.pending_light, [])
+    srv.stage9.secondary.pending_code = 0
+    srv.stage9.secondary.carry_ticks += 1
+    let timer = std.time.Timer.start()
+    dim_commit_columns(mut srv, code, move batch, timer, true)
+    dim_note_elapsed(mut srv.stage9.secondary, timer.elapsed_ns())
+}
+
+priv fn dim_commit_batch(mut srv: ServerState, move reply: DimReply) needs { std.sys.Fs, std.sys.Clock, xb_net.NetTransport } {
+    let timer = std.time.Timer.start()
+    let code = reply.code
+    let dim = dim_of_code(code)
+    srv.stage9.secondary.working = 0
+    if reply.outing is .Some(trip) { bam_finish_outing(mut srv, trip, reply) }
+    if reply.failed {
+        let _ = srv.stage9.secondary.failed.insert(code)
+        srv.log_line("Secondary data unavailable for dimension $code. Using the fallback generator")
+        return
+    }
+    if reply.first is .Some(model) {
+        if !srv.stage9.secondary.direct.contains(code) {
+            srv.stage9.secondary.direct.insert(code, DimSource { model, memo: xb_worldgen.TerrainMemo.streaming() })
+        }
+    }
+    for pos in reply.errors {
+        // An intervening direct write took ownership of this coordinate.
+        if srv.stage9.secondary.superseded.contains(pos.pack_long()) { continue }
+        persistence_mark_unreadable(mut srv, dim, pos)
+        srv.log_line("Unreadable ${s10_dim_name(dim)} region entry at (${pos.x},${pos.z}). Preserving stored data")
+    }
+    let first_ns = timer.elapsed_ns()
+    srv.stage9.secondary.init_ns += first_ns
+    for record in move reply.saved {
+        let pos = record.chunk.pos
+        if !dim_retained(srv, code, pos) || dim_has_chunk(srv, code, pos)
+            || srv.stage9.secondary.superseded.contains(pos.pack_long()) {
+            srv.stage9.secondary.stale += 1
+            continue
+        }
+        if dim_take_record(mut srv, dim, pos, move record) {
+            if dim_enter(mut srv, dim) {
+                s9_preindex_chunk_tracking(mut srv, pos)
+                game_event_index_chunk(mut srv, pos)
+                dim_leave(mut srv)
+            }
+            srv.stage9.secondary.restored[code.to_u64() - 1] += 1
+        }
+    }
+    srv.stage9.secondary.io_ns += timer.elapsed_ns() - first_ns
+    dim_commit_columns(mut srv, code, move reply.results, timer, false)
+    srv.stage9.secondary.superseded.clear()
+    dim_note_elapsed(mut srv.stage9.secondary, timer.elapsed_ns())
+}
+
+// Scan only the head of each viewer's queue. A dimension change or a
+// cancelled view cannot force us to retain already obsolete results.
+priv fn dim_pending_batch(srv: ServerState, cid: u64, code: u8) -> Vec<xb_math.ChunkPos> {
+    let found: Vec<xb_math.ChunkPos> = []
+    if !viewer_requests_terrain(srv, cid) { return found }
+    let .Some(p) = srv.stage10.dim_streamer.get_player_view(cid) else { return found }
+    let n = p.pending_send.len()
+    let fresh = p.view_distance >= 2 && srv.stage10.dim_streamer.player_count() == 1
+        && p.motion_x[0] + p.motion_x[1] + p.motion_x[2] == 0
+        && p.motion_z[0] + p.motion_z[1] + p.motion_z[2] == 0
+    let limit = if fresh { 32u64 } else { SECONDARY_BATCH * 2 }
+    for i in 0..std.num.min(n, limit) {
+        let pos = p.pending_send[n - i - 1]
+        if dim_has_chunk(srv, code, pos) { continue }
+        if srv.stage9.secondary.pending_keys.contains(S10DimKey { dim: code, pos: pos.pack_long() }) { continue }
+        found.push(pos)
+        if !fresh && found.len() == SECONDARY_BATCH { break }
+    }
+    if fresh && found.len() > 1 {
+        xb_worldgen.DecorationWave.for_view(p.center, p.wide_tickets).order(mut found)
+        if found.len() > SECONDARY_BATCH { found.truncate(SECONDARY_BATCH) }
+    }
+    found
+}
+
+priv fn dim_schedule_batch(
+    mut srv: ServerState, pool: GenPool, code: u8, candidates: [xb_math.ChunkPos],
+) needs { std.sys.Fs } {
+    let dim = dim_of_code(code)
+    let storage_dir: Option<str> = if srv.anvil is .Some(store) {
+        let .Ok(layout) = try xb_anvil.WorldLayout.resolve(store.root_dir) else {
+            // A temporary filesystem failure must not silently replace saved data.
+            return
+        }
+        .Some(layout.dim_dirs(code).region_dir)
+    } else { .None }
+    let positions: Vec<xb_math.ChunkPos> = []
+    for pos in candidates {
+        if storage_dir.is_none() && persistence_load_dim_chunk(mut srv, dim, pos) {
+            if dim_enter(mut srv, dim) {
+                s9_preindex_chunk_tracking(mut srv, pos)
+                game_event_index_chunk(mut srv, pos)
+                dim_leave(mut srv)
+            }
+            srv.stage9.secondary.restored[code.to_u64() - 1] += 1
+        } else {
+            positions.push(pos)
+        }
+    }
+    let outing: Option<BamOuting> = if code == 1 && candidates.is_empty() { srv.stage9.secondary.queued } else { .None }
+    if positions.is_empty() && outing.is_none() { return }
+    let first = !srv.stage9.secondary.initialized.contains(code)
+    let init: Option<DimSource> = .None
+    if first && srv.stage9.secondary.direct.remove(code) is .Some(src) {
+        init = .Some(DimSource { model: src.model.clone(), memo: move src.memo })
+        srv.stage9.secondary.direct.insert(code, DimSource { model: move src.model, memo: xb_worldgen.TerrainMemo.streaming() })
+    }
+    let light: Option<xb_light.LightEngine> = if first {
+        let engine = dim_new_light(srv, code)
+        engine.prepare_blocks = code == 1 && srv.config.worker_block_light
+        .Some(move engine)
+    } else { .None }
+    let root = match srv.config.vanilla_data_dir {
+        .Some(path) => path.clone(),
+        .None => return,
+    }
+    let request = DimRequest { code, positions, outing, seed: srv.stage9.seed, root, initial: move init, light, region_dir: move storage_dir }
+    if pool.secondary_in.try_send(move request) is .Ok(()) {
+        srv.stage9.secondary.working = code
+        if outing.is_some() { srv.stage9.secondary.queued = .None }
+        let _ = srv.stage9.secondary.initialized.insert(code)
+    }
+}
+
+priv fn pump_secondary(mut srv: ServerState, pool: GenPool) needs { std.sys.Fs, std.sys.Clock, xb_net.NetTransport } {
+    if srv.stage9.secondary.pending_code != 0 {
+        dim_finish_light(mut srv)
+        // Leave at most one complete reply in the channel for the next
+        // tick. The worker can run while the previous columns are applied.
+        if srv.stage9.secondary.working != 0 { return }
+    } else if srv.stage9.secondary.working != 0 {
+        let .Ok(reply) = pool.secondary_out.try_recv() else { return }
+        dim_commit_batch(mut srv, move reply)
+    }
+    let n = srv.play_conns.len()
+    let have_view = n > 0 && srv.stage10.dim_streamer.player_count() > 0
+    if !srv.stage10.doorways.pending.is_empty() && (!have_view || !srv.stage10.doorways.yield_view) {
+        for i in 0u8..2u8 {
+            let code = if i == 0 { srv.stage10.doorways.next } else { 3u8 - srv.stage10.doorways.next }
+            if !dim_uses_dataset(srv, code) { continue }
+            let priority = door_batch(srv, code, SECONDARY_BATCH)
+            if priority.is_empty() { continue }
+            srv.stage10.doorways.next = 3u8 - code
+            srv.stage10.doorways.yield_view = have_view
+            dim_schedule_batch(mut srv, pool, code, priority.view_of())
+            return
+        }
+    }
+    srv.stage10.doorways.yield_view = false
+    if srv.stage9.secondary.queued is .Some(trip) {
+        if dim_uses_dataset(srv, 1) && srv.play_conns.contains(trip.cid) && srv.tick <= trip.token + 320 {
+            let empty: Vec<xb_math.ChunkPos> = []
+            dim_schedule_batch(mut srv, pool, 1, empty.view_of())
+            if srv.stage9.secondary.working != 0 { return }
+        }
+        srv.stage9.secondary.queued = .None
+    }
+    if !have_view { return }
+    let start = srv.stage9.secondary.cursor % n
+    for step in 0..n {
+        let index = (start + step) % n
+        let cid = srv.play_conns.items_view()[index]
+        let dim = stage10_player_dim(srv.stage10, cid)
+        let code = s8_dim_to_u8(dim)
+        if !dim_uses_dataset(srv, code) || chunk_send_budget(srv, cid) == 0 { continue }
+        let candidates = dim_pending_batch(srv, cid, code)
+        if candidates.is_empty() { continue }
+        srv.stage9.secondary.cursor = (index + 1) % n
+        dim_schedule_batch(mut srv, pool, code, candidates.view_of())
+        return
+    }
+}
+
+pub fn secondary_counts(state: Stage9State) -> (u64, u64, u64, u64, u64) {
+    (state.secondary.generated[0], state.secondary.generated[1], state.secondary.restored[0],
+        state.secondary.restored[1], state.secondary.stale)
+}

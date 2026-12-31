@@ -1,0 +1,185 @@
+namespace xb_server
+
+// These synthetic identities only exist in the deterministic loopback lab.
+// The native session peer exercises the actual stock wire codec separately.
+priv const MATCHED_PROFILE: str = "{\"name\":\"VerifiedGuest\",\"id\":\"234567890abcdef1234567890abcdef1\",\"properties\":[{\"name\":\"textures\",\"value\":\"abc\",\"signature\":\"xyz\"}]}"
+
+priv fn sample_profile(text: str) -> xb_net.ProfileReply {
+    .Ready(std.bytes.of_str(text))
+}
+
+priv struct VerificationTape {
+    responses: u64 = 0
+    acknowledgements: u64 = 0
+}
+
+priv layer OnlineFixture(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    tape: std.sync.Shared<std.sync.Mutex<VerificationTape>>,
+    mode: u8,
+): xb_net.NetTransport {
+    fn local_port() -> u16 { 45000 }
+    fn conn_count() -> u64 {
+        provide { xb_net.NetTransport.Loopback(hub) } { xb_net.NetTransport.conn_count() }
+    }
+    fn poll_events(timeout_ns: Option<u64>, mut out: Vec<xb_net.NetEvent>) -> u64 fails { xb_net.NetError } {
+        provide { xb_net.NetTransport.Loopback(hub) } { xb_net.NetTransport.poll_events(timeout_ns, mut out)? }
+    }
+    fn send_frame(id: xb_net.ConnId, payload: [u8]) fails { xb_net.NetError } {
+        provide { xb_net.NetTransport.Loopback(hub) } { xb_net.NetTransport.send_frame(id, payload)? }
+    }
+    fn set_compression(id: xb_net.ConnId, threshold: i32) fails { xb_net.NetError } {
+        provide { xb_net.NetTransport.Loopback(hub) } { xb_net.NetTransport.set_compression(id, threshold)? }
+    }
+    fn disconnect(id: xb_net.ConnId, reason: str) {
+        provide { xb_net.NetTransport.Loopback(hub) } { xb_net.NetTransport.disconnect(id, reason) }
+    }
+    fn shutdown() {
+        provide { xb_net.NetTransport.Loopback(hub) } { xb_net.NetTransport.shutdown() }
+    }
+    fn begin_online(_id: xb_net.ConnId, player: str, address: str) -> Option<Vec<u8>> {
+        if player != "VerifiedGuest" || address != "127.0.0.1" { return .None }
+        .Some(std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(52)))
+    }
+    fn submit_key(_id: xb_net.ConnId, key: [u8], tag: [u8]) -> bool {
+        mode != 1 && key.len() == 44 && tag.len() == 32
+    }
+    fn poll_profile(_id: xb_net.ConnId) -> xb_net.ProfileReply {
+        let n = std.sync.Shared.with_mutex(tape) { mut t =>
+            t.responses += 1
+            t.responses
+        }
+        if n == 1 { return .Pending }
+        if mode == 2 { return .Rejected }
+        if mode == 3 { return .Unavailable }
+        if mode == 4 { return sample_profile("{\"name\":\"Different\",\"id\":\"234567890abcdef1234567890abcdef1\"}") }
+        sample_profile(MATCHED_PROFILE)
+    }
+    fn activate_stream(_id: xb_net.ConnId) -> bool {
+        std.sync.Shared.with_mutex(tape) { mut t => t.acknowledgements += 1 }
+        mode != 5
+    }
+}
+
+priv fn login_course(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>, mode: u8,
+) needs { xb_net.NetTransport, xb_plugins.HotLoader, std.sys.Fs } fails { xb_proto.ProtoError } {
+    let cfg = ServerConfig.default()
+    cfg.online_mode = true
+    cfg.joining.bind_address = true
+    cfg.joining.server_session = xb_proto.Uuid.new(71, 95)
+    let srv = ServerState.minimal(move cfg)
+    let c = xb_net.client_connect(hub, "127.0.0.1:45000")
+    let w = xb_proto.PacketWriter.new()
+    xb_proto.Intention { protocol_version: 779, server_address: "localhost", server_port: 25565,
+        next_state: xb_proto.INTENT_LOGIN }.encode(mut w)
+    send_c2s(hub, c, xb_proto.HANDSHAKE_SB_INTENTION, w)
+    w.clear()
+    xb_proto.Hello { name: "VerifiedGuest", uuid: xb_proto.Uuid.new(1, 2) }.encode(mut w)
+    send_c2s(hub, c, xb_proto.LOGIN_SB_HELLO, w)
+    step_tick(mut srv, .Some(0))
+    let greet = drain_s2c(hub, c)
+    assert greet.len() == 1
+    let (kind, reader) = read_pkt_id(greet[0].view_of())?
+    assert kind == xb_proto.LOGIN_CB_KEY && reader.remaining() == 61
+    let _ = reader.read_i64_be()?
+    assert reader.read_str(20)? == "server"
+    assert reader.read_byte_array(44)?.len() == 44
+    assert reader.read_bool()? && reader.is_empty()
+    assert srv.play_conns.is_empty()
+    w.clear()
+    w.write_byte_array([0u8; 44])
+    w.write_bytes([0u8; 32])
+    send_c2s(hub, c, xb_proto.LOGIN_SB_KEY, w)
+    step_tick(mut srv, .Some(0))
+    if mode == 1 {
+        assert xb_net.is_client_disconnected(hub, c) && srv.profile_queue.is_empty()
+        return
+    }
+    assert srv.profile_queue.len() == 1 && drain_s2c(hub, c).is_empty()
+    if mode == 6 { xb_net.client_close(hub, c) }
+    step_tick(mut srv, .Some(0))
+    assert srv.profile_queue.is_empty() && srv.play_conns.is_empty()
+    if mode == 6 {
+        assert !srv.sessions.contains(c.raw)
+        return
+    }
+    if mode >= 2 && mode <= 4 {
+        assert xb_net.is_client_disconnected(hub, c)
+        return
+    }
+    let waiting = drain_s2c(hub, c)
+    assert waiting.len() == 1 && waiting[0].len() == 2
+    assert waiting[0][0] == xb_proto.LOGIN_CB_APPLY_OPTIONS.to_u8() && waiting[0][1] == 1
+    send_c2s_empty(hub, c, xb_proto.LOGIN_SB_OPTIONS_APPLIED)
+    step_tick(mut srv, .Some(0))
+    if mode == 5 {
+        assert xb_net.is_client_disconnected(hub, c) && srv.play_conns.is_empty()
+        return
+    }
+    let final_packets = drain_s2c(hub, c)
+    assert final_packets.len() == 2 && final_packets[0][0] == xb_proto.LOGIN_CB_SETUP_COMPRESSION.to_u8()
+    let (login_id, frame) = read_pkt_id(final_packets[1].view_of())?
+    assert login_id == xb_proto.LOGIN_CB_LOGIN_FINISHED
+    let profile = xb_proto.LoginFinished.decode(mut frame)?
+    assert profile.uuid.to_dashed_str() == "23456789-0abc-def1-2345-67890abcdef1"
+    assert profile.session_id == xb_proto.Uuid.new(71, 95)
+    assert profile.name == "VerifiedGuest" && profile.properties.len() == 1
+    assert profile.properties[0].value == "abc" && profile.properties[0].signature == .Some("xyz")
+    assert profile.options == xb_proto.CONNECTION_OPT_COMPRESSION && frame.is_empty()
+    send_c2s_empty(hub, c, xb_proto.LOGIN_SB_LOGIN_ACKNOWLEDGED)
+    step_tick(mut srv, .Some(0))
+    let config = drain_s2c(hub, c)
+    assert has_packet_id(config.view_of(), xb_proto.CONFIG_CB_SELECT_KNOWN_PACKS)
+    w.clear()
+    w.write_varint(0)
+    send_c2s(hub, c, xb_proto.CONFIG_SB_SELECT_KNOWN_PACKS, w)
+    step_tick(mut srv, .Some(0))
+    assert has_packet_id(drain_s2c(hub, c).view_of(), xb_proto.CONFIG_CB_FINISH_CONFIGURATION)
+    send_c2s_empty(hub, c, xb_proto.CONFIG_SB_FINISH_CONFIGURATION)
+    step_tick(mut srv, .Some(0))
+    assert srv.play_conns.contains(c.raw)
+    let joined = drain_s2c(hub, c)
+    let (play_id, packet) = read_pkt_id(joined[0].view_of())?
+    assert play_id == xb_proto.PLAY_CB_LOGIN
+    let play = xb_proto.Login.decode(mut packet)?
+    assert play.online_mode && !play.enforces_secure_chat
+    xb_net.client_close(hub, c)
+    step_tick(mut srv, .Some(0))
+    assert srv.sessions.is_empty()
+}
+
+test "779 session negotiation waits for service and stream before accepting or denying login" {
+    for mode in 0u8..7u8 {
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let tape = std.sync.Shared.new_mutex(VerificationTape {})
+        let shared = hub.share()
+        let stats = tape.share()
+        let ok = provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, OnlineFixture(shared, stats, mode) } {
+            (try login_course(hub, mode)).is_ok()
+        }
+        let expected = if mode == 0 || mode == 5 { 1u64 } else { 0u64 }
+        let enabled = std.sync.Shared.with_mutex(tape) { mut t => t.acknowledgements }
+        std.sync.Shared.release_mutex(move stats)
+        std.sync.Shared.release_mutex(move shared)
+        std.sync.Shared.release_mutex(move tape)
+        std.sync.Shared.release_mutex(move hub)
+        assert ok && enabled == expected
+    }
+}
+
+test "779 session rejects invalid or mismatched profiles before assigning identity" {
+    let s = Session.new(xb_net.ConnId { raw: 1 }, "loopback")
+    s.name = "VerifiedGuest"
+    for body in [
+        "{}", "null", "{\"name\":\"VerifiedGuest\",\"id\":\"00000000000000000000000000000000\"}",
+        "{\"name\":\"BadName\",\"id\":\"234567890abcdef1234567890abcdef1\"}",
+        "{\"name\":\"VerifiedGuest\",\"id\":\"234567890abcdef1234567890abcdef1\",\"properties\":[{\"name\":\"bad\"}]}",
+        "{\"name\":\"VerifiedGuest\",\"id\":\"234567890abcdef1234567890abcdef1\",\"properties\":false}",
+    ] {
+        assert !verified_profile(mut s, std.bytes.of_str(body).view_of())
+        assert s.uuid == xb_proto.Uuid.nil() && s.properties.is_empty()
+    }
+    assert verified_profile(mut s, std.bytes.of_str(MATCHED_PROFILE).view_of())
+    assert s.properties[0].name == "textures"
+}

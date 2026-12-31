@@ -1,0 +1,198 @@
+/// Rigid room geometry comes from the operator's private 779 orientation
+/// index. The walls, cave clipping, random fixtures, portal, loot and
+/// silverfish spawner use the current terrain and the chunk's own stream.
+namespace xb_worldgen
+
+priv const SH_TABLE: str = "worldgen/stronghold-index.json"
+
+priv struct StrongholdRooms {
+    doors: Vec<Vec<i32>> = [],
+    rooms: Vec<Vec<i32>> = [],
+    bricks: [u32; 4] = [0; 4],
+    portal: u32 = 0,
+}
+
+priv fn sh_valid_table(rows: [Vec<i32>], count: u64, populated: u64, states: u64) -> bool {
+    if rows.len() != count { return false }
+    let used = 0u64
+    for row in rows {
+        if row.len() % 2 != 0 || row.len() > 2048 { return false }
+        if !row.is_empty() { used += 1 }
+        for j in 0..(row.len()/2) {
+            let offset = row[j*2]
+            let value = row[j*2+1].cast_unsigned()
+            let role = offset >> 15
+            if offset < 0 || role > 6 || (offset & 31) > 17 || ((offset >> 5) & 31) > 17 ||
+                ((offset >> 10) & 31) > 12 || (value & 65535).to_u64() >= states ||
+                (value >> 16).to_u64() >= states || ((value >> 16) != 0) != (role == 5) {
+                return false
+            }
+        }
+    }
+    used == populated
+}
+
+priv fn sh_rooms(root: str, dim: DimensionKind, res: BlockStateResolver) -> StrongholdRooms
+    needs { std.sys.Fs } fails { xb_worldgen_noise.WorldgenDataError } {
+    if dim != .Overworld { return StrongholdRooms {} }
+    let .Some(reg) = res.registry else { return StrongholdRooms {} }
+    let path = std.path.join(root, SH_TABLE)
+    let exists = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => fail xb_worldgen_noise.WorldgenDataError.Io("cannot read $path"),
+    }
+    if !exists { return StrongholdRooms {} }
+    let bytes = st_read_file_bytes(path, 1_048_576)?
+    let cursor = std.json.Cursor.new(bytes.view_of())
+    let doors = bast_matrix(cursor,"doors")?
+    let rooms = bast_matrix(cursor,"rooms")?
+    if !sh_valid_table(doors.view_of(),192,160,reg.state_count()) ||
+       !sh_valid_table(rooms.view_of(),768,144,reg.state_count()) {
+        fail xb_worldgen_noise.WorldgenDataError.Parse("invalid stronghold table")
+    }
+    let bricks = [res.resolve("minecraft:cracked_stone_bricks"),res.resolve("minecraft:mossy_stone_bricks"),
+                  res.resolve("minecraft:infested_stone_bricks"),res.resolve("minecraft:stone_bricks")]
+    StrongholdRooms { doors: move doors, rooms: move rooms, bricks, portal: res.resolve("minecraft:end_portal") }
+}
+
+priv struct StrongholdSlice {
+    piece: StrongholdPiece,
+    doors: Vec<i32>,
+    interior: Vec<i32>,
+}
+
+priv struct StrongholdWork {
+    step: i32,
+    bricks: [u32; 4],
+    portal: u32,
+    slices: Vec<StrongholdSlice>,
+}
+
+priv fn sh_slices(
+    data: VanillaPipelineData, cache: view std.sync.Mutex<TerrainMemo>, cx: i32, cz: i32,
+) -> Option<StrongholdWork> {
+    if data.shapes.rooms.is_empty() { return .None }
+    let parts = stronghold_near(data,cache,cx,cz,0)
+    if parts.is_empty() { return .None }
+    let slices: Vec<StrongholdSlice> = []
+    for p in parts {
+        let k = if p.kind == SH_START { SH_SPIRAL } else { p.kind }
+        let d = match p.dir { .North => 0u64, .East => 1u64, .South => 2u64, _ => 3u64 }
+        let doors = data.shapes.doors[(k*4+d)*4+p.door.to_u64()].clone()
+        let interior = data.shapes.rooms[(k*16+p.flags.to_u64())*4+d].clone()
+        slices.push(StrongholdSlice { piece: p, doors: move doors, interior: move interior })
+    }
+    .Some(StrongholdWork { step: data.rings.step, bricks: data.shapes.bricks, portal: data.shapes.portal, slices: move slices })
+}
+
+@inline
+priv fn sh_brick(bricks: [u32;4], mut rng: xb_rng.WorldgenRandom) -> u32 {
+    let v = rng.next_float()
+    if v < 0.2f32 { bricks[0] } else if v < 0.5f32 { bricks[1] }
+    else if v < 0.55f32 { bricks[2] } else { bricks[3] }
+}
+
+@inline
+priv fn sh_location(p: StrongholdPiece, x: i32, y: i32, z: i32) -> xb_math.BlockPos {
+    let b = p.box
+    let wy = b.min_y+y
+    match p.dir {
+        .East => xb_math.BlockPos.new(b.min_x+z,wy,b.min_z+x),
+        .West => xb_math.BlockPos.new(b.max_x-z,wy,b.min_z+x),
+        .North => xb_math.BlockPos.new(b.min_x+x,wy,b.max_z-z),
+        _ => xb_math.BlockPos.new(b.min_x+x,wy,b.min_z+z),
+    }
+}
+
+priv fn sh_shell(
+    mut r: Region3x3, p: StrongholdPiece, bricks: [u32;4], mut rng: xb_rng.WorldgenRandom,
+) {
+    if p.kind == SH_FILL { return }
+    let k = if p.kind == SH_START { SH_SPIRAL } else { p.kind }
+    let top = p.box.max_y-p.box.min_y
+    let width = SH_WIDTH[k]
+    let length = SH_LENGTH[k]
+    let portal = k == SH_PORTAL
+    for y in 0..=top {
+        for x in 0..width {
+            for z in 0..length {
+                let pos = sh_location(p,x,y,z)
+                let inside = (pos.x >> 4) == r.center_cx && (pos.z >> 4) == r.center_cz
+                if !portal && (!inside || r.is_air(pos.x,pos.y,pos.z)) { continue }
+                let edge = x==0 || x==width-1 || y==0 || y==top || z==0 || z==length-1
+                let state = if edge { sh_brick(bricks,mut rng) } else { r.resolver.cave_air }
+                if inside { let _ = r.set_block(pos.x,pos.y,pos.z,state) }
+            }
+        }
+    }
+}
+
+priv fn sh_interior(
+    mut r: Region3x3, p: StrongholdPiece, ops: [i32], bricks: [u32;4], portal: u32, mut rng: xb_rng.WorldgenRandom,
+) {
+    let eyes = 0i32
+    let b = p.box
+    for i in 0..(ops.len()/2) {
+        let off = ops[i*2]
+        let value = ops[i*2+1].cast_unsigned()
+        let role = off >> 15
+        let state = value & 65535
+        let x = b.min_x+(off&31)-1
+        let z = b.min_z+((off>>5)&31)-1
+        let y = b.min_y+((off>>10)&31)-1
+        // Optional decorations and freestanding walls draw before clipping.
+        if role == 1 { state = sh_brick(bricks,mut rng) }
+        else if role == 2 && rng.next_float() >= 0.1f32 { continue }
+        else if role == 3 && rng.next_float() > 0.07f32 { continue }
+        else if role == 5 && rng.next_float() > 0.9f32 {
+            state = value >> 16
+            eyes += 1
+        }
+        if x >> 4 != r.center_cx || z >> 4 != r.center_cz { continue }
+        let at = xb_math.BlockPos.new(x,y,z)
+        if role == 4 {
+            if dungeon_chest(r,r.get_block(x,y,z)) { continue }
+            let mask = 0u32
+            let sides = [(0i32,-1i32),(0,1),(-1,0),(1,0)]
+            for j in 0..4u64 {
+                let old = r.get_block(x+sides[j].0,y,z+sides[j].1)
+                if dungeon_chest(r,old) { mask = 0; break }
+                if old.to_u64() < r.resolver.tree_categories.len() &&
+                   (r.resolver.tree_categories[old.to_u64()] & 32) != 0 { mask |= 1u32 << j.to_u32() }
+            }
+            state = r.resolver.dungeon_faces[fort_facing_index(mask)]
+            let key = if p.kind == SH_LIBRARY { "minecraft:chests/stronghold_library" }
+                else if p.kind == SH_ROOM { "minecraft:chests/stronghold_crossing" }
+                else { "minecraft:chests/stronghold_corridor" }
+            r.dungeon_markers.push(.Loot(at,state,rng.next_long(),key.clone()))
+        } else if role == 6 {
+            r.dungeon_markers.push(.Spawner(at,"minecraft:silverfish"))
+        }
+        let _ = r.set_block(x,y,z,state)
+    }
+    if eyes == 12 && p.kind == SH_PORTAL {
+        for x in 4i32..=6i32 {
+            for z in 9i32..=11i32 {
+                let at = sh_location(p,x,3,z)
+                if (at.x >> 4) == r.center_cx && (at.z >> 4) == r.center_cz {
+                    let _ = r.set_block(at.x,at.y,at.z,portal)
+                }
+            }
+        }
+    }
+}
+
+priv fn stronghold_draw(mut r: Region3x3, work: StrongholdWork, decoration: i64) {
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(0))
+    rng.set_feature_seed(decoration,work.step,4)
+    let before = r.modified_blocks
+    let from = rng.count
+    for slice in work.slices {
+        mark_location_piece(mut r,xb_world_core.FOUND_STRONGHOLD,slice.piece.box)
+        sh_shell(mut r,slice.piece,work.bricks,mut rng)
+        sh_interior(mut r,slice.piece,slice.doors.view_of(),work.bricks,work.portal,mut rng)
+        sh_interior(mut r,slice.piece,slice.interior.view_of(),work.bricks,work.portal,mut rng)
+    }
+    if r.inspect {
+        r.inspection.push((132u32,work.step.to_u32(),(rng.count-from).to_u32(),(r.modified_blocks-before).to_u32()))
+    }
+}

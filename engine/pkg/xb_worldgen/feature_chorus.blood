@@ -1,0 +1,106 @@
+namespace xb_worldgen
+
+@derive(Copy)
+priv struct ChorusStates {
+    first: u32 = 0,
+    last: u32 = 0,
+    bud: u32 = 0,
+    ripe: u32 = 0,
+    shapes: [u32; 64] = [0; 64],
+}
+
+priv const CHORUS_COMPASS: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)]
+
+priv fn chorus_states(reg: xb_data.BlockRegistry) -> ChorusStates {
+    let result = ChorusStates {}
+    let .Some(stem) = reg.block_by_name("minecraft:chorus_plant") else { return result }
+    let .Some(tip) = reg.block_by_name("minecraft:chorus_flower") else { return result }
+    result.first = stem.min_state_id
+    result.last = stem.max_state_id
+    result.bud = tip.min_state_id
+    result.ripe = tip.max_state_id
+    for id in stem.min_state_id..=stem.max_state_id {
+        let .Some(props) = reg.state_props(id) else { continue }
+        let mask = 0u64
+        for item in props {
+            if item.1 != "true" { continue }
+            mask |= match item.0 {
+                "north" => 1u64, "east" => 2u64, "south" => 4u64, "west" => 8u64,
+                "up" => 16u64, "down" => 32u64, _ => 0u64,
+            }
+        }
+        result.shapes[mask] = id
+    }
+    result
+}
+
+priv fn chorus_member(r: Region3x3, id: u32) -> bool {
+    id != 0 && (id == r.resolver.chorus_plant || id == r.resolver.chorus_flower ||
+        (id >= r.resolver.chorus.first && id <= r.resolver.chorus.last) ||
+        (id >= r.resolver.chorus.bud && id <= r.resolver.chorus.ripe))
+}
+
+priv fn chorus_stem(mut r: Region3x3, x: i32, y: i32, z: i32) {
+    let below = r.get_block(x, y - 1, z)
+    let mask = if below == r.resolver.blocks.end_stone || chorus_member(r, below) { 32u64 } else { 0u64 }
+    if chorus_member(r, r.get_block(x, y + 1, z)) { mask |= 16 }
+    for i in 0..4u64 {
+        let (dx, dz) = CHORUS_COMPASS[i]
+        if chorus_member(r, r.get_block(x + dx, y, z + dz)) { mask |= 1u64 << i }
+    }
+    let state = r.resolver.chorus.shapes[mask]
+    let _ = r.set_block(x, y, z, if state != 0 { state } else { r.resolver.chorus_plant })
+}
+
+priv fn chorus_clear(r: Region3x3, x: i32, y: i32, z: i32, except: u64) -> bool {
+    for i in 0..4u64 {
+        if i == except { continue }
+        let (dx, dz) = CHORUS_COMPASS[i]
+        if !r.is_air(x + dx, y, z + dz) { return false }
+    }
+    true
+}
+
+priv fn chorus_shoot(
+    mut r: Region3x3, x: i32, y: i32, z: i32, depth: i32, mut rng: xb_rng.WorldgenRandom,
+) {
+    let bonus = if depth == 0 { 1i32 } else { 0i32 }
+    let top = y + 1 + bonus + rng.next_int_bounded(4)
+    for next in (y + 1)..=top {
+        if next >= r.max_y || !r.is_air(x, next, z) || !chorus_clear(r, x, next, z, 4) { return }
+        chorus_stem(mut r, x, next, z)
+        chorus_stem(mut r, x, next - 1, z)
+    }
+    let split = false
+    if depth < 4 {
+        let branches = bonus + rng.next_int_bounded(4)
+        for _ in 0..branches {
+            let direction = rng.next_int_bounded(4).to_u64()
+            let (dx, dz) = CHORUS_COMPASS[direction]
+            let nx = x + dx
+            let nz = z + dz
+            if !r.is_air(nx, top, nz) || !r.is_air(nx, top - 1, nz) ||
+                !chorus_clear(r, nx, top, nz, direction ^ 2) { continue }
+            split = true
+            chorus_stem(mut r, nx, top, nz)
+            chorus_stem(mut r, x, top, z)
+            chorus_shoot(mut r, nx, top, nz, depth + 1, mut rng)
+        }
+    }
+    if !split {
+        let flower = r.resolver.chorus.ripe
+        let _ = r.set_block(x, top, z, if flower == 0 { r.resolver.chorus_flower } else { flower })
+    }
+}
+
+pub fn place_chorus_plant_feature(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    if !r.is_air(origin.x, origin.y, origin.z) ||
+        r.get_block(origin.x, origin.y - 1, origin.z) != r.resolver.blocks.end_stone { return false }
+    chorus_stem(mut r, origin.x, origin.y, origin.z)
+    chorus_shoot(mut r, origin.x, origin.y, origin.z, 0, mut rng)
+    true
+}

@@ -1,0 +1,64 @@
+namespace xb_worldgen
+
+test "feature writes use local coordinates across negative chunk edges and preserve generation order" {
+    let rs = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let r = Region3x3.empty(-1, 0, .Overworld, BIOME_PLAINS, move rs)
+    for _ in 0..9 { r.journal.push([]) }
+    r.journal_step = 6
+    assert r.set_block(0, -17, 15, 40)
+    assert r.set_block(-1, 0, -1, 41)
+    assert r.set_block(-17, 2, 19, 42)
+    assert r.journal[5].len() == 1 && r.journal[1].len() == 1 && r.journal[6].len() == 1
+    let col = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 24, BIOME_PLAINS)
+    let changes: Vec<Vec<FeatureWrite>> = [r.journal[5].clone()]
+    let idx: u32 = (47u32 * 256) + 15 * 16
+    // Same substrate, later layer. The original has precedence.
+    changes.push([FeatureWrite { local: (7u32 << 24) | idx, previous: 0, state: 77 }])
+    replay_features(mut col, changes, 11, BlockTagTable.empty())
+    assert col.get_block(0, -17, 15) == 40
+    assert col.get_block(15, -17, 0) == 0
+}
+
+test "biome neighborhood selects one outer sample on each edge" {
+    let samples: [u32; 144] = [0; 144]
+    for slot in 0..9u64 {
+        let col = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 1, slot.to_u32() + 1)
+        fill_quart_border(col, slot, mut samples)
+    }
+    for y in 0..4 {
+        let row = y * 36
+        assert samples[row] == 1 && samples[row + 5] == 3
+        assert samples[row + 30] == 7 && samples[row + 35] == 9
+        assert samples[row + 1] == 2 && samples[row + 34] == 8
+        assert samples[row + 7] == 5 && samples[row + 28] == 5
+    }
+}
+
+test "ore replay checks the selected host tag across the chunk boundary" {
+    let rs = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let r = Region3x3.empty(-1, 0, .Overworld, BIOME_PLAINS, move rs.without_registry())
+    let pack = FeatureDataPack.empty(rs)
+    let tag = pack.tags.find_tag("minecraft:stone_ore_replaceables") ?? 9999u32
+    let rule = pack.rule_arena.push_node(.TagMatch(tag))
+    let cfg = OreConfigDef {
+        size: 1,
+        discard_chance_on_air_exposure: 0.0f32,
+        targets: [OreTargetDef { rule_test_idx: rule, state_id: rs.blocks.coal_ore }],
+    }
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(34))
+    for x in 0i32..3i32 { assert r.set_block(x, 0, 0, rs.blocks.stone) }
+    for _ in 0..9 { r.journal.push([]) }
+    r.journal_step = 6
+    for x in 0i32..3i32 {
+        assert ft_ug_try_place_ore_in_bounds(mut r, x, 0, 0, cfg, pack.rule_arena, pack.tags, mut rng)
+    }
+    let col = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 24, BIOME_PLAINS)
+    let _ = col.sections[4].set_block(0, 0, 0, rs.granite)
+    let _ = col.sections[4].set_block(1, 0, 0, rs.blocks.deepslate)
+    let _ = col.sections[4].set_block(2, 0, 0, rs.blocks.dirt)
+    let changes: Vec<Vec<FeatureWrite>> = [r.journal[5].clone()]
+    replay_features(mut col, changes, 11, pack.tags)
+    assert col.get_block(0, 0, 0) == rs.blocks.coal_ore
+    assert col.get_block(1, 0, 0) == rs.blocks.deepslate
+    assert col.get_block(2, 0, 0) == rs.blocks.dirt
+}

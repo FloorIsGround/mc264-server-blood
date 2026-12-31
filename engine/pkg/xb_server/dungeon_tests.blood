@@ -1,0 +1,82 @@
+namespace xb_server
+
+priv fn room_verify_entities(srv: ServerState, origin: xb_math.BlockPos, chest: xb_math.BlockPos, sealed: bool) {
+    let .Some(.Spawner(sp)) = srv.stage6.block_entities.get_view(origin) else { assert false; return }
+    assert sp.entity_type == "minecraft:zombie" && sp.delay == 20
+    let .Some(.Chest(box)) = srv.stage6.block_entities.get_view(chest) else { assert false; return }
+    if sealed {
+        assert box.extra.get_str("LootTable") == .Some("minecraft:chests/simple_dungeon")
+        assert box.extra.get_long("LootTableSeed") == .Some(-38487i64)
+        assert box.is_empty()
+    } else {
+        assert !box.extra.contains("LootTable") && !box.extra.contains("LootTableSeed")
+        assert !box.is_empty()
+    }
+}
+
+priv fn room_lifecycle(mut srv: ServerState, cid: xb_net.ConnId, spawner: u32, chest: u32)
+    needs { std.sys.Fs, xb_net.NetTransport } {
+    let .Ok(store) = try xb_anvil.AnvilWorldStore.open("/rooms") else { assert false; return }
+    srv.anvil = .Some(move store)
+    let sp = xb_math.BlockPos.new(133, -25, -113)
+    let cp = xb_math.BlockPos.new(132, -25, -116)
+    let owner = sp.chunk_pos()
+    let col = xb_world_core.ChunkColumn.empty(owner, -64, 24, 0)
+    let _ = col.set_block(5, sp.y, 15, spawner)
+    let _ = col.set_block(4, cp.y, 12, chest)
+    let gc = xb_worldgen.GeneratedChunk {
+        chunk: move col, surface_y: [-25i16; 256], primary_biome: 0,
+        structures: [], chest_markers: [], fingerprint: 0,
+        dungeon_markers: [
+            .Spawner(sp, "minecraft:zombie"), .Chest(cp, -38487),
+            .Chest(sp, 3), .Spawner(cp, "minecraft:spider"),
+            .Chest(cp.offset(0, 0, 16), 2), .Spawner(sp.offset(1, 0, 0), "minecraft:spider"),
+        ],
+    }
+    srv.stage9.enabled = true
+    let prep = s9_prepare_generated_item(move gc, srv.light, owner)
+    srv.stage9.boot_results.insert(owner.pack_long(), move prep)
+    assert srv.stage6.block_entities.entries.is_empty()
+    let _ = ensure_chunk_loaded_internal(mut srv, owner)
+    assert srv.tickets.phase_of(owner) == .LoadedDirty
+    assert srv.stage6.block_entities.entries.len() == 2
+    room_verify_entities(srv, sp, cp, true)
+    assert flush_chunk_list_sync(mut srv, [owner]).is_ok()
+    mine_reload(mut srv, owner)
+    room_verify_entities(srv, sp, cp, true)
+    let session = Session.new(cid, "loopback")
+    session.phase = .Play
+    session.loaded = true
+    session.name = "Explorer"
+    menu_container_unpack_loot(mut srv, session, cp)
+    room_verify_entities(srv, sp, cp, false)
+    let .Some(.Chest(rolled)) = srv.stage6.block_entities.get_view(cp) else { assert false; return }
+    let total = rolled.total_items()
+    menu_container_unpack_loot(mut srv, session, cp)
+    assert flush_chunk_list_sync(mut srv, [owner]).is_ok()
+    mine_reload(mut srv, owner)
+    room_verify_entities(srv, sp, cp, false)
+    let .Some(.Chest(again)) = srv.stage6.block_entities.get_view(cp) else { assert false; return }
+    assert total == again.total_items()
+}
+
+test "779 dungeon data is deferred until commit, survives reload and opens once" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let .Some(sp) = data.blocks.default_state_id("minecraft:spawner") else { assert false; return }
+        let .Some(chest) = data.blocks.default_state_id("minecraft:chest") else { assert false; return }
+        let .Ok(bytes) = try std.sys.Fs.read("$root/loot/chests/simple_dungeon.json") else { assert false; return }
+        let .Some(loot) = xb_loot.parse_loot_table_json("minecraft:chests/simple_dungeon", bytes.view_of()) else { assert false; return }
+        let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        srv.stage7.loot_reg.insert(move loot)
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay) } {
+            let cid = xb_net.client_connect(hub, "127.0.0.1:45000")
+            room_lifecycle(mut srv, cid, sp, chest)
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}

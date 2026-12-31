@@ -1,0 +1,263 @@
+priv fn power_column(mut w: World, x: i32) {
+    let pos = ChunkPos { x, z: 0 }
+    w.chunks.insert(pos, Column {
+        pos, layout: Layout { compact: true }, data: Landscape { cells: [], biomes: [] },
+        frame_bytes: std.bytes.Bytes.new(), correction: std.bytes.Bytes.new(),
+        changes: Map.new(), faces: LightFaces {},
+    })
+}
+
+priv fn power_world() -> World {
+    let w = new_world(WorldMeta { seed: 34, legacy: false }, "", 2)
+    power_column(mut w, 0)
+    move w
+}
+
+priv fn power_id(name: str) -> u16 {
+    let .Some(id) = named_state(name) else { assert false; return 0 }
+    id
+}
+
+priv fn power_put(mut w: World, p: Block, name: str) {
+    assert set_block(mut w, p, power_id(name))
+    support_changed(mut w, p)
+}
+
+priv fn power_steps(mut w: World, ticks: u64) {
+    let peers: Vec<Peer> = []
+    for _ in 0..ticks { tick_power(mut w, mut peers) }
+}
+
+test "power protocol ID groups and all dust states match the block registry" {
+    for id in BLOCK_DEFAULTS {
+        let name = state_name(id)
+        let block = state_block(id)
+        assert (block == DUST_BLOCK) == (name == "redstone_wire")
+        assert (button_delay(block) > 0) == name.ends_with("_button")
+        assert power_input(block) == (name == "lever" || name == "redstone_block" || name.ends_with("_button") ||
+            (name.ends_with("_pressure_plate") && !name.contains("weighted")))
+        assert power_output(block) == (name == "redstone_lamp" || name.ends_with("copper_bulb") ||
+            name.ends_with("_door") || name.ends_with("_trapdoor") || name.ends_with("_fence_gate"))
+    }
+    for raw in 5567..6863 {
+        let id = local_state(raw.to_u32()) ?? 0
+        let level = wire_level(id)
+        assert state_property(id, "power") == .Some("$level")
+        for face in 2..6 {
+            assert wire_connected(id, face.to_u32()) == (state_property(id, DIRECTION_KEYS[face]) != .Some("none"))
+        }
+    }
+    assert wire_shape(13, 6, 2) == power_id("redstone_wire[power=13,south=up,west=side]")
+}
+
+test "power crosses a resident chunk edge, loses one per step and drains" {
+    let w = power_world()
+    power_column(mut w, 1)
+    let source = Block { x: 8, y: 68, z: 5 }
+    for x in 9..25 {
+        let p = Block { x: x.to_i32(), y: 68, z: 5 }
+        power_put(mut w, offset(p, 0), "stone")
+        power_put(mut w, p, "redstone_wire")
+    }
+    power_put(mut w, source, "redstone_block")
+    assert power_in_chunk(w, ORIGIN) && power_in_chunk(w, ChunkPos { x: 1, z: 0 })
+    power_steps(mut w, 1)
+    for x in 9..25 {
+        let level = 24 - x
+        let p = Block { x: x.to_i32(), y: 68, z: 5 }
+        assert block_at(p, w) == power_id("redstone_wire[east=side,west=side,power=$level]")
+    }
+    power_put(mut w, source, "air")
+    power_steps(mut w, 5)
+    for x in 9..25 {
+        assert wire_level(block_at(Block { x: x.to_i32(), y: 68, z: 5 }, w)) == 0
+    }
+    assert !power_pending(w) && w.power.columns.is_empty()
+    assert w.power.skipped == 0 && w.chunks.len() == 2
+}
+
+test "dust loop settles, lamp shutoff can be cancelled, bulb flips only on a rising edge" {
+    let w = power_world()
+    let source = Block { x: 4, y: 70, z: 5 }
+    let bend = offset(source, 5)
+    let elbow = offset(bend, 3)
+    let lamp = offset(elbow, 3)
+    let bulb = offset(source, 4)
+    for p in [bend, elbow, offset(bend, 5), offset(elbow, 5)] {
+        power_put(mut w, offset(p, 0), "stone")
+        power_put(mut w, p, "redstone_wire")
+    }
+    power_put(mut w, bulb, "copper_bulb")
+    power_put(mut w, lamp, "redstone_lamp")
+    power_put(mut w, source, "lever[face=floor,powered=true]")
+    power_steps(mut w, 1)
+    assert block_at(bend, w) == power_id("redstone_wire[west=side,east=side,south=side,power=15]")
+    assert block_at(elbow, w) == power_id("redstone_wire[north=side,east=side,power=14]")
+    assert block_at(lamp, w) == power_id("redstone_lamp")
+    assert block_at(bulb, w) == power_id("copper_bulb[lit=true,powered=true]")
+    power_put(mut w, offset(elbow, 5), "air")
+    power_steps(mut w, 1)
+    assert block_at(lamp, w) == power_id("redstone_lamp[lit=true]")
+    assert block_at(bulb, w) == power_id("copper_bulb[lit=true,powered=true]")
+    power_put(mut w, source, "lever[face=floor]")
+    power_steps(mut w, 4)
+    assert block_at(lamp, w) == power_id("redstone_lamp[lit=true]")
+    assert block_at(bulb, w) == power_id("copper_bulb[lit=true]")
+    power_put(mut w, source, "lever[face=floor,powered=true]")
+    power_steps(mut w, 2)
+    assert block_at(lamp, w) == power_id("redstone_lamp[lit=true]")
+    assert block_at(bulb, w) == power_id("copper_bulb[powered=true]")
+    power_put(mut w, source, "air")
+    power_steps(mut w, 5)
+    assert block_at(lamp, w) == power_id("redstone_lamp")
+    assert !power_pending(w) && w.power.columns.is_empty()
+}
+
+test "button releases, timers recheck replacements and world age may pause" {
+    let w = power_world()
+    let p = Block { x: 4, y: 68, z: 5 }
+    let support = offset(p, 0)
+    let receiver = offset(support, 5)
+    power_put(mut w, support, "stone")
+    power_put(mut w, receiver, "oak_fence_gate")
+    for name in ["oak_button", "stone_button", "polished_blackstone_button"] {
+        let id = power_id("${name}[face=floor]")
+        let high = toggle_state(id) ?? 0
+        assert state_property(high, "powered") == .Some("true")
+        assert toggle_state(high) == .Some(high)
+        assert set_block(mut w, p, high)
+        support_changed(mut w, p)
+        power_steps(mut w, if name == "oak_button" { 29 } else { 19 })
+        assert block_at(p, w) == high
+        assert block_at(receiver, w) == power_id("oak_fence_gate[open=true,powered=true]")
+        power_steps(mut w, 1)
+        assert block_at(p, w) == id
+        assert block_at(receiver, w) == power_id("oak_fence_gate")
+        assert !power_pending(w) && w.power.columns.is_empty()
+    }
+    power_put(mut w, p, "oak_button[face=floor,powered=true]")
+    power_steps(mut w, 18)
+    power_put(mut w, p, "stone")
+    power_steps(mut w, 20)
+    assert block_at(p, w) == power_id("stone")
+    assert !power_pending(w) && w.age == 0
+}
+
+test "both door halves follow either input and a manual gate stays open without power" {
+    let w = power_world()
+    let lower = Block { x: 4, y: 68, z: 5 }
+    let upper = offset(lower, 1)
+    let source = offset(upper, 2)
+    let manual = offset(source, 4)
+    let trap = offset(source, 5)
+    power_put(mut w, lower, "iron_door")
+    power_put(mut w, upper, "iron_door[half=upper]")
+    power_put(mut w, manual, "oak_fence_gate[open=true]")
+    power_put(mut w, trap, "iron_trapdoor[waterlogged=true]")
+    power_steps(mut w, 1)
+    assert block_at(manual, w) == power_id("oak_fence_gate[open=true]")
+    power_put(mut w, source, "redstone_block")
+    power_steps(mut w, 1)
+    assert block_at(lower, w) == power_id("iron_door[open=true,powered=true]")
+    assert block_at(upper, w) == power_id("iron_door[half=upper,open=true,powered=true]")
+    assert block_at(trap, w) == power_id("iron_trapdoor[waterlogged=true,open=true,powered=true]")
+    power_put(mut w, source, "air")
+    power_steps(mut w, 1)
+    assert block_at(lower, w) == power_id("iron_door")
+    assert block_at(upper, w) == power_id("iron_door[half=upper]")
+    assert block_at(manual, w) == power_id("oak_fence_gate")
+    assert block_at(trap, w) == power_id("iron_trapdoor[waterlogged=true]")
+}
+
+test "a dust step needs headroom and unloaded columns do not erase boundary power" {
+    let w = power_world()
+    let p = Block { x: 7, y: 69, z: 6 }
+    let step = offset(p, 5)
+    let top = offset(step, 1)
+    power_put(mut w, step, "stone")
+    power_put(mut w, p, "redstone_wire")
+    power_put(mut w, top, "redstone_wire")
+    power_put(mut w, offset(p, 4), "redstone_block")
+    power_steps(mut w, 1)
+    assert block_at(p, w) == power_id("redstone_wire[east=up,west=side,power=15]")
+    assert wire_level(block_at(top, w)) == 14
+    power_put(mut w, offset(p, 1), "stone")
+    power_steps(mut w, 1)
+    assert wire_level(block_at(top, w)) == 0
+    let edge = Block { x: 15, y: 68, z: 6 }
+    let id = power_id("redstone_wire[power=13,east=side,west=side]")
+    assert set_block(mut w, edge, id)
+    assert !power_pending(w)
+    for _ in 0..100 { support_changed(mut w, offset(edge, 4)) }
+    assert w.power.wires.order.len() == 1
+    power_steps(mut w, 1)
+    assert block_at(edge, w) == id && w.chunks.len() == 1
+    assert !power_pending(w) && w.power.columns.is_empty()
+}
+
+test "a held button keeps the crossing circuit resident during idle drain" {
+    let w = power_world()
+    let peers: Vec<Peer> = []
+    power_column(mut w, 1)
+    power_column(mut w, 2)
+    let source = Block { x: 15, y: 70, z: 6 }
+    let receiver = offset(source, 5)
+    power_put(mut w, source, "stone_button[face=floor,powered=true]")
+    power_put(mut w, receiver, "redstone_lamp")
+    power_steps(mut w, 1)
+    let key = block_chunk(receiver)
+    let cols = w.chunks.values_view_mut()
+    for c in mut cols { c.saved = c.version }
+    w.dirty = 0
+    evict(mut w, peers, 0)
+    assert w.chunks.len() == 2 && w.chunks.contains(key)
+    assert block_at(receiver, w) == power_id("redstone_lamp[lit=true]")
+    power_steps(mut w, 23)
+    assert block_at(source, w) == power_id("stone_button[face=floor]")
+    assert block_at(receiver, w) == power_id("redstone_lamp")
+    assert w.sweep && w.age == 0 && !power_in_chunk(w, key)
+    assert !power_pending(w) && w.power.columns.is_empty()
+}
+
+test "power queues bound new entries and drain stale jobs at the tick budget" {
+    let w = power_world()
+    for i in 0..POWER_LIMIT + 1 {
+        let p = Block { x: (i % 16).to_i32(), y: (i / 256).to_i32(), z: (i / 16 % 16).to_i32() }
+        push_power(mut w.power, p, true)
+        push_power(mut w.power, p, false)
+    }
+    assert w.power.wires.order.len() == POWER_LIMIT
+    assert w.power.outputs.order.len() == POWER_LIMIT
+    assert w.power.skipped == 2
+    power_steps(mut w, 1)
+    assert w.power.wires.order.len() == POWER_LIMIT - POWER_BUDGET
+    assert w.power.outputs.order.len() == POWER_LIMIT - POWER_BUDGET
+    power_steps(mut w, POWER_LIMIT / POWER_BUDGET - 1)
+    assert !power_pending(w) && w.power.columns.is_empty()
+    assert w.dirty == 0
+}
+
+test "idle drain settles button and lamp but retains steady inputs" {
+    let w = power_world()
+    let button = Block { x: 6, y: 68, z: 6 }
+    let lamp = offset(button, 5)
+    let lever = offset(lamp, 3)
+    let permanent = offset(lever, 3)
+    power_put(mut w, button, "oak_button[face=floor,powered=true]")
+    power_put(mut w, lamp, "redstone_lamp")
+    power_put(mut w, lever, "lever[face=floor,powered=true]")
+    power_put(mut w, permanent, "redstone_lamp")
+    power_steps(mut w, 1)
+    assert block_at(lamp, w) == power_id("redstone_lamp[lit=true]")
+    power_put(mut w, lever, "air")
+    power_steps(mut w, 1)
+    assert block_at(lamp, w) == power_id("redstone_lamp[lit=true]")
+    let source = offset(permanent, 3)
+    power_put(mut w, source, "redstone_block")
+    power_steps(mut w, 64)
+    assert block_at(lamp, w) == power_id("redstone_lamp")
+    assert block_at(button, w) == power_id("oak_button[face=floor]")
+    assert block_at(permanent, w) == power_id("redstone_lamp[lit=true]")
+    assert block_at(source, w) == power_id("redstone_block")
+    assert !power_pending(w) && w.power.columns.is_empty() && w.age == 0
+}

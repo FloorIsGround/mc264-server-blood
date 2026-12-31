@@ -1,0 +1,73 @@
+priv fn expect_clock(age: u64, encoded: [u8]) {
+    let b = std.bytes.Bytes.new()
+    send_time(mut b, age, age + 6000)
+    let r = std.bytes.Reader.new(b)
+    assert get_var(mut r) == .Some((20 + encoded.len()).to_u32())
+    assert get_var(mut r) == .Some(0) // uncompressed body
+    assert get_var(mut r) == .Some(116)
+    assert r.u64_be() == .Some(age)
+    assert get_var(mut r) == .Some(1)
+    assert get_var(mut r) == .Some(0)
+    let .Some(clock) = r.take(encoded.len()) else { assert false; return }
+    assert std.bytes.eq(clock, encoded)
+    assert r.u32_be() == .Some(0)
+    assert r.u32_be() == .Some(0x3f800000)
+    assert r.is_empty()
+}
+
+test "overworld clock starts at noon and continues over day boundaries" {
+    expect_clock(0, b"\xf0\x2e")
+    expect_clock(18000, b"\xc0\xbb\x01")
+    expect_clock(24000, b"\xb0\xea\x01")
+}
+
+test "clock uses a full VarLong independently of the fixed game time" {
+    expect_clock(10383, b"\xff\x7f")
+    expect_clock(10384, b"\x80\x80\x01")
+    expect_clock(4294967301, b"\xf5\xae\x80\x80\x10")
+}
+
+test "clock commands change daylight independently of simulated time" {
+    let w = new_world(WorldMeta { seed: 1, legacy: false }, "", 2)
+    advance_time(mut w)
+    assert set_or_query(mut w, "set", "day") == .Some(1000)
+    assert set_or_query(mut w, "set", "noon") == .Some(6000)
+    assert set_or_query(mut w, "set", "night") == .Some(13000)
+    assert set_or_query(mut w, "set", "midnight") == .Some(18000)
+    assert set_or_query(mut w, "add", "24001") == .Some(42001)
+    assert set_or_query(mut w, "query", "day") == .Some(1)
+    assert set_or_query(mut w, "query", "daytime") == .Some(18001)
+    assert set_or_query(mut w, "query", "gametime") == .Some(1)
+    for arg in ["", "-1", "2147483648", "x", "18446744073709551615"] {
+        assert set_or_query(mut w, "set", arg).is_none()
+        assert set_or_query(mut w, "add", arg).is_none()
+    }
+    assert w.daytime == 42001 && w.age == 1
+}
+
+test "clock advances only during active play and survives clean shutdown" {
+    provide { std.sys.MemFs } {
+        let .Some(meta) = open_world("a", 5) else { assert false; return }
+        let w = new_world(meta, "a", 2)
+        assert load_clock(mut w)
+        store_clock(w)?
+        assert std.sys.Fs.list("a.d")?.is_empty()
+        w.age = 4294967799
+        w.daytime = 472000
+        advance_time(mut w)
+        store_clock(w)?
+        let fresh = new_world(meta, "a", 2)
+        assert load_clock(mut fresh)
+        assert fresh.age == 4294967800 && fresh.daytime == 472001
+        let data = std.sys.Fs.read("a.d/clock.bct")?
+        assert data.len() == 24
+        data[12] ^= 1
+        std.sys.Fs.write("a.d/clock.bct", data)?
+        assert !load_clock(mut fresh)
+        assert fresh.age == 4294967800 && fresh.daytime == 472001
+        std.sys.Fs.remove("a.d/clock.bct")?
+        std.sys.Fs.symlink("../a", "a.d/clock.bct")?
+        assert !load_clock(mut fresh)
+        assert (try store_clock(fresh)).is_err()
+    }
+}

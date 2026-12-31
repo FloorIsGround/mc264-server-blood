@@ -1,0 +1,170 @@
+namespace xb_worldgen
+
+priv struct NetherPlantRule {
+    state: u32,
+    soils: Vec<u32>,
+}
+
+// Compile the support sets once before workers drop the registry. Samples
+// over empty space still consume their weighted provider selection.
+priv fn nether_plant_rules(resolver: BlockStateResolver, tags: BlockTagTable) -> Vec<NetherPlantRule> {
+    let rules: Vec<NetherPlantRule> = []
+    let .Some(reg) = resolver.registry else { return rules }
+    for name in ["crimson_roots", "warped_roots", "crimson_fungus", "warped_fungus", "nether_sprouts"] {
+        let .Some(state) = reg.default_state_id("minecraft:$name") else { continue }
+        let .Some(tag) = tags.find_tag("minecraft:supports_$name") else { continue }
+        let start = tags.tag_starts[tag.to_u64()].to_u64()
+        let size = tags.tag_lens[tag.to_u64()].to_u64()
+        let soils = Vec.with_capacity<u32>(size)
+        for i in start..(start + size) { soils.push(tags.members[i]) }
+        rules.push(NetherPlantRule { state, soils: move soils })
+    }
+    rules
+}
+
+priv fn fungus_tips(resolver: BlockStateResolver) -> [u32; 3] {
+    let values = [0u32, 0, 0]
+    let .Some(reg) = resolver.registry else { return values }
+    for i in 0..3u64 {
+        let props: Map<str, str> = Map.new()
+        let age = i + 23
+        props.insert("age", "$age")
+        values[i] = reg.state_from_name_and_props("minecraft:weeping_vines", props) ?? 0u32
+    }
+    values
+}
+
+priv fn fungus_tendril(
+    mut r: Region3x3, x: i32, y: i32, z: i32, cfg: HugeFungusConfigDef,
+    mut rng: xb_rng.WorldgenRandom,
+) {
+    if !r.is_air(x, y - 1, z) { return }
+    let length = 1 + rng.next_int_bounded(5)
+    if rng.next_int_bounded(7) == 0 { length *= 2 }
+    for i in 0..=length {
+        let level = y - 1 - i
+        if !r.is_air(x, level, z) { break }
+        if i == length || !r.is_air(x, level - 1, z) {
+            let tip = cfg.vine_tips[rng.next_int_bounded(3).to_u64()]
+            if tip != 0 { let _ = r.set_block(x, level, z, tip) }
+            break
+        }
+        let _ = r.set_block(x, level, z, r.resolver.weeping_vines_plant)
+    }
+}
+
+priv fn fungus_cap_cell(
+    mut r: Region3x3, x: i32, y: i32, z: i32, cfg: HugeFungusConfigDef,
+    fringe: bool, corner: bool, inner: bool, mut rng: xb_rng.WorldgenRandom,
+) {
+    let red = cfg.hat_state == r.resolver.nether_wart_block
+    if fringe {
+        if r.get_block(x, y - 1, z) == cfg.hat_state {
+            let _ = r.set_block(x, y, z, cfg.hat_state)
+        } else if rng.next_float() < 0.15f32 {
+            let _ = r.set_block(x, y, z, cfg.hat_state)
+            if red && rng.next_int_bounded(11) == 0 { fungus_tendril(mut r, x, y, z, cfg, mut rng) }
+        }
+        return
+    }
+    let (light, cover, vine) = if inner { (0.1f32, 0.2f32, 0.1f32) }
+        else if corner { (0.01f32, 0.7f32, 0.083f32) }
+        else { (0.0005f32, 0.98f32, 0.07f32) }
+    if rng.next_float() < light {
+        let _ = r.set_block(x, y, z, cfg.decor_state)
+    } else if rng.next_float() < cover {
+        let _ = r.set_block(x, y, z, cfg.hat_state)
+        if rng.next_float() < vine && red { fungus_tendril(mut r, x, y, z, cfg, mut rng) }
+    }
+}
+
+priv fn fungus_clearance(resolver: BlockStateResolver) -> Vec<u64> {
+    let .Some(reg) = resolver.registry else { return [] }
+    let mask = Vec.filled<u64>((reg.states.len() + 63) >> 6, 0)
+    for i in 0..reg.states.len() {
+        if reg.states[i].replaceable { mask[i >> 6] |= 1u64 << (i & 63) }
+    }
+    mask
+}
+
+@inline
+priv fn fungus_replaceable(r: Region3x3, cfg: HugeFungusConfigDef, value: u32) -> bool {
+    let index = value.to_u64()
+    if (index >> 6) >= cfg.clearance.len() { return r.is_replaceable_state(value) }
+    (cfg.clearance[index >> 6] & (1u64 << (index & 63))) != 0
+}
+
+pub fn place_huge_fungus_feature(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    config: HugeFungusConfigDef,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    if r.get_block(origin.x, origin.y - 1, origin.z) != config.valid_base_block { return false }
+    let h = 4 + rng.next_int_bounded(10)
+    if rng.next_int_bounded(12) == 0 { h *= 2 }
+    let ceiling = if r.dim == .Nether { std.num.min(128i32, r.max_y) } else { r.max_y }
+    if !config.planted && origin.y + h + 1 >= ceiling { return false }
+    let trunk = if !config.planted && rng.next_float() < 0.06f32 { 1i32 } else { 0i32 }
+    let _ = r.set_block(origin.x, origin.y, origin.z, r.resolver.blocks.air)
+    for dx in (-trunk)..=trunk {
+        for dz in (-trunk)..=trunk {
+            let x = origin.x + dx
+            let z = origin.z + dz
+            for y in origin.y..(origin.y + h) {
+                let state = r.get_block(x, y, z)
+                if !fungus_replaceable(r, config, state) && !fungus_stem_can_replace(config, state) { continue }
+                if dx == 0 || dz == 0 || rng.next_float() < 0.1f32 {
+                    let _ = r.set_block(x, y, z, config.stem_state)
+                }
+            }
+        }
+    }
+    let depth = std.num.min(h, 5 + rng.next_int_bounded(1 + h / 3))
+    let base = h - depth
+    for layer in base..=h {
+        let radius = if layer < h - rng.next_int_bounded(3) { 2i32 } else { 1i32 }
+        if depth > 8 && layer < base + 4 { radius = 3 }
+        radius += trunk
+        let y = origin.y + layer
+        let fringe = layer < base + 3
+        for dx in (-radius)..=radius {
+            for dz in (-radius)..=radius {
+                let edge_x = dx.abs() == radius
+                let edge_z = dz.abs() == radius
+                let inner = !edge_x && !edge_z && layer != h
+                if fringe && inner { continue }
+                let x = origin.x + dx
+                let z = origin.z + dz
+                if !fungus_replaceable(r, config, r.get_block(x, y, z)) { continue }
+                fungus_cap_cell(mut r, x, y, z, config, fringe, edge_x && edge_z, inner, mut rng)
+            }
+        }
+    }
+    true
+}
+
+priv fn fungus_replacements(c: std.json.Cursor, resolver: BlockStateResolver) -> Vec<(u32, u32)> {
+    let ranges: Vec<(u32, u32)> = []
+    let .Some(reg) = resolver.registry else { return ranges }
+    let match_set = try { c.opt_field("replaceable_blocks")? } catch { std.json.Bad { .. } => .None }
+    let .Some(fields) = match_set else { return ranges }
+    let blocks = try { fields.opt_field("blocks")? } catch { std.json.Bad { .. } => .None }
+    let .Some(names) = blocks else { return ranges }
+    loop {
+        let next = try { names.next_elem()? } catch { std.json.Bad { .. } => .None }
+        let .Some(element) = next else { break }
+        let .Some(name) = ft_cursor_as_str(element) else { continue }
+        if reg.block_by_name(ft_ensure_mc_prefix(name)) is .Some(row) {
+            ranges.push((row.min_state_id, row.max_state_id))
+        }
+    }
+    ranges
+}
+
+priv fn fungus_stem_can_replace(cfg: HugeFungusConfigDef, value: u32) -> bool {
+    for (lo, hi) in cfg.replaceable {
+        if value >= lo && value <= hi { return true }
+    }
+    false
+}

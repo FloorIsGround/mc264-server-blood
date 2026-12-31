@@ -1,0 +1,107 @@
+// A durable import is a new world with an immutable numeric base.
+// Only the initial conversion touches Anvil. The normal save worker
+// writes changes relative to the base using the same column records.
+priv const BASE_LIMIT: u64 = 262144
+priv const BASE_ENTRY: u64 = 24
+priv const BASE_HEADER: u64 = 20
+priv const BASE_CHUNK_LIMIT: u64 = 512 * 1024
+priv const BASE_SAMPLE_BYTES: u64 = CHUNK_CELLS * 3
+
+@derive(Copy)
+pub struct BaseRecord {
+    pub offset: u64
+    pub length: u64
+    pub crc: u32
+}
+
+// Keep the two protocol state bytes and biome IDs in separate planes.
+// This puts long runs of identical high bytes together for compression.
+priv fn compress_base(data: AnvilColumn, mut packed: std.bytes.Bytes) {
+    let raw = Vec.filled<u8>(BASE_SAMPLE_BYTES, 0)
+    let plane = raw.view_of_mut()
+    for i in 0..CHUNK_CELLS {
+        let id = raw_state(data.cells[i])
+        plane[i] = (id >> 8).to_u8()
+        plane[i + CHUNK_CELLS] = (id & 255).to_u8()
+        plane[i + CHUNK_CELLS * 2] = data.biomes[i]
+    }
+    let payload: Vec<u8> = []
+    let _ = std.compress.deflate.deflate_zlib_level_into(raw, 1, mut payload)
+    packed = std.bytes.Bytes.from_vec(move payload)
+}
+
+priv fn decode_base(packed: [u8]) -> Option<AnvilColumn> {
+    if packed.is_empty() || packed.len() > BASE_CHUNK_LIMIT { return .None }
+    let opts = std.compress.deflate.Options { max_out: BASE_SAMPLE_BYTES, max_blocks: 4096 }
+    let .Ok(bytes) = try std.compress.deflate.inflate_zlib(packed, opts) else { return .None }
+    if bytes.len() != BASE_SAMPLE_BYTES { return .None }
+    let raw = bytes.view_of()
+    let cells = Vec.with_capacity<u16>(CHUNK_CELLS)
+    let biomes = Vec.with_capacity<u8>(CHUNK_CELLS)
+    for i in 0..CHUNK_CELLS {
+        let state = raw[i].to_u32() << 8 | raw[i + CHUNK_CELLS].to_u32()
+        let .Some(id) = local_state(state) else { return .None }
+        let biome = raw[i + CHUNK_CELLS * 2]
+        if biome.to_u64() >= BIOME_NAMES.len() { return .None }
+        cells.push(id)
+        biomes.push(biome)
+    }
+    .Some(AnvilColumn { cells: move cells, biomes: move biomes })
+}
+
+priv fn read_base(path: str, record: BaseRecord) -> AnvilColumn needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = "$path.d/terrain.bcr"
+    require_directory("$path.d")?
+    let fd = std.sys.Fs.open(file, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if stat.kind != .File || record.length == 0 || record.length > BASE_CHUNK_LIMIT ||
+        record.offset > stat.len || record.length > stat.len - record.offset { fail invalid_file(file) }
+    let packed = std.sys.Fs.read_exact_at(fd, record.offset, record.length)?
+    if std.hash.crc32(packed) != record.crc { fail invalid_file(file) }
+    let .Some(data) = decode_base(packed) else { fail invalid_file(file) }
+    move data
+}
+
+priv fn base_index(bytes: [u8], crc: u32, size: u64) -> Option<Map<ChunkPos, BaseRecord>> {
+    if bytes.len() < BASE_HEADER || !std.bytes.eq(bytes[..4], "BCI1") ||
+        std.hash.crc32(bytes) != crc { return .None }
+    let r = std.bytes.Reader.new(bytes[4..])
+    let .Some(count) = r.u32_be() else { return .None }
+    if count == 0 || count.to_u64() > BASE_LIMIT ||
+        bytes.len() != BASE_HEADER + count.to_u64() * BASE_ENTRY { return .None }
+    if r.u32_be().is_none() || r.u64_be() != .Some(size) { return .None }
+    let index = Map.new<ChunkPos, BaseRecord>()
+    let cursor = 4u64
+    for _ in 0..count.to_u64() {
+        let .Some(x) = r.i32_be() else { return .None }
+        let .Some(z) = r.i32_be() else { return .None }
+        let .Some(offset) = r.u64_be() else { return .None }
+        let .Some(length) = r.u32_be() else { return .None }
+        let .Some(checksum) = r.u32_be() else { return .None }
+        let pos = ChunkPos { x, z }
+        if x < -1875000 || x >= 1875000 || z < -1875000 || z >= 1875000 ||
+            index.contains(pos) || offset != cursor || length == 0 || length.to_u64() > BASE_CHUNK_LIMIT {
+            return .None
+        }
+        index.insert(pos, BaseRecord { offset, length: length.to_u64(), crc: checksum })
+        cursor += length.to_u64()
+    }
+    if cursor != size || !index.contains(ORIGIN) { return .None }
+    .Some(move index)
+}
+
+pub fn open_base(mut w: World) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(crc) = w.meta.base_crc else { return }
+    let file = "${w.path}.d/terrain.bcr"
+    let fd = std.sys.Fs.open(file, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if stat.kind != .File || stat.len < 4 { fail invalid_file(file) }
+    let header = std.sys.Fs.read_exact_at(fd, 0, 4)?
+    if !std.bytes.eq(header, b"BCR1") { fail invalid_file(file) }
+    let table = "${w.path}.d/terrain.bci"
+    let bytes = std.sys.Fs.read_regular_bounded_nofollow(table, BASE_HEADER + BASE_LIMIT * BASE_ENTRY)?
+    let .Some(index) = base_index(bytes, crc, stat.len) else { fail invalid_file(table) }
+    w.base = move index
+}

@@ -1,0 +1,96 @@
+priv fn simulated(kind: WorkKind, key: ChunkPos, revision: u64) -> Completion {
+    Completion { kind, pos: key, version: revision, worker: 1, frame_bytes: std.bytes.Bytes.new(),
+        correction: std.bytes.Bytes.new() }
+}
+
+test "latest edits stay pinned until the correct save completes" {
+    provide { std.sys.SystemStdio } {
+        let results = std.sync.Channel.new<Completion>(4)
+        defer std.sync.Channel.release(move results)
+        let jobs = std.sync.Channel.new<Work>(4)
+        defer std.sync.Channel.release(move jobs)
+        let meta = WorldMeta { seed: 34, legacy: true }
+        let w = new_world(meta, "test", 2)
+        let key = ChunkPos { x: -1, z: 0 }
+        w.chunks.insert(key, create_column(meta, key, []))
+        let p = Block { x: -1, y: 65, z: 0 }
+        assert set_block(mut w, p, 1)
+        queue_saves(mut w, jobs, 50)
+        assert w.pending == 1 && w.pending_writes == 1 && w.dirty == 1
+        assert set_block(mut w, p, 2)
+        assert results.try_send(simulated(.Save, key, 1)).is_ok()
+        drain_completions(mut w, results, 60)
+        evict(mut w, [], 60)
+        assert w.chunks.contains(key) && w.dirty == 1 && w.pending_writes == 0
+        queue_saves(mut w, jobs, 500)
+        assert w.pending == 0
+        queue_saves(mut w, jobs, 1100)
+        assert w.pending == 1
+        assert results.try_send(simulated(.Save, key, 2)).is_ok()
+        drain_completions(mut w, results, 1110)
+        evict(mut w, [], 1110)
+        assert w.dirty == 0 && !w.chunks.contains(key)
+    }
+}
+
+test "out of date rebuild and neighbor light results cannot replace current data" {
+    provide { std.sys.SystemStdio } {
+        let results = std.sync.Channel.new<Completion>(4)
+        defer std.sync.Channel.release(move results)
+        let meta = WorldMeta { seed: 34, legacy: true }
+        let w = new_world(meta, "", 2)
+        let c = create_column(meta, ORIGIN, [])
+        c.encoding = true
+        c.light_revision = 2
+        w.chunks.insert(ORIGIN, move c)
+        w.pending = 2
+        let old = simulated(.Rebuild, ORIGIN, 0)
+        old.frame_bytes.push_byte(13)
+        let light = simulated(.Light, ORIGIN, 0)
+        light.light_revision = 1
+        light.correction.push_byte(33)
+        assert results.try_send(move old).is_ok()
+        assert results.try_send(move light).is_ok()
+        drain_completions(mut w, results, 1110)
+        let .Some(current) = w.chunks.get_view(ORIGIN) else { assert false; return }
+        assert current.frame_bytes.len() > 1 && current.correction.is_empty()
+        assert w.discarded == 2 && w.pending == 0
+    }
+}
+
+test "returning a block to its generated value clears an in-memory edit" {
+    let jobs = std.sync.Channel.new<Work>(2)
+    defer std.sync.Channel.release(move jobs)
+    let meta = WorldMeta { seed: 34, legacy: true }
+    let w = new_world(meta, "", 2)
+    let pos = ChunkPos { x: -1, z: 0 }
+    w.chunks.insert(pos, create_column(meta, pos, []))
+    let p = Block { x: -1, y: 64, z: 0 }
+    assert set_block(mut w, p, AIR.to_u16())
+    queue_saves(mut w, jobs, 10)
+    evict(mut w, [], 10)
+    assert w.chunks.is_empty() && w.memory_edits == 1 && w.memory_columns == 1
+    let saved = w.memory.get(pos) ?? SavedColumn {}
+    w.chunks.insert(pos, create_column(meta, pos, saved.edits))
+    assert block_at(p, w) == AIR.to_u16()
+    assert set_block(mut w, p, STONE.to_u16())
+    queue_saves(mut w, jobs, 20)
+    assert w.memory.is_empty() && w.memory_edits == 0 && w.memory_columns == 0
+}
+
+test "final flush continues after an unrelated bad destination" {
+    provide { std.sys.MemFs, std.sys.SystemStdio } {
+        let .Some(meta) = open_world("store", 34) else { assert false; return }
+        let w = new_world(meta, "store", 2)
+        for n in 0..2 {
+            let k = ChunkPos { x: n.to_i32(), z: 0 }
+            w.chunks.insert(k, create_column(meta, k, []))
+            let p = Block { x: n.to_i32() * 16, y: 300, z: 0 }
+            assert set_block(mut w, p, STONE.to_u16())
+        }
+        std.sys.Fs.make_dir_all("store.d/c.0.0.bce")?
+        assert (try flush_world(w)).is_err()
+        let edits = load_edits("store", 1, 0) ?? []
+        assert edits.len() == 1 && edits[0].value == STONE
+    }
+}

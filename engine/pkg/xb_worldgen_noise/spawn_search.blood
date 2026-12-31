@@ -1,0 +1,93 @@
+/// Choose the world origin from the active noise settings before any
+/// columns are generated. The search samples quart-aligned climate values.
+namespace xb_worldgen_noise
+
+@derive(Copy)
+priv struct SpawnRange {
+    channel: u64,
+    allowed: Parameter264,
+}
+
+priv fn read_spawn_range(c: std.json.Cursor) -> Parameter264 fails { WorldgenDataError } {
+    let items = c
+    let pair = try {
+        (items.next_elem()?, items.next_elem()?, items.next_elem()?)
+    } catch {
+        std.json.Bad { .. } => { fail WorldgenDataError.Parse("bad spawn target interval") },
+    }
+    let (.Some(low), .Some(high), .None) = pair else {
+        fail WorldgenDataError.Parse("invalid spawn target interval")
+    }
+    let bounds = try { (low.as_f64()?, high.as_f64()?) } catch {
+        std.json.Bad { .. } => { fail WorldgenDataError.Parse("non-numeric spawn target") },
+    }
+    let lo = bounds.0.to_f32()
+    let hi = bounds.1.to_f32()
+    if lo > hi || lo < -10.0f32 || hi > 10.0f32 { fail WorldgenDataError.Parse("invalid climate interval") }
+    Parameter264.span(lo, hi)
+}
+
+priv fn read_spawn_targets(root: std.json.Cursor) -> Vec<Vec<SpawnRange>> fails { WorldgenDataError } {
+    let out: Vec<Vec<SpawnRange>> = []
+    let .Some(list) = cursor_opt_field(root, "spawn_target")? else { return out }
+    let axes = ["temperature", "vegetation", "continents", "erosion", "depth", "ridges"]
+    loop {
+        let entry = try { list.next_elem()? } catch {
+            std.json.Bad { .. } => { fail WorldgenDataError.Parse("bad spawn target") },
+        }
+        let .Some(row) = entry else { break }
+        let bands: Vec<SpawnRange> = []
+        for i in 0..axes.len() {
+            let key = "minecraft:overworld/${axes[i]}"
+            if cursor_opt_field(row, key)? is .Some(value) {
+                bands.push(SpawnRange { channel: i, allowed: read_spawn_range(value)? })
+            }
+        }
+        if !bands.is_empty() { out.push(move bands) }
+    }
+    out
+}
+
+priv fn spawn_cost(rs: RandomState264, x: i32, z: i32, mut cache: DfEvalCache264) -> i64 {
+    let coord = rs.sample_climate_quarts_cached(x >> 2, 0, z >> 2, mut cache).to_array()
+    let best = std.i64.MAX
+    for target in rs.spawn_ranges {
+        let sum = 0i64
+        for band in target {
+            let d = band.allowed.distance_to(coord[band.channel])
+            sum += d*d
+        }
+        best = std.num.min(sum, best)
+    }
+    best * (2048i64 * 2048) + x.to_i64()*x.to_i64() + z.to_i64()*z.to_i64()
+}
+
+/// Search a broad ring, then refine around its best point. Sample positions
+/// are measured from a fixed center for each pass, including negative offsets.
+pub fn RandomState264.spawn_origin(rs: RandomState264) -> (i32, i32) {
+    if rs.spawn_ranges.is_empty() { return (0, 0) }
+    let scratch = DfEvalCache264.new(64)
+    let best = spawn_cost(rs, 0, 0, mut scratch)
+    if best == 0 { return (0, 0) }
+    let here = (0i32, 0i32)
+    for (limit, delta) in [(2048.0f32, 512.0f32), (512.0f32, 32.0f32)] {
+        let center = here
+        let radius = delta
+        let angle = 0.0f32
+        while radius <= limit {
+            let x = center.0 + (std.f64.sin(angle.to_f64()) * radius.to_f64()).to_i32()
+            let z = center.1 + (std.f64.cos(angle.to_f64()) * radius.to_f64()).to_i32()
+            let cost = spawn_cost(rs, x, z, mut scratch)
+            if cost < best {
+                best = cost
+                here = (x, z)
+            }
+            angle += delta / radius
+            if angle.to_f64() > 6.283185307179586 {
+                radius += delta
+                angle = 0.0f32
+            }
+        }
+    }
+    here
+}

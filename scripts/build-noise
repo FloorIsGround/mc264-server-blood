@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Stage an ephemeral, numeric-only terrain preview alongside the regular build."""
+from argparse import ArgumentParser
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import os
+import re
+import shutil
+import subprocess
+
+ROOT = Path(__file__).resolve().parent.parent
+UPSTREAM = ROOT / 'engine' / 'pkg'
+TOOLS = ROOT / '.tools'
+BUILD = ROOT / 'build'
+PACKAGES = ('xb_math', 'xb_rng', 'xb_worldgen_noise')
+
+
+def patch(folder, filename, *pairs):
+    path = folder / (filename + '.blood')
+    text = path.read_text()
+    for source, replacement in pairs:
+        if text.count(source) != 1:
+            raise SystemExit(f'Unexpected {filename}.blood. Review this staging hook: {source!r}')
+        text = text.replace(source, replacement)
+    path.write_text(text)
+
+
+def stage(directory):
+    server = directory / 'server'
+    server.mkdir()
+    for source in (ROOT / 'server').glob('*.blood'):
+        if not source.name.endswith('_tests.blood'):
+            shutil.copyfile(source, server / source.name)
+    for source in (ROOT / 'noise').glob('*.blood'):
+        if (server / source.name).exists():
+            raise SystemExit(f'Conflicting staged filename: {source.name}')
+        shutil.copyfile(source, server / source.name)
+    packages = directory / 'pkg'
+    packages.mkdir()
+    for name in PACKAGES:
+        dep = UPSTREAM / name
+        if not (dep / 'package.blood').is_file():
+            raise SystemExit(f'Missing pinned BeichenMC dependency: {dep}')
+        # Blood requires real workspace members. Only production Blood
+        # sources live here, and the temporary stage is removed on exit.
+        dst = packages / name
+        dst.mkdir()
+        for source in dep.glob('*.blood'):
+            if not source.name.endswith('_tests.blood'):
+                shutil.copyfile(source, dst / source.name)
+    (directory / 'workspace.blood').write_text('Workspace { toolchain: "0.0.26", members: ["pkg/*", "server"] }\n')
+    patch(server, 'package', ('    toolchain: "0.0.26"\n', ''), ('    ffi: Ffi {}', '''    ffi: Ffi {}
+    deps: [Dep { name: "xb_worldgen_noise" }]'''))
+
+    # Reject all persistence and import requests before handling any options.
+    patch(server, 'main',
+          ('        let args = std.os.args()', '''        let args = std.os.args()
+        if args.len() == 1 && args[0] == "--help" {
+            std.sys.Stdio.eprintln("Usage: bam-noise [127.0.0.1:25565] (memory only)")
+            return 0
+        }
+        if args.len() > 1 || (!args.is_empty() && args[0].starts_with("--")) ||
+           (std.sys.Env.var("BLOOD_ANVIL_REGION") ?? "") != "" {
+            std.sys.Stdio.eprintln("Numeric terrain preview accepts only a listen address. No saves or imports.")
+            return 2
+        }
+        std.sys.Stdio.eprintln("Blood & Metal numeric terrain preview. World and player edits are temporary.")'''))
+    patch(server, 'players', ('$BRAND | /wild to explore', '$BRAND | Temporary noise world | /wild to explore'))
+
+    # The bootstrap column and every worker must agree on the terrain source.
+    patch(server, 'world',
+          ('    build_column(meta, pos, edits, mut encoder)', '''    let route = noise_route(meta.seed)
+    build_column(route, pos, edits, mut encoder)'''),
+          ('pub fn build_column(meta: WorldMeta,', 'pub fn build_column(route: NoiseRoute,'),
+          ('    let data = generate(meta.seed, pos.x, pos.z, meta.legacy)',
+           '    let data = noise_landscape(route, pos.x, pos.z)'))
+    patch(server, 'workers',
+          ('priv fn execute_job(move job: Work, meta: WorldMeta,',
+           'priv fn execute_job(move job: Work, route: NoiseRoute, meta: WorldMeta,'),
+          ('    let encoder = new_compressor()\n    loop {',
+           '    let encoder = new_compressor()\n    let route = noise_route(meta.seed)\n    loop {'),
+          ('execute_job(move job, meta, path, mut encoder)',
+           'execute_job(move job, route, meta, path, mut encoder)'),
+          ('build_column(meta, pos, edits, mut encoder)', 'build_column(route, pos, edits, mut encoder)'),
+          ('build_column(meta, pos, stored, mut encoder)', 'build_column(route, pos, stored, mut encoder)'),
+          ('locate_surface(meta, request)', 'locate_surface(route, request)'))
+
+    # Keep completion and /locate aligned with the compact climate sampler.
+    locate = (server / 'locate.blood').read_text()
+    start = locate.index('pub const SURFACE_TYPES:')
+    stop = locate.index(']', locate.index('= [', start)) + 1
+    registry = (server / 'registry.blood').read_text().split('BIOME_NAMES:', 1)[1].split('= [', 1)[1].split(']', 1)[0]
+    names = re.findall(r'"([^"]+)"', registry)
+    biomes = ('badlands deep_ocean desert forest jungle ocean plains river savanna '
+              'snowy_plains stony_peaks swamp taiga windswept_hills').split()
+    ids = ', '.join(str(names.index(name)) for name in biomes)
+    patch(server, 'locate',
+          (locate[start:stop], f'pub const SURFACE_TYPES: [u8; {len(biomes)}] = [{ids}]'),
+          ('pub fn locate_surface(meta: WorldMeta,', 'pub fn locate_surface(route: NoiseRoute,'),
+          ('surface(meta.seed, x, z, meta.legacy).biome', 'noise_climate(route, x, z).surface'),
+          ('std.num.max(SEA, surface(w.meta.seed, x, z, w.meta.legacy).height) + 1', 'y'))
+    return server
+
+
+def main():
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument('mode', choices=('arm64', 'amd64', 'check', 'test'))
+    mode = parser.parse_args().mode
+    BUILD.mkdir(exist_ok=True)
+    os.environ.update(BLOOD_JOBS='1', BLOOD_THREADS='1', BLOOD_CPU='generic',
+                      BLOOD_CC=str(ROOT / 'scripts' / 'clang'),
+                      BLOOD_MUSL_SYSROOT=str(TOOLS / 'arm64'),
+                      XDG_CACHE_HOME=str(TOOLS / 'cache'))
+    compiler = ['nice', '-n', '18', str(ROOT / 'scripts/blood-toolchain')]
+    with TemporaryDirectory(prefix='noise-stage-', dir=BUILD) as temp:
+        server = stage(Path(temp))
+        if mode in ('test', 'check'):
+            extra = ['noise_tests.blood', '--engine', 'native'] if mode == 'test' else []
+            subprocess.run([*compiler, mode, *extra], cwd=server, check=True)
+            return
+        target = 'linux-x64' if mode == 'amd64' else 'aarch64-unknown-linux-musl'
+        binary = BUILD / f'bam-noise-{mode}'
+        subprocess.run([*compiler, 'build', '--target', target, '-o', '../preview'], cwd=server, check=True)
+        (server.parent / 'preview').replace(binary)
+        alias = BUILD / f'bloodcraft-noise-{mode}'
+        subprocess.run(['ln', '-sfnT', binary.name, alias], check=True)
+        shutil.copyfile(ROOT / 'beichen/LICENSE', BUILD / 'LICENSE-beichen')
+        subprocess.run(['file', binary], check=True)
+
+
+if __name__ == '__main__':
+    main()

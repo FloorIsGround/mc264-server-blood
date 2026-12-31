@@ -1,0 +1,99 @@
+priv fn text_record() -> Vec<u8> {
+    // First front line reads "Test". The other seven lines are empty.
+    [1u8, 7, 4, 84, 101, 115, 116, 0, 0, 0, 0, 0, 0, 0]
+}
+
+test "one durable record restores blocks and both kinds of block entity" {
+    provide { std.sys.MemFs, std.sys.SystemStdio } {
+        let .Some(meta) = open_world("tiles", 34) else { assert false; return }
+        let w = new_world(meta, "tiles", 2)
+        let p = Block { x: -4, y: 181, z: -1 }
+        let q = offset(p, 5)
+        let key = block_chunk(p)
+        w.chunks.insert(key, create_column(meta, key, []))
+        let sign = named_state("oak_sign") ?? 0
+        let chest = named_state("barrel") ?? 0
+        assert set_block(mut w, p, sign) && set_block(mut w, q, chest)
+        let text = text_record()
+        let item = [1u8, 0, 0, 1]
+        assert !set_tile_data(mut w, p, TILE_CONTAINER, item)
+        assert !set_tile_data(mut w, p, TILE_SIGN, b"bad")
+        assert !set_tile_data(mut w, q, TILE_CONTAINER, b"\x01\0\xff\xff")
+        assert set_tile_data(mut w, p, TILE_SIGN, text)
+        assert set_tile_data(mut w, q, TILE_CONTAINER, item)
+        assert w.dirty == 1
+        flush_world(w)?
+        let file = edit_path("tiles", key.x, key.z)
+        let data = std.sys.Fs.read(file)?
+        assert std.bytes.eq(data[..4], "BCE3")
+        let .Some(record) = load_record("tiles", key.x, key.z) else { assert false; return }
+        let SavedColumn { edits, tiles } = move record
+        let .Some(col) = attach_tiles(create_column(meta, key, edits), move tiles) else { assert false; return }
+        let restored = new_world(meta, "tiles", 2)
+        restored.chunks.insert(key, move col)
+        assert block_at(p, restored) == sign && block_at(q, restored) == chest
+        assert std.bytes.eq(tile_data(restored, p, TILE_SIGN), text)
+        assert std.bytes.eq(tile_data(restored, q, TILE_CONTAINER), item)
+        assert set_tile_data(mut restored, q, TILE_CONTAINER, [])
+        assert set_block(mut restored, p, 1)
+        assert set_block(mut restored, p, sign)
+        assert tile_data(restored, p, TILE_SIGN).is_empty()
+        assert tile_data(restored, q, TILE_CONTAINER).is_empty()
+        flush_world(restored)?
+        let bare = std.sys.Fs.read(file)?
+        assert std.bytes.eq(bare[..4], "BCE2")
+        assert set_block(mut restored, p, 0) && set_block(mut restored, q, 0)
+        flush_world(restored)?
+        assert !std.sys.Fs.exists(file)?
+    }
+}
+
+test "invalid tile envelope and wrong block cannot become a loaded column" {
+    let meta = WorldMeta { seed: 34, legacy: false }
+    let text = text_record()
+    let tile = Tile { index: 65123, kind: TILE_SIGN, data: move text }
+    let .Some(bytes) = encode_record(0, 0, [], [tile.clone()]) else { assert false; return }
+    assert decode_record(bytes, -1, 0).is_none()
+    for size in 0..bytes.len() {
+        assert decode_record(bytes[..size], 0, 0).is_none()
+    }
+    let duplicate = [tile.clone(), tile.clone()]
+    assert encode_record(0, 0, [], duplicate).is_none()
+    let .Some(restored) = decode_record(bytes, 0, 0) else { assert false; return }
+    let SavedColumn { tiles, .. } = move restored
+    assert attach_tiles(create_column(meta, ORIGIN, []), move tiles).is_none()
+    let corrupt = bytes.clone()
+    corrupt[20] ^= 1
+    assert decode_record(corrupt, 0, 0).is_none()
+}
+
+test "in-memory sign edit survives cache eviction and frees its byte budget after removal" {
+    provide { std.sys.MemFs } {
+        let meta = WorldMeta { seed: 34, legacy: false }
+        let w = new_world(meta, "", 2)
+        let p = Block { x: -1, y: 163, z: -1 }
+        let pos = block_chunk(p)
+        let jobs = std.sync.Channel.new<Work>(4)
+        defer std.sync.Channel.release(move jobs)
+        w.chunks.insert(pos, create_column(meta, pos, []))
+        let text = text_record()
+        let sign = named_state("birch_sign") ?? 0
+        assert set_block(mut w, p, sign)
+        assert set_tile_data(mut w, p, TILE_SIGN, text)
+        assert w.memory_tile_bytes == text.len()
+        queue_saves(mut w, jobs, 3)
+        evict(mut w, [], 4)
+        assert w.chunks.is_empty() && w.memory.len() == 1
+        assert request_column(mut w, jobs, pos)
+        let .Ok(job) = jobs.try_recv() else { assert false; return }
+        let encoder = new_compressor()
+        let result = execute_job(move job, meta, "", mut encoder)
+        let .Some(c) = move result.load else { assert false; return }
+        w.chunks.insert(pos, move c)
+        assert std.bytes.eq(tile_data(w, p, TILE_SIGN), text)
+        assert set_block(mut w, p, 0)
+        assert w.memory_tile_bytes == 0
+        queue_saves(mut w, jobs, 6)
+        assert w.memory.is_empty()
+    }
+}

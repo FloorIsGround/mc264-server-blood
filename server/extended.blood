@@ -1,0 +1,73 @@
+// Only worker jobs for columns containing non-generator states need a
+// wider buffer. It is never retained in the shared terrain cache.
+priv struct Wide {
+    priv values: Vec<u16> = []
+    priv sections: u32 = 0
+}
+
+priv fn widen(cells: [u8], edits: [Edit]) -> Wide {
+    if edits.is_empty() { return Wide {} }
+    let result = Wide { values: Vec.with_capacity<u16>(cells.len()) }
+    for id in cells { result.values.push(id.to_u16()) }
+    for e in edits {
+        result.values[e.index.to_u64()] = e.value
+        result.sections |= 1 << (e.index >> 12)
+    }
+    move result
+}
+
+// A section can hold more than 256 distinct states even when the other
+// sections still use the compact generator palette. Switch this section
+// to the global registry only when its local palette no longer fits.
+priv fn extended_section(mut b: std.bytes.Bytes, values: [u16]) -> bool {
+    let slots = Map.new<u16, u16>()
+    let palette = Vec.with_capacity<u16>(32)
+    let packed: [u16; 4096] = [0; 4096]
+    let solid: u16 = 0
+    let fluids: u16 = 0
+    let emits = false
+    for i in 0..4096 {
+        let id = values[i]
+        let traits = state_traits(id)
+        if (traits & 16384) == 0 { solid += 1 }
+        if (traits & 256) != 0 { fluids += 1 }
+        if (traits & 240) != 0 { emits = true }
+        if palette.len() > 256 { continue }
+        if slots.lookup(id) is .Some(index) {
+            packed[i] = index
+        } else {
+            let index = palette.len().to_u16()
+            palette.push(id)
+            slots.insert(id, index)
+            packed[i] = index
+        }
+    }
+    b.push_u16_be(solid)
+    b.push_u16_be(fluids)
+    if palette.len() == 1 {
+        b.push_byte(0)
+        put_var(mut b, raw_state(palette[0]))
+        return emits
+    }
+    let direct = palette.len() > 256
+    let width = if direct { STATE_COUNT } else { palette.len() }
+    let bits = std.num.max(4, 64 - (width - 1).leading_zeros())
+    b.push_byte(bits.to_u8())
+    if !direct {
+        put_var(mut b, palette.len().to_u32())
+        for id in palette { put_var(mut b, raw_state(id)) }
+    }
+    let per = 64 / bits
+    let i: u64 = 0
+    while i < 4096 {
+        let n = std.num.min(per, 4096 - i)
+        let word: u64 = 0
+        for j in 0..n {
+            let value = if direct { raw_state(values[i + j]).to_u64() } else { packed[i + j].to_u64() }
+            word |= value << (bits * j)
+        }
+        b.push_u64_be(word)
+        i += n
+    }
+    emits
+}

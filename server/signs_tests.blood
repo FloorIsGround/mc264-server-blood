@@ -1,0 +1,125 @@
+test "sign families use their own block entity type and face" {
+    let p = Block { x: 1, y: 65, z: 2 }
+    let north = Pose { x: 1.5, z: 1.5 }
+    let south = Pose { x: 1.5, z: 3.5 }
+    for name in ["oak_sign[rotation=8]", "bamboo_hanging_sign[rotation=8]",
+                 "birch_wall_sign[facing=north]", "warped_wall_hanging_sign[facing=north]"] {
+        let state = named_state(name) ?? 0
+        assert sign_type(state) == .Some(if name.contains("hanging") { 8 } else { 7 })
+        assert sign_front(north, p, state)
+        assert !sign_front(south, p, state)
+    }
+    let close = Pose { x: 1.5, z: 2.8 }
+    assert sign_front(close, p, named_state("oak_wall_sign[facing=north]") ?? 0)
+    assert !sign_front(close, p, named_state("oak_wall_hanging_sign[facing=north]") ?? 0)
+    assert sign_type(named_state("chest") ?? 0).is_none()
+    assert sign_type(1).is_none() && sign_type(65535).is_none()
+}
+
+test "sign records limit literal text, version and type" {
+    let text = SignText { kind: 7 }
+    assert store_sign(text).is_empty()
+    text.lines[0] = "文字"
+    text.lines[3] = "🥕"
+    text.lines[6] = "{\"text\":\"literal\"}"
+    let data = store_sign(text)
+    assert valid_sign(data)
+    let .Some(decoded) = parse_sign(data) else { assert false; return }
+    for i in 0..8 { assert decoded.lines[i] == text.lines[i] }
+    for n in 0..data.len() { assert !valid_sign(data.view_of()[..n]) }
+    data[0] = 2
+    assert !valid_sign(data)
+    data[0] = 1
+    data[1] = 9
+    assert !valid_sign(data)
+    data[1] = 7
+    data.push(0)
+    assert !valid_sign(data)
+    for line in ["embedded\x00", "control\n", "line\rbreak", "§eformat", "a\u{2028}b"] {
+        assert !sign_line(line)
+    }
+    let line = ""
+    for _ in 0..60 { line.push("🥕") }
+    assert sign_line(line)
+    line.push("x")
+    assert !sign_line(line)
+}
+
+priv fn submit_sign(mut peers: Vec<Peer>, i: u64, mut w: World, pos: Block, text: str, slot: u8) -> bool {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_be(pack(pos))
+    put_text(mut b, text)
+    b.push_u24_be(0)
+    b.push_byte(slot)
+    let r = std.bytes.Reader.new(b)
+    sign_update(mut peers, i, mut w, mut r)
+}
+
+test "sign grants are exclusive and one-use, both faces survive re-delivery" {
+    let meta = WorldMeta { seed: 1, legacy: false }
+    let w = new_world(meta, "", 2)
+    w.chunks.insert(ORIGIN, create_column(meta, ORIGIN, []))
+    let target = Block { x: 2, y: 65, z: 2 }
+    assert set_block(mut w, target, named_state("oak_sign[rotation=8]") ?? 0)
+    let peers: Vec<Peer> = [new_peer(1, 0), new_peer(2, 0), new_peer(3, 0)]
+    for p in mut peers { p.phase = .Play }
+    for i in 0..2 { let _ = peers[i].view.seen.insert(ORIGIN) }
+    assert use_sign(mut peers, 0, w, target, true)
+    assert use_sign(mut peers, 1, w, target, false)
+    assert peers[1].sign_edit.is_none()
+    assert submit_sign(mut peers, 1, mut w, target, "unsolicited", 1)
+    assert tile_data(w, target, TILE_SIGN).is_empty()
+    peers[1].out.clear()
+    assert submit_sign(mut peers, 0, mut w, target, "front", 1)
+    let original = tile_data(w, target, TILE_SIGN)
+    assert valid_sign(original)
+    let expected = std.bytes.Bytes.new()
+    send_saved_sign(mut expected, target, original)
+    assert !expected.is_empty() && std.bytes.eq(peers[1].out, expected)
+    assert peers[2].out.is_empty()
+    assert submit_sign(mut peers, 0, mut w, target, "replay", 1)
+    assert std.bytes.eq(tile_data(w, target, TILE_SIGN), original)
+    peers[0].pose.z = 3.5
+    assert use_sign(mut peers, 0, w, target, false)
+    assert submit_sign(mut peers, 0, mut w, target, "wrong slot", 1)
+    assert std.bytes.eq(tile_data(w, target, TILE_SIGN), original)
+    assert use_sign(mut peers, 0, w, target, false)
+    assert submit_sign(mut peers, 0, mut w, target, "back", 0)
+    let both = tile_data(w, target, TILE_SIGN)
+    let .Some(saved) = parse_sign(both) else { assert false; return }
+    assert saved.lines[0] == "front" && saved.lines[4] == "back"
+    assert use_sign(mut peers, 0, w, target, false)
+    assert submit_sign(mut peers, 0, mut w, target, "bad\nline", 0)
+    assert std.bytes.eq(tile_data(w, target, TILE_SIGN), both)
+    assert set_block(mut w, target, 0)
+    assert tile_data(w, target, TILE_SIGN).is_empty()
+}
+
+test "sign grants reject expired, moved, unseen, replaced and wrong-position updates" {
+    let meta = WorldMeta { seed: 34, legacy: false }
+    let w = new_world(meta, "", 2)
+    w.chunks.insert(ORIGIN, create_column(meta, ORIGIN, []))
+    let target = Block { x: 2, y: 65, z: 2 }
+    assert set_block(mut w, target, named_state("oak_wall_hanging_sign[facing=north]") ?? 0)
+    let peers: Vec<Peer> = [new_peer(1, 0)]
+    peers[0].phase = .Play
+    for step in 0..6 {
+        let _ = peers[0].view.seen.insert(ORIGIN)
+        peers[0].pose.x = 0.5
+        assert use_sign(mut peers, 0, w, target, false)
+        assert peers[0].sign_edit.is_some()
+        let p = target
+        match step {
+            0 => w.age += 1200
+            1 => peers[0].pose.x = 900.0
+            2 => peers[0].view.seen.clear()
+            3 => invalidate_sign(mut peers[0], target)
+            4 => p.x += 1
+            _ => peers[0].teleport += 1
+        }
+        assert submit_sign(mut peers, 0, mut w, p, "stale", 1)
+        assert tile_data(w, target, TILE_SIGN).is_empty()
+    }
+    assert use_sign(mut peers, 0, w, target, false)
+    assert !submit_sign(mut peers, 0, mut w, target, "bad slot", 2)
+}

@@ -1,0 +1,95 @@
+namespace xb_server
+
+priv fn swarm_crafting_exit_case(close_first: bool) {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let reg_json = """
+    {
+      "state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],
+      "shapes":[],
+      "blocks":[
+        {"name":"minecraft:air","id":0,"state_min":0,"state_max":0,"default_state":0},
+        {"name":"minecraft:crafting_table","id":1,"state_min":1,"state_max":1,"default_state":1}
+      ],
+      "states":[
+        [[],0.0,0.0,0,0,false,false,false,false,true,true,false,0],
+        [[],2.5,2.5,0,0,false,true,true,false,false,false,false,0]
+      ]
+    }
+    """
+    let .Ok(reg) = try xb_data.BlockRegistry.parse(std.bytes.of_str(reg_json).view_of(), "test:crafting_disconnect") else {
+        assert false
+        return
+    }
+    srv.block_registry = .Some(move reg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let cid = xb_net.client_connect(hub, "loopback")
+        process_io_once(mut srv, .Some(0u64))
+        let .Some(player) = srv.sessions.remove(cid.raw) else { assert false; return }
+        player.phase = .Play
+        player.loaded = true
+        player.name = "Crafter"
+        player.vitals.gamemode = .Survival
+        player.x = 8.5
+        player.y = 65.0
+        player.z = 10.5
+        player.inventory.slots[36] = xb_menu.ItemStack.new(xb_menu.FALLBACK_OAK_PLANKS, 3, 64)
+        player.inventory.slots[37] = xb_menu.ItemStack.new(xb_menu.FALLBACK_OAK_PLANKS, 2, 64)
+        player.inventory.slots[38] = xb_menu.ItemStack.new(xb_menu.FALLBACK_COBBLESTONE, 6, 64)
+        srv.sessions.insert(cid.raw, move player)
+        let _ = srv.play_conns.insert(cid.raw)
+        srv.stage10.player_dims.insert(cid.raw, .Nether)
+
+        assert dim_enter(mut srv, .Nether)
+        let pos = xb_math.BlockPos.new(8, 65, 8)
+        srv.world.insert_chunk(xb_world_core.ChunkColumn.empty(pos.chunk_pos(), -64, 24, 0))
+        let _ = srv.world.set_block(pos, 1u32)
+        assert menu_open_for_block(mut srv, cid.raw, pos, 1u32)
+        ws_click(mut srv, cid, [37, 1, 38, 4, 39])
+        assert ws_result(srv, cid, "stick", 4)
+        assert srv.sessions.get_view(cid.raw) is .Some(open)
+            && open.open_container_kind == OPEN_CONT_CRAFTING
+            && ws_stack(srv, open.inventory.cursor, "cobblestone", 6)
+        if close_first {
+            ws_close(mut srv, cid)
+            assert !srv.craft_tables.contains(cid.raw)
+        }
+        dim_leave(mut srv)
+
+        xb_net.client_close(hub, cid)
+        process_io_once(mut srv, .Some(0u64))
+        assert !srv.sessions.contains(cid.raw) && !srv.craft_tables.contains(cid.raw)
+        assert srv.departed_players.len() == 1
+        let departed = srv.departed_players[0]
+        assert departed.dim == .Nether
+        assert xb_menu.is_empty(departed.session.inventory.cursor)
+        if close_first {
+            assert srv.ground_stacks.is_empty()
+            assert xb_menu.total_item_count(departed.session.inventory) == 11u64
+        } else {
+            assert xb_menu.total_item_count(departed.session.inventory) == 0u64
+            assert srv.ground_stacks.len() == 3
+            let counts: Set<u8> = Set.new()
+            for eid in srv.ground_stacks.keys_view() {
+                let .Some(stack) = srv.ground_stacks.get_view(eid) else { assert false; return }
+                assert s8_entity_dim_u8(srv, eid) == 1u8
+                assert ws_stack(srv, stack, "oak_planks", 2) || ws_stack(srv, stack, "oak_planks", 3)
+                    || ws_stack(srv, stack, "cobblestone", 6)
+                assert counts.insert(stack.count)
+            }
+            remove_session(mut srv, cid.raw)
+            assert srv.ground_stacks.len() == 3 && srv.departed_players.len() == 1
+        }
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "BAM swarm crafting table disconnect drops actual inputs and cursor once in the same dimension" {
+    swarm_crafting_exit_case(false)
+}
+
+test "BAM swarm crafting table close before disconnect puts real items back in inventory" {
+    swarm_crafting_exit_case(true)
+}

@@ -1,0 +1,90 @@
+/// Roads often project several connectors within the same density cell.
+/// Evaluate each needed corner column once per candidate, preserving the
+/// vertical noise cache and the exact 4 x 8 x 4 interpolation order.
+namespace xb_worldgen
+
+priv struct VillageSurvey {
+    columns: Map<i64, [f32; 49]> = Map.new(),
+}
+
+priv fn village_profile(
+    mut survey: VillageSurvey, field: view xb_worldgen_noise.CompiledDensity264, inner: u32,
+    mut sc: NoiseChunkScratch, x: i32, z: i32,
+) -> [f32; 49] {
+    let key = xb_math.ChunkPos.new(x, z).pack_long()
+    if survey.columns.get_cloned(key) is .Some(v) { return v }
+    sc.df_cache.reset_graph()
+    let profile: [f32; 49] = [0.0f32; 49]
+    for i in 0..49u64 {
+        profile[i] = field.eval_at_node_cached(inner, x, i.to_i32()*8-64, z, 0.0f32, mut sc.df_cache)
+    }
+    survey.columns.insert(key, profile)
+    profile
+}
+
+priv fn village_height(
+    data: VanillaPipelineData, mut sc: NoiseChunkScratch, mut survey: VillageSurvey, x: i32, z: i32,
+) -> i32 {
+    structure_height(data,mut sc,mut survey,x,z,false)
+}
+
+priv fn structure_height(
+    data: VanillaPipelineData, mut sc: NoiseChunkScratch, mut survey: VillageSurvey, x: i32, z: i32, ocean: bool,
+) -> i32 {
+    structure_ceiling(data,mut sc,mut survey,x,z,ocean,data.rs.min_y+data.rs.height-1)
+}
+
+priv fn structure_ceiling(
+    data: VanillaPipelineData, mut sc: NoiseChunkScratch, mut survey: VillageSurvey,
+    x:i32,z:i32,ocean:bool,upper:i32,
+) -> i32 {
+    let rs = data.rs
+    let b = data.blocks
+    let split = rs.match_overworld_final_split()
+    if split.is_none() || !rs.aquifers_enabled || rs.min_y != -64 || rs.height != 384 {
+        return base_height_below(rs, x, z, ocean, data.default_block, data.default_fluid,
+            b.water, b.lava, b.air, upper, mut sc)
+    }
+    let .Some(df) = rs.router_fields.get_view("final_density") else { return rs.min_y }
+    let .Some(nodes) = split else { return rs.min_y }
+    let px = x & -4
+    let pz = z & -4
+    let rx = (x - px).to_f32() * 0.25f32
+    let rz = (z - pz).to_f32() * 0.25f32
+    let nw = village_profile(mut survey, df, nodes.inner_node, mut sc, px, pz)
+    let ne = village_profile(mut survey, df, nodes.inner_node, mut sc, px+4, pz)
+    let sw = village_profile(mut survey, df, nodes.inner_node, mut sc, px, pz+4)
+    let se = village_profile(mut survey, df, nodes.inner_node, mut sc, px+4, pz+4)
+    let fluids = FluidPicker.new(rs.sea_level, data.default_fluid, b.water, b.lava, b.air)
+    sc.df_cache.reset_graph()
+    let prelim = rs.preliminary_surface_level_cached(x, z, mut sc.df_cache)
+    sc.aquifer.reset(SampleVolume.column(x, z, rs.min_y, rs.height), rs.aquifer_random, fluids, prelim)
+    sc.df_cache.reset_graph()
+    let cell = 48u64
+    while cell > 0 {
+        cell -= 1
+        let low = cell.to_i32()*8 - 64
+        if low>upper { continue }
+        let dry = low >= rs.sea_level && low > sc.aquifer.skip_sampling_above_y
+        let i = cell
+        if dry && nw[i] <= 0.0f32 && ne[i] <= 0.0f32 && sw[i] <= 0.0f32 && se[i] <= 0.0f32 &&
+            nw[i+1] <= 0.0f32 && ne[i+1] <= 0.0f32 && sw[i+1] <= 0.0f32 && se[i+1] <= 0.0f32 { continue }
+        for k in 0..8i32 {
+            let y = low + 7-k
+            if y>upper { continue }
+            let fy = (7-k).to_f32() * 0.125f32
+            let raw = xb_worldgen_noise.volume_density(rx, fy, rz,
+                nw[i], ne[i], nw[i+1], ne[i+1], sw[i], se[i], sw[i+1], se[i+1])
+            let density = xb_worldgen_noise.squeeze_f32_264(raw)
+            if !dry || density > 0.0f32 {
+                let right = df.eval_at_node_cached(nodes.right_node, x, y, z, 0.0f32, mut sc.df_cache)
+                if right < density { density = right }
+                if density > 0.0f32 { return y+1 }
+            }
+            if dry { continue }
+            let state = sc.aquifer.compute_substance(x, y, z, density.to_f64(), rs) ?? data.default_block
+            if state != b.air && (!ocean || (state != b.water && state != b.lava && state != data.default_fluid)) { return y+1 }
+        }
+    }
+    rs.min_y
+}

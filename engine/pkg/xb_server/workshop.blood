@@ -1,0 +1,199 @@
+/// Optional player-side tools for the private creative workshop.
+/// They have no console path, target selectors or operator privileges.
+namespace xb_server
+
+priv const BAM_TOOLS: [str; 9] = ["bam", "stats", "chunks", "biome", "spawn", "wild", "fortress", "bastion", "village"]
+
+priv fn bam_add_commands(mut tree: xb_proto.CommandsCb) {
+    if tree.root_index < 0 || tree.root_index.to_u64() >= tree.entries.len() { return }
+    let root = tree.root_index.to_u64()
+    for tool in BAM_TOOLS {
+        let found = false
+        for i in tree.entries[root].children {
+            if i >= 0 && i.to_u64() < tree.entries.len() && tree.entries[i.to_u64()].name == tool {
+                found = true
+                break
+            }
+        }
+        if found { continue }
+        let index = tree.entries.len().to_i32()
+        let literal = xb_proto.CmdWireNode.new_root()
+        literal.kind = .Literal
+        literal.name = tool.clone()
+        literal.executable = true
+        tree.entries.push(move literal)
+        tree.entries[root].children.push(index)
+    }
+}
+
+priv fn bam_preview_command(
+    mut srv: ServerState, conn: xb_net.ConnId, command: str, x: f64, y: f64, z: f64,
+) -> Option<str> needs { std.sys.Fs, xb_net.NetTransport } {
+    if !srv.config.workshop_tools { return .None }
+    let cmd = command.trim()
+    if cmd == "bam" || cmd == "arm" { return .Some(bam_performance(srv)) }
+    if cmd == "stats" {
+        let (mean, _, p95, _, samples) = srv.tick_time_stats()
+        let avg = s10_fmt_f64_1(mean)
+        let tail = s10_fmt_f64_1(p95)
+        return .Some("Blood & Metal | $samples ticks | avg $avg ms, p95 $tail ms | ${srv.play_conns.len()} online")
+    }
+    let dim = stage10_player_dim(srv.stage10, conn.raw)
+    if cmd == "chunks" {
+        let code = s8_dim_to_u8(dim)
+        let slot = if code == srv.active_dim { 0u8 } else if code == 0 { srv.active_dim } else { code }
+        let live = if slot == 1 { srv.stage10.nether_world.chunk_count() }
+            else if slot == 2 { srv.stage10.end_world.chunk_count() }
+            else { srv.world.chunk_count() }
+        let pending = if code == 0 {
+            match srv.streamer.get_player_view(conn.raw) { .Some(v) => v.pending_send.len(), .None => 0u64 }
+        } else {
+            match srv.stage10.dim_streamer.get_player_view(conn.raw) { .Some(v) => v.pending_send.len(), .None => 0u64 }
+        }
+        let label = if code == 1 { "Nether" } else if code == 2 { "End" } else { "Overworld" }
+        let generated = if code == 0 { srv.stage9.generated_live } else { srv.stage9.secondary.generated[code.to_u64()-1] }
+        let stored = if code == 0 { srv.stage9.decoded_live } else { srv.stage9.secondary.restored[code.to_u64()-1] }
+        return .Some("$label | $live loaded, $pending pending for you | $generated generated, $stored restored since startup")
+    }
+    if cmd == "biome" {
+        let point = xb_math.BlockPos.new(floor_to_i32(x), floor_to_i32(y), floor_to_i32(z))
+        if !dim_has_chunk(srv, s8_dim_to_u8(dim), point.chunk_pos()) {
+            return .Some("This chunk is still loading")
+        }
+        let name = ns_biome_name(srv, s8_dim_to_u8(dim), point)
+        return .Some("$name at ${point.x} ${point.y} ${point.z}")
+    }
+    if cmd != "spawn" && cmd != "wild" && cmd != "fortress" && cmd != "bastion" && cmd != "village" { return .None }
+    let .Some(s) = srv.sessions.remove(conn.raw) else { return .None }
+    let eid = s.entity_id
+    if s.vitals.gamemode != .Creative || s.vitals.dead {
+        srv.sessions.insert(conn.raw, move s)
+        return .Some("This shortcut requires creative mode")
+    }
+    if (cmd == "wild" || cmd == "fortress" || cmd == "bastion" || cmd == "village") && dim != .Overworld {
+        srv.sessions.insert(conn.raw, move s)
+        return .Some("This shortcut is available in the creative Overworld")
+    }
+    if srv.stage8.rider_vehicle.lookup(eid).is_some() {
+        srv.sessions.insert(conn.raw, move s)
+        return .Some("Dismount before travelling")
+    }
+    if cmd == "spawn" {
+        s.bastion_requested = false
+        s.village_requested = false
+    }
+    if cmd == "village" {
+        if srv.tick < s.next_wild_tick || srv.stage9.visit.request.is_some() ||
+            srv.stage9.visit.searching || srv.stage9.visit.arrival.is_some() {
+            srv.sessions.insert(conn.raw, move s)
+            return .Some("Wait a moment before exploring another area")
+        }
+        if !srv.stage9.async_gen_active || srv.stage9.vanilla_gen.is_none() {
+            srv.sessions.insert(conn.raw, move s)
+            return .Some("Village travel requires the full private runtime")
+        }
+        s.next_wild_tick = srv.tick + 80
+        s.village_requested = true
+        let near = xb_math.ChunkPos.new(floor_to_i32(x) >> 4, floor_to_i32(z) >> 4)
+        srv.stage9.visit.request = .Some(BamOuting { cid: conn.raw, eid, near, token: s.next_wild_tick })
+        srv.sessions.insert(conn.raw, move s)
+        return .Some("Looking for a village nearby")
+    }
+    if cmd == "bastion" {
+        if srv.tick < s.next_wild_tick || srv.stage9.secondary.queued.is_some() {
+            srv.sessions.insert(conn.raw, move s)
+            return .Some("Wait a moment before exploring another area")
+        }
+        if !srv.stage9.async_gen_active || !dim_uses_dataset(srv, 1) {
+            srv.sessions.insert(conn.raw, move s)
+            return .Some("Bastion travel requires the full private runtime")
+        }
+        s.next_wild_tick = srv.tick + 80
+        s.bastion_requested = true
+        let near = xb_math.ChunkPos.new(floor_to_i32(x/8.0) >> 4, floor_to_i32(z/8.0) >> 4)
+        srv.stage9.secondary.queued = .Some(BamOuting { cid: conn.raw, eid, near, token: s.next_wild_tick })
+        srv.sessions.insert(conn.raw, move s)
+        return .Some("Looking for a safe landing inside a nearby bastion")
+    }
+    if cmd == "fortress" {
+        if srv.tick < s.next_wild_tick {
+            srv.sessions.insert(conn.raw, move s)
+            return .Some("Wait a moment before exploring another area")
+        }
+        let ready = if srv.config.vanilla_data_dir is .Some(root) {
+            try { std.sys.Fs.exists(std.path.join(root, "worldgen/fortress-pieces.json"))? } catch {
+                std.sys.IoError { .. } => false,
+            }
+        } else { false }
+        if !ready || !dim_uses_dataset(srv, 1) {
+            srv.sessions.insert(conn.raw, move s)
+            return .Some("Fortress generation requires the full private runtime")
+        }
+        let target = xb_worldgen.fortress_visit(srv.stage9.seed, floor_to_i32(x / 8.0), floor_to_i32(z / 8.0))
+        let .Some((p, angle)) = target else {
+            srv.sessions.insert(conn.raw, move s)
+            return .Some("No fortress found nearby")
+        }
+        s.next_wild_tick = srv.tick + 80
+        srv.sessions.insert(conn.raw, move s)
+        let _ = srv.stage10.doorways.waiting.remove(conn.raw)
+        let old = dim_suspend(mut srv)
+        s7_teleport_player_to_dim(mut srv, conn.raw, .Nether,
+            p.x.to_f64() + 0.5, p.y.to_f64(), p.z.to_f64() + 0.5, angle, 0.0f32, true)
+        dim_resume(mut srv, old)
+        return .Some("Nether fortress at ${p.x} ${p.y} ${p.z} | /spawn to return")
+    }
+    let tx = srv.spawn_x
+    let ty = srv.spawn_y
+    let tz = srv.spawn_z
+    if dim != .Overworld {
+        let yaw = s.yaw
+        let pitch = s.pitch
+        srv.sessions.insert(conn.raw, move s)
+        let _ = srv.stage10.doorways.waiting.remove(conn.raw)
+        let old = dim_suspend(mut srv)
+        s7_teleport_player_to_dim(mut srv, conn.raw, .Overworld, tx, ty, tz, yaw, pitch, false)
+        dim_resume(mut srv, old)
+        return .Some("Returned to spawn")
+    }
+    if cmd == "wild" {
+        if srv.tick < s.next_wild_tick {
+            srv.sessions.insert(conn.raw, move s)
+            return .Some("Wait a moment before exploring another area")
+        }
+        s.next_wild_tick = srv.tick + 80
+        let random = xb_rng.LegacyRandom.new(srv.stage9.seed ^ srv.tick.cast_signed() ^ eid.to_i64())
+        let dx = 384 + random.next_int_bounded(1665)
+        let dz = 384 + random.next_int_bounded(1665)
+        tx = (if random.next_int_bounded(2) == 0 { dx } else { -dx }).to_f64() + 0.5
+        tz = (if random.next_int_bounded(2) == 0 { dz } else { -dz }).to_f64() + 0.5
+        // Drop in above the build limit. Generating an entire neighborhood
+        // synchronously to find its height would stall every other player.
+        ty = 320.0
+    }
+    let yaw = s.yaw
+    let pitch = s.pitch
+    s.fall_distance = 0.0
+    extra_teleport_session(mut srv, mut s, tx, ty, tz, yaw, pitch)
+    sync_session_to_entity_table(mut srv, s)
+    players_cache_update_pose(mut srv.players_cache, conn.raw, tx, ty, tz, yaw, pitch, false)
+    srv.sessions.insert(conn.raw, move s)
+    handle_player_chunk_center_change(mut srv, conn, tx, ty, tz)
+    broadcast_player_move_diff(mut srv, conn.raw, eid, tx, ty, tz, yaw, pitch, false, true, false)
+    .Some(if cmd == "wild" { "Exploring ${floor_to_i32(tx)} ${floor_to_i32(tz)} | /spawn to return" }
+        else { "Returned to spawn" })
+}
+
+test "workshop roots are executable, unique and independent of operator level" {
+    let tree = wire_commands_tree(0)
+    let before = tree.entries.len()
+    bam_add_commands(mut tree)
+    bam_add_commands(mut tree)
+    assert tree.entries.len() == before + BAM_TOOLS.len()
+    assert tree.entries[before].name == "bam"
+    for i in before..tree.entries.len() {
+        let entry = tree.entries[i]
+        assert entry.kind == .Literal && entry.executable && !entry.restricted
+        assert tree.entries[tree.root_index.to_u64()].children.contains(i.to_i32())
+    }
+}

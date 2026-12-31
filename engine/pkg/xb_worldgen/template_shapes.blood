@@ -1,0 +1,275 @@
+/// Apply the neighborhood-dependent part of template placement only
+/// after all cells have been placed. The 779 registry orders are checked
+/// once and represented by small per-state property offsets.
+namespace xb_worldgen
+
+@derive(Copy)
+priv struct JoinShape {
+    kind: u8 = 0,
+    offset: u8 = 0,
+}
+
+priv fn join_shapes(reg:xb_data.BlockRegistry) -> Vec<JoinShape> {
+    let rows = Vec.filled<JoinShape>(reg.state_count(),JoinShape {})
+    for block in reg.blocks {
+        let n = block.max_state_id-block.min_state_id+1
+        let key = block.name
+        let kind = if key.ends_with("_wall_banner") && n==4 { 6u8 }
+            else if key.ends_with("_coral_wall_fan") && n==8 { 9u8 }
+            else if key.ends_with("_stairs") && n==80 { 1u8 }
+            else if key=="minecraft:nether_brick_fence" && n==32 { 3u8 }
+            else if key.ends_with("_fence") && n==32 { 2u8 }
+            else if (key.ends_with("_pane") || key.ends_with("_bars")) && n==32 { 4u8 }
+            else if key.ends_with("_fence_gate") && n==32 { 5u8 }
+            else if key.ends_with("_door") && n==64 { 7u8 }
+            else if (key=="minecraft:sulfur_spike" || key=="minecraft:pointed_dripstone") && n==20 { 8u8 }
+            else { continue }
+        for i in block.min_state_id..=block.max_state_id {
+            rows[i.to_u64()] = JoinShape { kind,offset:(i-block.min_state_id).to_u8() }
+        }
+    }
+    rows
+}
+
+@inline
+priv fn join_shape(lib:ScatterPack, id:u32) -> JoinShape {
+    if id.to_u64()<lib.joins.len() { lib.joins[id.to_u64()] } else { JoinShape {} }
+}
+
+priv fn stair_shape(r:Region3x3,lib:ScatterPack,p:xb_math.BlockPos,info:JoinShape) -> u32 {
+    // Facing values are north, south, west, east. Shape values are
+    // straight, inner left/right and outer left/right in that order.
+    let toward = info.offset/20
+    let half = info.offset/10%2
+    let left: [u8;4] = [2,3,1,0]
+    for edge in [0u8,1u8] {
+        let q = sc_side(p,2+(toward^edge))
+        let peer = join_shape(lib,sc_read(r,q))
+        let other = peer.offset/20
+        if peer.kind!=1 || (peer.offset/10%2)!=half || (toward>>1)==(other>>1) { continue }
+        let guard = sc_side(p,2+(other^edge^1))
+        let blocker = join_shape(lib,sc_read(r,guard))
+        if blocker.kind==1 && blocker.offset/10==info.offset/10 { continue }
+        let side = if left[toward.to_u64()]==other { 0u32 } else { 1u32 }
+        return (if edge==0 { 3u32 } else { 1u32 }) + side
+    }
+    0
+}
+
+/// Resolve all four arms together when the entire template is visible.
+/// A wall above covers its aligned arms without covering the empty ones.
+priv fn join_wall(mut r:Region3x3,pack:FeatureDataPack,p:xb_math.BlockPos,old:u32,code:u32) {
+    let arena=pack.state_arena
+    let over=sc_read(r,sc_side(p,1))
+    let cap=wall_offset(arena,over)
+    let full=patch_support(pack.tags,r,over,0)
+    let widths:[u32;4]=[36,12,1,108]
+    let arms:[u32;4]=[0;4]
+    let mask=code/3%2*3
+    for i in 0..4u64 {
+        let d=i.to_u8()+2
+        let neighbor=sc_read(r,sc_side(p,d))
+        let peer=join_shape(pack.scattered,neighbor)
+        let fixed=neighbor.to_u64()<arena.wall_support.len() &&
+            (arena.wall_support[neighbor.to_u64()]&(1u8<<(d^1)))!=0
+        if !fixed && wall_offset(arena,neighbor)==0 && peer.kind!=4 &&
+           !(peer.kind==5 && (peer.offset/16)!=((d-2)>>1)) { continue }
+        arms[i]=if full || (cap>0 && ((cap-1)/widths[i])%3!=0) { 2u32 } else { 1u32 }
+        mask+=arms[i]*widths[i]
+    }
+    let north=arms[0]!=0
+    let south=arms[1]!=0
+    let west=arms[2]!=0
+    let east=arms[3]!=0
+    let pillar=(cap>0 && ((cap-1)/6)%2==0) || (!north && !south && !west && !east)
+        || north!=south || east!=west
+    let flat=(arms[0]==2 && arms[1]==2) || (arms[2]==2 && arms[3]==2)
+    let center=over.to_u64()<arena.center_faces.len() && (arena.center_faces[over.to_u64()]&1)!=0
+    if !pillar && (flat || !center) { mask+=6 }
+    let next=old-code+mask
+    if next!=old { let _ = r.set_block(p.x,p.y,p.z,next) }
+}
+
+priv fn join_chest(mut r:Region3x3,lib:ScatterPack,p:xb_math.BlockPos,old:u32) {
+    let own=old-lib.chest_min
+    let half=own/2%3
+    if half==0 { return }
+    let right:[u8;4]=[5,4,2,3]
+    let face=right[(own/6).to_u64()]^(if half==1 { 0u8 } else { 1u8 })
+    let other=sc_read(r,sc_side(p,face))
+    if other<lib.chest_min || other>lib.chest_max {
+        let _ = r.set_block(p.x,p.y,p.z,old-2*half)
+    }
+}
+
+// A paired door copies every property from its opposite half except
+// half itself. Templates are applied bottom to top.
+priv fn join_door(mut r:Region3x3,lib:ScatterPack,p:xb_math.BlockPos,old:u32,code:u8) {
+    let upper=(code & 8)==0
+    let peer=sc_read(r,p.offset(0,if upper { -1 } else { 1 },0))
+    let info=join_shape(lib,peer)
+    let next=if info.kind==7 && ((info.offset^code)&8)!=0 {
+        if upper { peer-8 } else { peer+8 }
+    } else { r.resolver.blocks.air }
+    if next!=old { let _=r.set_block(p.x,p.y,p.z,next) }
+}
+
+// Thickness is the outer property. Preserve direction and waterlogging
+// when a spring template touches another vertical spike.
+priv fn join_spike(mut r:Region3x3,lib:ScatterPack,p:xb_math.BlockPos,old:u32,code:u8) {
+    let dy=if (code&2)==0 { 1i32 } else { -1i32 }
+    let other=sc_read(r,p.offset(0,dy,0))
+    let ahead=join_shape(lib,other)
+    let kind=if ahead.kind!=8 { 1u32 }
+        else if ((ahead.offset^code)&2)!=0 {
+            if old-code.to_u32()==other-ahead.offset.to_u32() && (code<4 || ahead.offset<4) { 0u32 }
+            else { 1u32 }
+        } else if ahead.offset<8 { 2u32 }
+        else {
+            let back=join_shape(lib,sc_read(r,p.offset(0,-dy,0)))
+            if back.kind==8 && ((back.offset^code)&2)==0 { 3u32 } else { 4u32 }
+        }
+    let next=old-(code.to_u32() & 28)+kind*4
+    if next!=old { let _=r.set_block(p.x,p.y,p.z,next) }
+}
+
+priv fn join_cell(mut r:Region3x3,pack:FeatureDataPack,p:xb_math.BlockPos) {
+    let old = sc_read(r,p)
+    let lib = pack.scattered
+    let wall = wall_offset(pack.state_arena,old)
+    if wall>0 { join_wall(mut r,pack,p,old,wall-1); return }
+    if old>=lib.chest_min && old<=lib.chest_max && lib.chest_max-lib.chest_min==23 {
+        join_chest(mut r,lib,p,old)
+        return
+    }
+    let info = join_shape(lib,old)
+    if info.kind==0 || info.kind==5 { return }
+    if info.kind==7 { join_door(mut r,lib,p,old,info.offset); return }
+    if info.kind==8 { join_spike(mut r,lib,p,old,info.offset); return }
+    if info.kind==9 {
+        let face=2+info.offset/2
+        let support=sc_read(r,sc_side(p,face^1))
+        if !patch_support(pack.tags,r,support,face) { let _=r.set_block(p.x,p.y,p.z,r.resolver.blocks.air) }
+        return
+    }
+    if info.kind==6 {
+        let support=sc_read(r,sc_side(p,2+(info.offset^1)))
+        if !r.is_solid_state(support) { let _=r.set_block(p.x,p.y,p.z,r.resolver.blocks.air) }
+        return
+    }
+    let offset = info.offset.to_u32()
+    let next = if info.kind==1 {
+        let shape = stair_shape(r,lib,p,info)
+        old - (offset%10 & 14) + 2*shape
+    } else {
+        let absent: [u32;4] = [8,4,1,16]
+        let bits = offset&2
+        for d in 2u8..6u8 {
+            let state = sc_read(r,sc_side(p,d))
+            let peer = join_shape(lib,state)
+            let solid=if state.to_u64()<pack.state_arena.wall_support.len() {
+                (pack.state_arena.wall_support[state.to_u64()] & (1u8<<(d^1)))!=0
+            } else { patch_support(pack.tags,r,state,d^1) }
+            if peer.kind==info.kind || solid { continue }
+            if info.kind!=4 && peer.kind==5 && (peer.offset/16)!=((d-2)>>1) { continue }
+            bits |= absent[(d-2).to_u64()]
+        }
+        old-offset+bits
+    }
+    if next!=old { let _ = r.set_block(p.x,p.y,p.z,next) }
+}
+
+priv fn template_edges(mut r:Region3x3,pack:FeatureDataPack,cells:[ScatterPixel],cross:bool) {
+    if pack.scattered.joins.is_empty() { return }
+    for cell in cells {
+        if !cross && !scatter_owns(r,cell.p) { continue }
+        join_cell(mut r,pack,cell.p)
+        let below = sc_side(cell.p,0)
+        // Template faces next to a submerged stem receive a paired block
+        // update before handling the chest or drowned marker.
+        let base = r.resolver.tall_seagrass
+        let tip = r.resolver.tall_seagrass_upper
+        if base != 0 && tip != 0 {
+            let above = sc_side(cell.p,1)
+            let here = sc_read(r,cell.p)
+            if sc_read(r,below) == base && here != tip {
+                let _ = r.set_block(below.x,below.y,below.z,r.resolver.blocks.air)
+            }
+            if sc_read(r,above) == base && !pack.state_arena.aquatic_support.is_empty() &&
+                (ground_rule(pack.state_arena.aquatic_support.view_of(), here) & 2) == 0 {
+                let _ = r.set_block(above.x,above.y,above.z,r.resolver.blocks.air)
+            }
+            if sc_read(r,above) == tip && here != base {
+                let _ = r.set_block(above.x,above.y,above.z,r.resolver.blocks.air)
+            }
+        }
+        let top=sc_side(cell.p,1)
+        if r.resolver.is_ground_litter(sc_read(r,top)) && !patch_support(pack.tags,r,sc_read(r,cell.p),1) {
+            let _=r.set_block(top.x,top.y,top.z,r.resolver.blocks.air)
+        }
+        let under = wall_offset(pack.state_arena,sc_read(r,below))
+        if under>0 { join_cell(mut r,pack,below) }
+        if cross {
+            for offset in [0u8,1] {
+                let q=sc_side(cell.p,offset)
+                let old=sc_read(r,q)
+                let info=join_shape(pack.scattered,old)
+                if info.kind==8 { join_spike(mut r,pack.scattered,q,old,info.offset) }
+            }
+        }
+        for face in 2u8..6u8 { join_cell(mut r,pack,sc_side(cell.p,face)) }
+    }
+}
+
+priv fn fill_template_water(mut r:Region3x3,cells:[ScatterPixel],cross:bool) {
+    fill_neighbor_water(mut r,cells,cross,[])
+}
+
+priv fn fill_neighbor_water(mut r:Region3x3,cells:[ScatterPixel],cross:bool,sources:[i64]) {
+    // Liquid containers take a source from above or any side. An
+    // updated neighbor can supply the next dry cell on a later pass.
+    let changed = true
+    while changed {
+        changed = false
+        for cell in cells {
+            let p = cell.p
+            if cell.filled==0 || cell.filled==cell.state || (!cross && !scatter_owns(r,p)) || sc_read(r,p)!=cell.state { continue }
+            for face in [1u8,2u8,5u8,3u8,4u8] {
+                let q = sc_side(p,face)
+                if scatter_wet(r,sc_read(r,q)) {
+                    // Sources supplied by this template cannot flood its
+                    // other cells, even when they are adjacent to a stair.
+                    let internal=false
+                    for code in sources {
+                        if code==q.pack_long() { internal=true; break }
+                    }
+                    if internal { continue }
+                    if r.set_block(p.x,p.y,p.z,cell.filled) { changed = true }
+                    break
+                }
+            }
+        }
+    }
+}
+
+// A beached ship chooses a vertical offset on the first intersecting
+// decoration pass. Use request tickets, never completion time. Random
+// access queries use the lowest corner as a canonical first visitor.
+priv fn ship_first(
+    cache:view std.sync.Mutex<TerrainMemo>, b:BoundingBox,
+) -> xb_math.ChunkPos {
+    cache.with { mut m =>
+        let first = xb_math.ChunkPos.new(b.min_x>>4,b.min_z>>4)
+        let rank = std.u64.MAX
+        for x in (b.min_x>>4)..=(b.max_x>>4) {
+            for z in (b.min_z>>4)..=(b.max_z>>4) {
+                let q = xb_math.ChunkPos.new(x,z)
+                if m.visits.get_cloned(q.pack_long()) is .Some(time) && time<rank {
+                    rank = time
+                    first = q
+                }
+            }
+        }
+        first
+    }
+}

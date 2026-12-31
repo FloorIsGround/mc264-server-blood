@@ -1,0 +1,68 @@
+/// Walls react to a new trunk at the side and a full canopy overhead.
+/// The registry stores sides in east, north, south, west order, with
+/// values none, low and tall. Preserve the original waterlogged bit.
+namespace xb_worldgen
+
+priv fn tree_wall_offsets(reg: xb_data.BlockRegistry) -> Vec<u16> {
+    let rows = Vec.filled<u16>(reg.state_count(),0)
+    for b in reg.blocks {
+        // Share the offset table with fences. Wall indices use 1..324.
+        if b.max_state_id-b.min_state_id==31 && b.name.ends_with("_fence") {
+            for i in b.min_state_id..=b.max_state_id { rows[i.to_u64()] = 512+(i-b.min_state_id).to_u16() }
+            continue
+        }
+        if b.max_state_id-b.min_state_id!=323 || !b.name.ends_with("_wall") { continue }
+        for i in b.min_state_id..=b.max_state_id { rows[i.to_u64()] = (i-b.min_state_id+1).to_u16() }
+    }
+    rows
+}
+
+@inline
+priv fn wall_offset(arena:StateProviderArena,st:u32) -> u32 {
+    if st.to_u64()<arena.walls.len() && arena.walls[st.to_u64()]<512 {
+        arena.walls[st.to_u64()].to_u32()
+    } else { 0u32 }
+}
+
+priv fn tree_fence(mut r:Region3x3,arena:StateProviderArena,p:xb_math.BlockPos,old:u32,side:u8) {
+    if old.to_u64()>=arena.walls.len() || arena.walls[old.to_u64()]<512 { return }
+    let offset = arena.walls[old.to_u64()].to_u32()-512
+    let flag = [8u32,4u32,1u32,16u32][(side-2).to_u64()]
+    let neighbor = sc_read(r,sc_side(p,side))
+    let supported = neighbor.to_u64()<arena.wall_support.len() &&
+        (arena.wall_support[neighbor.to_u64()] & (1u8<<(side^1)))!=0
+    let mask = if supported { offset & (31^flag) } else { offset | flag }
+    if mask!=offset { let _=r.set_block(p.x,p.y,p.z,old-offset+mask) }
+}
+
+priv fn tree_wall(
+    mut r:Region3x3,arena:StateProviderArena,p:xb_math.BlockPos,old:u32,side:u8,
+) {
+    let stored = wall_offset(arena,old)
+    if stored==0 { return }
+    let code = stored-1
+    let over = r.get_block(p.x,p.y+1,p.z)
+    let covered = over.to_u64()<arena.support_faces.len() && (arena.support_faces[over.to_u64()]&1)!=0
+    let widths:[u32;4] = [36,12,1,108]
+    let mask = (code/3%2)*3
+    let sides:[bool;4] = [false;4]
+    for i in 0..4u64 {
+        let connects = code/widths[i]%3!=0
+        if side==i.to_u8()+2 {
+            let peer = sc_read(r,sc_side(p,side))
+            connects = tree_log(r,peer) ||
+                (peer.to_u64()<arena.wall_support.len() && (arena.wall_support[peer.to_u64()]&(1u8<<(side^1)))!=0)
+        }
+        if connects {
+            sides[i] = true
+            mask += widths[i]*(if covered { 2u32 } else { 1u32 })
+        }
+    }
+    let isolated = !sides[0] && !sides[1] && !sides[2] && !sides[3]
+    let upper = wall_offset(arena,over)
+    let post = isolated || sides[0]!=sides[1] || sides[2]!=sides[3] ||
+        (upper>0 && ((upper-1)/6%2)==0)
+    if !post { mask+=6 }
+    let state = old-code+mask
+    if state!=old { let _ = r.set_block(p.x,p.y,p.z,state) }
+}

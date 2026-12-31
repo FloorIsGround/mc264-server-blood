@@ -1,0 +1,56 @@
+/// Exercise the real tracking, first-tick and refresh encoders without a data pack.
+namespace xb_server
+
+test "stage8_vehicle_metadata_excludes_living_fields_and_attributes" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        let viewer = join_offline_player(mut srv, hub, "Viewer")
+        let _ = drain_s2c(hub, viewer)
+
+        for name in ["minecraft:oak_boat", "minecraft:minecart"] {
+            let .Ok(spawned) = summon_mob_raw(mut srv, name, 3.0, -60.0, 0.5) else {
+                assert false
+                continue
+            }
+            let eid = spawned.1
+            let .Some(kind) = srv.stage8.mobs.kind_of(eid) else { assert false; continue }
+            // A nonzero flag must survive, with no living health or mob flags.
+            let meta = s8_make_mob_metadata(srv, eid, 1u8, xb_proto.POSE_STANDING, 6.0f32)
+            let common: [u8; 6] = [0u8, 0, 1, 6, 20, 0]
+            assert meta.raw_entries.len() == common.len()
+            for i in 0..common.len() { assert meta.raw_entries[i] == common[i] }
+            assert s8_mob_attribute_snapshots(kind).is_empty()
+
+            s8_announce_summoned(mut srv, eid)
+            srv.tick += 1u64
+            s8_flush_first_tick_mob_sync(mut srv)
+            s8_sync_mob_metadata(mut srv, eid)
+            s8_broadcast_mob_attributes(mut srv, eid, kind, 0u8, 3.0, 0.5)
+            let frames = drain_s2c(hub, viewer)
+            assert has_packet_id(frames.view_of(), xb_proto.PLAY_CB_ADD_ENTITY)
+            assert has_packet_id(frames.view_of(), xb_proto.PLAY_CB_SET_ENTITY_DATA)
+            assert !has_packet_id(frames.view_of(), xb_proto.PLAY_CB_UPDATE_ATTRIBUTES)
+            assert !has_packet_id(frames.view_of(), xb_proto.PLAY_CB_SET_EQUIPMENT)
+            s8_broadcast_mob_death(mut srv, eid, kind, 3.0, -60.0, 0.5)
+            let removed = drain_s2c(hub, viewer)
+            assert has_packet_id(removed.view_of(), xb_proto.PLAY_CB_REMOVE_ENTITIES)
+            assert !has_packet_id(removed.view_of(), xb_proto.PLAY_CB_ENTITY_EVENT)
+            let _ = srv.stage8.mobs.despawn_mob(eid)
+        }
+
+        // A living mount still needs both health and attributes.
+        let horse = srv.stage8.mobs.spawn_mob(.Horse, 3.0, -60.0, 0.5)
+        let meta = s8_make_mob_metadata(srv, horse, 0u8, xb_proto.POSE_STANDING, 12.0f32)
+        assert meta.raw_entries.len() >= 12u64
+        assert meta.raw_entries[6] == xb_proto.META_LIVING_HEALTH
+        assert meta.raw_entries[7] == xb_proto.META_SER_FLOAT.to_u8()
+        s8_send_mob_attributes_to(mut srv, viewer, horse.cast_signed(), .Horse)
+        let frames = drain_s2c(hub, viewer)
+        assert has_packet_id(frames.view_of(), xb_proto.PLAY_CB_UPDATE_ATTRIBUTES)
+    }
+    std.sync.Shared.release_mutex(move hub_lay)
+    std.sync.Shared.release_mutex(move hub)
+}

@@ -1,0 +1,85 @@
+/// Prepare the interior daylight field on a terrain worker. Every ray
+/// that is no longer exposed loses at least one level for each step.
+/// This bounds the work below the lowest direct source to 14 blocks.
+namespace xb_light
+
+priv fn worker_daylight(
+    eng: LightEngine, col: xb_world_core.ChunkColumn, source: [i32],
+    mut layers: Vec<SectionLightInput>,
+) -> bool {
+    if source.len() != 256 { return false }
+    let low = source[0]
+    let high = low
+    for limit in source {
+        if limit <= eng.min_y || limit >= eng.max_y() { return false }
+        low = std.num.min(low, limit)
+        high = std.num.max(high, limit)
+    }
+    // Each occupied section creates storage one section above and below.
+    // Two adjacent empty sections between occupied ones are both backed.
+    // A wider gap may inherit its values from a distant section.
+    let first = (low - 15) >> 4
+    let last = high >> 4
+    for sy in first..=last {
+        let si = sy - eng.min_section
+        if si < 0 || si >= eng.section_count_i32 { return false }
+        let k = si.to_u64()
+        if col.sections[k].has_only_air() &&
+            (si == 0 || col.sections[k-1].has_only_air()) &&
+            (k + 1 == eng.section_count || col.sections[k+1].has_only_air()) { return false }
+    }
+    let count = (last - first + 1).to_u64()
+    // An extra horizontal plane on each end makes all six-neighbor
+    // reads safe. Above the top plane direct light is uniformly full.
+    let cells = count * 4096
+    let raw = Vec.filled<u16>(cells + 512, eng.opacity.raw(0))
+    let values = Vec.filled<u8>(cells + 512, 0)
+    let buckets: Vec<Vec<u32>> = Vec.with_capacity(16)
+    for _ in 0..16 { buckets.push([]) }
+    for i in 0..256u64 { values[256 + cells + i] = 15 }
+    for s in 0..count {
+        let sec = col.sections[(first - eng.min_section).to_u64() + s]
+        if sec.has_only_air() { continue }
+        let base = s * 4096 + 256
+        if sec.blocks.single_value() is .Some(id) {
+            let flags = eng.opacity.raw(id)
+            for n in base..(base + 4096) { raw[n] = flags }
+        } else {
+            for n in 0..4096u64 { raw[base + n] = eng.opacity.raw(sec.blocks.get_at(n)) }
+        }
+    }
+    let base_y = first * 16
+    let top = last * 16 + 16
+    for i in 0..256u64 {
+        let x = i & 15
+        let z = i >> 4
+        let bottom = source[i]
+        let neighbor = bottom
+        if x > 0 { neighbor = std.num.max(neighbor, source[i - 1]) }
+        if x < 15 { neighbor = std.num.max(neighbor, source[i + 1]) }
+        if z > 0 { neighbor = std.num.max(neighbor, source[i - 16]) }
+        if z < 15 { neighbor = std.num.max(neighbor, source[i + 16]) }
+        for y in bottom..top {
+            let p = ((y - base_y).to_u64() + 1) * 256 + i
+            values[p] = 15
+            if y == bottom || y < neighbor { buckets[15].push(p.to_u32()) }
+        }
+    }
+    column_propagate(raw.view_of(), mut values, mut buckets)
+    for s in 0..count {
+        let base = s * 4096 + 256
+        let bytes: Vec<u8> = Vec.with_capacity(2048)
+        let distinct = false
+        for i in 0..2048u64 {
+            let p = base + i * 2
+            let value = values[p] | (values[p+1] << 4)
+            if value != 0 { distinct = true }
+            bytes.push(value)
+        }
+        if !distinct { continue }
+        layers.push(SectionLightInput {
+            section_y: first + s.to_i32(), sky: .Some(move bytes), block: .None,
+        })
+    }
+    true
+}

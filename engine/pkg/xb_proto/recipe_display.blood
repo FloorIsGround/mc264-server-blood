@@ -1,0 +1,218 @@
+/// Protocol 779 recipe displays. Tag references and explicit holder lists
+/// are distinct, even when resolving them currently gives the same items.
+namespace xb_proto
+
+@derive(Eq, Show)
+pub struct RecipeChoiceSet {
+    pub tag: str = "",
+    pub ids: Vec<u32> = [],
+}
+
+/// Children preserve the order of modifiers, alternatives and remainders.
+/// The value identifies an item, a component or a registered trim pattern.
+@derive(Eq, Show)
+pub struct DisplaySlot {
+    pub kind: i32,
+    pub value: i32 = 0,
+    pub stack: Option<WireItemStack> = .None,
+    pub choices: Option<RecipeChoiceSet> = .None,
+    pub children: Vec<DisplaySlot> = [],
+}
+
+@derive(Eq, Show)
+pub struct RecipeLayout {
+    pub kind: i32,
+    pub inputs: Vec<DisplaySlot>,
+    pub result: DisplaySlot,
+    pub station: DisplaySlot,
+    pub cook_time: i32 = 0,
+    pub experience_bits: u32 = 0,
+}
+
+priv fn display_count(mut r: PacketReader, limit: u64) -> u64 fails { ProtoError } {
+    let n = r.read_varint()?
+    if n < 0 || n.to_u64() > limit || n.to_u64() > r.remaining() { fail .PacketTooLarge }
+    n.to_u64()
+}
+
+priv fn display_id_value(mut r: PacketReader) -> i32 fails { ProtoError } {
+    let id = r.read_varint()?
+    if id < 0 { fail .InvalidData("negative registry id in recipe display") }
+    id
+}
+
+priv fn read_recipe_choices(mut r: PacketReader) -> RecipeChoiceSet fails { ProtoError } {
+    let raw = r.read_varint()?
+    if raw == 0 {
+        let tag = r.read_str(DEFAULT_MAX_STRING_UNITS)?
+        if tag.is_empty() { fail .InvalidData("empty recipe ingredient tag") }
+        return RecipeChoiceSet { tag: move tag }
+    }
+    if raw < 1 || raw > 65537 || (raw - 1).to_u64() > r.remaining() { fail .PacketTooLarge }
+    let ids: Vec<u32> = Vec.with_capacity((raw - 1).to_u64())
+    for _ in 1..raw { ids.push(display_id_value(mut r)?.to_u32()) }
+    RecipeChoiceSet { ids: move ids }
+}
+
+priv fn write_recipe_choices(c: RecipeChoiceSet, mut w: PacketWriter) {
+    if !c.tag.is_empty() {
+        w.write_varint(0)
+        w.write_str(c.tag)
+        return
+    }
+    w.write_varint(c.ids.len().to_i32() + 1)
+    for id in c.ids.view_of() { w.write_varint(id.to_i32()) }
+}
+
+priv fn read_display_slot(mut r: PacketReader, depth: u32, mut left: u64) -> DisplaySlot fails { ProtoError } {
+    if depth >= 32 || left == 0 { fail .PacketTooLarge }
+    left -= 1
+    let kind = r.read_varint()?
+    let node = DisplaySlot { kind }
+    if kind == 0 || kind == 1 { return move node }
+    if kind == 4 {
+        node.value = display_id_value(mut r)?
+    } else if kind == 5 {
+        // Recipe templates are item-first. Inventory stacks are count-first.
+        let id = display_id_value(mut r)?
+        let count = r.read_varint()?
+        if count < 1 || count > 99 { fail .InvalidData("invalid recipe result count") }
+        node.stack = .Some(read_stream_patch(count, id, .None, .None, .None, mut r)?)
+    } else if kind == 6 {
+        node.choices = .Some(read_recipe_choices(mut r)?)
+    } else {
+        let size = match kind {
+            2 | 3 => 1u64,
+            7 | 8 | 9 => 2u64,
+            10 => display_count(mut r, left)?,
+            _ => fail .InvalidData("unknown recipe display slot"),
+        }
+        for _ in 0..size {
+            let child = read_display_slot(mut r, depth + 1, mut left)?
+            node.children.push(move child)
+        }
+        if kind == 3 {
+            node.value = display_id_value(mut r)?
+            if node.value >= COMP_COUNT { fail .InvalidData("unknown recipe component filter") }
+        } else if kind == 8 {
+            node.value = display_id_value(mut r)?
+            if node.value == 0 { fail .InvalidData("missing registered recipe trim pattern") }
+        }
+    }
+    move node
+}
+
+priv fn write_display_slot(node: DisplaySlot, mut w: PacketWriter) {
+    w.write_varint(node.kind)
+    if node.kind == 4 {
+        w.write_varint(node.value)
+    } else if node.kind == 5 && node.stack is .Some(stack) {
+        w.write_varint(stack.item_id)
+        w.write_varint(stack.count)
+        write_wire_patch(stack, mut w)
+    } else if node.kind == 6 && node.choices is .Some(choices) {
+        write_recipe_choices(choices, mut w)
+    } else {
+        if node.kind == 10 { w.write_varint(node.children.len().to_i32()) }
+        for child in node.children.view_of() { write_display_slot(child, mut w) }
+        if node.kind == 3 || node.kind == 8 { w.write_varint(node.value) }
+    }
+}
+
+priv fn write_recipe_layout(layout: RecipeLayout, width: u8, height: u8, mut w: PacketWriter) {
+    w.write_varint(layout.kind)
+    if layout.kind == 1 {
+        w.write_varint(width.to_i32())
+        w.write_varint(height.to_i32())
+    }
+    if layout.kind < 2 { w.write_varint(layout.inputs.len().to_i32()) }
+    for cell in layout.inputs.view_of() { write_display_slot(cell, mut w) }
+    write_display_slot(layout.result, mut w)
+    write_display_slot(layout.station, mut w)
+    if layout.kind == 2 {
+        w.write_varint(layout.cook_time)
+        w.write_u32_be(layout.experience_bits)
+    }
+}
+
+// Keep the simple crafting API for callers that use numeric item choices.
+// Retain the full layout whenever flattening would change a packet.
+priv fn display_items(node: DisplaySlot, mut ids: Vec<u32>) -> bool {
+    if node.kind == 0 { return true }
+    if node.kind == 4 {
+        ids.push(node.value.to_u32())
+        return true
+    }
+    if node.stack is .Some(stack) { ids.push(stack.item_id.to_u32()) }
+    if node.choices is .Some(c) {
+        for id in c.ids.view_of() { ids.push(id) }
+    }
+    if node.kind == 10 {
+        let simple = node.children.len() > 1
+        for child in node.children.view_of() {
+            let _ = display_items(child, mut ids)
+            if child.kind != 4 { simple = false }
+        }
+        return simple
+    }
+    false
+}
+
+priv fn decode_recipe_display(mut r: PacketReader) -> RecipeBookEntry fails { ProtoError } {
+    let kind = r.read_varint()?
+    let width = 0u8
+    let height = 0u8
+    if kind == 1 {
+        let w = r.read_varint()?
+        let h = r.read_varint()?
+        if w < 1 || h < 1 || w > 255 || h > 255 { fail .InvalidData("invalid recipe size") }
+        width = w.to_u8()
+        height = h.to_u8()
+    }
+    let left = 4096u64
+    let size = match kind {
+        0 | 1 => display_count(mut r, left)?,
+        2 => 2u64,
+        3 => 1u64,
+        4 => 3u64,
+        _ => fail .InvalidData("unknown recipe display"),
+    }
+    if kind == 1 && size != width.to_u64() * height.to_u64() {
+        fail .InvalidData("recipe cell count does not match dimensions")
+    }
+    let simple = kind <= 1
+    let inputs: Vec<DisplaySlot> = []
+    let ingredients: Vec<Vec<u32>> = []
+    for _ in 0..size {
+        let node = read_display_slot(mut r, 0, mut left)?
+        let ids: Vec<u32> = []
+        if !display_items(node, mut ids) { simple = false }
+        ingredients.push(move ids)
+        inputs.push(move node)
+    }
+    let result = read_display_slot(mut r, 0, mut left)?
+    let station = read_display_slot(mut r, 0, mut left)?
+    let item = result.value.to_u32()
+    let count = 1i32
+    if result.stack is .Some(stack) {
+        item = stack.item_id.to_u32()
+        count = stack.count
+        if count == 1 || !stack.added.is_empty() || !stack.removed.is_empty() { simple = false }
+    } else if result.kind != 0 && result.kind != 4 {
+        item = 0
+        simple = false
+    }
+    if station.kind != 0 && station.kind != 4 { simple = false }
+    if (result.kind != 0 && item == 0) || (station.kind == 4 && station.value == 0) { simple = false }
+    let cook_time = if kind == 2 { r.read_varint()? } else { 0 }
+    let experience_bits = if kind == 2 { r.read_u32_be()? } else { 0 }
+    let station_item = if station.kind == 4 { station.value.to_u32() } else { 0 }
+    let detail: Option<RecipeLayout> = if simple { .None } else {
+        .Some(RecipeLayout { kind, inputs: move inputs, result: move result, station: move station, cook_time, experience_bits })
+    }
+    RecipeBookEntry {
+        display_id: 0, width, height, ingredients: move ingredients,
+        result_item: item, result_count: count, station_item, category: 0, flags: 0,
+        layout: move detail,
+    }
+}

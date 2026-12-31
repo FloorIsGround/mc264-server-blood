@@ -1,0 +1,96 @@
+namespace xb_anvil
+
+priv fn put_sample(dir: str, x: i32, mark: u8, size: u64) -> () needs { std.sys.Fs } fails { AnvilError } {
+    let batch: Vec<PrecompressedRegionEntry> = [stage_entry(x, mark, size)]
+    let _ = write_region_batch_precompressed(dir, 0, -1, move batch, RegionOptions.default())?
+}
+
+priv fn sample_mark(dir: str, x: i32) -> u8 needs { std.sys.Fs } fails { AnvilError } {
+    let .Some(chunk) = read_region_payload(dir, xb_math.ChunkPos.new(x, -32))? else { return 0u8 }
+    if chunk.payload.is_empty() { return 0u8 }
+    chunk.payload[0]
+}
+
+test "779 disk durable replacements survive an immediate simulated crash" {
+    for seed in 0..24u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            std.sys.Fs.write("/state", std.bytes.of_str("before"))?
+            atomic_write_file("/state", std.bytes.of_str("committed"))?
+            std.sim.Disk.crash(seed)
+            assert std.sys.Fs.read("/state")? == std.bytes.of_str("committed")
+        }
+    }
+}
+
+test "779 disk replacement leaves unrelated temporary files intact" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/state.tmp", std.bytes.of_str("separate"))?
+        atomic_write_file("/state", std.bytes.of_str("committed"))?
+        assert std.sys.Fs.exists("/state.tmp")?
+        assert std.sys.Fs.read("/state.tmp")? == std.bytes.of_str("separate")
+    }
+}
+
+test "779 disk published region retains its new value after simulated power loss" {
+    for seed in 0..24u64 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            put_sample("/", 1, 7, 54)?
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/"))?
+            let rows: Vec<PrecompressedRegionEntry> = [stage_entry(2, 10, 69)]
+            let .Some(image) = stage_inline_region("/", 0, -1, rows.view_of(), RegionOptions.default(), 75, 4)? else {
+                assert false
+                return
+            }
+            let batch: Vec<PendingRegion> = [move image]
+            assert publish_pending_regions("/", batch.view_of(), 1)? == 1
+            std.sim.Disk.crash(seed)
+            assert sample_mark("/", 1)? == 7 && sample_mark("/", 2)? == 10
+        }
+    }
+}
+
+test "779 disk low space rejects direct and staged images without losing the old file" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        put_sample("/", 1, 7, 84)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/"))?
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 13000 })
+        assert (try put_sample("/", 1, 8, 5200)) is .Err(.Io(_))
+        let rows: Vec<PrecompressedRegionEntry> = [stage_entry(2, 10, 140)]
+        assert (try stage_inline_region("/", 0, -1, rows.view_of(), RegionOptions.default(), 17, 1)) is .Err(.Io(_))
+        std.sim.Disk.crash(18)
+        assert sample_mark("/", 1)? == 7 && sample_mark("/", 2)? == 0
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        put_sample("/", 2, 10, 140)?
+        assert sample_mark("/", 1)? == 7 && sample_mark("/", 2)? == 10
+    }
+}
+
+test "779 disk rejects a stale region image after a newer sibling commit" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        put_sample("/", 1, 3, 42)?
+        let rows: Vec<PrecompressedRegionEntry> = [stage_entry(2, 10, 39)]
+        let .Some(image) = stage_inline_region("/", 0, -1, rows.view_of(), RegionOptions.default(), 1, 4)? else {
+            assert false
+            return
+        }
+        let batch: Vec<PendingRegion> = [move image]
+        put_sample("/", 1, 4, 42)?
+        assert (try publish_pending_regions("/", batch.view_of(), 1)) is .Err(_)
+        discard_pending_regions(batch.view_of())
+        assert sample_mark("/", 1)? == 4 && sample_mark("/", 2)? == 0
+    }
+}
+
+test "779 disk overlapping sibling sectors are never compacted into a replacement" {
+    provide { std.sys.MemFs } {
+        put_sample("/", 1, 9, 61)?
+        let file = region_file_path("/", 0, -1)
+        let before = std.sys.Fs.read(file)?
+        for i in 0..4u64 { before[8 + i] = before[4 + i] }
+        std.sys.Fs.write(file, before)?
+        assert (try put_sample("/", 3, 1, 99)) is .Err(.CorruptChunk(_))
+        let rows: Vec<PrecompressedRegionEntry> = [stage_entry(3, 10, 39)]
+        assert (try stage_inline_region("/", 0, -1, rows.view_of(), RegionOptions.default(), 1, 4)) is .Err(_)
+        assert std.sys.Fs.read(file)? == before
+    }
+}

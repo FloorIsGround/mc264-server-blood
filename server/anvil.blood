@@ -1,0 +1,180 @@
+// Read-only, modern overworld Anvil columns. Both planes are indexed
+// (y + 64) * 256 + z * 16 + x. Cells are local IDs, biomes are wire IDs.
+pub struct AnvilColumn {
+    pub cells: Vec<u16>
+    pub biomes: Vec<u8>
+}
+
+priv fn anvil_block(name: str) -> u16 fails { std.Malformed } {
+    if !name.starts_with("minecraft:") || name.contains("[") { fail std.Malformed { at: 0 } }
+    let .Some(id) = named_state(name) else { fail std.Malformed { at: 0 } }
+    id
+}
+
+priv fn anvil_biome(name: str) -> u16 fails { std.Malformed } {
+    if !name.starts_with("minecraft:") { fail std.Malformed { at: 0 } }
+    let key = name[10..]
+    for i in 0..BIOME_NAMES.len() {
+        if key == BIOME_NAMES[i] { return i.to_u16() }
+    }
+    fail std.Malformed { at: 0 }
+}
+
+// A mixed palette is encoded as compounds. Plain names in such a list
+// are wrapped in a single string field whose name is empty.
+priv fn anvil_state(palette: [u8], mut entry: std.bytes.Reader) -> u16 fails { std.Malformed } {
+    let fields = [AnvilField {}; 3]
+    let count = nbt_fields(mut entry, ["", "id", "properties"], mut fields)?
+    if fields[0].kind != 0 && count == 1 { return anvil_block(nbt_string(palette, fields[0])?)? }
+    if count != 2 { fail std.Malformed { at: entry.pos() } }
+    let state = anvil_block(nbt_string(palette, fields[1])?)?
+    let props = std.bytes.Reader.new(nbt_body(palette, fields[2], 10)?)
+    let seen: Vec<str> = []
+    loop {
+        let kind = nbt_kind(mut props)?
+        if kind == 0 { return state }
+        if kind != 8 || seen.len() >= 32 { fail std.Malformed { at: props.pos() } }
+        let key = nbt_text(mut props)?
+        if seen.contains(key) { fail std.Malformed { at: props.pos() } }
+        let value = nbt_text(mut props)?
+        let .Some(next) = with_property(state, key, value) else { fail std.Malformed { at: props.pos() } }
+        state = next
+        seen.push(move key)
+    }
+}
+
+priv fn anvil_palette(data: [u8], biome: bool) -> Vec<u16> fails { std.Malformed } {
+    let r = std.bytes.Reader.new(data)
+    let kind = nbt_kind(mut r)?
+    let count = nbt_count(mut r)?
+    if count == 0 || count > 4096 || (kind != 8 && (kind != 10 || biome)) {
+        fail std.Malformed { at: r.pos() }
+    }
+    let ids = Vec.with_capacity<u16>(count)
+    let seen = Set.new<u16>()
+    for _ in 0..count {
+        let id = if biome { anvil_biome(nbt_text(mut r)?)? }
+            else if kind == 8 { anvil_block(nbt_text(mut r)?)? }
+            else { anvil_state(data, mut r)? }
+        if count > 1 && !seen.insert(id) { fail std.Malformed { at: r.pos() } }
+        ids.push(id)
+    }
+    move ids
+}
+
+priv fn anvil_layer(data: [u8], mut out: AnvilColumn, start: u64, biome: bool)
+    fails { std.Malformed } {
+    let fields = [AnvilField {}; 2]
+    let r = std.bytes.Reader.new(data)
+    let _ = nbt_fields(mut r, ["palette", "data"], mut fields)?
+    let palette = anvil_palette(nbt_body(data, fields[0], 9)?, biome)?
+    if palette.len() == 1 {
+        if fields[1].kind != 0 { fail std.Malformed { at: fields[1].start } }
+        let id = palette[0]
+        if biome {
+            for i in start..start + 4096 { out.biomes[i] = id.to_u8() }
+        } else if id != 0 {
+            for i in start..start + 4096 { out.cells[i] = id }
+        }
+        return
+    }
+    let packed = nbt_body(data, fields[1], 12)?
+    let bits = std.num.max(if biome { 1 } else { 4 }, 64 - (palette.len() - 1).leading_zeros())
+    let mask = (1u64 << bits) - 1
+    let per = 64 / bits
+    let words = (4096 + per - 1) / per
+    if packed.len() != 4 + 8 * words { fail std.Malformed { at: fields[1].start } }
+    for i in 0..words {
+        let word = std.bytes.load_u64_be(packed, 4 + i * 8)
+        let base = i * per
+        for j in 0..std.num.min(per, 4096 - base) {
+            let index = (word >> (bits * j)) & mask
+            if index >= palette.len() { fail std.Malformed { at: 4 + i * 8 } }
+            let id = palette[index]
+            if biome { out.biomes[start + base + j] = id.to_u8() }
+            else { out.cells[start + base + j] = id }
+        }
+    }
+}
+
+priv fn anvil_sections(data: [u8]) -> AnvilColumn fails { std.Malformed } {
+    let r = std.bytes.Reader.new(data)
+    if nbt_kind(mut r)? != 10 || nbt_count(mut r)? != 24 { fail std.Malformed { at: r.pos() } }
+    let out = AnvilColumn { cells: Vec.filled<u16>(98304, 0), biomes: Vec.filled<u8>(98304, 0) }
+    let seen: u32 = 0
+    for _ in 0..24 {
+        let fields = [AnvilField {}; 3]
+        let _ = nbt_fields(mut r, ["Y", "block_states", "biomes"], mut fields)?
+        let y = nbt_body(data, fields[0], 1)?[0].to_i8().to_i32()
+        if y < -4 || y > 19 { fail std.Malformed { at: fields[0].start } }
+        let bit: u32 = 1 << (y + 4).to_u32()
+        if seen & bit != 0 { fail std.Malformed { at: fields[0].start } }
+        seen |= bit
+        let start = (y + 4).to_u64() * 4096
+        anvil_layer(nbt_body(data, fields[1], 10)?, mut out, start, false)?
+        anvil_layer(nbt_body(data, fields[2], 10)?, mut out, start, true)?
+    }
+    move out
+}
+
+priv fn decode_anvil(data: [u8], cx: i32, cz: i32) -> Option<AnvilColumn> fails { std.Malformed } {
+    let r = std.bytes.Reader.new(data)
+    if nbt_kind(mut r)? != 10 || nbt_length(mut r)? != 0 { fail std.Malformed { at: r.pos() } }
+    let fields = [AnvilField {}; 6]
+    let _ = nbt_fields(mut r, ["DataVersion", "xPos", "yPos", "zPos", "status", "sections"], mut fields)?
+    if !r.is_empty() || nbt_int(data, fields[0])? != 5141 || nbt_int(data, fields[1])? != cx ||
+        nbt_int(data, fields[2])? != -4 || nbt_int(data, fields[3])? != cz {
+        fail std.Malformed { at: r.pos() }
+    }
+    let status = nbt_string(data, fields[4])?
+    let sections = nbt_body(data, fields[5], 9)?
+    match status {
+        "minecraft:full" => .Some(anvil_sections(sections)?)
+        "minecraft:structure_starts" | "minecraft:noise_biomes" |
+        "minecraft:terrain" | "minecraft:initialize_light" => .None
+        _ => fail std.Malformed { at: fields[4].start }
+    }
+}
+
+priv fn anvil_invalid(file: str) -> std.sys.IoError {
+    std.sys.IoError { kind: .Invalid, path: file.clone() }
+}
+
+// Region slots use signed floor division and unsigned remainders. Read the
+// location table and just the requested sector extent through one handle.
+pub fn read_anvil(folder: str, cx: i32, cz: i32) -> Option<AnvilColumn>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.lstat(folder)?.kind != .Dir { fail anvil_invalid(folder) }
+    let file = std.path.join(folder, "r.${cx >> 5}.${cz >> 5}.mca")
+    let fd = std.sys.Fs.open(file, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .NotFound { return .None }
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if stat.kind != .File || stat.len < 8192 || stat.len % 4096 != 0 { fail anvil_invalid(file) }
+    let head = std.sys.Fs.read_exact_at(fd, 0, 4096)?
+    let slot = ((cx & 31) + (cz & 31) * 32).to_u64()
+    let loc = std.bytes.load_u32_be(head, slot * 4)
+    if loc == 0 { return .None }
+    let start = (loc >> 8).to_u64()
+    let size = (loc & 255).to_u64()
+    if start < 2 || size == 0 || start + size > stat.len / 4096 { fail anvil_invalid(file) }
+    for i in 0..1024 {
+        if i == slot { continue }
+        let other = std.bytes.load_u32_be(head, i * 4)
+        let at = (other >> 8).to_u64()
+        if at < start + size && start < at + (other & 255).to_u64() { fail anvil_invalid(file) }
+    }
+    let raw = std.sys.Fs.read_exact_at(fd, start * 4096, size * 4096)?
+    let length = std.bytes.load_u32_be(raw, 0).to_u64()
+    if length < 2 || length > raw.len() - 4 || raw[4] != 2 { fail anvil_invalid(file) }
+    let opts = std.compress.deflate.Options { max_out: 2 * 1024 * 1024, max_blocks: 4096 }
+    let .Ok(data) = try std.compress.deflate.inflate_zlib(raw.view_of()[5..4 + length], opts)
+        else { fail anvil_invalid(file) }
+    decode_anvil(data, cx, cz) catch {
+        std.Malformed { .. } => fail anvil_invalid(file)
+    }
+}

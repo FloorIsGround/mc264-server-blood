@@ -1,0 +1,97 @@
+namespace xb_worldgen
+
+test "delta feature owners use a stable order across adjacent signed columns" {
+    let p = xb_math.ChunkPos.new(-1, 1)
+    let plain = delta_order(-1, 1, .None)
+    for n in 0..9u64 { assert plain[n] == n }
+    let first = delta_order(p.x, p.z, .Some(p))
+    for n in 0..9u64 { assert first[n] == WAVE_SLOTS[n] }
+    // Every edge points in the same direction from both ends. No owner
+    // can wait on another owner that needs the first one to be computed.
+    for dx in (-DELTA_RADIUS)..=DELTA_RADIUS {
+        for dz in (-DELTA_RADIUS)..=DELTA_RADIUS {
+            let cx = p.x + dx
+            let cz = p.z + dz
+            let order = delta_order(cx, cz, .Some(p))
+            let seen = [false; 9]
+            for slot in order {
+                assert slot < 9 && !seen[slot]
+                seen[slot] = true
+                if slot == 4 { continue }
+                let x = cx + (slot % 3).to_i32() - 1
+                let z = cz + (slot / 3).to_i32() - 1
+                if (x - p.x).abs() > DELTA_RADIUS || (z - p.z).abs() > DELTA_RADIUS { continue }
+                let prior = false
+                for k in delta_order(x, z, .Some(p)) {
+                    if k == 4 { break }
+                    if k == 8 - slot { prior = true }
+                }
+                assert prior == seen[4]
+            }
+        }
+    }
+}
+
+test "basalt and blackstone cannot overwrite the bridge after eviction and reverse travel" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = std.sys.Env.var("XBEICHEN_VANILLA_DATA") ?? "vanilla-data"
+        if !std.sys.Fs.exists(std.path.join(root, FORT_SHAPES))? { return }
+        let .Ok(reg) = try xb_data.BlockRegistry.load(root) else { assert false; return }
+        let resolver = BlockStateResolver.from_registry(move reg)
+        let cfg = WorldgenConfig.vanilla()
+        let seed = -903298721i64
+        let .Ok(data) = try VanillaPipelineData.load(root, seed, .Nether, cfg, move resolver) else { assert false; return }
+        let scratch = VanillaChunkScratch.new(data)
+        let center = xb_math.ChunkPos.new(-20, 40)
+        assert delta_center(data, -20, 40) == .Some(center)
+        assert delta_center(data, -15, 40).is_none()
+        for dx in (-DELTA_RADIUS)..=DELTA_RADIUS {
+            for dz in (-DELTA_RADIUS)..=DELTA_RADIUS {
+                let x = center.x + dx
+                let z = center.z + dz
+                let selected = delta_center(data, x, z)
+                let seen = [false; 9]
+                for k in delta_slots(data, x, z, selected) {
+                    assert !seen[k]
+                    seen[k] = true
+                    if seen[4] { continue }
+                    let nx = x + (k % 3).to_i32() - 1
+                    let nz = z + (k / 3).to_i32() - 1
+                    assert delta_center(data, nx, nz) == selected
+                }
+            }
+        }
+        let cache = std.sync.Mutex.new(TerrainMemo.new())
+        let points = [center, xb_math.ChunkPos.new(-22, 42)]
+        let first = [0u64; 2]
+        for reverse in [false, true] {
+            for i in 0..2u64 {
+                let key = if reverse { 1 - i } else { i }
+                let p = points[key]
+                let item = generate_with_neighbors(data, seed, .Nether, cfg, mut scratch, cache, p.x, p.z)
+                if reverse { assert first[key] == item.fingerprint } else { first[key] = item.fingerprint }
+                // Local positions decoded from an independent Java 26.4.1
+                // first-delivery view at this fortress crossing.
+                if key == 0 {
+                    assert item.chunk.get_block(0, 64, 10) == data.blocks.nether_bricks
+                    assert item.chunk.get_block(5, 27, 2) == data.blocks.basalt
+                    assert item.chunk.get_block(0, 45, 15) == data.blocks.blackstone
+                    assert item.chunk.get_block(0, 83, 15) == data.blocks.netherrack
+                } else {
+                    assert item.chunk.get_block(4, 53, 1) == data.blocks.nether_bricks
+                    assert item.chunk.get_block(1, 77, 5) == data.blocks.basalt
+                    assert item.chunk.get_block(2, 90, 11) == data.blocks.blackstone
+                    assert item.chunk.get_block(12, 111, 8) == data.blocks.netherrack
+                }
+            }
+            let size = cache.with { mut m =>
+                let size = m.features.len()
+                m.features.clear()
+                while m.feature_keys.pop_front().is_some() {}
+                size
+            }
+            assert size > 9 && size <= 81
+        }
+        let _ = std.sync.Mutex.into_inner(move cache)
+    }
+}

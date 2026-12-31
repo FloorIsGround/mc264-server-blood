@@ -1,0 +1,149 @@
+/// The operator builds this compact index once. Workers do no filesystem
+/// access, NBT decoding or string matching while expanding template pools.
+namespace xb_worldgen
+
+priv const BASTION_PATH: str = "worldgen/bastion-index.json"
+
+@derive(Copy)
+pub struct BastionMob {
+    pub pos: xb_math.BlockPos,
+    pub rotation: u8,
+    pub template: u32,
+}
+
+@derive(Copy)
+priv struct BastionJoint {
+    selection: i32 = 0,
+    placement: i32 = 0,
+    at: xb_math.BlockPos,
+    front: Direction,
+    top: Direction,
+    loose: bool,
+    name: i32,
+    target: i32,
+    pool: u64,
+}
+
+priv struct BastionShape {
+    name: str,
+    extent: xb_math.BlockPos,
+    mob: Option<xb_math.BlockPos> = .None,
+    joints: Vec<BastionJoint> = [],
+    runs: Vec<i32>,
+}
+
+priv struct BastionLibrary {
+    root: u64 = 0,
+    height: i32 = 0,
+    radius: i32 = 0,
+    depth: i32 = 0,
+    step_index: i32 = 0,
+    pools: Vec<Vec<i32>> = [],
+    palette: Vec<Vec<i32>> = [],
+    processors: Vec<Vec<i32>> = [],
+    labels: Vec<str> = [],
+    shapes: Vec<BastionShape> = [],
+}
+
+priv fn bast_bad(what: str) -> xb_worldgen_noise.WorldgenDataError {
+    xb_worldgen_noise.WorldgenDataError.Parse("invalid bastion index: $what")
+}
+
+priv fn bast_field(c: std.json.Cursor, key: str) -> std.json.Cursor
+    fails { xb_worldgen_noise.WorldgenDataError } {
+    let .Some(field) = st_opt_cursor_field(c, key) else { fail bast_bad(key) }
+    field
+}
+
+priv fn bast_matrix(c: std.json.Cursor, key: str) -> Vec<Vec<i32>>
+    fails { xb_worldgen_noise.WorldgenDataError } {
+    let input = bast_field(c, key)?
+    let rows: Vec<Vec<i32>> = []
+    loop () {
+        let row = try { input.next_elem()? } catch { std.json.Bad { .. } => fail bast_bad(key) }
+        let .Some(raw) = row else { break }
+        let ids = st_parse_i32_array(raw)
+        if rows.len() >= 1024 || ids.len() > 4096 { fail bast_bad(key) }
+        rows.push(move ids)
+        continue()
+    }
+    rows
+}
+
+priv fn bastion_read(path: str) -> BastionLibrary needs { std.sys.Fs } fails { xb_worldgen_noise.WorldgenDataError } {
+    let blob = st_read_file_bytes(path, 16 * 1024 * 1024)?
+    let c = std.json.Cursor.new(blob.view_of())
+    let def = st_parse_i32_array(bast_field(c, "start")?)
+    if def.len() != 4 || def[0] <= 0 || def[1] != 33 || def[2] != 80 || def[3] != 6 { fail bast_bad("start") }
+    let lib = BastionLibrary {
+        root: def[0].to_u64(), height: def[1], radius: def[2], depth: def[3],
+        pools: bast_matrix(c, "pools")?,
+        palette: bast_matrix(c, "palette")?,
+        processors: bast_matrix(c, "processors")?,
+        labels: st_parse_str_array(bast_field(c, "markers")?),
+    }
+    if lib.root >= lib.pools.len() || lib.pools[lib.root].len() != 4 || lib.labels.len() != 6 ||
+        lib.processors.len() != 13 || lib.pools.len() != 61 { fail bast_bad("tables") }
+    for line in lib.palette {
+        if line.len() != 4 { fail bast_bad("palette") }
+        for raw in line { if raw < 0 || raw > 65535 { fail bast_bad("block") } }
+    }
+    for line in lib.processors {
+        if line.len() % 4 != 0 { fail bast_bad("rule") }
+    }
+    for pool in lib.pools {
+        for code in pool {
+            if code < 0 || (code & 65535) >= 167 || (code >> 16).to_u64() >= lib.processors.len() {
+                fail bast_bad("pool")
+            }
+        }
+    }
+    let dirs = [Direction.North, Direction.East, Direction.South, Direction.West, Direction.Up, Direction.Down]
+    let raw = bast_field(c, "templates")?
+    loop () {
+        let row = try { raw.next_elem()? } catch { std.json.Bad { .. } => fail bast_bad("template") }
+        let .Some(t) = row else { break }
+        let .Some(name) = st_opt_str_field(t, "name") else { fail bast_bad("name") }
+        let size = st_parse_i32_array(bast_field(t, "size")?)
+        let mob = st_parse_i32_array(bast_field(t, "mob")?)
+        let joints = st_parse_i32_array(bast_field(t, "joints")?)
+        let runs = st_parse_i32_array(bast_field(t, "runs")?)
+        if size.len() != 3 || joints.len() % 11 != 0 || runs.len() % 2 != 0 || lib.shapes.len() >= 167 {
+            fail bast_bad("rows")
+        }
+        for extent in size { if extent < 1 || extent > 64 { fail bast_bad("size") } }
+        for i in 0..(runs.len() / 2) {
+            let base = runs[i*2]
+            let id = runs[i*2+1]
+            if id < 0 || (id & 65535).to_u64() >= lib.palette.len() || (id >> 16).to_u64() >= lib.labels.len() ||
+                base < 0 || ((base & 63) + (base >> 18)) >= size[2] || ((base >> 6) & 63) >= size[0] ||
+                ((base >> 12) & 63) >= size[1] { fail bast_bad("span") }
+        }
+        let piece = BastionShape { name, runs: move runs, extent: xb_math.BlockPos.new(size[0]-1, size[1]-1, size[2]-1) }
+        if !mob.is_empty() {
+            if mob.len() != 3 { fail bast_bad("entity") }
+            piece.mob = .Some(xb_math.BlockPos.new(mob[0], mob[1], mob[2]))
+        }
+        for j in 0..(joints.len() / 11) {
+            let i = j * 11
+            let a = joints[i+3]
+            let b = joints[i+4]
+            let pool = joints[i+8]
+            // The verified 26.4.1 bastion set uses FIFO for all connectors.
+            if a < 0 || a >= 6 || b < 0 || b >= 6 || pool < 0 || pool.to_u64() >= lib.pools.len() ||
+                joints[i+9] != 0 || joints[i+10] != 0 { fail bast_bad("connector") }
+            for k in 0..3u64 {
+                if joints[i+k] < 0 || joints[i+k] >= size[k] { fail bast_bad("connector position") }
+            }
+            piece.joints.push(BastionJoint {
+                at: xb_math.BlockPos.new(joints[i], joints[i+1], joints[i+2]),
+                front: dirs[a.to_u64()], top: dirs[b.to_u64()], loose: joints[i+5] == 1,
+                name: joints[i+6], target: joints[i+7], pool: pool.to_u64(),
+            })
+        }
+        lib.shapes.push(move piece)
+        continue()
+    }
+    if lib.shapes.len() != 167 { fail bast_bad("template count") }
+    lib
+}

@@ -1,0 +1,200 @@
+/// Pure layout for an already selected mineshaft root. All boxes use
+/// inclusive world coordinates and can be clipped by any target column.
+namespace xb_worldgen
+
+@derive(Copy, Eq, Show)
+pub enum MineKind {
+    Room
+    Corridor
+    Crossing
+    Stairs
+}
+
+@derive(Copy, Eq, Show)
+pub struct MinePiece {
+    pub kind: MineKind,
+    pub bbox: BoundingBox,
+    pub facing: Direction,
+    pub depth: i32,
+    pub rails: bool = false,
+    pub spiders: bool = false,
+}
+
+pub struct MineshaftPlan {
+    pub cx: i32,
+    pub cz: i32,
+    pub mesa: bool,
+    pub shift: i32,
+    pub bbox: BoundingBox,
+    pub pieces: Vec<MinePiece>,
+    pub entrances: Vec<BoundingBox>,
+}
+
+// Horizontal offsets run in increasing world X or Z along the exit wall.
+// For a junction the one-cell inset centers a three-wide exit on a five-wide wall.
+priv fn mine_exit(box: BoundingBox, dir: Direction, inset: i32, y: i32) -> xb_math.BlockPos {
+    match dir {
+        .North => xb_math.BlockPos.new(box.min_x + inset, y, box.min_z - 1),
+        .South => xb_math.BlockPos.new(box.min_x + inset, y, box.max_z + 1),
+        .West => xb_math.BlockPos.new(box.min_x - 1, y, box.min_z + inset),
+        _ => xb_math.BlockPos.new(box.max_x + 1, y, box.min_z + inset),
+    }
+}
+
+priv fn mine_overlaps(plan: MineshaftPlan, candidate: BoundingBox) -> bool {
+    if !plan.bbox.intersects(candidate) { return false }
+    for part in plan.pieces {
+        if part.bbox.intersects(candidate) { return true }
+    }
+    false
+}
+
+// The first failed corridor length need not block the entrance. Try each
+// shorter five-block span before discarding the branch altogether.
+priv fn mine_candidate(plan: MineshaftPlan, mut rng: xb_rng.WorldgenRandom,
+    p: xb_math.BlockPos, dir: Direction, depth: i32) -> Option<MinePiece> {
+    let roll = rng.next_int_bounded(100)
+    if roll < 70 {
+        let length = 5 * (2 + rng.next_int_bounded(3))
+        while length > 0 {
+            let box = BoundingBox.orient_box(p.x, p.y, p.z, 0, 0, 0, 3, 3, length, dir)
+            if !mine_overlaps(plan, box) {
+                let rails = rng.next_int_bounded(3) == 0
+                let spiders = !rails && rng.next_int_bounded(23) == 0
+                return .Some(MinePiece { kind: .Corridor, bbox: box, facing: dir, depth, rails, spiders })
+            }
+            length -= 5
+        }
+        return .None
+    }
+    let stairs = roll < 80
+    let box = if stairs {
+        BoundingBox.orient_box(p.x, p.y, p.z, 0, -5, 0, 3, 8, 9, dir)
+    } else {
+        let height: i32 = if rng.next_int_bounded(4) == 0 { 7 } else { 3 }
+        BoundingBox.orient_box(p.x, p.y, p.z, -1, 0, 0, 5, height, 5, dir)
+    }
+    if mine_overlaps(plan, box) { return .None }
+    let kind = if stairs { MineKind.Stairs } else { MineKind.Crossing }
+    .Some(MinePiece { kind, bbox: box, facing: dir, depth })
+}
+
+/// Each accepted child finishes its own branches before its sibling draws.
+/// The path depth and reach are checked before touching the random stream.
+priv fn mine_branch(mut plan: MineshaftPlan, mut rng: xb_rng.WorldgenRandom,
+    p: xb_math.BlockPos, dir: Direction, depth: i32) -> Option<BoundingBox> {
+    let room = plan.pieces[0].bbox
+    if depth > 9 || p.x < room.min_x - 80 || p.x > room.min_x + 80 ||
+        p.z < room.min_z - 80 || p.z > room.min_z + 80 { return .None }
+    let .Some(child) = mine_candidate(plan, mut rng, p, dir, depth) else { return .None }
+    let box = child.bbox
+    plan.bbox = plan.bbox.encapsulate(box)
+    plan.pieces.push(child)
+    let floor = box.min_y
+    match child.kind {
+        .Corridor => {
+            let east_west = dir.step_x() != 0
+            let side_a = if east_west { Direction.North } else { Direction.West }
+            let side_b = side_a.opposite()
+            let turn = rng.next_int_bounded(4)
+            let next = if turn < 2 { dir } else if turn == 2 { side_a } else { side_b }
+            let length = if east_west { box.x_span() } else { box.z_span() }
+            let inset = if turn >= 2 && (dir == .South || dir == .East) { length - 4 } else { 0 }
+            let y = floor - 1 + rng.next_int_bounded(3)
+            let _ = mine_branch(mut plan, mut rng, mine_exit(box, next, inset, y), next, depth + 1)
+            if depth < 8 {
+                let socket: i32 = 3
+                while socket < length - 3 {
+                    let side = rng.next_int_bounded(5)
+                    if side < 2 {
+                        let exit = if side == 0 { side_a } else { side_b }
+                        let _ = mine_branch(mut plan, mut rng, mine_exit(box, exit, socket, floor), exit, depth + 2)
+                    }
+                    socket += 5
+                }
+            }
+        },
+        .Crossing => {
+            for exit in [Direction.North, Direction.South, Direction.West, Direction.East] {
+                if exit != dir.opposite() {
+                    let _ = mine_branch(mut plan, mut rng, mine_exit(box, exit, 1, floor), exit, depth + 1)
+                }
+            }
+            if box.y_span() > 3 {
+                for exit in [Direction.North, Direction.West, Direction.East, Direction.South] {
+                    if rng.next_bool() {
+                        let _ = mine_branch(mut plan, mut rng, mine_exit(box, exit, 1, floor + 4), exit, depth + 1)
+                    }
+                }
+            }
+        },
+        .Stairs => {
+            let _ = mine_branch(mut plan, mut rng, mine_exit(box, dir, 0, floor), dir, depth + 1)
+        },
+        .Room => {},
+    }
+    .Some(box)
+}
+
+// The doorway inherits the cross section of the adjoining piece, including
+// the taller vertical range of a stairway or two-level crossing.
+priv fn mine_opening(room: BoundingBox, side: Direction, exit: BoundingBox) -> BoundingBox {
+    let door = exit
+    match side {
+        .North => { door.min_z = room.min_z; door.max_z = room.min_z + 1 },
+        .South => { door.min_z = room.max_z - 1; door.max_z = room.max_z },
+        .West => { door.min_x = room.min_x; door.max_x = room.min_x + 1 },
+        _ => { door.min_x = room.max_x - 1; door.max_x = room.max_x },
+    }
+    door
+}
+
+/// For mesa shafts, surface_y is the first free surface height at the
+/// horizontal center of the completed layout. Other shafts ignore it.
+pub fn plan_mineshaft(seed: i64, cx: i32, cz: i32, mesa: bool,
+    min_y: i32, sea_level: i32, surface_y: i32) -> MineshaftPlan {
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
+    rng.set_large_feature_seed(seed, cx, cz)
+    let _ = rng.next_double()
+    let x = (cx << 4) + 2
+    let z = (cz << 4) + 2
+    // Grow in a relative vertical frame, then move every piece together.
+    let width = 8 + rng.next_int_bounded(6)
+    let height = 5 + rng.next_int_bounded(6)
+    let length = 8 + rng.next_int_bounded(6)
+    let room = BoundingBox.new(x, 0, z, x + width - 1, height - 1, z + length - 1)
+    let plan = MineshaftPlan {
+        cx, cz, mesa, shift: 0, bbox: room,
+        pieces: Vec.with_capacity<MinePiece>(128),
+        entrances: Vec.with_capacity<BoundingBox>(4),
+    }
+    plan.pieces.push(MinePiece { kind: .Room, bbox: room, facing: .Down, depth: 0 })
+    for dir in [Direction.North, Direction.South, Direction.West, Direction.East] {
+        let size = if dir.step_x() == 0 { width } else { length }
+        let offset: i32 = 0
+        while offset < size {
+            offset += rng.next_int_bounded(size)
+            if offset + 3 > size { break }
+            let opening_y = 1 + rng.next_int_bounded(height - 4)
+            let origin = mine_exit(room, dir, offset, opening_y)
+            if mine_branch(mut plan, mut rng, origin, dir, 1) is .Some(exit) {
+                plan.entrances.push(mine_opening(room, dir, exit))
+            }
+            offset += 4
+        }
+    }
+    let shift = if mesa {
+        let (_, middle, _) = plan.bbox.center()
+        let band = std.num.max(0, surface_y - sea_level)
+        sea_level - middle + if band > 0 { rng.next_int_bounded(band + 1) } else { 0 }
+    } else {
+        let low = min_y + plan.bbox.y_span() + 1
+        let range = sea_level - 10 - low
+        low - plan.bbox.max_y + rng.next_int_bounded(range)
+    }
+    plan.shift = shift - 50
+    plan.bbox = plan.bbox.moved(0, shift, 0)
+    for part in mut plan.pieces { part.bbox = part.bbox.moved(0, shift, 0) }
+    for i in 0..plan.entrances.len() { plan.entrances[i] = plan.entrances[i].moved(0, shift, 0) }
+    plan
+}

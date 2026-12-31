@@ -1,0 +1,161 @@
+priv fn entity_peer(id: u32) -> Peer {
+    let p = new_peer(id, 0)
+    p.phase = .Play
+    let _ = p.view.seen.insert(ORIGIN)
+    p
+}
+
+priv fn entity_world() -> World {
+    let w = new_world(WorldMeta { seed: 34, legacy: true }, "", 2)
+    let cells = Vec.filled<u8>(CHUNK_CELLS, AIR)
+    let base = local_cell(0, 64, 0)
+    for i in 0..256 { cells[base + i] = STONE }
+    let ground = Column {
+        pos: ORIGIN, data: Landscape { cells: move cells, biomes: [] },
+        frame_bytes: std.bytes.Bytes.new(), correction: std.bytes.Bytes.new(),
+        faces: LightFaces {}, changes: Map.new(),
+    }
+    w.chunks.insert(ORIGIN, move ground)
+    w
+}
+
+test "drop requires a delivered chunk and transfers to exactly one empty slot" {
+    let w = entity_world()
+    let peers: Vec<Peer> = [entity_peer(1), entity_peer(2), entity_peer(3)]
+    let _ = peers[0].view.seen.remove(ORIGIN)
+    drop_selected(mut w, mut peers[0])
+    assert peers[0].slots[0] == 1 && w.entities.active.is_empty()
+    let _ = peers[0].view.seen.insert(ORIGIN)
+    drop_selected(mut w, mut peers[0])
+    assert peers[0].slots[0] == 0 && w.entities.active.len() == 1
+    let id = w.entities.active[0].id
+    assert id >= FIRST_ENTITY
+    let _ = peers[2].view.seen.remove(ORIGIN)
+    tick_entities(mut w, mut peers)
+    assert peers[0].visible.contains(id) && peers[1].visible.contains(id)
+    assert !peers[2].visible.contains(id)
+    let _ = peers[2].view.seen.insert(ORIGIN)
+    let _ = peers[1].view.seen.remove(ORIGIN)
+    tick_entities(mut w, mut peers)
+    assert peers[2].visible.contains(id) && !peers[1].visible.contains(id)
+    let _ = peers[1].view.seen.insert(ORIGIN)
+    for age in 1..=35 {
+        w.age = age
+        tick_entities(mut w, mut peers)
+    }
+    assert w.entities.active.len() == 1
+    let pos = w.entities.active[0].pose
+    assert pos.ground && pos.y == 65.0 && pos.z > 2.0
+    peers[1].slots[0] = 0
+    peers[1].pose = pos
+    peers[2].slots[0] = 0
+    peers[2].pose = pos
+    peers[2].pose.z += 0.4
+    tick_entities(mut w, mut peers)
+    assert w.entities.active.is_empty()
+    assert peers[1].slots[0] == 1 && peers[2].slots[0] == 0
+    for p in peers { assert !p.visible.contains(id) }
+}
+
+test "an orb attracts, increments XP once, and leaves no stale observer" {
+    let w = entity_world()
+    let peers: Vec<Peer> = [entity_peer(4)]
+    peers[0].xp = 8
+    assert entity_command(mut w, mut peers[0], "orb")
+    assert !entity_command(mut w, mut peers[0], "unknown")
+    assert w.entities.active.len() == 1
+    for age in 1..=45 {
+        w.age = age
+        tick_entities(mut w, mut peers)
+        if age < 10 { assert peers[0].xp == 8 }
+    }
+    assert peers[0].xp == 11 && peers[0].visible.is_empty()
+    assert w.entities.active.is_empty()
+}
+
+test "resting bodies fall when support is removed, float in water and die in lava" {
+    let w = entity_world()
+    let peers: Vec<Peer> = [entity_peer(8)]
+    peers[0].pose.pitch = 90.0
+    drop_selected(mut w, mut peers[0])
+    peers[0].pose.z = 10.0
+    for age in 1..=20 {
+        w.age = age
+        tick_entities(mut w, mut peers)
+    }
+    assert w.entities.active[0].pose.ground
+    let floor = Block { x: 0, y: 64, z: 0 }
+    assert set_block(mut w, floor, 0)
+    tick_entities(mut w, mut peers)
+    let y = w.entities.active[0].pose.y
+    assert y < 65.0 && !w.entities.active[0].pose.ground
+    assert set_block(mut w, floor, WATER.to_u16())
+    for _ in 0..3 { tick_entities(mut w, mut peers) }
+    assert w.entities.active[0].pose.y > y
+    assert set_block(mut w, floor, LAVA.to_u16())
+    let top = Block { x: 0, y: 65, z: 0 }
+    assert set_block(mut w, top, LAVA.to_u16())
+    tick_entities(mut w, mut peers)
+    assert w.entities.active.is_empty() && peers[0].visible.is_empty()
+}
+
+test "drop caps, ID wrap, and expiration during column eviction" {
+    let w = entity_world()
+    let peers: Vec<Peer> = [entity_peer(9)]
+    assert toss(mut w, mut peers[0], .Item, 1, 1)
+    assert !toss(mut w, mut peers[0], .Item, 1, 1)
+    assert w.entities.active.len() == 1
+    w.entities.serial = 0x7fffffff
+    for _ in 0..OWNER_LIMIT {
+        w.age += 5
+        let _ = toss(mut w, mut peers[0], .Item, 1, 1)
+    }
+    assert w.entities.active.len() == OWNER_LIMIT
+    assert w.entities.active[1].id == 0x7fffffff
+    assert w.entities.active[2].id == FIRST_ENTITY + 1
+    let _ = w.chunks.remove(ORIGIN)
+    w.age += 6000
+    tick_entities(mut w, mut peers)
+    assert w.entities.active.is_empty()
+}
+
+test "movement stops at a wall and pressure does not leak visibility" {
+    let w = entity_world()
+    let peers: Vec<Peer> = [entity_peer(9)]
+    for y in [65i32, 66, 67] {
+        assert set_block(mut w, Block { x: 0, y, z: 2 }, 1)
+    }
+    drop_selected(mut w, mut peers[0])
+    let id = w.entities.active[0].id
+    peers[0].pose.x = 6.0
+    for age in 1..=30 {
+        w.age = age
+        tick_entities(mut w, mut peers)
+        assert w.entities.active[0].pose.z < 2.0
+    }
+    assert peers[0].visible.contains(id)
+    peers[0].out.resize(MAX_QUEUE - 16384, 0)
+    tick_entities(mut w, mut peers)
+    assert !peers[0].visible.contains(id) && peers[0].out.len() < MAX_QUEUE
+    peers[0].out.clear()
+    tick_entities(mut w, mut peers)
+    assert peers[0].visible.contains(id)
+    assert peers[0].out.byte(2) == 1
+}
+
+test "a full pack refuses unrelated pickups and queued travel cannot drop" {
+    let w = entity_world()
+    let p = entity_peer(3)
+    assert pickup_slot(p, DIRT.to_u16()) == .Some(9)
+    for i in 9..36 { set_inventory(mut p, i, 1, 64) }
+    assert pickup_slot(p, DIRT.to_u16()).is_none()
+    p.waiting = true
+    drop_selected(mut w, mut p)
+    p.waiting = false
+    p.travel = .Some(Block { x: 32, y: 65, z: 32 })
+    drop_selected(mut w, mut p)
+    p.travel = .None
+    p.load_until = 1
+    drop_selected(mut w, mut p)
+    assert w.entities.active.is_empty() && p.slots[0] == HOTBAR[0]
+}

@@ -1,0 +1,51 @@
+/// Match the server's bounded shared terrain workers. Submit positions
+/// in a known order, then check that parallel output has the same bytes.
+namespace bam_columns
+
+priv fn run_pool(
+    shared: view std.sync.Shared<xb_worldgen.VanillaPipelineData>,
+    seed: i64, dim: xb_worldgen.DimensionKind, cfg: xb_worldgen.WorldgenConfig,
+    keys: [u8], wave: bool, jump: bool, mut output: std.bytes.Bytes,
+) needs { std.tasks.Tasks } {
+    let memo = xb_worldgen.TerrainMemo.streaming()
+    memo.peaceful = true
+    let cache = std.sync.Mutex.new(move memo)
+    let flights = xb_worldgen.TerrainSharing.new(3)
+    let positions: Vec<xb_math.ChunkPos> = []
+    for i in 0..keys.len()/8 {
+        let x = std.bytes.load_u32_be(keys,8*i).cast_signed()
+        let z = std.bytes.load_u32_be(keys,8*i+4).cast_signed()
+        positions.push(xb_math.ChunkPos.new(x,z))
+    }
+    // In wave mode the first key is the viewer. The output packet
+    // coordinates expose the actual submission order to the test.
+    if wave {
+        let center = positions[0]
+        xb_worldgen.DecorationWave.for_view(center, jump).order(mut positions)
+    }
+    let cursor = 0u64
+    while cursor < positions.len() {
+        let end = std.num.min(cursor+8,positions.len())
+        let batch: Vec<xb_math.ChunkPos> = []
+        for i in cursor..end { batch.push(positions[i]) }
+        cache.with { mut m => for p in batch { m.admit(p) } }
+        let results: Vec<std.bytes.Bytes> = std.tasks.for_n_bounded(batch.len(),4) { i =>
+            std.sync.Shared.with(shared) { data =>
+                let scratch = xb_worldgen.VanillaChunkScratch.new(data)
+                let p = batch[i]
+                let gc = xb_worldgen.generate_sharing(data, seed, dim, cfg, mut scratch,
+                    cache, p.x, p.z, .Some(flights))
+                let packet = std.bytes.Bytes.new()
+                xb_world_core.encode_level_chunk_with_light_body(gc.chunk, mut packet)
+                packet
+            }
+        }
+        for bytes in results {
+            output.push_u32_be(bytes.len().to_u32())
+            output.push_bytes(bytes)
+        }
+        cursor = end
+    }
+    flights.release()
+    let _ = std.sync.Mutex.into_inner(move cache)
+}

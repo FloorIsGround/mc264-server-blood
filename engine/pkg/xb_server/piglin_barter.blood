@@ -1,0 +1,159 @@
+/// A barter owns exactly one ingot in the piglin's offhand. Both direct
+/// offers and picked-up items use that same slot and countdown.
+namespace xb_server
+
+priv const BARTER_GOLD: str = "minecraft:gold_ingot"
+priv const ADMIRING_ITEM: str = "minecraft:admiring_item"
+
+priv fn barter_ready(srv: ServerState, id: u32) -> bool {
+    if srv.stage8.mob_barter.contains(id) || srv.stage7.entity_no_ai.contains(id.cast_signed()) { return false }
+    let .Some(row) = srv.stage8.mobs.row_of(id) else { return false }
+    let hot = srv.stage8.mobs.hot.view_of()
+    if !hot.alive[row] || hot.age_ticks[row] < 0 || hot.hurt_time[row] > 0 { return false }
+    if srv.stage8.mob_nbt_extra.get_view(id) is .Some(tag) && tag.get_compound("equipment") is .Some(eq)
+        && eq.get_compound("offhand") is .Some(held) && held.contains("id") { return false }
+    true
+}
+
+priv fn barter_paid(tag: xb_nbt.NbtCompound) -> bool {
+    if tag.get_compound("equipment") is .Some(eq) && eq.get_compound("offhand") is .Some(stack) {
+        return stack.get_str("id") == .Some(BARTER_GOLD) && (stack.get_int("count") ?? 1) == 1
+    }
+    false
+}
+
+priv fn barter_save(mut tag: xb_nbt.NbtCompound, srv: ServerState, id: u32) {
+    let .Some(ticks) = srv.stage8.mob_barter.lookup(id) else { return }
+    if ticks == 0 || !barter_paid(tag) { return }
+    let brain = tag.get_compound("Brain") ?? xb_nbt.NbtCompound.new()
+    let memories = brain.get_compound("memories") ?? xb_nbt.NbtCompound.new()
+    let value = xb_nbt.NbtCompound.new()
+    value.put_bool("value", true)
+    value.put_long("ttl", ticks.to_i64())
+    memories.put_compound(ADMIRING_ITEM.clone(), move value)
+    brain.put_compound("memories", move memories)
+    tag.put_compound("Brain", move brain)
+}
+
+priv fn barter_restore(mut srv: ServerState, id: u32, tag: xb_nbt.NbtCompound) {
+    if !barter_paid(tag) || s8_mob_is_baby(srv, id) { return }
+    let .Some(brain) = tag.get_compound("Brain") else { return }
+    let .Some(memories) = brain.get_compound("memories") else { return }
+    let .Some(value) = memories.get_compound(ADMIRING_ITEM) else { return }
+    let ticks = value.get_long("ttl") ?? 0i64
+    if ticks > 0 && ticks <= SMP_PIGLIN_BARTER_TICKS.to_i64() && (value.get_bool("value") ?? false) {
+        srv.stage8.mob_barter.insert(id, ticks.to_u16())
+    }
+}
+
+// Empty slots are omitted by initial pairing, but a viewer who already
+// saw the ingot needs an explicit empty stack on completion.
+priv fn barter_equipment(
+    mut srv: ServerState, id: u32, move stack: xb_proto.WireItemStack,
+) needs { xb_net.NetTransport } {
+    let packet = xb_proto.SetEquipment {
+        entity_id: id.cast_signed(),
+        entries: [xb_proto.EquipmentEntry { slot: xb_proto.EQUIP_OFF_HAND, stack: move stack }],
+    }
+    srv.writer.clear()
+    if (try packet.encode(mut srv.writer)).is_ok() {
+        tr_broadcast_to_trackers(mut srv, id.cast_signed(), xb_proto.PLAY_CB_SET_EQUIPMENT)
+    }
+}
+
+priv fn barter_start(
+    mut srv: ServerState, id: u32, move ingot: xb_menu.ItemStack,
+) needs { xb_net.NetTransport } {
+    ingot.count = 1
+    equip_mob_nbt_item(mut srv, id, "offhand", ingot)
+    srv.stage8.mob_barter.insert(id, SMP_PIGLIN_BARTER_TICKS)
+    let _ = srv.stage8.mobs.move_intents.remove(id)
+    animal_dirty(mut srv, id)
+    let wire = to_wire_item_stack(srv, ingot)
+    barter_equipment(mut srv, id, move wire)
+}
+
+priv fn barter_offer(
+    mut srv: ServerState, mut player: Session, id: u32, slot: u64, stack: xb_menu.ItemStack,
+) -> bool needs { xb_net.NetTransport } {
+    if !barter_ready(srv, id) || !consume_held_or_creative(mut srv, mut player, slot, .None) { return false }
+    adv_on_player_interacted_entity_session(mut srv, player, id.cast_signed(), stack)
+    barter_start(mut srv, id, xb_menu.clone_stack(stack))
+    true
+}
+
+priv fn barter_pickup(
+    mut srv: ServerState, id: u32, item: i32, index: u64, thrower: i32,
+) needs { xb_net.NetTransport } {
+    let .Some(stack) = srv.ground_stacks.get_cloned(item) else { return }
+    if stack.count == 0 || !barter_ready(srv, id) { return }
+    srv.writer.clear()
+    xb_proto.TakeItemEntity { item_id: item, player_id: id.cast_signed(), amount: 1 }.encode(mut srv.writer)
+    tr_broadcast_to_trackers(mut srv, item, xb_proto.PLAY_CB_TAKE_ITEM_ENTITY)
+    if stack.count == 1 {
+        let _ = smp_take_ground_item(mut srv, item)
+    } else {
+        // Keep the original entity, pickup delay, thrower and dimension.
+        let remainder = xb_menu.clone_stack(stack)
+        remainder.count -= 1
+        {
+            let rows = srv.entities.rows.view_of_mut()
+            rows.item_count[index] = remainder.count
+        }
+        send_item_entity_metadata(mut srv, item, remainder)
+        srv.ground_stacks.insert(item, move remainder)
+    }
+    let ingot = xb_menu.clone_stack(stack)
+    ingot.count = 1
+    if thrower > 0 && find_conn_by_entity_id(srv, thrower) is .Some(cid) {
+        adv_on_picked_up_item(mut srv, cid, xb_menu.clone_stack(ingot), true, id.cast_signed(), false)
+    }
+    barter_start(mut srv, id, move ingot)
+}
+
+priv fn barter_finish(mut srv: ServerState, id: u32) -> bool needs { xb_net.NetTransport } {
+    let .Some(tag) = srv.stage8.mob_nbt_extra.remove(id) else { return false }
+    let paid = barter_paid(tag)
+    if paid && tag.get_compound("equipment") is .Some(eq) {
+        let _ = eq.remove("offhand")
+        tag.put_compound("equipment", move eq)
+    }
+    if tag.get_compound("Brain") is .Some(brain) && brain.get_compound("memories") is .Some(memories) {
+        let _ = memories.remove(ADMIRING_ITEM)
+        brain.put_compound("memories", move memories)
+        tag.put_compound("Brain", move brain)
+    }
+    srv.stage8.mob_nbt_extra.insert(id, move tag)
+    if paid { barter_equipment(mut srv, id, xb_proto.WireItemStack.empty()) }
+    animal_dirty(mut srv, id)
+    paid
+}
+
+priv fn barter_pay(
+    mut srv: ServerState, id: u32, move loot: Vec<xb_menu.ItemStack>,
+) needs { xb_net.NetTransport } {
+    let .Some((x, y, z)) = srv.stage8.mobs.pos_of(id) else { return }
+    let dim = s8_entity_dim_u8(srv, id.cast_signed())
+    let best = 16.0f64 * 16.0f64
+    let dx = 0.0f64
+    let dy = 1.0f64
+    let dz = 0.0f64
+    for cid in srv.play_conns.items_view() {
+        if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != dim { continue }
+        let .Some(s) = srv.sessions.get_view(cid) else { continue }
+        if !s.loaded || s.vitals.dead || s.vitals.gamemode == .Spectator { continue }
+        let a = s.x - x
+        let b = s.y - y
+        let c = s.z - z
+        let d = a * a + b * b + c * c
+        if d < best { best = d; dx = a; dy = b + 1.0; dz = c }
+    }
+    let scale = 0.3 / std.f64.max(0.001, (dx * dx + dy * dy + dz * dz).sqrt())
+    let height = xb_mobs.mob_eye_height(.Piglin).to_f32().to_f64() - 0.30000001192092896
+    let prior = s8_use_entity_dim(mut srv, id.cast_signed())
+    for item in move loot {
+        let drop = spawn_ground_item(mut srv, x, y + height, z, dx * scale, dy * scale, dz * scale, move item, DROP_DELAY)
+        set_ground_item_thrower(mut srv, drop, id.cast_signed())
+    }
+    srv.stage8.pending_dim = prior
+}

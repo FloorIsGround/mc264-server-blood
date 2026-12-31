@@ -1,0 +1,90 @@
+/// Protocol 779 block conditions carry exact values and predicate
+/// conditions as separate collections. Only the latter use a registry
+/// choice between a concrete predicate and the presence of a component.
+namespace xb_proto
+
+priv const PREDICATE_KINDS: str = "damage,enchantments,stored_enchantments,potion_contents,custom_data,container,bundle_contents,firework_explosion,fireworks,writable_book_content,written_book_content,attribute_modifiers,trim,jukebox_playable,villager/variant"
+
+priv fn write_component_conditions(
+    source: xb_nbt.NbtCompound,
+    items: Option<view xb_data.ItemRegistry>,
+    blocks: Option<view xb_data.BlockRegistry>,
+    synced: Option<view xb_synced_reg.SyncedRegistries>,
+    mut w: PacketWriter,
+    depth: u32,
+) -> bool {
+    if depth >= 24 { return false }
+    for exact in [true, false] {
+        let key = if exact { "components" } else { "predicates" }
+        let .Some(fields) = source.get_compound(key) else {
+            if source.contains(key) { return false }
+            w.write_varint(0)
+            continue
+        }
+        if fields.len() > (if exact { COMP_COUNT.to_u64() } else { 64u64 }) { return false }
+        w.write_varint(fields.len().to_i32())
+        let names = fields.keys_view()
+        let seen: Set<str> = Set.new()
+        for i in 0..names.len() {
+            let name = component_short_name(names[i])
+            if seen.contains(name) { return false }
+            let _ = seen.insert(name.clone())
+            let .Some(tag) = fields.get_cloned(names[i]) else { return false }
+            if exact {
+                let id = component_id_by_name(name)
+                if id < 0 { return false }
+                w.write_varint(id)
+                if !encode_component_into(id, tag, items, blocks, synced, mut w, depth + 1) { return false }
+            } else {
+                let id = table_index(PREDICATE_KINDS, name)
+                w.write_bool(id >= 0)
+                if id >= 0 {
+                    w.write_varint(id)
+                } else {
+                    let field = component_id_by_name(name)
+                    if field < 0 { return false }
+                    w.write_varint(field)
+                }
+                if !encode_raw_nbt(tag, mut w) { return false }
+            }
+        }
+    }
+    true
+}
+
+priv fn read_component_conditions(
+    mut target: xb_nbt.NbtCompound,
+    items: Option<view xb_data.ItemRegistry>,
+    blocks: Option<view xb_data.BlockRegistry>,
+    synced: Option<view xb_synced_reg.SyncedRegistries>,
+    mut r: PacketReader,
+    depth: u32,
+) fails { ProtoError } {
+    if depth >= 24 { fail .PacketTooLarge }
+    for exact in [true, false] {
+        let count = r.read_varint()?
+        if count < 0 || count > (if exact { COMP_COUNT } else { 64 }) || count.to_u64() > r.remaining() {
+            fail .InvalidData("invalid component condition count")
+        }
+        if count == 0 { continue }
+        let conditions = xb_nbt.NbtCompound.new()
+        for _ in 0..count {
+            let concrete = if exact { false } else { r.read_bool()? }
+            let id = r.read_varint()?
+            if id < 0 || (concrete && id >= 15) || (!concrete && id >= COMP_COUNT) {
+                fail .InvalidData("unknown component condition")
+            }
+            let short = if concrete { table_token(PREDICATE_KINDS, id.to_u64()) } else { component_name_by_id(id) }
+            let name = component_full_name(short)
+            if conditions.contains(name) { fail .InvalidData("duplicate component condition") }
+            let value = if exact {
+                decode_component_into(id, mut r, items, blocks, synced, depth + 1)?
+            } else {
+                r.read_nbt_network_tag()?
+            }
+            conditions.insert(move name, move value)
+        }
+        let key = if exact { "components" } else { "predicates" }
+        target.put_compound(key, move conditions)
+    }
+}

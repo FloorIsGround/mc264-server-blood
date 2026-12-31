@@ -1,0 +1,154 @@
+namespace xb_server
+
+priv fn gravity_test_columns() -> [(i32, i32, i32, str, u64); 7] {
+    [
+        (-5, 12, -2, "sand", 23), (-2, 10, -2, "red_sand", 20), (2, 8, -2, "gravel", 17),
+        (5, 6, -2, "blue_concrete_powder", 14), (-4, 1, 3, "anvil[facing=east]", 3),
+        (0, 1, 3, "chipped_anvil[facing=west]", 3), (4, 1, 3, "damaged_anvil[facing=south]", 3),
+    ]
+}
+
+priv fn gravity_alive(srv: ServerState) -> u64 {
+    let n = 0u64
+    for fb in srv.stage7.falling_blocks { if fb.alive { n += 1 } }
+    n
+}
+
+priv fn gravity_saved_state(srv: ServerState, expected: Set<u32>) -> Set<u64> {
+    let identities = Set.new<u64>()
+    for fb in srv.stage7.falling_blocks {
+        if !fb.alive { continue }
+        assert expected.contains(fb.state_id) && fb.fall_ticks == 4
+        assert std.f64.abs(fb.vel_y + 0.15215841372877212) < 1e-13
+        let tag = s7_build_entity_compound(srv, fb.entity_id)
+        assert tag.get_int("Time") == .Some(4)
+        assert std.f64.abs((tag.get_double("fall_distance") ?? 0.0) - 0.39207968747771815) < 1e-12
+        let .Some(state) = tag.get_view("BlockState") else { assert false; continue }
+        assert gravity_read_state(srv, state) == .Some(fb.state_id)
+        assert fb.hurt_entities == (srv.stage6.blocks.meta(fb.state_id).kind == .Anvil)
+        assert tag.get_bool("HurtEntities") == .Some(fb.hurt_entities)
+        assert tag.get_float("FallHurtAmount") == .Some(if fb.hurt_entities { 2.0f32 } else { 0.0f32 })
+        let .Some(uuid) = pb_comp_uuid(tag) else { assert false; continue }
+        assert uuid == entity_uuid(srv, fb.entity_id.cast_unsigned())
+        assert identities.insert(uuid.lo)
+    }
+    assert identities.len() == 7
+    identities
+}
+
+priv fn gravity_spawn_frames(srv: ServerState, frames: [Vec<u8>], expected: Set<u32>, restored: bool) {
+    let found = Set.new<u32>()
+    let origins = Set.new<i32>()
+    for frame in frames {
+        let .Ok((id, r)) = try read_pkt_id(frame.view_of()) else { assert false; return }
+        if id == xb_proto.PLAY_CB_SET_ENTITY_DATA {
+            let .Ok(eid) = try r.read_varint() else { assert false; return }
+            let .Ok(slot) = try r.read_u8() else { assert false; return }
+            let .Ok(serializer) = try r.read_varint() else { assert false; return }
+            assert slot == 8 && serializer == 10
+            assert origins.insert(eid)
+        }
+        if id != xb_proto.PLAY_CB_ADD_ENTITY { continue }
+        let .Ok(packet) = try xb_proto.AddEntity.decode(mut r) else { assert false; return }
+        if packet.entity_type != srv.stage8.falling_type_id { continue }
+        let state = packet.data.cast_unsigned()
+        assert found.insert(state) && expected.contains(state)
+        if restored { assert std.f64.abs(packet.vy + 0.15215841372877212) < 0.0001 }
+        else { assert packet.vy == 0.0 && packet.y == packet.y.floor() }
+    }
+    assert found.len() == 7 && origins.len() == (if restored { 0 } else { 7 })
+}
+
+priv fn gravity_lifecycle(
+    mut srv: ServerState, cid: xb_net.ConnId, hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+) needs { std.sys.Fs, xb_net.NetTransport } {
+    let .Ok(store) = try xb_anvil.AnvilWorldStore.open("/gravity") else { assert false; return }
+    srv.anvil = .Some(move store)
+    let p = xb_math.BlockPos.new(-248, 208, -248)
+    let owner = p.chunk_pos()
+    let player = Session.new(cid, "loopback")
+    player.phase = .Play
+    player.loaded = true
+    player.name = "Builder"
+    player.entity_id = 3000
+    player.x = -247.5
+    player.y = 208.0
+    player.z = -247.5
+    player.vitals.gamemode = .Creative
+    srv.sessions.insert(cid.raw, move player)
+    let _ = srv.play_conns.insert(cid.raw)
+    let visible: Vec<xb_math.ChunkPos> = []
+    let sent: Vec<xb_math.ChunkPos> = []
+    srv.streamer.add_player(cid.raw, owner, 2, mut visible)
+    while srv.streamer.pending_send_len(cid.raw) > 0 { srv.streamer.pop_send_batch(cid.raw, 64, mut sent) }
+    srv.world.insert_chunk(xb_world_core.ChunkColumn.empty(owner, -64, 24, 0))
+    srv.tickets.mark_loaded(owner, false)
+    let floor = channel_state(srv, "stone")
+    let expected = Set.new<u32>()
+    for (x,h,z,name,_) in gravity_test_columns() {
+        let _ = srv.world.set_block(p.offset(x, -1, z), floor)
+        station_put(mut srv, p.offset(x, h, z), name)
+        assert expected.insert(channel_state(srv, name))
+    }
+    fluid_test_tick(mut srv, 1)
+    assert gravity_alive(srv) == 0
+    fluid_test_tick(mut srv, 1)
+    entity_tracking_tick(mut srv)
+    gravity_spawn_frames(srv, drain_s2c(hub, cid).view_of(), expected, false)
+    fluid_test_tick(mut srv, 3)
+    assert gravity_alive(srv) == 7
+    let uuids = gravity_saved_state(srv, expected)
+    assert flush_chunk_list_sync(mut srv, [owner]).is_ok()
+    mine_reload(mut srv, owner)
+    persistence_on_chunk_loaded(mut srv, .Overworld, owner)
+    assert gravity_alive(srv) == 7
+    let after = gravity_saved_state(srv, expected)
+    for id in uuids.items_view() { assert after.contains(id) }
+    entity_tracking_tick(mut srv)
+    gravity_spawn_frames(srv, drain_s2c(hub, cid).view_of(), expected, true)
+    for t in 1..31u64 {
+        fluid_test_tick(mut srv, 1)
+        s7_step_falling_blocks(mut srv)
+        for (x,h,z,name,delay) in gravity_test_columns() {
+            assert srv.world.get_block(p.offset(x, h, z)) == 0
+            let landed = if t < delay { 0u32 } else { channel_state(srv, name) }
+            assert srv.world.get_block(p.offset(x, 0, z)) == landed
+        }
+    }
+    assert gravity_alive(srv) == 0 && srv.stage7.falling_blocks.is_empty()
+    assert s5_count_pkt(drain_s2c(hub, cid).view_of(), xb_proto.PLAY_CB_REMOVE_ENTITIES) == 7
+    assert flush_chunk_list_sync(mut srv, [owner]).is_ok()
+    mine_reload(mut srv, owner)
+    assert gravity_alive(srv) == 0
+    for (x,_,z,name,_) in gravity_test_columns() {
+        assert srv.world.get_block(p.offset(x, 0, z)) == channel_state(srv, name)
+    }
+    let .Some(s) = srv.sessions.remove(cid.raw) else { assert false; return }
+    s.vitals.gamemode = .Survival
+    srv.sessions.insert(cid.raw, move s)
+    stage6_anvil_crush_damage(mut srv, p.offset(1, 0, 0), 6, 901)
+    assert srv.sessions.get_view(cid.raw) is .Some(adjacent) && adjacent.vitals.health == 20.0f32
+    stage6_anvil_crush_damage(mut srv, p, 6, 901)
+    assert srv.sessions.get_view(cid.raw) is .Some(struck) && struck.vitals.health == 14.0f32
+    assert damage_type_name_for_kind(.FallingAnvil) == "minecraft:falling_anvil"
+    assert !xb_combat.DamageKind.FallingAnvil.bypasses_armor()
+}
+
+test "779 falling bodies restore exact motion and block state once, land and clear saved actors" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let cfg = ServerConfig.default()
+        cfg.world_dir = .None
+        cfg.spawn_protection = 0
+        let srv = ServerState.new_live(move cfg, xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay) } {
+            let cid = xb_net.client_connect(hub, "127.0.0.1:45000")
+            gravity_lifecycle(mut srv, cid, hub)
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}

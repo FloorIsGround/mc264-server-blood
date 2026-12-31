@@ -1,0 +1,74 @@
+namespace xb_worldgen
+
+// A Voronoi cell starts two blocks before a multiple of four. Five
+// intervals cover a section, with half-intervals on its outer edges.
+priv const ZOOM_EDGES: [u64; 6] = [0, 2, 6, 10, 14, 16]
+
+priv fn zoom_same_layer(samples: [u32], base: u64, first: u32) -> bool {
+    samples[base] == first && samples[base + 1] == first &&
+        samples[base + 6] == first && samples[base + 7] == first
+}
+
+priv fn zoom_solid_region(samples: [u32], start: u64, end: u64) -> bool {
+    let first = samples[start]
+    for i in start + 1..end {
+        if samples[i] != first { return false }
+    }
+    true
+}
+
+/// Resolve the final per-block biome field from the unmodified climate
+/// samples. Each layer is a 6x6 grid with one surrounding quart on each
+/// side. Input and output use worldgen IDs until the registry is applied.
+pub fn zoom_generated_biomes(mut chunk: xb_world_core.ChunkColumn, samples: [u32], seed: i64) {
+    let layers = chunk.sections.len() * 4u64
+    if layers == 0 || samples.len() != layers * 36u64 { return }
+    let zoom_seed = xb_worldgen_noise.obfuscate_seed(seed)
+    let memo = xb_worldgen_noise.ZoomFiddleMemo264.new()
+    let cells: [u32; 4096] = [0u32; 4096]
+    let origin_x = chunk.pos.x << 4
+    let origin_z = chunk.pos.z << 4
+    let qx0 = (origin_x >> 2) - 1
+    let qz0 = (origin_z >> 2) - 1
+    let qy0 = chunk.min_y >> 2
+    for si in 0..chunk.sections.len() {
+        let first_y = si * 4
+        let start = if first_y == 0 { 0u64 } else { (first_y - 1) * 36 }
+        let end = std.num.min(layers, first_y + 5) * 36
+        if zoom_solid_region(samples, start, end) {
+            chunk.sections[si].biomes = xb_world_core.BiomePalette.single(samples[start])
+            continue
+        }
+        let origin_y = chunk.min_y + si.to_i32() * 16
+        for cy in 0..5u64 {
+            let top = first_y + cy
+            let lo = if top == 0 { 0u64 } else { (top - 1) * 36 }
+            let hi = std.num.min(top, layers - 1) * 36
+            for cz in 0..5u64 {
+                for cx in 0..5u64 {
+                    let col = cz * 6 + cx
+                    let first = samples[lo + col]
+                    let same = zoom_same_layer(samples, lo + col, first) && zoom_same_layer(samples, hi + col, first)
+                    for z in ZOOM_EDGES[cz]..ZOOM_EDGES[cz + 1] {
+                        for x in ZOOM_EDGES[cx]..ZOOM_EDGES[cx + 1] {
+                            for y in ZOOM_EDGES[cy]..ZOOM_EDGES[cy + 1] {
+                                let index = y * 256 + z * 16 + x
+                                if same {
+                                    cells[index] = first
+                                    continue
+                                }
+                                let (qx, qy, qz) = xb_worldgen_noise.chunk_quart_memo_264(
+                                    mut memo, zoom_seed, origin_x + x.to_i32(),
+                                    origin_y + y.to_i32(), origin_z + z.to_i32(),
+                                )
+                                let layer = std.num.clamp(qy - qy0, 0, layers.to_i32() - 1)
+                                cells[index] = samples[layer.to_u64() * 36 + (qz - qz0).to_u64() * 6 + (qx - qx0).to_u64()]
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        chunk.sections[si].biomes = xb_world_core.BiomePalette.from_cells(cells)
+    }
+}

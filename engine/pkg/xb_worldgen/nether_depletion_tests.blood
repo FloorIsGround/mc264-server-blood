@@ -1,0 +1,96 @@
+namespace xb_worldgen
+
+@overflow(wrap)
+priv fn claim_digest(r: Region3x3) -> (i32, i32, u64) {
+    let hash = 14695981039346656037u64
+    let previous = 0i32
+    let current = 0i32
+    for y in 1..127i32 {
+        for dz in 0..16i32 {
+            for dx in 0..16i32 {
+                let x = r.center_cx * 16 + dx
+                let z = r.center_cz * 16 + dz
+                let state = r.get_block(x, y, z)
+                if r.resolver.is_air(state) { continue }
+                let old = depleted_host(r, x, y, z)
+                if !old && state == r.resolver.blocks.netherrack { continue }
+                let index = (dx + dz * 16 + y * 256).to_u64()
+                hash = (hash ^ index) * 1099511628211u64
+                if old {
+                    previous += 1
+                } else {
+                    current += 1
+                    hash = hash ^ state.to_u64()
+                }
+                hash *= 1099511628211u64
+            }
+        }
+    }
+    (previous, current, hash)
+}
+
+test "Nether anchors see earlier streams without additional journal writes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = std.sys.Env.var("XBEICHEN_VANILLA_DATA") ?? "vanilla-data"
+        if !std.sys.Fs.exists(std.path.join(root, "worldgen/worldgen/biome"))? { return }
+        let .Ok(registry) = try xb_data.BlockRegistry.load(root) else { assert false; return }
+        let resolver = BlockStateResolver.from_registry(move registry)
+        let names = xb_worldgen_noise.BiomeSource264.nether().climate_biomes()
+        let .Ok(pack) = try FeatureDataPack.load_for_biomes(root, resolver, names.view_of()) else { assert false; return }
+        // Each control applies the two registered replacement streams in
+        // four adjacent columns in ascending X then Z on a synthetic floor.
+        let cases: [(i64, i32, i32, i32, i32, i32, i32, i32, u64); 24] = [
+            (1, 31, -33, 0, 4134, 17993, 439, 577, 5985302423753951881u64),
+            (1, 31, -33, 1, 3541, 14475, 439, 571, 456577216915141024u64),
+            (1, 31, -33, 2, 3686, 13684, 445, 583, 3702266658539380517u64),
+            (-903298721, -32, 30, 0, 3629, 18569, 442, 577, 12211938707723722417u64),
+            (-903298721, -32, 30, 1, 3296, 15519, 442, 577, 3996223628998701098u64),
+            (-903298721, -32, 30, 2, 3119, 13016, 430, 565, 8882632220803514862u64),
+            (34, -1, -1, 0, 3251, 19590, 451, 595, 5754311096810780636u64),
+            (34, -1, -1, 1, 2952, 16310, 451, 595, 343920965833300137u64),
+            (34, -1, -1, 2, 2473, 14293, 439, 571, 14431081000013433212u64),
+            (-873, 411, 652, 0, 3878, 18310, 448, 598, 16888446511986266400u64),
+            (-873, 411, 652, 1, 3555, 14185, 442, 580, 13008314251587122046u64),
+            (-873, 411, 652, 2, 3158, 13435, 442, 586, 13615780412303604708u64),
+            (91, 0, 0, 0, 3089, 19668, 454, 601, 10208811164085619191u64),
+            (91, 0, 0, 1, 3023, 16187, 454, 601, 7186671110095904921u64),
+            (91, 0, 0, 2, 2547, 14398, 448, 583, 7306293093317497656u64),
+            (123454321, 41, -312, 0, 3514, 17950, 454, 586, 8421840082876431074u64),
+            (123454321, 41, -312, 1, 3246, 14337, 451, 580, 16052885643639839222u64),
+            (123454321, 41, -312, 2, 3023, 12949, 445, 577, 17947768886257471538u64),
+            (2016, -43, -97, 0, 2594, 19808, 445, 595, 17615794857913378152u64),
+            (2016, -43, -97, 1, 2432, 16635, 445, 595, 4392606918249501583u64),
+            (2016, -43, -97, 2, 2407, 14793, 445, 589, 9516473773507955979u64),
+            (-111, 1024, -420, 0, 3187, 20863, 451, 598, 8226165324464946079u64),
+            (-111, 1024, -420, 1, 2802, 16457, 451, 592, 14935107057772254794u64),
+            (-111, 1024, -420, 2, 2472, 14467, 448, 583, 16307768688472206500u64),
+        ]
+        for (seed, cx, cz, profile, old, new_hits, first, total, expected) in cases {
+            let r = Region3x3.empty(cx, cz, .Nether, BIOME_BASALT_DELTAS, move resolver.without_registry())
+            for x in (cx * 16 - 16)..(cx * 16 + 16) {
+                for z in (cz * 16 - 16)..(cz * 16 + 16) {
+                    for y in 1..127i32 {
+                        if profile == 0 || y >= 81 || (profile == 1 && y <= 49) ||
+                            (profile == 2 && (y <= 27 + ((x + z) & 15) || (y >= 56 && y <= 59))) {
+                            let _ = r.set_block(x, y, z, resolver.blocks.netherrack)
+                        }
+                    }
+                }
+            }
+            let before = r.modified_blocks
+            trace_netherrack(pack, seed, mut r, false)
+            assert !r.tracing_blobs && r.modified_blocks == before
+            let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(0))
+            let decoration = rng.set_decoration_seed(seed, cx * 16, cz * 16)
+            let root_pos = xb_math.BlockPos.new(cx * 16, 0, cz * 16)
+            for i in 0..2u64 {
+                rng.set_feature_seed(decoration, i.to_i32(), 7)
+                assert execute_placed_feature(pack, pack.step_features[7][i], mut r, root_pos, mut rng, seed, false, 0)
+                if i == 0 { assert rng.count == first }
+            }
+            assert rng.count == total
+            let (a, b, digest) = claim_digest(r)
+            assert a == old && b == new_hits && digest == expected
+        }
+    }
+}

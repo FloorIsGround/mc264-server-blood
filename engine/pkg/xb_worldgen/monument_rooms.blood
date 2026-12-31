@@ -1,0 +1,185 @@
+/// Ocean monuments. The logical grid has two layers of 5x4 rooms,
+/// then a 3x2 upper gallery. A room number is x + 5*z + 25*y.
+/// The source is 2. The two wings and penthouse have a single link
+/// each, so removing one of those links can never preserve access.
+namespace xb_worldgen
+
+@derive(Copy)
+priv struct SeaChamber {
+    design:u64,
+    slot:i32,
+    ports:u32,
+    caps:u32,
+    x:i32,
+    y:i32,
+    z:i32,
+    box:BoundingBox,
+}
+
+priv struct SeaGrid {
+    links:[u32;75] = [0;75],
+    used:[bool;75] = [false;75],
+}
+
+priv fn sea_cell(i:i32) -> bool {
+    if i<0 || i>=60 { return false }
+    if i<50 { return i%25<20 }
+    i%5>0 && i%5<4
+}
+
+priv fn sea_neighbor(i:i32,face:u32) -> i32 {
+    match face {
+        0 => i-25,
+        1 => i+25,
+        2 => i+5,
+        3 => i-5,
+        4 => if i%5>0 { i-1 } else { -1 },
+        _ => if i%5<4 { i+1 } else { -1 },
+    }
+}
+
+// An edge may be deleted if the endpoints remain connected without
+// it. The search uses fixed storage and cannot consume random draws.
+priv fn sea_linked(g:SeaGrid,a:i32,b:i32) -> bool {
+    let visit:[bool;75]=[false;75]
+    let todo:[i32;46]=[0;46]
+    visit[a.to_u64()]=true
+    todo[0]=a
+    let end=1u64
+    while end>0 {
+        end-=1
+        let i=todo[end]
+        for side in 0u32..6u32 {
+            if (g.links[i.to_u64()]&(1u32<<side))==0 { continue }
+            let next=sea_neighbor(i,side)
+            if next==b { return true }
+            if !sea_cell(next) || visit[next.to_u64()] { continue }
+            visit[next.to_u64()]=true
+            todo[end]=next
+            end+=1
+        }
+    }
+    false
+}
+
+priv fn sea_maze(mut g:SeaGrid,mut rng:xb_rng.WorldgenRandom) -> Vec<i32> {
+    let order:Vec<i32>=[]
+    for i in 0i32..60i32 {
+        if !sea_cell(i) { continue }
+        order.push(i)
+        for f in 0u32..6u32 {
+            if sea_cell(sea_neighbor(i,f)) { g.links[i.to_u64()] |= 1u32<<f }
+        }
+    }
+    g.links[52] |= 2
+    g.links[25] |= 8
+    g.links[29] |= 8
+    let len=order.len()
+    while len>1 {
+        let k=rng.next_int_bounded(len.to_i32()).to_u64()
+        len-=1
+        let old=order[len]
+        order[len]=order[k]
+        order[k]=old
+    }
+    for i in order {
+        let closed=0i32
+        for _ in 0..5 {
+            let f=rng.next_int_bounded(6).to_u32()
+            let other=sea_neighbor(i,f)
+            let here=1u32<<f
+            if (g.links[i.to_u64()]&here)==0 || !sea_cell(other) { continue }
+            let back=1u32<<(f^1)
+            g.links[i.to_u64()]-=here
+            g.links[other.to_u64()]-=back
+            if sea_linked(g,i,other) {
+                closed+=1
+                if closed==2 { break }
+            } else {
+                g.links[i.to_u64()] |= here
+                g.links[other.to_u64()] |= back
+            }
+        }
+    }
+    order
+}
+
+priv fn sea_position(part:ScatterPart,x:i32,y:i32,z:i32) -> xb_math.BlockPos {
+    match part.direction {
+        0 => part.base.offset(x,y,57-z),
+        1 => part.base.offset(z,y,x),
+        2 => part.base.offset(x,y,z),
+        _ => part.base.offset(57-z,y,x),
+    }
+}
+
+priv fn sea_box(part:ScatterPart,x:i32,y:i32,z:i32,w:i32,h:i32,d:i32) -> BoundingBox {
+    let a=sea_position(part,x,y,z)
+    let b=sea_position(part,x+w-1,y+h-1,z+d-1)
+    BoundingBox.new(a.x,a.y,a.z,b.x,b.y,b.z)
+}
+
+priv fn sea_free(g:SeaGrid,i:i32,f:u32) -> bool {
+    let n=sea_neighbor(i,f)
+    sea_cell(n) && (g.links[i.to_u64()]&(1u32<<f))!=0 && !g.used[n.to_u64()]
+}
+
+priv fn sea_fit(g:SeaGrid,i:i32,mut rng:xb_rng.WorldgenRandom) -> u64 {
+    let east=sea_free(g,i,5)
+    let north=sea_free(g,i,2)
+    let up=sea_free(g,i,1)
+    if east && up && sea_free(g,i+1,1) { return 2 }
+    if north && up && sea_free(g,i+5,1) { return 3 }
+    if north { return 4 }
+    if east { return 5 }
+    if up { return 6 }
+    if (g.links[i.to_u64()]&62)==0 { return 7 }
+    8+rng.next_int_bounded(3).to_u64()
+}
+
+priv fn sea_chamber(part:ScatterPart,mut g:SeaGrid,i:i32,design:u64) -> SeaChamber {
+    let dx=design==2 || design==5
+    let dz=design==3 || design==4
+    let dy=design==2 || design==3 || design==6
+    let x=9+8*(i%5)
+    let y=4*(i/25)
+    let z=22+8*(i/5%5)
+    let w=if dx || design==1 { 16i32 } else { 8i32 }
+    let h=if dy || design==1 { 8i32 } else { 4i32 }
+    let d=if dz || design==1 { 16i32 } else { 8i32 }
+    let ports=0u32
+    let caps=0u32
+    for k in 0u32..4u32 {
+        if (k&1)!=0 && !dx && !dz { continue }
+        if (k&2)!=0 && !dy { continue }
+        let j=i+((k&1).to_i32()*(if dz { 5i32 } else { 1i32 }))+(k/2).to_i32()*25
+        g.used[j.to_u64()]=true
+        ports |= g.links[j.to_u64()]<<(6*k)
+        if !sea_cell(j+25) && j!=52 { caps |= 1u32<<k }
+    }
+    SeaChamber { design,slot:i,ports,caps,x,y,z,box:sea_box(part,x,y,z,w,h,d) }
+}
+
+priv fn sea_rooms(part:ScatterPart,mut rng:xb_rng.WorldgenRandom) -> Vec<SeaChamber> {
+    let core=10+rng.next_int_bounded(4)
+    let grid=SeaGrid {}
+    let order=sea_maze(mut grid,mut rng)
+    for offset in [0i32,1,5,6,25,26,30,31] { grid.used[(core+offset).to_u64()]=true }
+    let rooms:Vec<SeaChamber>=[]
+    rooms.push(sea_chamber(part,mut grid,2,0))
+    rooms.push(sea_chamber(part,mut grid,core,1))
+    for i in order {
+        if grid.used[i.to_u64()] { continue }
+        let design=sea_fit(grid,i,mut rng)
+        rooms.push(sea_chamber(part,mut grid,i,design))
+    }
+    let wing=(rng.next_int()&1).to_u64()
+    for k in 0..2u64 {
+        let x=1+33*k.to_i32()
+        rooms.push(SeaChamber { design:11+(wing^k), slot:-1,ports:0,caps:0,x,y:1,z:1,
+            box:sea_box(part,x,1,1,23,8,21) })
+    }
+    rooms.push(SeaChamber { design:13,slot:-1,ports:0,caps:0,x:22,y:13,z:22,
+        box:sea_box(part,22,13,22,14,5,14) })
+    rooms
+}

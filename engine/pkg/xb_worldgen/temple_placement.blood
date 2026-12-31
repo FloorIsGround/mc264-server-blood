@@ -1,0 +1,159 @@
+/// The orientation tables describe local placement operations. Resolve
+/// floor elevation, foundations, masonry, loot and archaeology here from
+/// the native world's actual blocks and per-owner random streams.
+namespace xb_worldgen
+
+priv struct TemplePlans {
+    plans: Vec<Vec<i32>> = [],
+    moss: u32 = 0,
+    lichen: u32 = 0,
+}
+
+priv fn temple_plans(root:str,reg:xb_data.BlockRegistry) -> TemplePlans
+    needs { std.sys.Fs } fails { xb_worldgen_noise.WorldgenDataError } {
+    let path = std.path.join(root,"worldgen/temple-index.json")
+    let available = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => fail xb_worldgen_noise.WorldgenDataError.Io("cannot read $path"),
+    }
+    if !available { return TemplePlans {} }
+    let bytes = st_read_file_bytes(path,1024*1024)?
+    let entries = bast_field(std.json.Cursor.new(bytes.view_of()),"plans")?
+    let tables = TemplePlans { moss:site_block(reg,"mossy_cobblestone"),lichen:site_first(reg,"glow_lichen") }
+    let sizes: [u64;3] = [310,14326,4604]
+    loop () {
+        let .Some(row) = village_next(mut entries)? else { break }
+        let list = st_parse_i32_array(row)
+        if tables.plans.len()>=12 || list.len()!=sizes[tables.plans.len()/4] { fail scatter_error("temple shape") }
+        for i in 0..list.len()/2 {
+            let slot = list[2*i]
+            let state = list[2*i+1]
+            if slot<0 || (slot>>15)>9 || state<0 || state.to_u64()>=reg.state_count() { fail scatter_error("temple block") }
+        }
+        tables.plans.push(move list)
+        continue()
+    }
+    if tables.plans.len()!=12 || tables.moss==0 { fail scatter_error("temple count") }
+    tables
+}
+
+priv fn temple_level(r:Region3x3,part:ScatterPart,desert:bool) -> i32 {
+    let box = part.box
+    let sum = 0i32
+    let lowest = r.max_y
+    let count = 0i32
+    for z in box.min_z..=box.max_z {
+        for x in box.min_x..=box.max_x {
+            let y = if desert { r.get_heightmap(.WorldSurfaceWg,x,z) }
+                else { r.get_heightmap(.MotionBlockingNoLeaves,x,z) }
+            sum += y
+            lowest = std.num.min(lowest,y)
+            count+=1
+        }
+    }
+    if desert { lowest-part.survey } else { sum/std.num.max(count,1) }
+}
+
+priv fn temple_support(mut r:Region3x3,p:xb_math.BlockPos,state:u32,lichen:u32) {
+    let y = p.y
+    while y>r.min_y+1 {
+        let old = r.get_block(p.x,y,p.z)
+        if !treasure_open(r,old) && old!=r.resolver.seagrass && old!=r.resolver.tall_seagrass &&
+           old!=r.resolver.tall_seagrass_upper && (old<lichen || old>=lichen+128) { break }
+        let _ = r.set_block(p.x,y,p.z,state)
+        y-=1
+    }
+}
+
+priv fn temple_into(mut r:Region3x3,p:xb_math.BlockPos,id:u32,table:str,mut rng:xb_rng.WorldgenRandom) {
+    let _ = r.set_block(p.x,p.y,p.z,id)
+    r.dungeon_markers.push(.Loot(p,id,rng.next_long(),table.clone()))
+}
+
+priv fn dig_sand(mut r:Region3x3,p:xb_math.BlockPos,sand:u32) {
+    if !scatter_owns(r,p) { return }
+    let _ = r.set_block(p.x,p.y,p.z,sand)
+    r.dungeon_markers.push(.Loot(p,sand,p.pack_long(),"minecraft:archaeology/desert_pyramid"))
+}
+
+priv fn sift_cellar(
+    mut r:Region3x3,seed:i64,base:xb_math.BlockPos,sand:u32,roof:[xb_math.BlockPos],mut spots:Vec<i32>,
+) {
+    if roof.len()==25 {
+        let a = roof[0]
+        let seed_rng = xb_rng.LegacyRandom.new(seed)
+        let selector = seed_rng.fork_positional().at(a.x,a.y,a.z)
+        let x = selector.next_int_bounded(5)
+        let z = selector.next_int_bounded(5)
+        dig_sand(mut r,roof[(5*x+z).to_u64()],sand)
+    }
+    let origin = base.offset(10,7,10)
+    let source = xb_rng.LegacyRandom.new(seed)
+    let order_rng = xb_rng.WorldgenRandom.new(source.fork_positional().at(origin.x,origin.y,origin.z))
+    spots.sort()
+    let order = bast_order(mut order_rng,spots.len())
+    let count = 5 + order_rng.next_int_bounded(3)
+    for i in 0..order.len() {
+        let raw = spots[order[i]]
+        let p = base.offset(raw&31,((raw>>10)&31)-16,(raw>>5)&31)
+        if !scatter_owns(r,p) { continue }
+        if i<count.to_u64() { dig_sand(mut r,p,sand) }
+        else { let _ = r.set_block(p.x,p.y,p.z,r.resolver.blocks.sand) }
+    }
+}
+
+priv fn temple_draw(
+    mut r:Region3x3,pack:FeatureDataPack,part:ScatterPart,group:u64,seed:i64,mut rng:xb_rng.WorldgenRandom,
+) {
+    let lib = pack.scattered
+    let idx = (group-SITE_HUT)*4+part.direction.to_u64()
+    if idx>=lib.temples.plans.len() { return }
+    let plan = lib.temples.plans[idx]
+    let desert = group==SITE_DESERT
+    if desert { let _ = rng.next_int_bounded(3) }
+    let y = temple_level(r,part,desert)
+    let base = xb_math.BlockPos.new(part.box.min_x,y,part.box.min_z)
+    let candidates: Vec<i32> = []
+    let roof: Vec<xb_math.BlockPos> = []
+    let step = false
+    for i in 0..plan.len()/2 {
+        let row = plan[2*i]
+        let role = row>>15
+        let p = base.offset(row&31,((row>>10)&31)-16,(row>>5)&31)
+        let state = plan[2*i+1].to_u32()
+        if role==1 {
+            if rng.next_float()>=0.4f32 { state = lib.temples.moss }
+        } else if role==2 {
+            roof.push(p)
+            if region_float(mut r,seed)>=0.33f32 { state = r.resolver.blocks.sand }
+        } else if role==6 {
+            candidates.push(row&32767)
+            continue
+        } else if role==8 || role==9 {
+            if role==8 { step = carpet_side(mut r,mut rng) }
+            state = if (role==8)==step { r.resolver.blocks.sand } else { r.resolver.blocks.sandstone }
+        }
+        if !scatter_owns(r,p) { continue }
+        if role==5 { temple_support(mut r,p,state,lib.temples.lichen); continue }
+        if role==3 || role==4 {
+            let key = if desert { "minecraft:chests/desert_pyramid" } else if role==4 {
+                "minecraft:chests/jungle_temple_dispenser"
+            } else { "minecraft:chests/jungle_temple" }
+            temple_into(mut r,p,state,key,mut rng)
+        } else if role==7 {
+            r.locals.push(scatter_resident(p,RESIDENT_WITCH))
+            r.locals.push(scatter_resident(p,RESIDENT_CAT))
+        } else { let _ = r.set_block(p.x,p.y,p.z,state) }
+    }
+    if desert { sift_cellar(mut r,seed,base,lib.sand,roof.view_of(),mut candidates) }
+}
+
+priv fn region_float(mut r:Region3x3,seed:i64) -> f32 {
+    let local = std.mem.replace(mut r.local_random,.None) ?? {
+        let root = xb_rng.RandomSource.xoroshiro(seed)
+        let group = root.fork_positional().from_hash_of("minecraft:worldgen_region_random")
+        group.fork_positional().at(r.center_cx*16,0,r.center_cz*16)
+    }
+    let value = local.next_float()
+    r.local_random = .Some(local)
+    value
+}

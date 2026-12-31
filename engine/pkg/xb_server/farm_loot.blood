@@ -1,0 +1,44 @@
+namespace xb_server
+
+// The generic mob roll has no access to an animal's saved color or clipped
+// state. Resolve only the deferred branch of a registered sheep table.
+priv fn farm_fleece_table(reg: xb_loot.LootTableRegistry, child: str) -> bool {
+    if reg.get_view(child).is_none() { return false }
+    let .Some(parent) = reg.get_view("minecraft:entities/sheep") else { return false }
+    if !parent.functions.is_empty() { return false }
+    for pool in parent.pools {
+        if !pool.conditions.is_empty() || !pool.functions.is_empty() || pool.entries.len() != 1 { continue }
+        let .Constant(rolls) = pool.rolls else { continue }
+        let .Constant(bonus) = pool.bonus_rolls else { continue }
+        if rolls != 1.0f32 || bonus != 0.0f32 { continue }
+        let .Alternatives { children, conditions } = pool.entries[0] else { continue }
+        // Restrict this fallback to the usual complete dye selector. A
+        // custom pool or a selector the normal evaluator understands wins.
+        if !conditions.is_empty() || children.len() != 16 { continue }
+        for i in 0..children.len() {
+            let .LootTableRef { table_id, conditions: checks, .. } = children[i] else { return false }
+            if checks.len() != 1 || !(checks[0] is .Unsupported) { return false }
+            if table_id != "minecraft:entities/sheep/${dye_name_for_color(i.to_i32())}" { return false }
+        }
+        return true
+    }
+    false
+}
+
+priv fn farm_fleece_drop(
+    mut srv: ServerState, id: u32, normal: [xb_menu.ItemStack], killed_by_player: bool,
+    looting: u8, at: (f64, f64, f64),
+) -> u64 needs { xb_net.NetTransport } {
+    if normal.is_empty() || mob_extra_bool(srv, id, "Sheared") { return 0 }
+    let color = sheep_color(srv, id).to_i32()
+    let table = "minecraft:entities/sheep/${dye_name_for_color(color)}"
+    if !farm_fleece_table(srv.stage7.loot_reg, table) { return 0 }
+    let wool = xb_loot.fallback_item_id(wool_item_for_color(color))
+    for stack in normal { if stack.item_id == wool { return 0 } }
+    let ctx = xb_loot.LootContext.default()
+    ctx.killed_by_player = killed_by_player
+    ctx.looting_level = looting
+    let stacks: Vec<xb_menu.ItemStack> = []
+    xb_loot.roll_loot(srv.stage7.loot_reg, table, ctx, .None, mut srv.stage8.loot_rng, mut stacks)
+    s8_spawn_mob_drops(mut srv, at.0, at.1, at.2, stacks.view_of())
+}

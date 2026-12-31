@@ -1,0 +1,74 @@
+namespace xb_server
+
+priv fn crown_sample(
+    gen: xb_worldgen.VanillaWorldGenerator, first: xb_math.ChunkPos,
+) -> xb_worldgen.GeneratedChunk {
+    let scratch = xb_worldgen.VanillaChunkScratch.new(gen.data)
+    let stream = xb_worldgen.TerrainMemo.streaming()
+    stream.peaceful = true
+    let cache = std.sync.Mutex.new(move stream)
+    let gc = xb_worldgen.generate_with_neighbors(gen.data,34,.Overworld,gen.config,
+        mut scratch,cache,first.x,first.z)
+    let _ = std.sync.Mutex.into_inner(move cache)
+    move gc
+}
+
+test "BAM canopy saved frontier joins the exact birch once and preserves edits" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = std.sys.Env.var("XBEICHEN_VANILLA_DATA") ?? "vanilla-data"
+        if !std.sys.Fs.exists(std.path.join(root, "worldgen/worldgen/biome"))? { return }
+        let .Ok(blocks) = try xb_data.BlockRegistry.load(root) else { assert false; return }
+        let resolver = xb_worldgen.BlockStateResolver.from_registry(move blocks)
+        let .Ok(gen) = try xb_worldgen.VanillaWorldGenerator.load(root,34,.Overworld,
+            xb_worldgen.WorldgenConfig.vanilla(),move resolver) else { assert false; return }
+        let src = xb_math.ChunkPos.new(72,63)
+        let dst = xb_math.ChunkPos.new(72,64)
+        let tree = crown_sample(gen,src)
+        let old = crown_sample(gen,dst)
+        let trunk = xb_math.BlockPos.new(1160,77,1023)
+        let tip = xb_math.BlockPos.new(1160,82,1024)
+        let stone = gen.data.resolver.blocks.stone
+        assert tree.chunk.get_block(8,77,15) == gen.data.resolver.resolve("minecraft:birch_log")
+        assert !tree.crowns.is_empty()
+        assert old.chunk.get_block(8,82,0) == 0
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage9.vanilla_gen = .Some(move gen)
+        srv.world.insert_chunk(move tree.chunk)
+        retain_crowns(mut srv,src,tree.crowns.clone())
+        assert !join_crowns(mut srv,src)
+        // The previous session ended here. Only the source metadata
+        // can explain which parts of this exact crown crossed the line.
+        let .Some(meta) = srv.chunk_meta.get_view(src.pack_long()) else { assert false; return }
+        assert meta.extra_root.contains(CROWN_TAG)
+        srv.world.insert_chunk(move old.chunk)
+        // A user block in the target or removal of the source cancels it.
+        let _ = srv.world.set_block(tip,stone)
+        let _ = join_crowns(mut srv,src)
+        assert srv.world.get_block(tip) == stone
+        let _ = srv.world.set_block(tip,0)
+        let state = srv.world.set_block(trunk,0)
+        retain_crowns(mut srv,src,tree.crowns.clone())
+        let _ = join_crowns(mut srv,src)
+        assert srv.world.get_block(tip) == 0
+        let _ = srv.world.set_block(trunk,state)
+        retain_crowns(mut srv,src,tree.crowns.clone())
+        finish_crowns(mut srv,dst)
+        let count = 0u64
+        for x in 1158i32..=1162 {
+            for y in 79i32..=82 {
+                for z in 1024i32..=1025 {
+                    if srv.world.get_block(xb_math.BlockPos.new(x,y,z)) != 0 { count += 1 }
+                }
+            }
+        }
+        assert count == 21
+        assert srv.world.get_block(tip) != 0
+        assert srv.stage6.block_updates_pending
+        let _ = srv.world.set_block(tip,0)
+        finish_crowns(mut srv,src)
+        assert srv.world.get_block(tip) == 0
+        // Malformed tags cannot target arbitrary world positions.
+        retain_crowns(mut srv,src,[0i64,0,0,0,10,1,1])
+        assert !join_crowns(mut srv,src)
+    }
+}

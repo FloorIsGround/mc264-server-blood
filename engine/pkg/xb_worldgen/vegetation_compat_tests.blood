@@ -1,0 +1,282 @@
+namespace xb_worldgen
+
+test "active climate order resolves cross-biome decoration ties" {
+    let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let pack = FeatureDataPack.empty(resolver)
+    for i in 0..5 {
+        pack.placed.push(PlacedFeatureDef { id: "test:$i", feature_idx: 0u32, modifiers: [] })
+    }
+    // Deliberately load in the opposite order and mix in a second dimension.
+    for id in [BIOME_NETHER_WASTES, BIOME_FOREST, BIOME_PLAINS] {
+        let b = BiomeFeatureData.empty(id, biome_name_from_id(id))
+        b.step_placed_indices[9] = if id == BIOME_NETHER_WASTES {
+            [4u32]
+        } else if id == BIOME_FOREST {
+            [0u32, 1u32, 3u32]
+        } else {
+            [0u32, 2u32, 3u32]
+        }
+        pack.biome_id_to_slot.insert(id, pack.biomes.len().to_u32())
+        pack.biomes.push(move b)
+    }
+    assert pack.rebuild_for_biomes(["minecraft:plains", "minecraft:forest"])
+    assert pack.step_features[9].len() == 4
+    for i in 0..4 { assert pack.step_features[9][i] == i.to_u32() }
+    assert pack.biome_has_feature(BIOME_PLAINS, 2u32)
+    assert !pack.biome_has_feature(BIOME_FOREST, 2u32)
+    assert pack.rebuild_for_biomes(["minecraft:forest", "minecraft:plains"])
+    assert pack.step_features[9][1] == 2u32
+}
+
+test "independent offset draws preserve the sign and order of each axis" {
+    let arena = IntProviderArena.new()
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(0))
+    let x = arena.push_node(.Trapezoid(-7, 7, 0))
+    let y = arena.push_node(.Trapezoid(-3, 3, 0))
+    let z = arena.push_node(.Trapezoid(-9, 9, 0))
+    let asym = arena.push_node(.Trapezoid(2, 13, 2))
+    assert arena.sample(x, mut rng) == -5
+    assert arena.sample(y, mut rng) == 1
+    assert arena.sample(z, mut rng) == 3
+    assert arena.sample(asym, mut rng) == 9
+    assert rng.count == 8
+}
+
+test "compact worker resolver updates leaf distances and preserves flag variants" {
+    let b = WorldgenBlocks.default_fallback()
+    b.oak_leaves = 300u32
+    let worker = BlockStateResolver.from_fallback(move b).without_registry()
+    assert worker.leaf_with_distance(300u32, 1) == 276u32
+    assert worker.leaf_with_distance(297u32, 1) == 273u32
+    assert worker.leaf_with_distance(273u32, 7) == 297u32
+    assert worker.leaf_with_distance(272u32, 2) == 272u32
+    assert worker.leaf_with_distance(worker.blocks.stone, 2) == worker.blocks.stone
+}
+
+test "ground decoration and both halves of tall grass require free cells on soil" {
+    let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    resolver.tall_grass_upper = 800u32
+    resolver.litter = 900u32
+    let r = Region3x3.empty(0, 0, .Overworld, BIOME_FOREST, move resolver.without_registry())
+    let states = StateProviderArena.new()
+    let plant = states.push_simple(resolver.tall_grass)
+    let ground = states.push_simple(resolver.litter)
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(0))
+    let p = xb_math.BlockPos.new(-1, 64, -1)
+    assert !place_simple_block_feature(mut r, p, plant, states, mut rng)
+    let _ = r.set_block(-1, 63, -1, resolver.blocks.grass_block)
+    let _ = r.set_block(-1, 65, -1, resolver.blocks.stone)
+    assert !place_simple_block_feature(mut r, p, plant, states, mut rng)
+    assert r.is_air(-1, 64, -1)
+    let _ = r.set_block(-1, 65, -1, resolver.blocks.air)
+    assert place_simple_block_feature(mut r, p, plant, states, mut rng)
+    assert r.get_block(-1, 64, -1) == resolver.tall_grass
+    assert r.get_block(-1, 65, -1) == resolver.tall_grass_upper
+    let decoration = TreeDecoratorDef { kind: .PlaceOnGround, tries: 1, radius: 0, height: 0, provider_idx: ground, probability: 1.0f32 }
+    let base = xb_math.BlockPos.new(2, 64, 2)
+    let _ = r.set_block(2, 63, 2, resolver.blocks.grass_block)
+    let extent: Vec<xb_math.BlockPos> = []
+    // PlaceOnGround receives the changed soil as the lowest trunk
+    // position. A radius-zero trial places litter directly above it.
+    let soil = xb_math.BlockPos.new(2, 63, 2)
+    ft_apply_tree_decorators(mut r, [decoration], states, [soil], mut extent, mut rng)
+    assert extent.len() == 1 && extent[0] == base
+    assert r.get_block(2, 64, 2) == resolver.litter
+    assert r.get_heightmap(.MotionBlockingNoLeaves, 2, 2) == 64
+}
+
+test "supplied Overworld pack resolves surface features in dimension order" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = generation_test_root()
+        if !std.sys.Fs.exists(std.path.join(root, "worldgen/worldgen/biome"))? { return }
+        let .Ok(blocks) = try xb_data.BlockRegistry.load(root) else { assert false; return }
+        let resolver = BlockStateResolver.from_registry(move blocks)
+        let names = xb_worldgen_noise.BiomeSource264.overworld().climate_biomes()
+        let .Ok(pack) = try FeatureDataPack.load_for_biomes(root, resolver, names.view_of()) else { assert false; return }
+        assert names.len() == 57
+        assert pack.step_sort_ok
+        let plants = pack.step_features[9]
+        assert plants.len() == 109
+        assert pack.placed[plants[28].to_u64()].id == "minecraft:trees_birch_and_oak_leaf_litter"
+        assert pack.placed[plants[57].to_u64()].id == "minecraft:patch_grass_plain"
+        assert pack.placed[plants[62].to_u64()].id == "minecraft:patch_grass_forest"
+        let .Some(flower) = pack.state_arena.flower_providers.lookup("minecraft:flower_plain") else { assert false; return }
+        assert pack.state_arena.plant_field(flower)
+        let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(0))
+        for x in 0..32 {
+            let state = pack.state_arena.get_state(flower, mut rng, x.to_i32(), 64, 0)
+            assert state != resolver.blocks.stone && state != resolver.blocks.air
+        }
+        // A level surface leaves a gap between the stump and the
+        // horizontal run, with vines attached to the correct faces.
+        let .Some(oak) = pack.configured_id_to_idx.lookup("minecraft:fallen_oak_tree") else { assert false; return }
+        let grove = Region3x3.empty(0, 0, .Overworld, BIOME_FOREST, move resolver.without_registry())
+        for ch in mut grove.chunks {
+            ch.sections[7] = xb_world_core.ChunkSection.uniform(resolver.blocks.grass_block, BIOME_FOREST)
+        }
+        let stream = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(0))
+        assert execute_configured_feature(pack, oak, mut grove, xb_math.BlockPos.new(0, 64, 0), mut stream, 0, 0)
+        assert stream.count == 22
+        assert grove.get_block(0, 64, 0) == resolver.blocks.oak_log
+        assert grove.is_air(0, 64, -2)
+        for i in 3..=7 {
+            assert grove.get_block(0, 64, -i.to_i32()) == resolver.oak_log_z
+        }
+        let face: Map<str, str> = Map.new()
+        face.insert("east", "true")
+        assert grove.get_block(-1, 64, 0) == resolver.resolve_with_props("minecraft:vine", face)
+        assert grove.get_block(0, 65, -5) == resolver.brown_mushroom
+        let worker = resolver.without_registry()
+        let leaf = worker.blocks.birch_leaves
+        for distance in 1..=7 {
+            assert worker.leaf_with_distance(leaf, distance.to_i32()) == resolver.leaf_with_distance(leaf, distance.to_i32())
+        }
+    }
+}
+
+test "each patch trial consumes its own state draw before the next offset" {
+    let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let r = Region3x3.empty(0, 0, .Overworld, BIOME_PLAINS, move resolver.without_registry())
+    let pack = FeatureDataPack.empty(resolver)
+    let x = pack.int_arena.push_node(.Trapezoid(-5, 5, 0))
+    let z = pack.int_arena.push_node(.Trapezoid(-3, 3, 0))
+    let y = pack.int_arena.push_const(0)
+    let n = pack.int_arena.push_const(32)
+    pack.state_arena.weighted.push(WeightedStateEntry { state_id: resolver.poppy, weight: 1 })
+    pack.state_arena.weighted.push(WeightedStateEntry { state_id: resolver.dandelion, weight: 2 })
+    let provider = pack.state_arena.push_node(.Weighted(0u32, 2u32))
+    pack.pred_arena.states.push(resolver.blocks.air)
+    let empty = pack.pred_arena.push_node(.MatchingBlocks(0, 0, 0, 0u32, 1u32))
+    pack.configured.push(ConfiguredFeatureDef { id: "test:plant", kind_name: "simple_block", kind: .SimpleBlock(provider) })
+    pack.placed.push(PlacedFeatureDef { id: "test:patch", feature_idx: 0u32,
+        modifiers: [.Biome, .Count(n), .RandomOffset(x, y, z), .BlockPredicateFilter(empty)] })
+    let actual = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(8))
+    let trial = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(8))
+    r.chunks[4].sections[7] = xb_world_core.ChunkSection.uniform(resolver.blocks.grass_block, BIOME_PLAINS)
+    let origin = xb_math.BlockPos.new(8, 64, 8)
+    assert execute_placed_feature(pack, 0u32, mut r, origin, mut actual, 8, false, 0)
+    let seen: [bool; 256] = [false; 256]
+    for _ in 0..32 {
+        let px = 8 + pack.int_arena.sample(x, mut trial)
+        let pz = 8 + pack.int_arena.sample(z, mut trial)
+        let key = (pz * 16 + px).to_u64()
+        if seen[key] { continue }
+        seen[key] = true
+        let expected = pack.state_arena.get_state(provider, mut trial, px, 64, pz)
+        assert r.get_block(px, 64, pz) == expected
+    }
+    assert actual.next_long() == trial.next_long()
+}
+
+
+test "a blocked fallen trunk keeps its stump without leaving a partial run" {
+    let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let r = Region3x3.empty(0, 0, .Overworld, BIOME_FOREST, move resolver.without_registry())
+    for ch in mut r.chunks {
+        ch.sections[7] = xb_world_core.ChunkSection.uniform(resolver.blocks.grass_block, BIOME_FOREST)
+    }
+    for x in 0..17 {
+        for z in 0..17 {
+            if x == 2 || x == 14 || z == 2 || z == 14 {
+                let _ = r.set_block(x.to_i32() - 8, 64, z.to_i32() - 8, resolver.blocks.stone)
+            }
+        }
+    }
+    let states = StateProviderArena.new()
+    let lengths = IntProviderArena.new()
+    let config = FallenTreeDef {
+        trunk: states.push_simple(resolver.blocks.birch_log),
+        length: lengths.push_const(8),
+        along_x: 700u32,
+        along_z: 710u32,
+        vines: [0; 4],
+        decorations: [],
+    }
+    let stream = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(0))
+    let before = r.modified_blocks
+    assert place_fallen_tree_feature(mut r, xb_math.BlockPos.new(0, 64, 0), config, lengths, states, mut stream)
+    assert r.modified_blocks == before + 1
+    assert r.get_block(0, 64, 0) == resolver.blocks.birch_log
+}
+
+test "a second trunk can support an earlier canopy without increasing short paths" {
+    let blocks = WorldgenBlocks.default_fallback()
+    blocks.oak_leaves = 300u32
+    let resolver = BlockStateResolver.from_fallback(move blocks)
+    let r = Region3x3.empty(0, 0, .Overworld, BIOME_FOREST, move resolver.without_registry())
+    let root = xb_math.BlockPos.new(0, 64, 0)
+    let _ = r.set_block(0, 64, 0, resolver.blocks.birch_log)
+    for x in 1..=4 {
+        let _ = r.set_block(x.to_i32(), 64, 0, 300u32)
+    }
+    let _ = r.set_block(3, 64, 0, 276u32)
+    let _ = ft_update_tree_leaves(mut r, [root], [xb_math.BlockPos.new(3, 65, 0)])
+    assert r.get_block(1, 64, 0) == 276u32
+    assert r.get_block(2, 64, 0) == 280u32
+    assert r.get_block(3, 64, 0) == 276u32
+    assert r.get_block(4, 64, 0) == 300u32
+}
+
+@overflow(wrap)
+priv fn forest_digest(r: Region3x3) -> u64 {
+    let hash = 14695981039346656037u64
+    for x in 0..48 {
+        for z in 0..48 {
+            for y in 40..104 {
+                let state = r.get_block(x.to_i32() - 16, y.to_i32(), z.to_i32() - 16)
+                if state == r.resolver.blocks.air || state == r.resolver.blocks.grass_block { continue }
+                let index = x + z * 48 + (y + 64) * 2304
+                hash = (hash ^ index) * 1099511628211u64
+                hash = (hash ^ state.to_u64()) * 1099511628211u64
+            }
+        }
+    }
+    hash
+}
+
+// Each fixture uses the same forest on a synthetic height field. Changing
+// only the stream lets the test isolate placement from terrain generation.
+test "forest streams on level ground, ramps and a gully match the supplied pack" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = generation_test_root()
+        if !std.sys.Fs.exists(std.path.join(root, "worldgen/worldgen/biome"))? { return }
+        let .Ok(blocks) = try xb_data.BlockRegistry.load(root) else { assert false; return }
+        let resolver = BlockStateResolver.from_registry(move blocks)
+        let names = xb_worldgen_noise.BiomeSource264.overworld().climate_biomes()
+        let .Ok(pack) = try FeatureDataPack.load_for_biomes(root, resolver, names.view_of()) else { assert false; return }
+        let cases: [(i64, i32, i32, i32, i32, u64); 6] = [
+            (34, -2, 0, 0, 5536, 2305140148700764807u64),
+            (34, -2, 0, 1, 5479, 15129975356662289437u64),
+            (-9781, -5, -14, 0, 5512, 1796081443674680332u64),
+            (1, -3, -8, 1, 4721, 12407330733449814358u64),
+            (-99, -1, -2, 2, 3953, 11766540005999399910u64),
+            (9876543210, 5, 16, 3, 5510, 17476731991934037100u64),
+        ]
+        for (seed, cx, cz, slope, draws, expected) in cases {
+            let r = Region3x3.empty(0, 0, .Overworld, BIOME_FOREST, move resolver.without_registry())
+            for dx in 0..48 {
+                let x = dx.to_i32() - 16
+                for dz in 0..48 {
+                    let z = dz.to_i32() - 16
+                    let h = match slope {
+                        0 => 63,
+                        1 => 63 + (x >> 1) + (z >> 2),
+                        2 => 63 + (std.num.max(x - z, z - x) >> 1),
+                        _ => 63 + ((x + 2 * z) >> 2),
+                    }
+                    for i in 0..7 {
+                        let _ = r.set_block(x, h - i.to_i32(), z, resolver.blocks.grass_block)
+                    }
+                }
+            }
+            let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(0))
+            let decoration = rng.set_decoration_seed(seed, 16 * cx, 16 * cz)
+            rng.set_feature_seed(decoration, 28, 9)
+            let initial = rng.count
+            let origin = xb_math.BlockPos.new(0, -64, 0)
+            assert execute_placed_feature(pack, pack.step_features[9][28], mut r, origin, mut rng, seed, false, 0)
+            assert rng.count - initial == draws
+            assert forest_digest(r) == expected
+        }
+    }
+}

@@ -1,0 +1,194 @@
+/// Feature support shapes are resolved before releasing the block
+/// registry. Face bits follow the six Direction indices. Bit six is the
+/// solid predicate and bit seven denotes fluid in a block state.
+namespace xb_worldgen
+
+priv fn patch_box_faces(boxes: [xb_data.BlockBox]) -> u8 {
+    let bits = 0u8
+    let area: [f64; 6] = [0.0; 6]
+    for b in boxes {
+        let dx = std.num.clamp(b.max_x, 0.0, 1.0) - std.num.clamp(b.min_x, 0.0, 1.0)
+        let dy = std.num.clamp(b.max_y, 0.0, 1.0) - std.num.clamp(b.min_y, 0.0, 1.0)
+        let dz = std.num.clamp(b.max_z, 0.0, 1.0) - std.num.clamp(b.min_z, 0.0, 1.0)
+        if dx <= 0.0 || dy <= 0.0 || dz <= 0.0 { continue }
+        if b.min_y <= 0.0 { area[0] += dx*dz }
+        if b.max_y >= 1.0 { area[1] += dx*dz }
+        if b.min_z <= 0.0 { area[2] += dx*dy }
+        if b.max_z >= 1.0 { area[3] += dx*dy }
+        if b.min_x <= 0.0 { area[4] += dy*dz }
+        if b.max_x >= 1.0 { area[5] += dy*dz }
+    }
+    for k in 0..6u64 {
+        if area[k] >= 1.0 { bits |= 1u8 << k.to_u8() }
+    }
+    bits
+}
+
+// Sturdy faces answer placement questions. Underwater vents check
+// whether each adjacent face actually hides the host from view.
+priv fn patch_occlusion(reg: xb_data.BlockRegistry) -> Vec<u8> {
+    let mask = Vec.filled<u8>(reg.state_count(), 0)
+    for i in 0..reg.states.len() {
+        let state = reg.states[i]
+        if !state.occludes { continue }
+        if state.solid_render {
+            mask[i] = 63
+            continue
+        }
+        let index = state.occlusion_shape.to_u64()
+        if index >= reg.shapes.ranges.len() { continue }
+        let (first, end) = reg.shapes.ranges[index]
+        if first < end && end.to_u64() <= reg.shapes.flat_boxes.len() {
+            mask[i] = patch_box_faces(reg.shapes.flat_boxes.view_of()[first.to_u64()..end.to_u64()])
+        }
+    }
+    mask
+}
+
+priv fn patch_faces(reg: xb_data.BlockRegistry) -> Vec<u8> {
+    // A palette-only registry still has a row for each state. Keep the
+    // support table indexable when collision boxes were not loaded.
+    let geometry = reg.shapes.state_shape.len() == reg.states.len()
+    let mask = Vec.filled<u8>(reg.state_count(), 0)
+    for i in 0..reg.states.len() {
+        let bits = if reg.states[i].is_solid { 64u8 } else { 0u8 }
+        if reg.states[i].has_fluid { bits |= 128 }
+        if !geometry {
+            let sturdy = reg.states[i].sturdy_full
+            if sturdy < 64 { bits |= sturdy }
+            else if reg.states[i].is_solid { bits |= 63 }
+            mask[i] = bits
+            continue
+        }
+        bits |= patch_box_faces(reg.shapes.boxes(i.to_u32()))
+        mask[i] = bits
+    }
+    mask
+}
+
+priv fn patch_support(tags: BlockTagTable, r: Region3x3, state: u32, face: u8) -> bool {
+    if face<6 && state.to_u64()<tags.sturdy.len() {
+        return (tags.sturdy[state.to_u64()] & (1u8<<face))!=0
+    }
+    if state.to_u64() >= tags.faces.len() { return r.is_solid_state(state) }
+    (tags.faces[state.to_u64()] & (1u8 << face)) != 0
+}
+
+priv fn patch_dripleaves(mut arena: StateProviderArena, reg: xb_data.BlockRegistry) {
+    for name in ["minecraft:small_dripleaf","minecraft:big_dripleaf_stem","minecraft:big_dripleaf"] {
+        let .Some(block) = reg.block_by_name(name) else { continue }
+        for state in block.min_state_id..=block.max_state_id {
+            let .Some(props) = reg.state_props(state) else { continue }
+            let values: Map<str, str> = Map.new()
+            for p in props { values.insert(p.0.clone(), p.1.clone()) }
+            if name == "minecraft:small_dripleaf" && values.lookup("half") == .Some("lower") {
+                values.insert("half", "upper")
+                values.insert("waterlogged", "false")
+                if reg.state_from_name_and_props(name, values) is .Some(upper) {
+                    arena.dripleaf_pair.push((state,upper))
+                }
+                values.insert("half","lower")
+            }
+            values.insert("waterlogged", "true")
+            if reg.state_from_name_and_props(name, values) is .Some(wet) && state != wet {
+                arena.dripleaf_wet.push((state,wet))
+            }
+        }
+    }
+}
+
+priv fn patch_surface(
+    mut r: Region3x3, config: VegetationPatchConfigDef, pack: FeatureDataPack,
+    mut rng: xb_rng.WorldgenRandom, x: i32, y: i32, z: i32, dy: i32, depth: i32,
+) -> bool {
+    let level = y
+    for i in 0i32..depth {
+        let desired = pack.state_arena.get_state(config.ground_provider_idx, mut rng, x, level, z)
+        let here = r.get_block(x, level, z)
+        if here == desired { continue }
+        if config.has_replaceable_tag && !pack.tags.contains_id(config.replaceable_tag_idx, here) { return i > 0 }
+        let _ = r.set_block(x, level, z, desired)
+        level += dy
+    }
+    true
+}
+
+priv fn patch_enclosed(r: Region3x3, tags: BlockTagTable, p: xb_math.BlockPos) -> bool {
+    patch_support(tags, r, r.get_block(p.x, p.y-1, p.z), 1) &&
+        patch_support(tags, r, r.get_block(p.x, p.y, p.z-1), 3) &&
+        patch_support(tags, r, r.get_block(p.x, p.y, p.z+1), 2) &&
+        patch_support(tags, r, r.get_block(p.x-1, p.y, p.z), 5) &&
+        patch_support(tags, r, r.get_block(p.x+1, p.y, p.z), 4)
+}
+
+// Scan a rectangle with independent spans and a thinned outer ring.
+// Work back out of rock as well as down through an open pocket.
+priv fn patch_candidates(
+    mut r: Region3x3, origin: xb_math.BlockPos, config: VegetationPatchConfigDef,
+    pack: FeatureDataPack, mut rng: xb_rng.WorldgenRandom,
+) -> Vec<xb_math.BlockPos> {
+    let rx = std.num.clamp(pack.int_arena.sample(config.xz_radius_ip, mut rng), 0, 15) + 1
+    let rz = std.num.clamp(pack.int_arena.sample(config.xz_radius_ip, mut rng), 0, 15) + 1
+    let dy = if config.is_ceiling { 1i32 } else { -1i32 }
+    let vertical = std.num.clamp(config.vertical_range, 0, 256)
+    let spots: Vec<xb_math.BlockPos> = []
+    for dx in (-rx)..=rx {
+        for dz in (-rz)..=rz {
+            let edge_x = dx.abs() == rx
+            let edge_z = dz.abs() == rz
+            if edge_x && edge_z { continue }
+            if (edge_x || edge_z) && (config.extra_edge == 0.0f32 || rng.next_float() > config.extra_edge) { continue }
+            let x = origin.x + dx
+            let z = origin.z + dz
+            let h = origin.y
+            for _ in 0i32..vertical {
+                if !r.is_air(x, h, z) { break }
+                h += dy
+            }
+            for _ in 0i32..vertical {
+                if r.is_air(x, h, z) { break }
+                h -= dy
+            }
+            if !r.is_air(x,h,z) || !patch_support(pack.tags, r, r.get_block(x,h+dy,z),
+                if config.is_ceiling { 0u8 } else { 1u8 }) { continue }
+            let d = std.num.clamp(pack.int_arena.sample(config.depth_ip, mut rng), 0, 256)
+            if config.extra_bottom > 0.0f32 && rng.next_float() < config.extra_bottom { d += 1 }
+            if patch_surface(mut r, config, pack, mut rng, x, h+dy, z, dy, d) {
+                spots.push(xb_math.BlockPos.new(x,h+dy,z))
+            }
+        }
+    }
+    let ordered = tree_set_order(spots.view_of(), false)
+    if !config.waterlogged { return move ordered }
+    let wet: Vec<xb_math.BlockPos> = []
+    for p in ordered {
+        if patch_enclosed(r, pack.tags, p) { wet.push(p) }
+    }
+    let pool = tree_set_order(wet.view_of(), false)
+    for p in pool { let _ = r.set_block(p.x,p.y,p.z,r.resolver.blocks.water) }
+    pool
+}
+
+priv fn place_vegetation_patch_feature(
+    mut r: Region3x3, origin: xb_math.BlockPos, config: VegetationPatchConfigDef,
+    pack: FeatureDataPack, mut rng: xb_rng.WorldgenRandom, seed: i64, depth: i32,
+) -> bool {
+    let positions = patch_candidates(mut r, origin, config, pack, mut rng)
+    let dy = if config.waterlogged { 0i32 } else if config.is_ceiling { -1i32 } else { 1i32 }
+    let cells: Vec<xb_math.BlockPos> = []
+    let current: Vec<xb_math.BlockPos> = []
+    let after: Vec<xb_math.BlockPos> = []
+    for p in positions {
+        if config.vegetation_chance <= 0.0f32 || rng.next_float() >= config.vegetation_chance { continue }
+        let at = p.offset(0,dy,0)
+        let placed = execute_placed_feature_scratch(pack, config.vegetation_placed_idx, mut r, at, mut rng,
+            seed, false, depth+1, mut cells, mut current, mut after)
+        if config.waterlogged && placed {
+            let state = r.get_block(p.x,p.y,p.z)
+            for (dry,wet) in pack.state_arena.dripleaf_wet {
+                if state == dry { let _ = r.set_block(p.x,p.y,p.z,wet); break }
+            }
+        }
+    }
+    !positions.is_empty()
+}

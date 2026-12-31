@@ -1,0 +1,103 @@
+/// One result-slot transaction for the inventory and crafting table.
+namespace xb_server
+
+priv fn craft_swap_target(button: i8) -> Option<u64> {
+    if button == 40i8 { return .Some(xb_menu.SLOT_OFFHAND) }
+    if button < 0i8 || button > 8i8 { return .None }
+    .Some(xb_menu.SLOT_HOTBAR_START + button.to_u64())
+}
+
+priv fn craft_can_transfer(
+    inv: xb_menu.PlayerInventory, result: xb_menu.ItemStack, mode: xb_menu.ClickMode, button: i8,
+) -> bool {
+    match mode {
+        .Pickup => (button == 0 || button == 1) && (xb_menu.is_empty(inv.cursor)
+            || (xb_menu.can_stack_with(inv.cursor, result)
+                && inv.cursor.count.to_u32() + result.count.to_u32() <= xb_menu.max_stack_size(inv.cursor).to_u32())),
+        .QuickMove => (button == 0 || button == 1) && wi_crafting_destination(inv, result),
+        .Swap => {
+            let .Some(slot) = craft_swap_target(button) else { return false }
+            slot < inv.slots.len() && xb_menu.is_empty(inv.slots[slot])
+        },
+        .Throw => (button == 0 || button == 1) && xb_menu.is_empty(inv.cursor),
+        _ => false,
+    }
+}
+
+priv fn craft_drop(mut srv: ServerState, s: Session, move stack: xb_menu.ItemStack) needs { xb_net.NetTransport } {
+    if xb_menu.is_empty(stack) { return }
+    award_item_dropped_holder(mut srv, s.name, item_name_by_id(srv, stack.item_id), stack.count.to_i32())
+    let eid = throw_item(mut srv, s, move stack)
+    if eid >= 0 { set_ground_item_thrower(mut srv, eid, s.entity_id) }
+}
+
+/// Re-evaluate the winner and destination before consuming each batch.
+/// This also handles a change to the book while a table is already open.
+priv fn craft_player_result(
+    mut srv: ServerState, mut s: Session, side: u64, mut grid: Vec<xb_menu.ItemStack>,
+    mode: xb_menu.ClickMode, button: i8,
+) -> bool needs { xb_net.NetTransport } {
+    let changed = false
+    let first_item = 0u32
+    for batch in 0..99u64 {
+        let .Some(preview) = xb_menu.player_crafting_grid(srv.recipes, side, grid.view_of(),
+            s.inventory.recipe_book, srv.stage7.gamerules.limited_crafting) else { break }
+        if batch == 0 { first_item = preview.item_id }
+        if preview.item_id != first_item { break }
+        if mode == .Clone {
+            if s.vitals.gamemode != .Creative || !xb_menu.is_empty(s.inventory.cursor) { break }
+            let size = xb_menu.max_stack_size(preview)
+            s.inventory.cursor = move preview
+            s.inventory.cursor.count = size
+            let _ = xb_menu.next_state_id(mut s.inventory)
+            return true
+        }
+        if !craft_can_transfer(s.inventory, preview, mode, button) { break }
+        let ingredients: Vec<xb_menu.ItemStack> = Vec.with_capacity(grid.len())
+        for st in grid {
+            if !xb_menu.is_empty(st) { ingredients.push(xb_menu.clone_stack(st)) }
+        }
+        let .Some(output) = xb_menu.craft_take_result_with_remainders(srv.recipes, side, side, mut grid) else { break }
+        let (result, id, leftovers) = output
+        let count = result.count
+        award_item_crafted_holder(mut srv, s.name, item_name_by_id(srv, result.item_id), count.to_i32())
+        let stop = true
+        match mode {
+            .Pickup => {
+                let _ = xb_menu.merge_stack_into(mut s.inventory.cursor, mut result, count)
+            },
+            .QuickMove => {
+                let overflow = xb_menu.insert_stack_backwards(mut s.inventory, move result)
+                stop = !xb_menu.is_empty(overflow)
+                if stop { craft_drop(mut srv, s, move overflow) }
+            },
+            .Swap => {
+                if craft_swap_target(button) is .Some(slot) {
+                    s.inventory.slots[slot] = move result
+                    if side == 3 && slot == xb_menu.SLOT_OFFHAND {
+                        let _ = send_container_slot(mut srv, s.conn_id, s.inventory.state_id,
+                            slot.to_i16(), s.inventory.slots[slot])
+                    }
+                }
+            },
+            .Throw => {
+                craft_drop(mut srv, s, move result)
+                stop = button == 0
+            },
+            _ => {},
+        }
+        for stack in mut leftovers {
+            let rem = std.mem.replace(mut stack, xb_menu.ItemStack.empty())
+            let overflow = xb_menu.give_item(mut s.inventory, move rem)
+            if !xb_menu.is_empty(overflow) { craft_drop(mut srv, s, move overflow) }
+        }
+        let _ = xb_menu.next_state_id(mut s.inventory)
+        if !id.is_empty() {
+            let _ = unlock_recipes_session(mut srv, mut s, [id.clone()], true)
+            adv_on_recipe_crafted_session(mut srv, s, id, ingredients.view_of(), false)
+        }
+        changed = true
+        if stop { break }
+    }
+    changed
+}

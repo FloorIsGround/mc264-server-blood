@@ -1,0 +1,273 @@
+// Entity IDs occupy the positive range above player IDs. They remain
+// stable while a drop is outside every player's delivery window.
+priv const FIRST_ENTITY: u32 = 0x40000000
+priv const ENTITY_LIMIT: u64 = 256
+priv const OWNER_LIMIT: u64 = 48
+
+@derive(Copy, Eq)
+priv enum EntityKind { Item, Orb, Sheep, Cow, Pig, Chicken, Rabbit, Goat, Boat }
+
+@derive(Copy)
+priv struct EntitySpec {
+    priv wire_id: u32
+    priv width: f64
+    priv height: f64
+    priv gravity: f64 = 0.045
+    priv delay: u64 = 0
+    priv lifetime: u64 = 0
+    priv attract: f64 = 0.0
+    priv speed: f64 = 0.0
+    priv health: u8 = 0
+}
+
+// Protocol 779 type IDs and dimensions. Durations use active world ticks.
+priv fn entity_spec(kind: EntityKind) -> EntitySpec {
+    match kind {
+        .Boat => EntitySpec { wire_id: 92, width: 1.375, height: 0.5625 }
+        .Item => EntitySpec { wire_id: 74, width: 0.25, height: 0.25, gravity: 0.035, delay: 20, lifetime: 6000, attract: 0.0 }
+        .Orb => EntitySpec { wire_id: 50, width: 0.5, height: 0.5, gravity: 0.025, delay: 10, lifetime: 2400, attract: 6.0 }
+        .Sheep => EntitySpec { wire_id: 116, health: 8, width: 0.9, height: 1.3, speed: 0.068 }
+        .Cow => EntitySpec { wire_id: 30, health: 10, width: 0.9, height: 1.4, speed: 0.058 }
+        .Pig => EntitySpec { wire_id: 103, health: 10, width: 0.9, height: 0.9, speed: 0.075 }
+        .Rabbit => EntitySpec { wire_id: 113, health: 3, width: 0.49, height: 0.6, speed: 0.11 }
+        .Goat => EntitySpec { wire_id: 64, health: 10, width: 0.9, height: 1.3, speed: 0.082 }
+        .Chicken => EntitySpec { wire_id: 26, health: 4, width: 0.4, height: 0.7, speed: 0.09, gravity: 0.03 }
+    }
+}
+
+priv struct Body {
+    priv id: u32
+    priv owner: u32
+    priv born: u64
+    priv kind: EntityKind
+    priv value: u16
+    priv count: u8 = 1
+    priv pose: Pose
+    priv vx: f64
+    priv vy: f64
+    priv vz: f64
+    priv hp: u8 = 0
+    priv pending: bool = false
+    priv alive: bool = true
+}
+
+pub struct EntityPool {
+    priv active: Vec<Body> = []
+    priv animals: Vec<Animal> = []
+    priv boats: Vec<Boat> = []
+    priv serial: u32 = FIRST_ENTITY
+}
+
+priv fn full_pool(pool: EntityPool) -> bool {
+    pool.active.len() + pool.animals.len() + pool.boats.len() >= ENTITY_LIMIT
+}
+
+priv fn allocate_id(mut pool: EntityPool) -> u32 {
+    loop {
+        let id = pool.serial
+        pool.serial = if id == 0x7fffffff { FIRST_ENTITY } else { id + 1 }
+        let taken = for e in pool.active {
+            if e.id == id { break true }
+        } else { false }
+        if taken { continue }
+        let occupied = for a in pool.animals {
+            if a.body.id == id { break true }
+        } else { false }
+        if occupied { continue }
+        let vessel = for boat in pool.boats {
+            if boat.body.id == id { break true }
+        } else { false }
+        if !vessel { return id }
+    }
+}
+
+priv fn toss(mut w: World, mut p: Peer, kind: EntityKind, value: u16, count: u8) -> bool {
+    if p.phase != .Play || p.waiting || p.travel.is_some() || w.age < p.load_until ||
+        w.age < p.next_drop || !p.view.seen.contains(pose_chunk(p.pose)) { return false }
+    if kind == .Item && (count == 0 || count > stack_limit(value)) { return false }
+    p.next_drop = w.age + 4
+    let owned: u64 = 0
+    for e in w.entities.active { if e.owner == p.id { owned += 1 } }
+    if owned >= OWNER_LIMIT || full_pool(w.entities) {
+        message(mut p.out, "Too many loose entities. Collect some before dropping more.")
+        return false
+    }
+    let (sin_y, cos_y) = (p.pose.yaw.to_f64() * std.f64.PI / 180.0).sin_cos()
+    let (sin_p, cos_p) = (p.pose.pitch.to_f64() * std.f64.PI / 180.0).sin_cos()
+    let pose = Pose { x: p.pose.x, y: p.pose.y + 1.28, z: p.pose.z }
+    let id = allocate_id(mut w.entities)
+    w.entities.active.push(Body {
+        id, owner: p.id, born: w.age, kind, value, count, pose,
+        vx: -sin_y * cos_p * 0.23,
+        vy: 0.14 - sin_p * 0.23,
+        vz: cos_y * cos_p * 0.23,
+    })
+    true
+}
+
+
+// Player actions 4 and 5 throw a whole stack or a single item. Echo
+// the selected slot on refusal too, to repair client prediction.
+pub fn drop_selected_amount(mut w: World, mut p: Peer, whole: bool) {
+    if p.menu.active { return }
+    let slot = p.selected
+    let held = player_stack(p, slot)
+    let count = if whole { held.count } else { 1 }
+    if held.count != 0 && toss(mut w, mut p, .Item, held.value, count) {
+        set_inventory(mut p, slot, held.value, held.count - count)
+    }
+    send_inventory_slot(mut p, slot)
+}
+
+pub fn drop_selected(mut w: World, mut p: Peer) {
+    drop_selected_amount(mut w, mut p, false)
+}
+
+pub fn entity_command(mut w: World, mut p: Peer, text: str) -> bool {
+    if text == "drop" {
+        drop_selected(mut w, mut p)
+    } else if text == "orb" {
+        let _ = toss(mut w, mut p, .Orb, 3, 1)
+    } else if text == "summon boat" {
+        summon_boat(mut w, mut p)
+    } else if text == "summon" || text.starts_with("summon ") {
+        summon_animal(mut w, mut p, text)
+    } else if text == "entities" {
+        let items: u64 = 0
+        let orbs: u64 = 0
+        let seen: u64 = 0
+        for e in w.entities.active {
+            if p.visible.contains(e.id) { seen += 1 }
+            if e.kind == .Item { items += 1 } else { orbs += 1 }
+        }
+        for a in w.entities.animals {
+            if p.visible.contains(a.body.id) { seen += 1 }
+        }
+        for boat in w.entities.boats {
+            if p.visible.contains(boat.body.id) { seen += 1 }
+        }
+        message(mut p.out, "Items $items | orbs $orbs | animals ${w.entities.animals.len()} | visible $seen | XP ${p.xp} | level ${xp_level(p.xp)}")
+        let profile = summon_profile(p)
+        for a in w.entities.animals {
+            if a.summoner != .Some(profile) || a.remove_at != 0 { continue }
+            let pos = a.body.pose
+            let x = pos.x.floor().to_i32()
+            let y = pos.y.floor().to_i32()
+            let z = pos.z.floor().to_i32()
+            message(mut p.out, "${animal_name(a.body.kind)} at $x, $y, $z")
+        }
+    } else { return false }
+    true
+}
+
+// Merge into existing stacks before filling an empty selected slot,
+// another free hotbar slot or the main pack.
+priv fn pickup_slot(p: Peer, value: u16) -> Option<u64> {
+    let limit = stack_limit(value)
+    if limit == 0 { return .None }
+    let empty: Option<u64> = .None
+    for i in 0..36 {
+        let id = inventory_item(p, i)
+        if id == value && p.counts[i] < limit { return .Some(i) }
+        if id == 0 && (empty.is_none() || i == p.selected) { empty = .Some(i) }
+    }
+    empty
+}
+
+priv fn collect(mut p: Peer, mut e: Body) -> u8 {
+    if e.kind != .Item {
+        give_xp(mut p, e.value.to_u32())
+        return 1
+    }
+    let limit = stack_limit(e.value)
+    let before = e.count
+    let empty: Option<u64> = .None
+    for i in 0..36 {
+        let id = inventory_item(p, i)
+        if id == 0 && (empty.is_none() || i == p.selected) { empty = .Some(i) }
+        if id != e.value || p.counts[i] >= limit { continue }
+        let amount = std.num.min(e.count, limit - p.counts[i])
+        let combined = p.counts[i] + amount
+        set_inventory(mut p, i, e.value, combined)
+        send_inventory_slot(mut p, i)
+        e.count -= amount
+        if e.count == 0 { break }
+    }
+    if e.count > 0 && empty is .Some(slot) {
+        set_inventory(mut p, slot, e.value, e.count)
+        send_inventory_slot(mut p, slot)
+        e.count = 0
+    }
+    before - e.count
+}
+
+// Nearest eligible player wins. Search at most eight active players.
+// The center of the interaction volume is above the player's feet.
+priv fn nearest(e: Body, peers: Vec<Peer>, age: u64, reach: f64) -> Option<u64> {
+    let pos = pose_chunk(e.pose)
+    let winner: Option<u64> = .None
+    let best = reach * reach
+    for i in 0..peers.len() {
+        let p: view Peer = peers[i]
+        if p.phase != .Play || p.waiting || p.travel.is_some() || age < p.load_until ||
+            !p.visible.contains(e.id) || !p.view.seen.contains(pos) || p.out.len() > MAX_QUEUE / 2 { continue }
+        let dx = e.pose.x - p.pose.x
+        let dy = e.pose.y - p.pose.y - 0.6
+        let dz = e.pose.z - p.pose.z
+        let d = dx * dx + dy * dy + dz * dz
+        if d >= best { continue }
+        if e.kind == .Item && pickup_slot(p, e.value).is_none() { continue }
+        best = d
+        winner = .Some(i)
+    }
+    winner
+}
+
+// One bounded pass per tick. Unloaded columns never get pinned by an
+// entity, and sleeping or unloaded drops still expire on world time.
+pub fn tick_entities(mut w: World, mut peers: Vec<Peer>) {
+    tick_boats(mut w, mut peers)
+    tick_animals(mut w, mut peers)
+    if w.entities.active.is_empty() { return }
+    let bodies = std.mem.replace(mut w.entities.active, [])
+    let cleanup = false
+    let updates = std.bytes.Bytes.new()
+    let moved = std.bytes.Bytes.new()
+    for e in mut bodies {
+        let spec = entity_spec(e.kind)
+        let elapsed = w.age - e.born
+        let gone = elapsed >= spec.lifetime
+        let collector: u32 = 0
+        let amount: u8 = 0
+        if !gone && w.chunks.contains(pose_chunk(e.pose)) {
+            if elapsed >= spec.delay && spec.attract > 0.0 {
+                if nearest(e, peers, w.age, spec.attract) is .Some(j) {
+                    pull_towards(mut e, peers[j].pose)
+                }
+            }
+            gone = !move_body(mut e, w, spec)
+            if !gone && elapsed >= spec.delay {
+                if nearest(e, peers, w.age, 1.5) is .Some(j) {
+                    amount = collect(mut peers[j], mut e)
+                    if amount > 0 {
+                        if e.kind != .Item || e.count == 0 {
+                            collector = peers[j].id
+                            gone = true
+                        } else { update_drop(mut peers, e) }
+                    }
+                }
+            }
+        }
+        if gone {
+            despawn_stack(mut peers, e.id, collector, amount)
+            e.alive = false
+            cleanup = true
+        } else {
+            let sync = e.pending && (e.pose.ground || (elapsed & 1) == 0)
+            track_body(mut peers, e, sync, mut updates, mut moved)
+            if sync { e.pending = false }
+        }
+    }
+    if cleanup { bodies.retain { e => e.alive } }
+    w.entities.active = move bodies
+}

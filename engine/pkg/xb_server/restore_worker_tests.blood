@@ -1,0 +1,111 @@
+namespace xb_server
+
+priv fn restore_test_write(
+    dir: str,
+    pos: xb_math.ChunkPos,
+    stored: xb_math.ChunkPos,
+    status: str,
+    state: u32,
+    biomes: [str],
+) needs { std.sys.Fs } fails { xb_anvil.AnvilError } {
+    let col = xb_world_core.ChunkColumn.empty(stored, -64, 24, 0)
+    let _ = col.set_block(15, 64, 0, state)
+    let tags: Vec<xb_nbt.NbtCompound> = []
+    let nbt = xb_anvil.encode_chunk_nbt(col, .None, 42, 11, status, tags.view_of(), .None, biomes)
+    xb_anvil.write_region_chunk_nbt(dir, pos, "", nbt, 2, xb_anvil.CODEC_ZLIB)?
+}
+
+priv fn restore_test_reply(mut srv: ServerState, pos: xb_math.ChunkPos) -> Option<S9Reply> needs { std.sys.Fs } {
+    let job = s9_job(mut srv, pos)
+    let decoder = S9Decoder { blocks: .None, biomes: clone_str_vec(srv.biome_names.view_of()) }
+    let .Some(content) = s9_try_restore(job, decoder) else { return .None }
+    let bytes = s9_pending_bytes(job)
+    srv.stage9.queued_storage += bytes
+    let _ = srv.stage9.in_flight_gen_set.insert(pos.pack_long())
+    .Some(S9Reply { pos, bytes, content })
+}
+
+priv fn restore_check_1() needs { std.sys.Fs, std.sys.Clock, xb_net.NetTransport } fails { xb_anvil.AnvilError } {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let store = xb_anvil.AnvilWorldStore.open("/saved")?
+    let dir = store.region_dir.clone()
+    srv.anvil = .Some(move store)
+    let pos = xb_math.ChunkPos.new(-33, 2)
+    let _ = srv.tickets.add_ticket(pos, .PlayerView, .None)
+    restore_test_write(dir, pos, pos, "minecraft:full", 1, srv.biome_names.view_of())?
+    let .Some(done) = restore_test_reply(mut srv, pos) else { assert false; return }
+    assert done.bytes > 0
+    // Make a second read observably wrong.
+    restore_test_write(dir, pos, pos, "minecraft:full", 2, srv.biome_names.view_of())?
+    assert s9_accept_reply(mut srv, move done)
+    assert srv.world.get_block(xb_math.BlockPos.new(-513, 64, 32)) == 1
+    let .Some(meta) = srv.chunk_meta.get_view(pos.pack_long()) else { assert false; return }
+    assert meta.inhabited_time == 42
+    assert srv.stage9.decoded_live == 1 && srv.stage9.generated_live == 0
+    assert srv.stage9.queued_storage == 0 && srv.stage9.prepared_disk.is_empty()
+    assert srv.stage9.in_flight_gen_set.is_empty()
+}
+
+test "ticketed saved terrain uses the worker snapshot and retains metadata" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    let status = provide { std.sys.MemFs, std.sys.Clock.Test, xb_net.NetTransport.Loopback(lay) } { try restore_check_1() }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+    assert status.is_ok()
+}
+
+priv fn restore_check_2() needs { std.sys.Fs, std.sys.Clock, xb_net.NetTransport } fails { xb_anvil.AnvilError } {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let store = xb_anvil.AnvilWorldStore.open("/race")?
+    // Outside the initial flat spawn window.
+    let pos = xb_math.ChunkPos.new(-35, 0)
+    assert !srv.world.contains_chunk(pos)
+    restore_test_write(store.region_dir, pos, pos, "minecraft:full", 1, srv.biome_names.view_of())?
+    srv.anvil = .Some(move store)
+    let _ = srv.tickets.add_ticket(pos, .PlayerView, .None)
+    let .Some(first) = restore_test_reply(mut srv, pos) else { assert false; return }
+    assert srv.tickets.remove_ticket(pos, .PlayerView)
+    assert !s9_accept_reply(mut srv, move first)
+    assert !srv.world.contains_chunk(pos)
+    let _ = srv.tickets.add_ticket(pos, .PlayerView, .None)
+    let .Some(second) = restore_test_reply(mut srv, pos) else { assert false; return }
+    let _ = ensure_chunk_loaded_internal(mut srv, pos)
+    let p = xb_math.BlockPos.new(-545, 64, 0)
+    assert srv.world.get_block(p) == 1
+    let _ = srv.world.set_block(p, 2)
+    assert srv.world.get_block(p) == 2
+    assert srv.stage9.superseded.contains(pos.pack_long())
+    let _ = srv.world.unload_chunk(pos)
+    assert !s9_accept_reply(mut srv, move second)
+    assert !srv.world.contains_chunk(pos)
+    assert srv.stage9.queued_storage == 0 && srv.stage9.skipped_live == 2
+    assert srv.stage9.superseded.is_empty() && srv.stage9.in_flight_gen_set.is_empty()
+}
+
+test "lost tickets and a synchronous edit supersede background work even after another unload" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    let status = provide { std.sys.MemFs, std.sys.Clock.Test, xb_net.NetTransport.Loopback(lay) } { try restore_check_2() }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+    assert status.is_ok()
+}
+
+test "partial terrain and mismatched coordinates do not displace the regular disk merge" {
+    provide { std.sys.MemFs } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let store = xb_anvil.AnvilWorldStore.open("/partial")?
+        let pos = xb_math.ChunkPos.new(-1, 0)
+        let other = xb_math.ChunkPos.new(-2, 0)
+        restore_test_write(store.region_dir, pos, pos, "minecraft:noise", 1, srv.biome_names.view_of())?
+        restore_test_write(store.region_dir, other, pos, "minecraft:full", 1, srv.biome_names.view_of())?
+        let bad = try store.load_chunk(other, .None, srv.biome_names.view_of())
+        assert bad is .Err(.CorruptChunk(_))
+        srv.anvil = .Some(move store)
+        assert restore_test_reply(mut srv, pos).is_none()
+        assert restore_test_reply(mut srv, other).is_none()
+        assert restore_test_reply(mut srv, xb_math.ChunkPos.new(128, -400)).is_none()
+        assert srv.stage9.queued_storage == 0
+    }
+}

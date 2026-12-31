@@ -1,0 +1,173 @@
+// Surface biomes available in generation version 1. Use the same list for
+// parsing and command completion. Biomes beneath the surface are queryable
+// with /biome but do not represent a safe place to land.
+pub const SURFACE_TYPES: [u8; 24] = [
+    BADLANDS, BEACH, BIRCH_FOREST, COLD_OCEAN, DEEP_OCEAN, DESERT, FLOWER_FOREST, FOREST,
+    FROZEN_OCEAN, FROZEN_PEAKS, FROZEN_RIVER, GROVE, JAGGED_PEAKS, MEADOW, OCEAN, PLAINS,
+    RIVER, SAVANNA, SNOWY_PLAINS, SNOWY_SLOPES, SNOWY_TAIGA, SWAMP, TAIGA, WARM_OCEAN,
+]
+
+@derive(Copy)
+pub struct BiomeRequest {
+    pub peer: u32
+    pub serial: u32
+    pub biome: u8
+    pub travel: bool
+    pub x: i32
+    pub z: i32
+}
+
+@derive(Copy)
+pub struct BiomeResult {
+    pub request: BiomeRequest
+    pub site: Option<Block> = .None
+}
+
+priv fn surface_type(arg: str) -> Option<u8> {
+    let start: u64 = if arg.starts_with("minecraft:") { 10 } else { 0 }
+    for biome in SURFACE_TYPES {
+        if BIOME_NAMES[biome.to_u64()] == arg[start..] { return .Some(biome) }
+    }
+    .None
+}
+
+priv fn biome_at(w: World, pos: Block) -> Option<u8> {
+    let .Some(c) = w.chunks.get_view(block_chunk(pos)) else { return .None }
+    let y = std.num.clamp(pos.y, MIN_Y, MAX_Y)
+    if c.direct.source {
+        return .Some(plane_get(c.direct.zones, c.data.biomes, local_cell(pos.x, y, pos.z)))
+    }
+    let i = (y - MIN_Y) / 4 * 16 + (pos.z & 15) / 4 * 4 + (pos.x & 15) / 4
+    if i.to_u64() >= c.data.biomes.len() { return .None }
+    .Some(c.data.biomes[i.to_u64()])
+}
+
+pub fn biome_command(mut p: Peer, w: World, text: str) {
+    let pos = Block { x: p.pose.x.floor().to_i32(), y: p.pose.y.floor().to_i32(), z: p.pose.z.floor().to_i32() }
+    if text == "biome" {
+        let .Some(b) = biome_at(w, pos) else { message(mut p.out, "This area is still loading."); return }
+        message(mut p.out, "Biome ${BIOME_NAMES[b.to_u64()]} at ${pos.x} ${pos.y} ${pos.z}.")
+        return
+    }
+    if w.region_path != "" || w.meta.base_crc.is_some() {
+        message(mut p.out, "Use /biome to inspect the current area on imported terrain.")
+        return
+    }
+    let travel = text.starts_with("wild ")
+    let arg = if travel { text[5..] } else if text.starts_with("locate biome ") { text[13..] } else { "" }
+    let .Some(biome) = surface_type(arg) else {
+        message(mut p.out, "Use /locate biome NAME to find surface terrain, or /wild NAME to travel. Use Tab for names.")
+        return
+    }
+    if p.waiting || p.travel.is_some() || p.search.is_some() || w.age < p.next_search {
+        message(mut p.out, "Wait for the current search or trip to finish.")
+        return
+    }
+    p.next_search = w.age + 10
+    p.search = .Some(BiomeRequest { peer: p.id, serial: p.teleport, biome, travel, x: pos.x, z: pos.z })
+    p.search_sent = false
+}
+
+// Search the same 4 x 4 biome samples used during generation, beginning
+// at the caller's tile. Sample every 4 blocks nearby, then every 16 and
+// 64. The increasing pitch bounds the worst case without loading a chunk.
+pub fn locate_surface(meta: WorldMeta, request: BiomeRequest) -> BiomeResult {
+    let answer = BiomeResult { request }
+    let cx = (request.x & -4) + 2
+    let cz = (request.z & -4) + 2
+    let nearest: i32 = 4096 * 4096 + 1
+    for (pitch, begin, end) in [(4i32, 0u64, 16u64), (16, 5, 32), (64, 9, 64)] {
+        for ring in begin..=end {
+            let edge = ring.to_i32() * pitch
+            let lower = std.num.max(0, edge - 2)
+            if lower * lower >= nearest { return answer }
+            let length = std.num.max(1, ring * 2)
+            let visits = if ring == 0 { 1u64 } else { 4 * length }
+            for n in 0..visits {
+                let tangent = (n % length).to_i32() * pitch - edge
+                let (dx, dz) = match n / length {
+                    0 => (tangent, -edge)
+                    1 => (edge, tangent)
+                    2 => (-tangent, edge)
+                    _ => (-edge, -tangent)
+                }
+                let x = cx + dx
+                let z = cz + dz
+                if x.abs() >= BORDER || z.abs() >= BORDER { continue }
+                let rx = x - request.x
+                let rz = z - request.z
+                let squared = rx * rx + rz * rz
+                if squared >= nearest { continue }
+                if surface(meta.seed, x, z, meta.legacy).biome == request.biome {
+                    nearest = squared
+                    answer.site = .Some(Block { x, y: MAX_Y + 1, z })
+                }
+            }
+        }
+    }
+    answer
+}
+
+pub fn search_tick(mut w: World, mut peers: Vec<Peer>, jobs: std.sync.Channel<Work>) {
+    for result in w.search_results {
+        let ask = result.request
+        for p in mut peers {
+            if p.phase != .Play || p.id != ask.peer || !p.search_sent { continue }
+            p.search = .None
+            p.search_sent = false
+            let name = BIOME_NAMES[ask.biome.to_u64()]
+            if result.site is .Some(dest) {
+                message(mut p.out, "Found $name at ${dest.x} ${dest.z}. Use /tp ${dest.x} ${dest.z}.")
+                if ask.travel && ask.serial == p.teleport && !p.waiting && p.travel.is_none() {
+                    p.scenic = true
+                    p.travel = .Some(dest)
+                }
+            } else { message(mut p.out, "No $name found within 4096 blocks.") }
+            break
+        }
+    }
+    w.search_results.clear()
+    for p in mut peers {
+        if p.phase != .Play || p.search_sent { continue }
+        let .Some(search) = p.search else { continue }
+        if w.pending >= MAX_JOBS { break }
+        if submit(jobs, Work { kind: .Locate, pos: ORIGIN, lookup: .Some(search) }) {
+            p.search_sent = true
+            w.pending += 1
+        }
+    }
+}
+
+// For biome trips, face out across a slope instead of into its uphill
+// wall. Always use the actual destination column for close obstacles.
+// Estimate the wider horizon from the same seed so worker delivery order
+// cannot change the direction. This never acquires another column.
+priv fn arrival_view(w: World, dest: Block, y: i32) -> Pose {
+    let pose = Pose { x: dest.x.to_f64() + 0.5, y: y.to_f64(), z: dest.z.to_f64() + 0.5, pitch: 9.0 }
+    if w.region_path != "" || w.meta.base_crc.is_some() { return pose }
+    let best = -1000000i32
+    let steps = [(0i32, 1i32), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1), (1, 0), (1, 1)]
+    for n in 0..steps.len() {
+        let (dx, dz) = steps[n]
+        let score = 0i32
+        for radius in [1i32, 2, 4, 8, 16, 32, 64] {
+            let distance = if dx != 0 && dz != 0 { (radius * 181 + 128) >> 8 } else { radius }
+            let x = dest.x + dx * distance
+            let z = dest.z + dz * distance
+            if x.abs() >= BORDER || z.abs() >= BORDER { score -= 5000; break }
+            let height = if radius <= 4 && chunk_of(x, z) == block_chunk(dest) {
+                landing_height(w, x, z)
+            } else {
+                std.num.max(SEA, surface(w.meta.seed, x, z, w.meta.legacy).height) + 1
+            }
+            let drop = y - height
+            if radius <= 4 && drop < -1 { score -= 8000 / radius }
+            score += std.num.clamp(drop * 32 / radius, -100, 32)
+        }
+        if score > best {
+            best = score
+            pose.yaw = (n * 45).to_f32()
+        }
+    }
+    pose
+}

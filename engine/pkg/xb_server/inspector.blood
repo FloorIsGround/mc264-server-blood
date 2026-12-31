@@ -1,0 +1,74 @@
+/// Protocol 779 inspector responses use the entity's save form. Block
+/// placement metadata belongs to the surrounding chunk and is omitted here.
+namespace xb_server
+
+priv fn inspector_block_data(
+    srv: ServerState, pos: xb_math.BlockPos,
+) -> Option<xb_nbt.NbtCompound> {
+    let .Some(col) = srv.world.get_chunk_view(pos.chunk_pos()) else { return .None }
+    let state = srv.world.get_block(pos)
+    let id = s6_wire_kind(srv.block_entity_types.view_of(), state)
+    if id == 0 { return .None }
+    let retained = s6_retained_index(srv, pos.chunk_pos(), col)
+    let data = match s6_wire_compound(srv, pos, id.to_i32() - 1, retained) {
+        .Some(tag) => tag,
+        .None => s7_data_block_compound(srv, dim_of_code(srv.active_dim), pos),
+    }
+    for key in ["x", "y", "z", "id", "keepPacked"] { let _ = data.remove(key) }
+    if !data.contains("components") { data.put_compound("components", xb_nbt.NbtCompound.new()) }
+    .Some(move data)
+}
+
+priv fn inspector_query(
+    mut srv: ServerState, conn: xb_net.ConnId, packet: i32, mut reader: xb_proto.PacketReader,
+) needs { xb_net.NetTransport } {
+    let .Some(viewer) = srv.sessions.get_view(conn.raw) else { return }
+    if ac_op_level(srv, viewer) < 2 { return }
+    let dim = stage10_player_dim(srv.stage10, conn.raw)
+    let tx = reader.read_varint() catch {
+        err => {
+            srv.log_line("Tag query header error ${std.text.show(err)}")
+            return
+        },
+    }
+    let content: Option<xb_nbt.NbtCompound> = .None
+    if packet == xb_proto.PLAY_SB_BLOCK_ENTITY_TAG_QUERY {
+        let pos = reader.read_position() catch {
+            err => {
+                srv.log_line("Block query position error ${std.text.show(err)}")
+                return
+            },
+        }
+        if !reader.is_empty() { return }
+        let active = dim_suspend(mut srv)
+        let _ = dim_enter(mut srv, dim)
+        content = inspector_block_data(srv, pos)
+        dim_leave(mut srv)
+        dim_resume(mut srv, active)
+    } else {
+        let eid = reader.read_varint() catch {
+            err => {
+                srv.log_line("Entity query ID error ${std.text.show(err)}")
+                return
+            },
+        }
+        if !reader.is_empty() || s8_entity_dim(srv, eid) != dim { return }
+        let tag = s7_data_entity_compound(srv, eid)
+        if tag.is_empty() { return }
+        let _ = tag.remove("DataVersion")
+        content = .Some(move tag)
+    }
+    srv.writer.clear()
+    srv.writer.write_varint(tx)
+    if content is .Some(tag) {
+        srv.writer.write_nbt_network(tag) catch {
+            err => {
+                srv.log_line("Tag response encoding error ${std.text.show(err)}")
+                return
+            },
+        }
+    } else {
+        srv.writer.write_u8(0)
+    }
+    let _ = send_packet_from_writer(mut srv, conn, xb_proto.PLAY_CB_TAG_QUERY)
+}

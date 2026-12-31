@@ -1,0 +1,77 @@
+namespace xb_server
+
+priv fn aquatic_test_set_moisture(mut srv: ServerState, id: u32, moisture: i32) {
+    let .Some(dolphin) = srv.stage8.ambient_store.dolphins.lookup(id) else { assert false; return }
+    dolphin.moisture = moisture
+    dolphin.grace_cooldown = 2u8
+    srv.stage8.ambient_store.dolphins.insert(id, dolphin)
+}
+
+priv fn aquatic_test_moisture(srv: ServerState, id: u32) -> i32 {
+    let .Some(dolphin) = srv.stage8.ambient_store.dolphins.lookup(id) else { assert false; return -1 }
+    dolphin.moisture
+}
+
+test "BAM swarm live dolphins dry out at zero moisture and recover in water" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let water = srv.stage6.fluids.table.water_state_for_level(0u8)
+    let column = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 24, 0)
+    let _ = column.set_block(4, 64, 4, water)
+    srv.world.insert_chunk(move column)
+    let .Ok((_, dolphin)) = summon_mob_raw(mut srv, "minecraft:dolphin", 2.5, 64.0, 4.5)
+        else { assert false; return }
+    let .Some(hp) = srv.stage8.mobs.hp_of(dolphin) else { assert false; return }
+    aquatic_test_set_moisture(mut srv, dolphin, 2)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(lay) } {
+        s8_smp_tick(mut srv)
+        assert aquatic_test_moisture(srv, dolphin) == 1
+        assert srv.stage8.mobs.hp_of(dolphin) == .Some(hp)
+        let .Some(state) = srv.stage8.ambient_store.dolphins.lookup(dolphin) else { assert false; return }
+        assert state.grace_cooldown == 1u8
+        srv.tick += 1
+        s8_smp_tick(mut srv)
+        assert aquatic_test_moisture(srv, dolphin) == 0
+        assert srv.stage8.mobs.hp_of(dolphin) == .Some(hp - 1.0f32)
+        assert srv.stage8.mobs.set_pos(dolphin, 4.5, 64.0, 4.5)
+        srv.tick += 1
+        s8_smp_tick(mut srv)
+        assert aquatic_test_moisture(srv, dolphin) == xb_mobs.DOLPHIN_MAX_MOISTURE
+        assert srv.stage8.mobs.hp_of(dolphin) == .Some(hp - 1.0f32)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "BAM swarm exposed rain rehydrates dolphins and leaves covered and NoAI controls dry" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let column = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 24, 0)
+    let _ = column.set_block(4, 66, 4, DEFAULT_STONE_STATE_ID)
+    srv.world.insert_chunk(move column)
+    srv.stage7.weather.raining = true
+    srv.stage7.weather.rain_level = 1.0f32
+    srv.stage6.biome_climate.insert(0u32, (true, 0.8f32))
+    let .Ok((_, exposed)) = summon_mob_raw(mut srv, "minecraft:dolphin", 2.5, 64.0, 4.5)
+        else { assert false; return }
+    let .Ok((_, covered)) = summon_mob_raw(mut srv, "minecraft:dolphin", 4.5, 64.0, 4.5)
+        else { assert false; return }
+    let .Ok((_, no_ai)) = summon_mob_raw(mut srv, "minecraft:dolphin", 6.5, 64.0, 4.5)
+        else { assert false; return }
+    let _ = srv.stage7.entity_no_ai.insert(no_ai.cast_signed())
+    for id in [exposed, covered, no_ai] { aquatic_test_set_moisture(mut srv, id, 1) }
+    let .Some(hp) = srv.stage8.mobs.hp_of(exposed) else { assert false; return }
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(lay) } {
+        s8_smp_tick(mut srv)
+        assert aquatic_test_moisture(srv, exposed) == xb_mobs.DOLPHIN_MAX_MOISTURE
+        assert srv.stage8.mobs.hp_of(exposed) == .Some(hp)
+        assert aquatic_test_moisture(srv, covered) == 0
+        assert srv.stage8.mobs.hp_of(covered) == .Some(hp - 1.0f32)
+        assert aquatic_test_moisture(srv, no_ai) == 1
+        assert srv.stage8.mobs.hp_of(no_ai) == .Some(hp)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

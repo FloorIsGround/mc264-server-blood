@@ -1,0 +1,269 @@
+// Rock strata, connected caverns and finite ore veins. All generation uses
+// global coordinates. Independent chunks sample the same boundary nodes.
+@inline
+pub fn local_cell(x: i32, y: i32, z: i32) -> u64 {
+    ((y - MIN_Y) * 256 + (z & 15) * 16 + (x & 15)).to_u64()
+}
+
+priv fn mesa(y: i32, tilt: i32) -> u8 {
+    match (y + tilt) & 31 {
+        1 | 2 | 3 | 15 => RED_TERRACOTTA
+        4 | 20 | 21 | 22 => ORANGE_TERRACOTTA
+        9 | 10 => YELLOW_TERRACOTTA
+        11 | 26 => WHITE_TERRACOTTA
+        12 | 13 | 28 | 29 => BROWN_TERRACOTTA
+        _ => TERRACOTTA
+    }
+}
+
+// Fill the common strata in contiguous slabs, then visit only the
+// variable bedrock, deep-rock transition and surface of each column.
+pub fn foundation() -> Vec<u8> {
+    let cells = std.bytes.Bytes.with_capacity(CHUNK_CELLS)
+    cells.resize(256, BEDROCK)
+    cells.resize((-3 - MIN_Y).to_u64() * 256, DEEPSLATE)
+    cells.resize((SEA + 1 - MIN_Y).to_u64() * 256, STONE)
+    cells.resize(CHUNK_CELLS, AIR)
+    std.bytes.Bytes.into_vec(move cells)
+}
+
+pub fn rock_column(mut cells: [u8], seed: u64, x: i32, z: i32, s: Surface) {
+    let patch = scatter(seed ^ 0xf12a56, x, z)
+    let bottom = MIN_Y + (patch & 3).to_i32()
+    let crust = ((patch >> 6) & 7).to_i32() - 4
+    let depth = 3 + ((patch >> 11) & 1).to_i32()
+    let tilt = s.crag / 1600
+    let frozen = s.biome is FROZEN_OCEAN | FROZEN_RIVER
+    let top = std.num.max(s.height, SEA)
+    let col = local_cell(x, MIN_Y, z)
+    let j = MIN_Y + 1
+    while j <= bottom {
+        cells[col + (j - MIN_Y).to_u64() * 256] = BEDROCK
+        j += 1
+    }
+    j = -3
+    while j <= crust {
+        cells[col + (j - MIN_Y).to_u64() * 256] = DEEPSLATE
+        j += 1
+    }
+    let start = s.height - depth - if s.soil == SAND { 3 } else { 0 }
+    let y = std.num.min(start, if s.biome == BADLANDS { SEA - 4 } else { SEA + 1 })
+    let at = col + (y - MIN_Y).to_u64() * 256
+    while y <= top {
+        let value = if y > s.height { if frozen && y == SEA { ICE } else { WATER } }
+            else if y == s.height { s.top }
+            else if y >= s.height - depth { s.soil }
+            else if s.biome == BADLANDS && y >= SEA - 4 { mesa(y, tilt) }
+            else if s.soil == SAND && y > s.height - depth - 4 { SANDSTONE }
+            else { STONE }
+        cells[at] = value
+        y += 1
+        at += 256
+    }
+}
+
+@derive(Copy)
+priv struct Density {
+    priv a: i32
+    priv b: i32
+    priv c: i32
+}
+
+@inline
+priv fn interpolate(l: Density, r: Density, t: i32) -> Density {
+    Density { a: blend(l.a, r.a, t), b: blend(l.b, r.b, t), c: blend(l.c, r.c, t) }
+}
+
+@inline
+priv fn density_point(seed: u64, x: i32, z: i32) -> Density {
+    let h = scatter(seed, x, z)
+    Density {
+        a: (h & 8191).to_i32() - 4096
+        b: ((h >> 18) & 8191).to_i32() - 4096
+        c: ((h >> 37) & 8191).to_i32() - 4096
+    }
+}
+
+@inline
+priv fn density_plane(points: [Density], start: u64, tx: i32, tz: i32) -> Density {
+    let a = interpolate(points[start], points[start + 1], tx)
+    let b = interpolate(points[start + 3], points[start + 4], tx)
+    interpolate(a, b, tz)
+}
+
+// Each warped horizontal coordinate moves by at most six blocks.
+// A full 16-block column plus both margins spans fewer than 32 blocks,
+// so three lattice points on each axis cover every interpolation corner.
+priv fn sample_tunnels(mut grid: [i32], seed: u64, bx: i32, bz: i32, levels: u64) {
+    let ox = (bx + 773 - 6) >> 5
+    let oz = (bz - 359 - 6) >> 5
+    // h is in [445,741] for the 73 input planes. Include the top endpoint.
+    let corners: [Density; 189] = [Density { a: 0, b: 0, c: 0 }; 189]
+    let last = ((MIN_Y + (levels.to_i32() - 1) * 4 + 517) >> 4) + 1
+    for layer in 27..=last.to_u64() {
+        let layer_seed = scatter(seed, layer.to_i32(), 6405)
+        for iz in 0..3 {
+            for ix in 0..3 {
+                let k = (layer - 27) * 9 + iz * 3 + ix
+                corners[k] = density_point(layer_seed, ox + ix.to_i32(), oz + iz.to_i32())
+            }
+        }
+    }
+
+    // X+Y and Z+Y repeat on diagonals across the lattice. Share one
+    // displacement per diagonal. The vertical displacement depends only
+    // on X and Z and can be reused at every height.
+    let bend_x: [i32; 385] = [0; 385]
+    let bend_z: [i32; 385] = [0; 385]
+    let bend_y: [i32; 25] = [0; 25]
+    for row in 0..(levels + 4) {
+        let diagonal = MIN_Y + row.to_i32() * 4
+        for col in 0..5 {
+            let pos = col.to_i32() * 4
+            bend_x[row * 5 + col] = field(seed ^ 0x3ddf85, bx + diagonal, bz + pos, 5) / 610
+            bend_z[row * 5 + col] = field(seed ^ 0x71e653, bx + pos, bz + diagonal, 5) / 610
+        }
+    }
+    for iz in 0..5 {
+        for ix in 0..5 {
+            bend_y[iz * 5 + ix] = field(seed ^ 0xe81a06, bx + ix.to_i32() * 4, bz + iz.to_i32() * 4, 5) / 950
+        }
+    }
+    for iy in 0..levels {
+        let y = MIN_Y + iy.to_i32() * 4
+        let width = if y < 12 { 950 } else { 820 }
+        let threshold = if y < 30 { 1840 } else { 2190 }
+        for iz in 0..5 {
+            let z = bz + iz.to_i32() * 4
+            for ix in 0..5 {
+                let x = bx + ix.to_i32() * 4
+                let u = x + 773 + bend_x[(ix + iy) * 5 + iz]
+                let v = z - 359 + bend_z[(iz + iy) * 5 + ix]
+                let h = y + 513 + bend_y[iz * 5 + ix]
+                let base = (((h >> 4) - 27) * 9 + ((v >> 5) - oz) * 3 + (u >> 5) - ox).to_u64()
+                let tx = (u & 31) << 7
+                let tz = (v & 31) << 7
+                let low = density_plane(corners, base, tx, tz)
+                let high = density_plane(corners, base + 9, tx, tz)
+                let d = interpolate(low, high, (h & 15) << 8)
+                let tunnel = width - std.num.max(d.a.abs(), d.b.abs())
+                grid[iy * 25 + iz * 5 + ix] = std.num.max(tunnel, d.c - threshold)
+            }
+        }
+    }
+}
+
+pub fn open_roof(s: Surface) -> bool {
+    s.height > 68 && s.crag > 1620 && !s.clear
+}
+
+pub fn carve(mut cells: [u8], seed: u64, bx: i32, bz: i32, columns: [Surface], summit: i32) {
+    // 73 planes cover the highest possible 288 blocks of rock.
+    let grid: [i32; 1825] = [0; 1825]
+    let levels = ((summit - MIN_Y) / 4 + 2).to_u64()
+    sample_tunnels(mut grid, seed, bx, bz, levels)
+    // Interpolate down each column, skipping solid 4-block spans.
+    for col in 0..256 {
+        let s = columns[col]
+        let x = col % 16
+        let z = col / 16
+        let tx = ((x % 4) * 1024).to_i32()
+        let tz = ((z % 4) * 1024).to_i32()
+        let base = (z / 4) * 5 + x / 4
+        let roof = if open_roof(s) { s.height } else { s.height - 6 }
+        let ceiling = (roof - MIN_Y).to_u64()
+        let lower: i32 = -4096
+        for iy in 1..=(ceiling / 4 + 1) {
+            let j = 25 * iy + base
+            let north = blend(grid[j], grid[j + 1], tx)
+            let south = blend(grid[j + 5], grid[j + 6], tx)
+            let upper = blend(north, south, tz)
+            if iy > 1 && (lower > 0 || upper > 0) {
+                let bottom = (iy - 1) * 4
+                for k in 0..4 {
+                    let y = bottom + k
+                    if y <= ceiling && lower * 4 + (upper - lower) * k.to_i32() > 0 {
+                        cells[y * 256 + col] = if y < 11 { LAVA } else { AIR }
+                    }
+                }
+            }
+            lower = upper
+        }
+    }
+}
+
+priv fn mineral(n: u64, y: i32) -> u8 {
+    if n < 22 { return if y < 0 { TUFF } else { GRANITE } }
+    if n < 45 { return if y > 10 { ANDESITE } else { BASALT } }
+    if n < 63 { return if y > 15 { DIORITE } else { CALCITE } }
+    if y < -20 && n < 70 { return DIAMOND_ORE }
+    if y < 0 && n < 80 { return REDSTONE_ORE }
+    if y < 20 && n < 86 { return GOLD_ORE }
+    if y < 26 && n < 94 { return LAPIS_ORE }
+    if y > 12 && n < 103 { return COPPER_ORE }
+    if y > 0 && n < 121 { return COAL_ORE }
+    IRON_ORE
+}
+
+// A vein belongs to an 8-block world grid cell. Include all cells whose
+// veins could overlap this chunk, and clip each walk at its boundary.
+pub fn deposits(mut cells: [u8], seed: u64, bx: i32, bz: i32, summit: i32) {
+    let lo_x = (bx >> 3) - 1
+    let lo_z = (bz >> 3) - 1
+    for dx in 0..4 {
+        let gx = lo_x + dx.to_i32()
+        for dz in 0..4 {
+            let gz = lo_z + dz.to_i32()
+            let h = scatter(seed ^ 0x16ac445, gx, gz)
+            for band in 0..((summit + 76) / 8).to_u64() {
+                let r = scatter(h, band.to_i32(), 505)
+                let x = gx * 8 + (r & 7).to_i32()
+                let z = gz * 8 + ((r >> 3) & 7).to_i32()
+                let y = MIN_Y + band.to_i32() * 8 + ((r >> 6) & 7).to_i32()
+                let material = mineral((r >> 16) & 127, y)
+                let wide = material is GRANITE | ANDESITE | DIORITE | CALCITE | TUFF | BASALT
+                let radius: i32 = if wide { 3 } else { 1 }
+                let length: i32 = if wide { 5 } else if material == DIAMOND_ORE { 2 } else { 3 }
+                let extent = length + radius
+                if x < bx - extent || x > bx + 15 + extent || z < bz - extent || z > bz + 15 + extent { continue }
+                for step in 0..length.to_u64() {
+                    let t = (r >> (24 + step * 6)) & 63
+                    x += (t % 3).to_i32() - 1
+                    z += ((t / 3) % 3).to_i32() - 1
+                    y += ((t / 9) % 3).to_i32() - 1
+                    if step != 0 && t % 27 == 13 { continue }
+                    if x < bx - radius || x > bx + 15 + radius || z < bz - radius || z > bz + 15 + radius { continue }
+                    let c = std.num.max(bz, z - radius)
+                    let d = std.num.min(bz + 15, z + radius)
+                    let sy = std.num.max(MIN_Y + 1, y - radius)
+                    let ey = std.num.min(summit - 4, y + radius)
+                    let j = sy
+                    while j <= ey {
+                        let disc = radius * radius - (j - y) * (j - y)
+                        let k = c
+                        while k <= d {
+                            let square = disc - (k - z) * (k - z)
+                            if square >= 0 {
+                                // Exact integer half-width for radii one and three.
+                                // A row can now be written as one contiguous run.
+                                let half = if square >= 9 { 3 } else if square >= 4 { 2 } else if square >= 1 { 1 } else { 0 }
+                                let left = std.num.max(bx, x - half)
+                                let right = std.num.min(bx + 15, x + half)
+                                if left <= right {
+                                    let at = local_cell(left, j, k)
+                                    let end = at + (right - left + 1).to_u64()
+                                    while at < end {
+                                        if cells[at] is STONE | DEEPSLATE { cells[at] = material }
+                                        at += 1
+                                    }
+                                }
+                            }
+                            k += 1
+                        }
+                        j += 1
+                    }
+                }
+            }
+        }
+    }
+}

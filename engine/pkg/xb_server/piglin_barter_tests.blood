@@ -1,0 +1,217 @@
+namespace xb_server
+
+priv fn barter_actor(
+    mut srv: ServerState, hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    dim: xb_survival.SurvivalDim, x: f64,
+) -> xb_net.ConnId {
+    let cid = xb_net.client_connect(hub, "127.0.0.1:46720")
+    let _ = blaze_viewer(mut srv, cid, dim, x, .Survival)
+    let .Some(s) = srv.sessions.remove(cid.raw) else { assert false; return cid }
+    let slot = xb_menu.selected_slot_index(s.inventory)
+    let .Some(gold) = new_item_stack_by_name(srv, BARTER_GOLD, 5) else { assert false; return cid }
+    let .Some(iron) = new_item_stack_by_name(srv, "minecraft:iron_ingot", 3) else { assert false; return cid }
+    s.inventory.slots[slot] = move gold
+    s.inventory.slots[xb_menu.SLOT_OFFHAND] = move iron
+    srv.sessions.insert(cid.raw, move s)
+    cid
+}
+
+priv fn barter_spawn(mut srv: ServerState, baby: bool) -> u32 {
+    s8_sync_next_id_in(mut srv)
+    let id = if baby { srv.stage8.mobs.spawn_baby(.Piglin, 3.5, 154.0, 10.5) }
+        else { srv.stage8.mobs.spawn_mob(.Piglin, 4.5, 154.0, 8.5) }
+    s8_sync_next_id_out(mut srv)
+    s8_set_entity_dim_u8(mut srv, id.cast_signed(), 1)
+    s8_set_mob_equipment_slot(mut srv, id, "mainhand", "minecraft:golden_sword", -1.0f32)
+    s8_set_mob_equipment_slot(mut srv, id, "head", "minecraft:golden_helmet", -1.0f32)
+    id
+}
+
+priv fn barter_equipment_seen(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>, cid: xb_net.ConnId, target: u32, count: i32,
+) {
+    let hits = 0i32
+    for frame in drain_s2c(hub, cid) {
+        let .Ok((pid, r)) = try read_pkt_id(frame.view_of()) else { assert false; return }
+        if pid != xb_proto.PLAY_CB_SET_EQUIPMENT { continue }
+        let .Ok(packet) = try xb_proto.SetEquipment.decode(mut r) else { assert false; return }
+        if packet.entity_id != target.cast_signed() { continue }
+        assert packet.entries.len() == 1
+        assert packet.entries[0].slot == xb_proto.EQUIP_OFF_HAND
+        assert packet.entries[0].stack.count == count
+        hits += 1
+    }
+    assert hits == 1
+}
+
+priv fn barter_check_gear(srv: ServerState, id: u32, paying: bool) {
+    let .Some(tag) = srv.stage8.mob_nbt_extra.get_view(id) else { assert false; return }
+    let .Some(eq) = tag.get_compound("equipment") else { assert false; return }
+    assert sf_item_name(srv, eq, "mainhand") == "minecraft:golden_sword"
+    assert sf_item_name(srv, eq, "head") == "minecraft:golden_helmet"
+    assert eq.contains("offhand") == paying
+    assert barter_paid(tag) == paying
+}
+
+priv fn barter_reload(
+    mut srv: ServerState, owner: xb_math.ChunkPos,
+) needs { std.sys.Fs, xb_net.NetTransport } {
+    persistence_suspend_chunk_entities(mut srv, 1, [owner.pack_long()])
+    assert srv.stage8.mob_barter.is_empty()
+    assert srv.stage8.mobs.is_empty()
+    assert persistence_save_entities(mut srv).is_ok()
+    srv.tick += 1000
+    persistence_on_chunk_loaded(mut srv, .Nether, owner)
+    tr_reconcile_all_now(mut srv)
+}
+
+priv fn barter_customer(
+    mut srv: ServerState, hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+) needs { std.sys.Fs, xb_net.NetTransport } {
+    let .Ok(store) = try xb_anvil.AnvilWorldStore.open("/barter") else { assert false; return }
+    srv.anvil = .Some(move store)
+    let owner = xb_math.ChunkPos.new(0, 0)
+    srv.stage10.nether_world.insert_chunk(blaze_floor())
+    let other = barter_actor(mut srv, hub, .Overworld, 4.5)
+    let actor = barter_actor(mut srv, hub, .Nether, 2.5)
+    let witness = barter_actor(mut srv, hub, .Nether, 11.5)
+    let id = barter_spawn(mut srv, false)
+    let child = barter_spawn(mut srv, true)
+    let eid = id.cast_signed()
+    tr_reconcile_all_now(mut srv)
+    let _ = drain_s2c(hub, actor)
+    let _ = drain_s2c(hub, witness)
+    assert !handle_stage8_mob_interact(mut srv, other.raw, eid, 0)
+    assert !handle_stage8_mob_interact(mut srv, witness.raw, eid, 0)
+    assert !handle_stage8_mob_interact(mut srv, actor.raw, eid, 1)
+    assert !handle_stage8_mob_interact(mut srv, actor.raw, child.cast_signed(), 0)
+    assert srv.stage8.mob_barter.is_empty()
+    assert handle_stage8_mob_interact(mut srv, actor.raw, eid, 0)
+    assert !handle_stage8_mob_interact(mut srv, actor.raw, eid, 0)
+    let .Some(p) = srv.sessions.get_view(actor.raw) else { assert false; return }
+    assert p.inventory.slots[xb_menu.selected_slot_index(p.inventory)].count == 4
+    assert p.inventory.slots[xb_menu.SLOT_OFFHAND].count == 3
+    barter_check_gear(srv, id, true)
+    barter_equipment_seen(hub, actor, id, 1)
+    barter_equipment_seen(hub, witness, id, 1)
+    s8_remove_entity_tree(mut srv, child)
+    for _ in 0..36 { smp_tick_piglin_barter(mut srv) }
+    assert srv.stage8.mob_barter.lookup(id) == .Some(84)
+    barter_reload(mut srv, owner)
+    assert srv.stage8.mobs.len() == 1
+    let next = srv.stage8.mobs.hot.view_of().entity_id[0]
+    assert next != id && srv.stage8.mob_barter.lookup(next) == .Some(84)
+    barter_check_gear(srv, next, true)
+    let _ = drain_s2c(hub, actor)
+    let _ = drain_s2c(hub, witness)
+    for _ in 0..83 { smp_tick_piglin_barter(mut srv) }
+    assert srv.ground_stacks.is_empty()
+    smp_tick_piglin_barter(mut srv)
+    smp_tick_piglin_barter(mut srv)
+    assert srv.stage8.mob_barter.is_empty() && srv.stage8.pending_dim == 0
+    barter_check_gear(srv, next, false)
+    barter_equipment_seen(hub, actor, next, 0)
+    barter_equipment_seen(hub, witness, next, 0)
+    assert srv.ground_stacks.len() == 1
+    let reward = srv.ground_stacks.keys_view()[0]
+    let .Some(stack) = srv.ground_stacks.get_view(reward) else { assert false; return }
+    assert item_name_by_id(srv, stack.item_id) == "minecraft:crying_obsidian" && stack.count == 2
+    assert s8_entity_dim_u8(srv, reward) == 1 && tr_is_tracked(srv, actor.raw, reward)
+    assert !tr_is_tracked(srv, other.raw, reward)
+    let .Some(slot) = srv.entities.slot_by_entity_id(reward) else { assert false; return }
+    {
+        let v = srv.entities.rows.view_of()
+        let i = slot.to_u64()
+        assert (v.y[i] - 155.4899999499321).abs() < 0.00001 && v.vx[i] < 0.0 && v.vy[i] > 0.0
+        assert (v.vx[i] * v.vx[i] + v.vy[i] * v.vy[i] + v.vz[i] * v.vz[i] - 0.09).abs() < 0.00001
+    }
+    barter_reload(mut srv, owner)
+    assert srv.ground_stacks.len() == 1
+    let restored = srv.ground_stacks.keys_view()[0]
+    assert restored != reward && s8_entity_dim_u8(srv, restored) == 1
+    assert tr_is_tracked(srv, actor.raw, restored) && !tr_is_tracked(srv, other.raw, restored)
+    assert !srv.stage8.tracking.item_dims.contains(reward)
+    let .Some(idx) = srv.entities.slot_by_entity_id(restored) else { assert false; return }
+    {
+        let mv = srv.entities.rows.view_of_mut()
+        mv.pickup_delay[idx.to_u64()] = 0
+    }
+    pickup_nearby_items_for_conn(mut srv, other.raw)
+    assert srv.ground_stacks.contains(restored)
+    let .Some(local) = srv.sessions.remove(actor.raw) else { assert false; return }
+    local.x = 4.5
+    srv.sessions.insert(actor.raw, move local)
+    pickup_nearby_items_for_conn(mut srv, actor.raw)
+    assert srv.ground_stacks.is_empty() && !srv.stage8.entity_dims.contains(restored)
+    assert !srv.stage8.tracking.item_dims.contains(restored)
+}
+
+priv fn barter_floor_offer(
+    mut srv: ServerState, hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+) needs { xb_net.NetTransport } {
+    let actor = barter_actor(mut srv, hub, .Nether, 4.5)
+    let id = barter_spawn(mut srv, false)
+    let .Some(gold) = new_item_stack_by_name(srv, BARTER_GOLD, 3) else { assert false; return }
+    let remote = spawn_ground_item(mut srv, 4.5, 154.0, 8.5, 0.0, 0.0, 0.0, xb_menu.clone_stack(gold), 0)
+    let .Some(p) = srv.sessions.remove(actor.raw) else { assert false; return }
+    let local = throw_item(mut srv, p, xb_menu.clone_stack(gold))
+    assert s8_entity_dim_u8(srv, local) == 1 && srv.stage8.pending_dim == 0
+    let .Some(slot) = srv.entities.slot_by_entity_id(local) else { assert false; return }
+    {
+        let mv = srv.entities.rows.view_of_mut()
+        mv.pickup_delay[slot.to_u64()] = 0
+    }
+    p.vitals.gamemode = .Creative
+    p.inventory.slots[xb_menu.SLOT_OFFHAND] = move gold
+    srv.sessions.insert(actor.raw, move p)
+    srv.stage7.gamerules.mob_griefing = false
+    smp_tick_mob_pickup(mut srv)
+    assert srv.stage8.mob_barter.is_empty()
+    srv.stage7.gamerules.mob_griefing = true
+    for _ in 0..10 { smp_tick_mob_pickup(mut srv) }
+    assert srv.ground_stacks.get_view(remote) is .Some(a) && a.count == 3
+    assert srv.ground_stacks.get_view(local) is .Some(b) && b.count == 2
+    assert srv.entities.rows.view_of().item_count[slot.to_u64()] == 2
+    barter_check_gear(srv, id, true)
+    let .Some(row) = srv.stage8.mobs.row_of(id) else { assert false; return }
+    {
+        let hot = srv.stage8.mobs.hot.view_of_mut()
+        hot.hurt_time[row] = 2
+    }
+    smp_tick_piglin_barter(mut srv)
+    assert srv.stage8.mob_barter.is_empty() && srv.ground_stacks.len() == 2
+    barter_check_gear(srv, id, false)
+    {
+        let hot = srv.stage8.mobs.hot.view_of_mut()
+        hot.hurt_time[row] = 0
+    }
+    tr_reconcile_all_now(mut srv)
+    assert handle_stage8_mob_interact(mut srv, actor.raw, id.cast_signed(), 1)
+    assert srv.sessions.get_view(actor.raw) is .Some(user) && user.inventory.slots[xb_menu.SLOT_OFFHAND].count == 3
+    s8_remove_entity_tree(mut srv, id)
+    assert srv.stage8.mob_barter.is_empty()
+}
+
+test "779 barter accepts one ingot and survives suspension without crossing dimensions" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        for ground in [false, true] {
+            let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+            let cfg = ServerConfig.default()
+            cfg.world_seed = 34
+            let srv = ServerState.new_live(move cfg, xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+            let .Ok(bytes) = try std.sys.Fs.read("$root/loot/gameplay/piglin_bartering.json") else { assert false; return }
+            let .Some(loot) = xb_loot.parse_loot_table_json("minecraft:gameplay/piglin_bartering", bytes.view_of()) else { assert false; return }
+            srv.stage7.loot_reg.insert(move loot)
+            srv.stage8.loot_rng = xb_loot.LootRandom.new(34, 34)
+            let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+            let lay = hub.share()
+            provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay) } {
+                if ground { barter_floor_offer(mut srv, hub) }
+                else { barter_customer(mut srv, hub) }
+            }
+            std.sync.Shared.release_mutex(move lay)
+            std.sync.Shared.release_mutex(move hub)
+        }
+    }
+}

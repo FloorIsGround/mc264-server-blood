@@ -1,0 +1,125 @@
+/// A reef chooses a nested placed feature for its material. Finish each
+/// successful block and its decoration before walking the next branch.
+namespace xb_worldgen
+
+priv fn reef_step(p:xb_math.BlockPos,d:i32,sign:i32) -> xb_math.BlockPos {
+    match d {
+        0 => p.offset(0,0,-sign), 1 => p.offset(sign,0,0),
+        2 => p.offset(0,0,sign), 3 => p.offset(-sign,0,0),
+        _ => p.offset(0,sign,0),
+    }
+}
+
+priv fn reef_shuffle(mut dirs:[i32;4],n:i32,mut rng:xb_rng.WorldgenRandom) {
+    let end=n
+    while end>1 {
+        let j=rng.next_int_bounded(end).to_u64()
+        end-=1
+        let old=dirs[end.to_u64()]
+        dirs[end.to_u64()]=dirs[j]
+        dirs[j]=old
+    }
+}
+
+priv fn reef_grow(
+    pack:FeatureDataPack,mut r:Region3x3,p:xb_math.BlockPos,idx:u32,claw:bool,
+    mut rng:xb_rng.WorldgenRandom,seed:i64,depth:i32,
+) -> bool {
+    if claw {
+        if !execute_placed_feature(pack,idx,mut r,p,mut rng,seed,true,depth+1) { return false }
+        let heading=rng.next_int_bounded(4)
+        let limbs=2+rng.next_int_bounded(2)
+        let directions=[heading,(heading+1)&3,(heading+3)&3,0]
+        reef_shuffle(mut directions,3,mut rng)
+        for k in 0i32..limbs {
+            let d=directions[k.to_u64()]
+            let stem=1+rng.next_int_bounded(2)
+            let cur=reef_step(p,d,1)
+            let axis=d
+            let reach=2i32
+            if d!=heading {
+                cur=cur.offset(0,1,0)
+                if rng.next_int_bounded(2)==1 { axis=4 }
+                reach=3
+            }
+            reach+=rng.next_int_bounded(3)
+            for _ in 0i32..stem {
+                if !execute_placed_feature(pack,idx,mut r,cur,mut rng,seed,true,depth+1) { break }
+                cur=reef_step(cur,axis,1)
+            }
+            cur=reef_step(cur,axis,-1).offset(0,1,0)
+            for _ in 0i32..reach {
+                cur=reef_step(cur,heading,1)
+                if !execute_placed_feature(pack,idx,mut r,cur,mut rng,seed,true,depth+1) { break }
+                if rng.next_float()<0.25f32 { cur=cur.offset(0,1,0) }
+            }
+        }
+        return true
+    }
+    let height=rng.next_int_bounded(3)+1
+    for y in 0i32..height {
+        if !execute_placed_feature(pack,idx,mut r,p.offset(0,y,0),mut rng,seed,true,depth+1) { return true }
+    }
+    let count=2+rng.next_int_bounded(3)
+    let directions:[i32;4]=[0,1,2,3]
+    reef_shuffle(mut directions,4,mut rng)
+    for k in 0i32..count {
+        let d=directions[k.to_u64()]
+        let cur=reef_step(p.offset(0,height,0),d,1)
+        let height2=2+rng.next_int_bounded(5)
+        let straight=0i32
+        for step in 0i32..height2 {
+            if !execute_placed_feature(pack,idx,mut r,cur,mut rng,seed,true,depth+1) { break }
+            straight+=1
+            cur=cur.offset(0,1,0)
+            if step==0 || (straight>=2 && rng.next_float()<0.25f32) {
+                cur=reef_step(cur,d,1)
+                straight=0
+            }
+        }
+    }
+    true
+}
+
+priv fn cuboid_positions(
+    mut points:Vec<xb_math.BlockPos>,p:xb_math.BlockPos,arena:IntProviderArena,
+    xz:u32,vertical:u32,edges:bool,inside:bool,mut rng:xb_rng.WorldgenRandom,
+) {
+    let h=std.num.clamp(arena.sample(vertical,mut rng),0,16)
+    let w=std.num.clamp(arena.sample(xz,mut rng),0,16)
+    let d=std.num.clamp(arena.sample(xz,mut rng),0,16)
+    for x in 0i32..w {
+        for y in 0i32..h {
+            for z in 0i32..d {
+                let faces=0i32
+                if x==0 || x+1==w { faces+=1 }
+                if y==0 || y+1==h { faces+=1 }
+                if z==0 || z+1==d { faces+=1 }
+                if (faces>1 && !edges) || (faces==0 && !inside) { continue }
+                points.push(p.offset(x,y,z))
+            }
+        }
+    }
+}
+
+/// Registry tags used as state providers must preserve membership
+/// order. Predicate lookups can still use the sorted state index.
+priv fn tagged_choice(
+    c:std.json.Cursor,mut arena:StateProviderArena,resolver:BlockStateResolver,direction:Option<str>,
+) -> Option<u32> {
+    let .Some(key)=st_opt_str_field(c,"blocks") else { return .None }
+    let .Some((start,n))=arena.ordered_tags.lookup(key) else { return .None }
+    if direction is .Some(facing) && resolver.registry is .Some(reg) {
+        let first=arena.states.len().to_u32()
+        let fields:Map<str,str> = Map.new()
+        fields.insert("facing",facing.clone())
+        for i in start..(start+n) {
+            let id=arena.states[i.to_u64()]
+            let .Some(info)=reg.state_by_id(id) else { return .None }
+            let .Some(b)=reg.block_by_id(info.block_id) else { return .None }
+            arena.states.push(reg.state_from_name_and_props(b.name,fields) ?? id)
+        }
+        return .Some(arena.push_node(.RandomBlock(first,n)))
+    }
+    .Some(arena.push_node(.RandomBlock(start,n)))
+}

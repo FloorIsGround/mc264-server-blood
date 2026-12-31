@@ -1,0 +1,392 @@
+namespace xb_worldgen
+
+// Resolve orientation- and age-specific states before the region workers
+// release the registry. Direction keys refer to the attachment, not air.
+priv fn read_tree_decoration(mut dec: TreeDecoratorDef, c: std.json.Cursor, res: BlockStateResolver) {
+    let values: Map<str, str> = Map.new()
+    match dec.kind {
+        .LeaveVine | .TrunkVine => {
+            let facing: [str] = ["east", "west", "south", "north"]
+            for i in 0..4 {
+                let side: Map<str, str> = Map.new()
+                side.insert(facing[i].clone(), "true")
+                dec.states[i] = res.resolve_with_props("minecraft:vine", side)
+            }
+        },
+        .Cocoa | .ShelfMushroom => {
+            let cocoa = dec.kind == .Cocoa
+            let target = if cocoa { "minecraft:cocoa" } else { "minecraft:shelf_mushroom" }
+            let n = if cocoa { 3u64 } else { 2u64 }
+            let facing: [str] = ["north", "east", "south", "west"]
+            for i in 0..4 {
+                values.insert("facing", facing[i].clone())
+                for age in 0..n {
+                    values.insert("age", "$age")
+                    dec.states[i * n + age] = res.resolve_with_props(target, values)
+                }
+            }
+        },
+        .AttachedToLeaves => {
+            if (ft_cursor_str_or_opt(c, "block_provider") ?? "") != "minecraft:mangrove_propagule" { return }
+            values.insert("hanging", "true")
+            for age in 0..5u64 {
+                values.insert("age", "$age")
+                dec.states[age] = res.resolve_with_props("minecraft:mangrove_propagule", values)
+            }
+            let dx = (try { c.opt_i64("exclusion_radius_xz")? } catch { std.json.Bad { .. } => .None }) ?? 1
+            let dy = (try { c.opt_i64("exclusion_radius_y")? } catch { std.json.Bad { .. } => .None }) ?? 0
+            let n = (try { c.opt_i64("required_empty_blocks")? } catch { std.json.Bad { .. } => .None }) ?? 2
+            dec.radius = std.num.clamp(dx, 0, 16).to_i32()
+            dec.height = std.num.clamp(dy, 0, 16).to_i32()
+            dec.required_empty = std.num.clamp(n, 1, 16).to_i32()
+        },
+        .PaleMoss => {
+            dec.ground_probability = (try { c.f64_or("ground_probability", 0.8)? } catch { std.json.Bad { .. } => 0.8 }).to_f32()
+            dec.trunk_probability = (try { c.f64_or("trunk_probability", 0.4)? } catch { std.json.Bad { .. } => 0.4 }).to_f32()
+            dec.probability = (try { c.f64_or("leaves_probability", 0.15)? } catch { std.json.Bad { .. } => 0.15 }).to_f32()
+            values.insert("tip", "false")
+            dec.states[0] = res.resolve_with_props("minecraft:pale_hanging_moss", values)
+            values.insert("tip", "true")
+            dec.states[1] = res.resolve_with_props("minecraft:pale_hanging_moss", values)
+            dec.states[2] = res.resolve("minecraft:pale_moss_block")
+        },
+        .CreakingHeart => {
+            values.insert("natural", "true")
+            values.insert("creaking_heart_state", "dormant")
+            dec.states[0] = res.resolve_with_props("minecraft:creaking_heart", values)
+        },
+        _ => {},
+    }
+}
+
+// Tree placement can visit a cell more than once. The Java decorators
+// iterate distinct positions in ascending height and preserve the position
+// set's bucket order on each layer. RNG consumption depends on this order.
+@overflow(wrap)
+priv fn tree_position_hash(p: xb_math.BlockPos) -> u32 {
+    let h = ((p.z * 31 + p.y) * 31 + p.x).cast_unsigned()
+    h ^ (h >> 16)
+}
+
+priv fn decorator_order(positions: [xb_math.BlockPos]) -> Vec<xb_math.BlockPos> {
+    tree_set_order(positions, true)
+}
+
+priv fn tree_set_order(positions: [xb_math.BlockPos], by_height: bool) -> Vec<xb_math.BlockPos> {
+    let seen: Set<i64> = Set.new()
+    let ordered = Vec.with_capacity<xb_math.BlockPos>(positions.len())
+    let bottom = 0i32
+    for p in positions {
+        if seen.insert(p.pack_long()) {
+            bottom = std.num.min(bottom, p.y)
+            ordered.push(p)
+        }
+    }
+    let count = ordered.len()
+    if count < 2 { return ordered }
+    let buckets = 16u64
+    while count > (buckets * 3) / 4 { buckets *= 2 }
+    // A 3x3 region fits in 24-bit bucket and insertion indices.
+    let sequence = if crowded_bucket(ordered.view_of(),buckets) { crowded_cells(ordered.view_of()) } else { [] }
+    let keys = Vec.with_capacity<u64>(count)
+    for j in 0..count {
+        let i = if sequence.is_empty() { j } else { sequence[j] }
+        let p = ordered[i]
+        let slot = if sequence.is_empty() { tree_position_hash(p).to_u64() & (buckets - 1) } else { j }
+        let layer = if by_height { (p.y - bottom).to_u64() } else { 0u64 }
+        keys.push((layer << 48) | (slot << 24) | i)
+    }
+    keys.sort()
+    let result = Vec.with_capacity<xb_math.BlockPos>(count)
+    for key in keys { result.push(ordered[key & 0xFFFFFFu64]) }
+    result
+}
+
+priv fn shuffle_tree_positions(mut values: Vec<xb_math.BlockPos>, mut rng: xb_rng.WorldgenRandom) {
+    let count = values.len()
+    while count > 1 {
+        let pick = rng.next_int_bounded(count.to_i32()).to_u64()
+        count -= 1
+        let item = values[count]
+        values[count] = values[pick]
+        values[pick] = item
+    }
+}
+
+priv fn add_tree_decoration(mut r: Region3x3, p: xb_math.BlockPos, state: u32,
+    mut extent: Vec<xb_math.BlockPos>) {
+    if state != 0 && r.is_in_bounds(p.x, p.y, p.z) && r.set_block(p.x, p.y, p.z, state) {
+        extent.push(p)
+    }
+}
+
+priv fn tree_vines(mut r: Region3x3, dec: TreeDecoratorDef, sites: [xb_math.BlockPos],
+    mut extent: Vec<xb_math.BlockPos>, mut rng: xb_rng.WorldgenRandom) {
+    let sides: [(i32, i32); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)]
+    let hanging = dec.kind == .LeaveVine
+    for p in sites {
+        for i in 0..4 {
+            let allow = if hanging { rng.next_float() < dec.probability } else { rng.next_int_bounded(3) != 0 }
+            if !allow { continue }
+            let (dx, dz) = sides[i]
+            let v = p.offset(dx, 0, dz)
+            let length = if hanging { 5i32 } else { 1i32 }
+            for dy in 0..length {
+                if !r.is_air(v.x, v.y - dy, v.z) { break }
+                add_tree_decoration(mut r, v.offset(0, -dy, 0), dec.states[i], mut extent)
+            }
+        }
+    }
+}
+
+priv fn is_shelf(dec: TreeDecoratorDef, state: u32) -> bool {
+    for i in 0..8 { if dec.states[i] == state { return true } }
+    false
+}
+
+// The four horizontal samples test the support's direction. Cocoa grows
+// against the log. Shelf caps face out and use two perpendicular sides.
+priv fn trunk_fruit(mut r: Region3x3, dec: TreeDecoratorDef, sites: [xb_math.BlockPos],
+    mut extent: Vec<xb_math.BlockPos>, mut rng: xb_rng.WorldgenRandom) {
+    if rng.next_float() >= dec.probability || sites.is_empty() { return }
+    let cocoa = dec.kind == .Cocoa
+    let end = sites[sites.len() - 1]
+    let fallen = !cocoa && sites[0].y == end.y
+    let start = if cocoa { 0u64 } else if fallen {
+        if sites[0].x != end.x { 0u64 } else { 1u64 }
+    } else { rng.next_int_bounded(4).to_u64() }
+    let count = if cocoa { 4u64 } else { 2u64 }
+    let dirs: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)]
+    for p in sites {
+        let height = p.y - sites[0].y
+        if cocoa && height > 2 { break }
+        if !cocoa && !fallen && (height < 1 || height > 4) { continue }
+        for i in 0..count {
+            if rng.next_float() > 0.25f32 { continue }
+            let face = (start + (if fallen { i * 2 } else { i })) & 3
+            let (dx, dz) = dirs[if cocoa { (face + 2) & 3 } else { face }]
+            let v = p.offset(dx, 0, dz)
+            if cocoa {
+                if !r.is_air(v.x, v.y, v.z) { continue }
+            } else {
+                if !r.is_replaceable_state(r.get_block(v.x, v.y, v.z)) || r.is_water(v.x, v.y, v.z) { continue }
+                let blocked = false
+                for (sx, sz) in dirs {
+                    if r.is_water(v.x + sx, v.y, v.z + sz) { blocked = true; break }
+                    if fallen && (is_shelf(dec, r.get_block(v.x + sx, v.y, v.z + sz)) ||
+                        is_shelf(dec, r.get_block(p.x + sx, p.y, p.z + sz))) { blocked = true; break }
+                }
+                if !fallen && is_shelf(dec, r.get_block(v.x, v.y - 1, v.z)) { continue }
+                if blocked { continue }
+            }
+            let ages = if cocoa { 3i32 } else { 2i32 }
+            let id = face * ages.to_u64() + rng.next_int_bounded(ages).to_u64()
+            add_tree_decoration(mut r, v, dec.states[id], mut extent)
+            if !cocoa && !fallen { break }
+        }
+    }
+}
+
+priv fn hang_propagules(mut r: Region3x3, dec: TreeDecoratorDef, mut sites: Vec<xb_math.BlockPos>,
+    mut extent: Vec<xb_math.BlockPos>, mut rng: xb_rng.WorldgenRandom) {
+    if dec.states[0] == 0 { return }
+    shuffle_tree_positions(mut sites, mut rng)
+    let placed: Vec<xb_math.BlockPos> = []
+    for site in sites {
+        // The supplied provider samples its single downward direction too.
+        let _ = rng.next_int_bounded(1)
+        let p = site.offset(0, -1, 0)
+        let clear = true
+        for other in placed {
+            if (p.x - other.x).abs() <= dec.radius && (p.z - other.z).abs() <= dec.radius &&
+                (p.y - other.y).abs() <= dec.height { clear = false; break }
+        }
+        if !clear || rng.next_float() >= dec.probability { continue }
+        for dy in 0..dec.required_empty {
+            if !r.is_air(p.x, p.y - dy, p.z) { clear = false; break }
+        }
+        if !clear { continue }
+        placed.push(p)
+        add_tree_decoration(mut r, p, dec.states[rng.next_int_bounded(5).to_u64()], mut extent)
+    }
+}
+
+// A compact per-state table keeps shape and tag lookups off the worker
+// path. Use the supplied log tag in preference to the fallback subset.
+priv const PALE_LOG: u8 = 1
+priv const MOSS_SOIL: u8 = 2
+priv const MOSS_FACE: u8 = 4
+priv const MOSS_CLEAR: u8 = 8
+priv const MOSS_CARPET: u8 = 16
+
+priv fn pale_tree_rules(mut arena: StateProviderArena, resolver: BlockStateResolver, tags: BlockTagTable) {
+    let .Some(reg) = resolver.registry else { return }
+    let .Some(soil) = tags.find_tag("minecraft:moss_replaceable") else { return }
+    let .Some(carpet) = reg.block_by_name("minecraft:pale_moss_carpet") else { return }
+    let logs = 0u32
+    for i in 0..tags.tag_names.len() {
+        if tags.tag_names[i] == "minecraft:logs" { logs = i.to_u32() }
+    }
+    let flags = Vec.filled<u8>(reg.state_count(), 0)
+    for i in 0..reg.block_count() {
+        let .Some(b) = reg.block_by_id(i.to_u32()) else { continue }
+        let bits = 0u8
+        if tags.contains_id(logs, b.default_state_id) { bits |= PALE_LOG }
+        if tags.contains_id(soil, b.default_state_id) { bits |= MOSS_SOIL }
+        for id in b.min_state_id..=b.max_state_id {
+            let ix = id.to_u64()
+            let mask = bits
+            if id>=carpet.min_state_id && id<=carpet.max_state_id { mask |= MOSS_CARPET }
+            for shape in reg.shapes.boxes(id) {
+                if shape.min_x <= 0.0 && shape.min_y <= 0.0 && shape.min_z <= 0.0 &&
+                    shape.max_x >= 1.0 && shape.max_y >= 1.0 && shape.max_z >= 1.0 {
+                    mask |= MOSS_FACE
+                    break
+                }
+            }
+            if reg.states[ix].replaceable { mask |= MOSS_CLEAR }
+            flags[ix] = mask
+        }
+    }
+    // Encode four wall sides as ternary digits and the bottom flag in
+    // a second bank. Derive all state IDs from the supplied registry.
+    let states = Vec.filled<u32>(162, 0)
+    for id in carpet.min_state_id..=carpet.max_state_id {
+        let .Some(props) = reg.state_props(id) else { continue }
+        let key = 0u64
+        for entry in props {
+            let step: u64 = match entry.0 {
+                "north" => 1, "east" => 3, "south" => 9, "west" => 27, _ => 0,
+            }
+            if entry.1 == "low" { key += step }
+            if entry.1 == "tall" { key += 2 * step }
+            if entry.0 == "bottom" && entry.1 == "false" { key += 81 }
+        }
+        states[key] = id
+    }
+    arena.pale_rules = move flags
+    arena.pale_carpet = move states
+}
+
+priv fn moss_check(arena: StateProviderArena, state: u32, mask: u8) -> bool {
+    state.to_u64() < arena.pale_rules.len() && (arena.pale_rules[state.to_u64()] & mask) != 0
+}
+
+// Moss carpets draw topper sides from WorldGenRegion.getRandom().
+// Advancing the feature stream here would change every subsequent vine,
+// tuft and tree. A standalone test level can share its supplied stream.
+priv fn carpet_side(mut r: Region3x3, mut rng: xb_rng.WorldgenRandom) -> bool {
+    let .Some(seed) = r.decoration_origin else { return rng.next_bool() }
+    let local = std.mem.replace(mut r.local_random,.None) ?? {
+        let root = xb_rng.RandomSource.xoroshiro(seed)
+        let group = root.fork_positional().from_hash_of("minecraft:worldgen_region_random")
+        group.fork_positional().at(r.center_cx*16,0,r.center_cz*16)
+    }
+    let value = local.next_bool()
+    r.local_random = .Some(local)
+    value
+}
+
+priv fn spread_moss_carpet(mut r: Region3x3, p: xb_math.BlockPos, arena: StateProviderArena,
+    mut rng: xb_rng.WorldgenRandom) {
+    if arena.pale_carpet.len() != 162 { return }
+    let base = 0u64
+    let top = 0u64
+    let step = 1u64
+    let above = r.get_block(p.x, p.y + 1, p.z)
+    let clear = r.resolver.is_air(above) || moss_check(arena, above, MOSS_CLEAR)
+    let dirs: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)]
+    for (dx, dz) in dirs {
+        let x = p.x + dx
+        let z = p.z + dz
+        if moss_check(arena, r.get_block(x, p.y, z), MOSS_FACE) {
+            base += step
+            if clear && moss_check(arena, r.get_block(x, p.y + 1, z), MOSS_FACE) && carpet_side(mut r,mut rng) {
+                base += step
+                top += step
+            }
+        }
+        step *= 3
+    }
+    let _ = r.set_block(p.x, p.y, p.z, arena.pale_carpet[base])
+    if top > 0 { let _ = r.set_block(p.x, p.y + 1, p.z, arena.pale_carpet[81 + top]) }
+}
+
+// The supplied pale_moss_patch is a one-deep floor patch with independent
+// radii. Resolve the ground first, then its weighted vegetation in set order.
+priv fn pale_soil(mut r: Region3x3, origin: xb_math.BlockPos, block: u32,
+    arena: StateProviderArena, mut rng: xb_rng.WorldgenRandom) {
+    if arena.pale_rules.is_empty() { return }
+    let rx = 3 + rng.next_int_bounded(3)
+    let rz = 3 + rng.next_int_bounded(3)
+    let soil: Vec<xb_math.BlockPos> = []
+    for dx in (-rx)..=rx {
+        for dz in (-rz)..=rz {
+            let edge_x = dx.abs() == rx
+            let edge_z = dz.abs() == rz
+            if edge_x && edge_z { continue }
+            if (edge_x || edge_z) && rng.next_float() > 0.75f32 { continue }
+            let x = origin.x + dx
+            let z = origin.z + dz
+            let y = origin.y
+            for _ in 0..5 {
+                if !r.is_air(x, y, z) { break }
+                y -= 1
+            }
+            for _ in 0..5 {
+                if r.is_air(x, y, z) { break }
+                y += 1
+            }
+            if !r.is_air(x, y, z) || !r.is_in_bounds(x, y - 1, z) { continue }
+            let ground = r.get_block(x, y - 1, z)
+            if !moss_check(arena, ground, MOSS_SOIL) || !moss_check(arena, ground, MOSS_FACE) { continue }
+            let _ = r.set_block(x, y - 1, z, block)
+            soil.push(xb_math.BlockPos.new(x, y - 1, z))
+        }
+    }
+    let cells = tree_set_order(soil.view_of(), false)
+    for ground in cells {
+        if rng.next_float() >= 0.3f32 { continue }
+        let p = ground.offset(0, 1, 0)
+        if r.inspect { inspect_plant(mut r,p,rng.count,4) }
+        let sample = rng.next_int_bounded(60)
+        if sample < 25 {
+            spread_moss_carpet(mut r, p, arena, mut rng)
+        } else if sample < 50 {
+            let _ = r.set_block(p.x, p.y, p.z, r.resolver.short_grass)
+        } else if r.is_air(p.x, p.y + 1, p.z) && p.y + 1 < r.max_y {
+            let _ = r.set_block(p.x, p.y, p.z, r.resolver.tall_grass)
+            let _ = r.set_block(p.x, p.y + 1, p.z, r.resolver.tall_grass_upper)
+        }
+    }
+}
+
+priv fn hanging_moss(mut r: Region3x3, dec: TreeDecoratorDef, anchors: [xb_math.BlockPos],
+    chance: f32, mut extent: Vec<xb_math.BlockPos>, mut rng: xb_rng.WorldgenRandom) {
+    for p in anchors {
+        if rng.next_float() >= chance || !r.is_air(p.x, p.y - 1, p.z) { continue }
+        let y = p.y - 1
+        while y > r.min_y && r.is_air(p.x, y - 1, p.z) && rng.next_float() >= 0.5f32 {
+            add_tree_decoration(mut r, xb_math.BlockPos.new(p.x, y, p.z), dec.states[0], mut extent)
+            y -= 1
+        }
+        add_tree_decoration(mut r, xb_math.BlockPos.new(p.x, y, p.z), dec.states[1], mut extent)
+    }
+}
+
+priv fn pale_heart(mut r: Region3x3, dec: TreeDecoratorDef, arena: StateProviderArena,
+    mut stems: Vec<xb_math.BlockPos>, mut extent: Vec<xb_math.BlockPos>, mut rng: xb_rng.WorldgenRandom) {
+    if stems.is_empty() || rng.next_float() >= dec.probability { return }
+    shuffle_tree_positions(mut stems, mut rng)
+    let dirs: [(i32, i32, i32); 6] = [(0, -1, 0), (0, 1, 0), (0, 0, -1), (0, 0, 1), (-1, 0, 0), (1, 0, 0)]
+    for p in stems {
+        let enclosed = true
+        for (dx, dy, dz) in dirs {
+            if !moss_check(arena, r.get_block(p.x + dx, p.y + dy, p.z + dz), PALE_LOG) { enclosed = false; break }
+        }
+        if enclosed {
+            add_tree_decoration(mut r, p, dec.states[0], mut extent)
+            return
+        }
+    }
+}

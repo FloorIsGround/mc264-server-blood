@@ -1,0 +1,59 @@
+namespace xb_server
+
+// A chest that has generated its loot must never regain its seed after
+// a dimension save. Exercise two rewrites and then removal of the block.
+test "secondary region merge retains extra data without restoring old loot or removed chests" {
+    provide { std.sys.MemFs } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let root = "/chest-update"
+        let .Ok(store) = try xb_anvil.AnvilWorldStore.open(root) else { assert false; return }
+        srv.anvil = .Some(move store)
+        let .Ok(layout) = try xb_anvil.WorldLayout.resolve(root) else { assert false; return }
+        let p = xb_math.BlockPos.new(-37, 53, -169)
+        let cp = p.chunk_pos()
+        for dim in [xb_survival.SurvivalDim.Nether, .TheEnd] {
+            let dirs = layout.dim_dirs(pb_dim_code(dim))
+            let col = xb_world_core.ChunkColumn.empty(cp, 0, 16, 0)
+            let _ = col.set_block(11, p.y, 7, 1)
+            let tag = xb_nbt.NbtCompound.new()
+            tag.put_str("id", "minecraft:chest")
+            tag.put_int("x", p.x)
+            tag.put_int("y", p.y)
+            tag.put_int("z", p.z)
+            tag.put_str("LootTable", "minecraft:chests/nether_bridge")
+            tag.put_long("LootTableSeed", -3257820146847999176i64)
+            tag.put_str("foreign_note", "keep me")
+            let tags: Vec<xb_nbt.NbtCompound> = [move tag]
+            let nbt = xb_anvil.encode_chunk_nbt(col, .None, 9, 1, xb_anvil.DEFAULT_CHUNK_STATUS,
+                tags.view_of(), .None, srv.biome_names.view_of())
+            assert (try xb_anvil.write_region_chunk_nbt(dirs.region_dir, cp, "", nbt, 1, xb_anvil.CODEC_ZLIB)).is_ok()
+            for cycle in 0..3 {
+                assert persistence_load_dim_chunk(mut srv, dim, cp)
+                assert dim_enter(mut srv, dim)
+                let .Some(.Chest(chest)) = srv.stage6.block_entities.remove(p) else { assert false; return }
+                assert chest.extra.contains("LootTableSeed") == (cycle == 0)
+                assert chest.extra.contains("LootTable") == (cycle == 0)
+                assert chest.extra.get_str("foreign_note") == .Some("keep me")
+                if cycle < 2 {
+                    let _ = chest.extra.remove("LootTableSeed")
+                    let _ = chest.extra.remove("LootTable")
+                    srv.stage6.block_entities.insert(p, .Chest(move chest))
+                } else {
+                    assert srv.world.set_block_checked(p, 0)
+                }
+                stage6_mark_chunk_dirty(mut srv, cp)
+                dim_leave(mut srv)
+                let .Ok(count) = persistence_save_dimension_chunks(mut srv) else { assert false; return }
+                assert count == 1
+                assert dim_enter(mut srv, dim)
+                let _ = srv.world.unload_chunk(cp)
+                stage6_unload_chunk(mut srv, cp)
+                dim_leave(mut srv)
+            }
+            assert persistence_load_dim_chunk(mut srv, dim, cp)
+            assert dim_enter(mut srv, dim)
+            assert srv.stage6.block_entities.get_view(p).is_none()
+            dim_leave(mut srv)
+        }
+    }
+}

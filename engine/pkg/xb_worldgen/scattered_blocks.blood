@@ -1,0 +1,319 @@
+/// Native placement of shipwrecks, clustered ocean ruins and buried
+/// treasure. Terrain snapshots stay immutable. A group may span several
+/// owners, but each piece emits blocks only to the current owner.
+namespace xb_worldgen
+
+priv const SCATTER_LIMIT: u64 = 128
+
+priv fn scatter_cached(
+    data: VanillaPipelineData, mut scratch: VanillaChunkScratch, cache: view std.sync.Mutex<TerrainMemo>,
+    at: xb_math.ChunkPos, group: u64,
+) -> Option<ScatterLayout> {
+    let key = settlement_key(at,group)
+    let hit = cache.with { mut m => m.sites.get_cloned(key) }
+    if hit is .Some(value) { return move value }
+    let plan = scatter_choose(data,mut scratch,at,group)
+    cache.with { mut m =>
+        if !m.sites.contains(key) {
+            if m.sites.len()>=SCATTER_LIMIT && m.site_keys.pop_front() is .Some(old) {
+                let _ = m.sites.remove(old)
+            }
+            m.site_keys.push_back(key)
+            m.sites.insert(key,plan.clone())
+        }
+    }
+    plan
+}
+
+// The ship's survey window is unrotated. A rotated bow can be a
+// different chunk from the far survey row, so read the fixed terrain
+// maps directly instead of treating a missing row as an ocean trench.
+priv fn ship_level(
+    data: VanillaPipelineData, mut scratch: VanillaChunkScratch, cache: view std.sync.Mutex<TerrainMemo>,
+    ship: ScatterPart, beach: bool,
+) -> i32 {
+    let q = ship.pos.chunk_pos()
+    let size = data.feature_pack.scattered.shapes[ship.id].extent
+    let lowest = 320i32
+    let sum = 0i32
+    for dz in 0..=(size.z>>4) {
+        for dx in 0..=(size.x>>4) {
+            let key = xb_math.ChunkPos.new(q.x+dx,q.z+dz).pack_long()
+            let found: Option<FrozenLevels> = cache.with { mut m =>
+                if m.terrain.get_view(key) is .Some(col) { .Some(col.levels) } else { .None }
+            }
+            let maps = found ?? bare_column(data,data.structure_state.level_seed,.Overworld,
+                mut scratch,cache,q.x+dx,q.z+dz).levels
+            for z in 0i32..=std.num.min(15,size.z-16*dz) {
+                for x in 0i32..=std.num.min(15,size.x-16*dx) {
+                    let idx = (z*16+x).to_u64()
+                    let h = if beach { maps.surface[idx] } else { maps.floor[idx] }
+                    let y = h.to_i32()-64
+                    sum+=y
+                    lowest = std.num.min(lowest,y)
+                }
+            }
+        }
+    }
+    if beach { lowest-(size.y+1)/2 } else { sum/((size.x+1)*(size.z+1)) }
+}
+
+priv fn scatter_near(
+    data: VanillaPipelineData, mut scratch: VanillaChunkScratch, cache: view std.sync.Mutex<TerrainMemo>,
+    cx: i32, cz: i32,
+) -> Vec<ScatterLayout> {
+    let lib = data.feature_pack.scattered
+    let results: Vec<ScatterLayout> = []
+    if lib.groups.is_empty() { return results }
+    let state = data.structure_state
+    for family in [SITE_TREASURE,SITE_DESERT,SITE_IGLOO,SITE_JUNGLE,SITE_MANSION,SITE_MONUMENT,SITE_RUINS,SITE_PORTAL,SITE_SHIPS,SITE_HUT,SITE_END_CITY] {
+        if (data.settings_id=="minecraft:end")!=(family==SITE_END_CITY) { continue }
+        if data.settings_id=="minecraft:nether" && family!=SITE_PORTAL { continue }
+        let .Some(idx) = state.set_index_by_id.get_cloned(lib.groups[family]) else { continue }
+        let .RandomSpread(grid) = state.sets[idx].placement else { continue }
+        if grid.spacing<=0 { continue }
+        let reach = if family==SITE_END_CITY { 8i32 } else if family==SITE_MANSION { 7i32 } else if family==SITE_SHIPS || family==SITE_PORTAL || family==SITE_MONUMENT { 2i32 } else if family==SITE_RUINS { 3i32 } else if family==SITE_IGLOO || family==SITE_DESERT { 1i32 } else { 0i32 }
+        for gx in st_floor_div_i32(cx-reach,grid.spacing)..=st_floor_div_i32(cx+reach,grid.spacing) {
+            for gz in st_floor_div_i32(cz-reach,grid.spacing)..=st_floor_div_i32(cz+reach,grid.spacing) {
+                let p = grid.potential_chunk_in_grid(state.level_seed,gx,gz)
+                if (p.x-cx).abs()>reach || (p.z-cz).abs()>reach || !state.is_structure_chunk_at(idx,p.x,p.z) { continue }
+                let .Some(plan) = scatter_cached(data,mut scratch,cache,p,family) else { continue }
+                let out = ScatterLayout { kind:plan.kind, center:plan.center }
+                for piece in plan.pieces {
+                    if !piece.box.is_close_to_chunk(cx,cz,0) { continue }
+                    let local = piece
+                    if family==SITE_DESERT {
+                        let start = ship_first(cache,local.box)
+                        let source = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(0))
+                        let deco = source.set_decoration_seed(state.level_seed,start.x*16,start.z*16)
+                        source.set_feature_seed(deco,lib.variants[plan.kind].index,4)
+                        local.survey = source.next_int_bounded(3)
+                    }
+                    if family==SITE_SHIPS {
+                        let shore = lib.variants[plan.kind].id=="minecraft:shipwreck_beached"
+                        local.survey = ship_level(data,mut scratch,cache,local,shore)
+                        if shore {
+                            let start = ship_first(cache,local.box)
+                            local.first = start.x==cx && start.z==cz
+                            let source = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(0))
+                            let deco = source.set_decoration_seed(state.level_seed,start.x*16,start.z*16)
+                            source.set_feature_seed(deco,lib.variants[plan.kind].index,4)
+                            local.survey -= source.next_int_bounded(3)
+                        }
+                    }
+                    if family==SITE_MONUMENT { out.chambers=plan.chambers.clone() }
+                    out.pieces.push(local)
+                }
+                if !out.pieces.is_empty() { results.push(move out) }
+            }
+        }
+    }
+    results
+}
+
+priv fn scatter_wet(r:Region3x3,state:u32) -> bool {
+    state==r.resolver.blocks.water || (state!=r.resolver.blocks.lava &&
+        state.to_u64()<r.resolver.tree_categories.len() && (r.resolver.tree_categories[state.to_u64()] & 8)!=0)
+}
+
+// On a steep seabed, lower the whole ruin only when enough of its
+// footprint would otherwise overhang a drop of more than two blocks.
+priv fn ruin_level(r:Region3x3, part:ScatterPart, tags:BlockTagTable) -> i32 {
+    let ice = tags.find_tag("minecraft:ice") ?? 0xffffffffu32
+    let h = r.get_heightmap(.OceanFloorWg,part.pos.x,part.pos.z)
+    let low = h-1
+    let gaps = 0i32
+    let b = part.box
+    for z in b.min_z..=b.max_z {
+        for x in b.min_x..=b.max_x {
+            let y = h-1
+            while y>r.min_y+1 {
+                let st = r.get_block(x,y,z)
+                if !r.resolver.is_air(st) && !scatter_wet(r,st) && !tags.contains_id(ice,st) { break }
+                y-=1
+            }
+            if y<h-3 { gaps+=1 }
+            low = std.num.min(low,y)
+        }
+    }
+    if low<h-3 && gaps>b.max_x-b.min_x-2 { low+1 } else { h }
+}
+
+priv fn treasure_open(r:Region3x3,st:u32) -> bool {
+    r.resolver.is_air(st) || st==r.resolver.blocks.water || st==r.resolver.blocks.lava
+}
+
+priv fn buried_box(mut r:Region3x3, p:xb_math.BlockPos, mut rng:xb_rng.WorldgenRandom) {
+    let y = r.get_heightmap(.OceanFloorWg,p.x,p.z)
+    while y>r.min_y {
+        let base = r.get_block(p.x,y-1,p.z)
+        if base!=r.resolver.blocks.sandstone && base!=r.resolver.blocks.stone &&
+           base!=r.resolver.andesite && base!=r.resolver.granite && base!=r.resolver.diorite {
+            y-=1
+            continue
+        }
+        let here = r.get_block(p.x,y,p.z)
+        let fill = if treasure_open(r,here) { r.resolver.blocks.sand } else { here }
+        let pos = xb_math.BlockPos.new(p.x,y,p.z)
+        let mask = 0u32
+        for i in 0u8..6u8 {
+            let q = sc_side(pos,i)
+            let state = r.get_block(q.x,q.y,q.z)
+            if treasure_open(r,state) {
+                let empty = treasure_open(r,r.get_block(q.x,q.y-1,q.z))
+                state = if i!=1 && empty { base } else { fill }
+                let _ = r.set_block(q.x,q.y,q.z,state)
+            }
+            if i>=2 && state.to_u64()<r.resolver.tree_categories.len() &&
+               (r.resolver.tree_categories[state.to_u64()] & 32)!=0 { mask |= 1u32 << (i-2).to_u32() }
+        }
+        let box = r.resolver.dungeon_faces[fort_facing_index(mask)]
+        let _ = r.set_block(p.x,y,p.z,box)
+        r.dungeon_markers.push(.Loot(pos,box,rng.next_long(),"minecraft:chests/buried_treasure"))
+        return
+    }
+}
+
+@derive(Copy)
+priv struct ScatterPixel {
+    p: xb_math.BlockPos,
+    state: u32,
+    label: u64,
+    filled: u32 = 0,
+}
+
+priv fn scatter_pixels(
+    r:Region3x3, lib:ScatterPack, part:ScatterPart, height:i32, retain_water:bool,
+    mut signs:Vec<ScatterPixel>,
+) -> Vec<ScatterPixel> {
+    let dy = height-part.pos.y
+    let shape = lib.shapes[part.id]
+    let roll = xb_rng.LegacyRandom.new(xb_rng.block_seed(part.pos.x,height,part.pos.z))
+    let tab = shape.palettes[roll.next_int_bounded(shape.palettes.len().to_i32()).to_u64()]
+    let turn = 8*part.flip+part.turn.to_index().to_u64()
+    let pixels: Vec<ScatterPixel> = []
+    for k in 0..(shape.runs.len()/2) {
+        let run = shape.runs[k*2]
+        let key = shape.runs[k*2+1]
+        let palette = lib.states[tab[(key&65535).to_u64()].to_u64()]
+        let label = (key>>16).to_u64()
+        let x = (run>>6)&63
+        let y = ((run>>12)&63)+dy
+        let z = run&63
+        for i in 0..=(run>>18) {
+            let point = xb_math.BlockPos.new(if part.flip==2 { -x } else { x },y,
+                if part.flip==1 { -(z+i) } else { z+i })
+            let p = bast_transform(part.base,part.turn,point)
+            if label!=0 && !lib.labels[label].starts_with("minecraft:") && !lib.labels[label].starts_with("{") {
+                signs.push(ScatterPixel { p,state:palette[turn].to_u32(),label })
+                continue
+            }
+            if part.integrity<1.0f32 {
+                let chance = xb_rng.LegacyRandom.new(xb_rng.block_seed(p.x,p.y,p.z))
+                if chance.next_float()>part.integrity { continue }
+            }
+            let wet = retain_water && scatter_wet(r,r.get_block(p.x,p.y,p.z))
+            let state = palette[if wet { turn+4 } else { turn }].to_u32()
+            let filled = if retain_water { palette[turn+4].to_u32() } else { 0u32 }
+            pixels.push(ScatterPixel { p,state,label,filled })
+        }
+    }
+    pixels
+}
+
+priv fn ruin_archaeology(
+    r:Region3x3, lib:ScatterPack, pos:xb_math.BlockPos, seed:i64, warm:bool, mut rows:Vec<ScatterPixel>,
+) {
+    let source = xb_rng.LegacyRandom.new(seed)
+    let rng = xb_rng.WorldgenRandom.new(source.fork_positional().at(pos.x,pos.y,pos.z))
+    let target = if warm { r.resolver.blocks.sand } else { r.resolver.blocks.gravel }
+    let replace = if warm { lib.sand } else { lib.gravel }
+    let order = bast_order(mut rng,rows.len())
+    let n = 0i32
+    for i in order {
+        if rows[i].state!=target { continue }
+        rows[i].state = replace
+        rows[i].filled = 0
+        n+=1
+        if n==5 { break }
+    }
+}
+
+priv fn scatter_owns(r:Region3x3,p:xb_math.BlockPos) -> bool {
+    (p.x >> 4) == r.center_cx && (p.z >> 4) == r.center_cz && p.y>=r.min_y && p.y<r.max_y
+}
+
+priv fn coastal_draw(
+    mut r:Region3x3, pack:FeatureDataPack, layout:ScatterLayout, seed:i64, decoration:i64,
+) {
+    let lib = pack.scattered
+    let kind = lib.variants[layout.kind]
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(0))
+    rng.set_feature_seed(decoration,kind.index,kind.step)
+    if kind.group==SITE_MONUMENT { sea_draw(mut r,lib.monument,layout,mut rng); return }
+    if kind.group==SITE_MANSION { manor_draw(mut r,pack,layout,seed,mut rng); return }
+    for part in layout.pieces {
+        if kind.group>=SITE_HUT && kind.group<=SITE_JUNGLE {
+            temple_draw(mut r,pack,part,kind.group,seed,mut rng)
+            continue
+        }
+        if kind.group==SITE_END_CITY { city_draw(mut r,pack,part,mut rng); continue }
+        if kind.group==SITE_IGLOO { igloo_draw(mut r,pack,part,mut rng); continue }
+        if kind.group==SITE_PORTAL { portal_draw(mut r,pack,part,mut rng); continue }
+        if kind.group==SITE_TREASURE { buried_box(mut r,part.base,mut rng); continue }
+        let height = if kind.group==SITE_RUINS { ruin_level(r,part,pack.tags) }
+            else { part.survey }
+        if part.first { let _ = rng.next_int_bounded(3) }
+        let signs: Vec<ScatterPixel> = []
+        let rows = scatter_pixels(r,lib,part,height,true,mut signs)
+        if kind.group==SITE_RUINS {
+            let warm = kind.id=="minecraft:ocean_ruin_warm"
+            ruin_archaeology(r,lib,xb_math.BlockPos.new(part.pos.x,height,part.pos.z),seed,warm,mut rows)
+        }
+        for cell in rows {
+            let p = cell.p
+            if !scatter_owns(r,p) { continue }
+            let _ = r.set_block(p.x,p.y,p.z,cell.state)
+            if cell.state==lib.gravel || cell.state==lib.sand {
+                let table = if cell.state==lib.sand { "minecraft:archaeology/ocean_ruin_warm" }
+                    else { "minecraft:archaeology/ocean_ruin_cold" }
+                let brush = xb_rng.LegacyRandom.new(xb_rng.block_seed(p.x,p.y,p.z))
+                r.dungeon_markers.push(.Loot(p,cell.state,brush.next_long(),table.clone()))
+            }
+            // A template container is initialized before its data marker
+            // assigns the named loot table.
+            if kind.group==SITE_SHIPS && cell.state>=lib.chest_min && cell.state<=lib.chest_max {
+                let _ = rng.next_long()
+            }
+        }
+        fill_template_water(mut r,rows.view_of(),false)
+        template_edges(mut r,pack,rows.view_of(),false)
+        for sign in signs {
+            let p = sign.p
+            if !scatter_owns(r,p) { continue }
+            let role = lib.labels[sign.label]
+            if role=="drowned" {
+                // The marker only replaces a block when the resident can
+                // spawn. In Peaceful a ruin can retain an intact gravel bed.
+                if r.peaceful { continue }
+                r.locals.push(scatter_resident(p,RESIDENT_DROWNED))
+                let state = if p.y>63 { r.resolver.blocks.air } else { r.resolver.blocks.water }
+                let _ = r.set_block(p.x,p.y,p.z,state)
+            } else if role=="chest" {
+                let state = if scatter_wet(r,r.get_block(p.x,p.y,p.z)) { lib.wet_chest } else { r.resolver.blocks.chest }
+                let _ = r.set_block(p.x,p.y,p.z,state)
+                let table = if part.large { "minecraft:chests/underwater_ruin_big" } else { "minecraft:chests/underwater_ruin_small" }
+                r.dungeon_markers.push(.Loot(p,state,rng.next_long(),table.clone()))
+            } else {
+                let key = match role {
+                    "supply_chest" => "minecraft:chests/shipwreck_supply",
+                    "map_chest" => "minecraft:chests/shipwreck_map",
+                    "treasure_chest" => "minecraft:chests/shipwreck_treasure",
+                    _ => { continue },
+                }
+                let at = p.offset(0,-1,0)
+                r.dungeon_markers.push(.Loot(at,r.get_block(at.x,at.y,at.z),rng.next_long(),key.clone()))
+            }
+        }
+    }
+}

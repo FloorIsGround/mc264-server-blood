@@ -1,0 +1,145 @@
+namespace xb_server
+
+test "779 mining saves the active and released targets, stages and frozen time" {
+    provide { std.sys.MemFs } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.tick = 41u64
+        srv.frozen_stream_ticks = 8u64
+        let id = 27u64
+        let conn = xb_net.ConnId { raw: id }
+        let pos = xb_math.BlockPos.new(-1, 75, -12)
+        let s = Session.new(conn, "loopback")
+        s.phase = .Play
+        s.name = "Miner"
+        s.loaded = true
+        s.dig_active = true
+        s.vitals.recovery_phase = 18u8
+        s.dig_start_tick = 48u64
+        s.dig_dim = 1u8
+        s.dig_x = 17
+        s.dig_y = 66
+        s.dig_z = 15
+        s.dig_stage = 1
+        s.released_block = .Some(ReleasedBlock { pos, dim: 1u8, started: 39u64, stage: 6 })
+        let _ = srv.play_conns.insert(id)
+        srv.sessions.insert(id, move s)
+        let handoff = xb_net.ReactorHandoff {
+            listener_fd: 20, bound_port: 25565, next_id: 28,
+            conns: [xb_net.HandoffConn {
+                conn_id: id, fd: 21, peer: "loopback", compression_threshold: -1,
+                unread_inbound: [], unsent_outbound: [],
+            }],
+        }
+        let bytes = encode_hot_snapshot(mut srv, handoff)?
+        let back = ServerState.minimal(ServerConfig.default())
+        let fds: Map<u64, i32> = Map.new()
+        fds.insert(id, 27)
+        let adopted = restore_hot_snapshot(mut back, bytes.view_of(), fds, 28)?
+        assert adopted.conns.len() == 1 && adopted.conns[0].conn_id == id
+        let .Some(after) = back.sessions.get_view(id) else { assert false; return }
+        assert after.dig_active && after.dig_stage == 1 && after.dig_dim == 1u8 && after.dig_x == 17
+        assert after.vitals.recovery_phase == 18u8
+        assert mining_elapsed(back, after.dig_start_tick) == 2u64
+        let .Some(job) = after.released_block else { assert false; return }
+        assert job.pos == pos && job.dim == 1u8 && job.stage == 6 && mining_elapsed(back, job.started) == 11u64
+    }
+}
+
+priv fn mine_one_tick(mut srv: ServerState, cid: xb_net.ConnId)
+    needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let .Some(player) = srv.sessions.remove(cid.raw) else { assert false; return }
+    let .Some(next) = tick_mining(mut srv, move player) else { assert false; return }
+    srv.sessions.insert(cid.raw, move next)
+}
+
+test "779 mining enforces the release fraction, position and eligibility on delayed completion" {
+    let minimum = ServerState.minimal(ServerConfig.default())
+    let basic = Session.new(xb_net.ConnId { raw: 5 }, "loopback")
+    basic.x = 0.5
+    basic.y = 65.0
+    basic.z = 0.5
+    basic.vitals.gamemode = .Survival
+    assert mining_in_reach(minimum, basic, xb_math.BlockPos.new(5, 66, 0))
+    assert !mining_in_reach(minimum, basic, xb_math.BlockPos.new(6, 66, 0))
+    xb_player.apply(mut basic.vitals.effects, xb_player.EffectInstance.new(.Haste, 255u8, 100))
+    assert mining_effect(basic, .Haste) == 256u16 && mining_effect(basic, .MiningFatigue) == 0u16
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let data = xb_data.VanillaData.load(root)?
+        let cfg = ServerConfig.default()
+        cfg.spawn_protection = 0
+        let srv = ServerState.new_live(move cfg, xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+            let cid = xb_net.client_connect(hub, "127.0.0.1:45000")
+            let _ = srv.play_conns.insert(cid.raw)
+            assert s6_live_ensure(mut srv)
+            let pos = xb_math.BlockPos.new(-1, 65, 8)
+            let side = pos.offset(-1, 0, 0)
+            let stone = srv.stage6.blocks.ids.stone
+            let col = xb_world_core.ChunkColumn.empty(pos.chunk_pos(), -64, 24, 0)
+            let _ = col.set_block(15, 64, 8, stone)
+            let _ = col.set_block(15, 65, 8, stone)
+            let _ = col.set_block(14, 65, 8, stone)
+            srv.world.insert_chunk(move col)
+            srv.stage6.obu_level = .Some(xb_blocks.obu_live_level_new(0, "minecraft:overworld", false, false, 0))
+            let local = Session.new(cid, "loopback")
+            local.phase = .Play
+            local.loaded = true
+            local.name = "Miner"
+            local.x = -0.5
+            local.y = 65.0
+            local.z = 11.5
+            local.on_ground = true
+            local.vitals.gamemode = .Creative
+            srv.sessions.insert(cid.raw, move local)
+            dust_equip(mut srv, cid, "minecraft:wooden_pickaxe", 1)
+            let .Some(p) = srv.sessions.remove(cid.raw) else { assert false; return }
+            p.vitals.gamemode = .Survival
+            p.op_level = 0
+            srv.sessions.insert(cid.raw, move p)
+            mining_action(mut srv, cid, pos, xb_proto.PLAYER_ACTION_START_DESTROY_BLOCK)
+            mining_action(mut srv, cid, side, xb_proto.PLAYER_ACTION_STOP_DESTROY_BLOCK)
+            assert srv.world.get_block(side) == stone
+            let .Some(active) = srv.sessions.get_view(cid.raw) else { assert false; return }
+            assert active.dig_active && active.dig_expected_ticks == 23
+            // 15 / 22.5 is below 70 percent. The 23rd tick completes the block.
+            srv.tick = active.dig_start_tick + 14u64
+            mining_action(mut srv, cid, pos, xb_proto.PLAYER_ACTION_STOP_DESTROY_BLOCK)
+            for _ in 0..7 {
+                mine_one_tick(mut srv, cid)
+                assert srv.world.get_block(pos) == stone
+                srv.tick += 1u64
+            }
+            mine_one_tick(mut srv, cid)
+            assert srv.world.get_block(pos) == 0u32
+            let .Some(after) = srv.sessions.get_view(cid.raw) else { assert false; return }
+            assert after.released_block.is_none() && after.inventory.slots[36].damage == 1
+            mining_action(mut srv, cid, side, xb_proto.PLAYER_ACTION_START_DESTROY_BLOCK)
+            mining_action(mut srv, cid, side, xb_proto.PLAYER_ACTION_STOP_DESTROY_BLOCK)
+            let .Some(swapped) = srv.sessions.remove(cid.raw) else { assert false; return }
+            swapped.vitals.gamemode = .Spectator
+            srv.sessions.insert(cid.raw, move swapped)
+            srv.tick += 30u64
+            mine_one_tick(mut srv, cid)
+            assert srv.world.get_block(side) == stone
+            let .Some(resume) = srv.sessions.remove(cid.raw) else { assert false; return }
+            assert resume.released_block.is_none()
+            resume.vitals.gamemode = .Survival
+            resume.x = 4.5
+            assert !mining_in_reach(srv, resume, side)
+            resume.x = -0.5
+            srv.sessions.insert(cid.raw, move resume)
+            // 16 / 22.5 clears the 70 percent threshold on the stop packet.
+            mining_action(mut srv, cid, side, xb_proto.PLAYER_ACTION_START_DESTROY_BLOCK)
+            srv.tick += 14u64
+            mining_action(mut srv, cid, side, xb_proto.PLAYER_ACTION_STOP_DESTROY_BLOCK)
+            assert srv.world.get_block(side) == 0u32
+            let .Some(done) = srv.sessions.get_view(cid.raw) else { assert false; return }
+            assert done.released_block.is_none() && done.inventory.slots[36].damage == 2
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}

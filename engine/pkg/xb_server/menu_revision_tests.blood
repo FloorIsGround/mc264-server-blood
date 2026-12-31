@@ -1,0 +1,45 @@
+namespace xb_server
+
+test "779 inventory predictions suppress only matching packets and wrap wire revisions" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer_handle = hub.share()
+    provide { xb_net.NetTransport.Loopback(layer_handle) } {
+        let c = xb_net.client_connect(hub, "loopback")
+        let _ = srv.play_conns.insert(c.raw)
+        let empty = xb_proto.WireItemStack.empty()
+        let stone = xb_proto.WireItemStack.plain(12, 7)
+        let before: Vec<xb_proto.WireItemStack> = [wire_stack_clone(stone), xb_proto.WireItemStack.empty()]
+        menu_remote_store(mut srv, c.raw, 1, 32766, before.view_of(), empty)
+        let click = xb_proto.ContainerClick {
+            container_id: 1, state_id: 32766, slot_num: 0, button_num: 0, container_input: 0,
+            changed_slots: [xb_proto.ChangedSlot { slot: 0, stack: .Empty }],
+            carried_item: .Item { item_id: 7, count: 12, patch: xb_proto.HashedPatchMap.empty() },
+        }
+        let blank: Vec<xb_proto.WireItemStack> = [xb_proto.WireItemStack.empty(), xb_proto.WireItemStack.empty()]
+        assert reconcile_slots(mut srv, c, 1, 0, move blank, wire_stack_clone(stone), .Some(click))
+        assert drain_s2c(hub, c).is_empty()
+        assert menu_revision(srv, c.raw, 1, -1) == 32766
+        click.changed_slots.clear()
+        click.carried_item = .Empty
+        let split: Vec<xb_proto.WireItemStack> = [xb_proto.WireItemStack.plain(7, 7), xb_proto.WireItemStack.plain(5, 7)]
+        assert reconcile_slots(mut srv, c, 1, 0, move split, wire_stack_clone(empty), .Some(click))
+        let corrections = drain_s2c(hub, c)
+        assert corrections.len() == 2
+        for i in 0..2u64 {
+            let .Ok((kind, body)) = try read_pkt_id(corrections[i].view_of()) else { assert false; continue }
+            assert kind == xb_proto.PLAY_CB_CONTAINER_SET_SLOT
+            let .Ok(update) = try xb_proto.ContainerSetSlot.decode(mut body) else { assert false; continue }
+            assert update.slot == i.to_i16() && update.state_id == (if i == 0 { 32767 } else { 0 })
+        }
+        // A late click requests one full image, even when only its cursor prediction differs.
+        let same: Vec<xb_proto.WireItemStack> = [xb_proto.WireItemStack.plain(7, 7), xb_proto.WireItemStack.plain(5, 7)]
+        assert reconcile_slots(mut srv, c, 1, 0, move same, wire_stack_clone(empty), .Some(click))
+        let full = drain_s2c(hub, c)
+        assert full.len() == 1 && full[0][0] == xb_proto.PLAY_CB_CONTAINER_SET_CONTENT.to_u8()
+        assert menu_revision(srv, c.raw, 1, -1) == 1
+        assert menu_revision(srv, c.raw, 0, 57) == 57
+    }
+    std.sync.Shared.release_mutex(move layer_handle)
+    std.sync.Shared.release_mutex(move hub)
+}

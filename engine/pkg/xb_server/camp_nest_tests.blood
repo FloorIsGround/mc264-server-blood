@@ -1,0 +1,68 @@
+namespace xb_server
+
+priv fn check_camp_and_nest(srv: ServerState, p: xb_math.BlockPos) {
+    let .Some(.Beehive(h)) = srv.stage6.block_entities.get_view(p) else { assert false; return }
+    assert h.bees.len() == 2
+    assert h.bees[0].ticks_in_hive == 7 && h.bees[1].ticks_in_hive == 598
+    assert h.bees[1].min_ticks_in_hive == 600
+    assert h.bees[0].entity_nbt.get_str("id") == .Some("minecraft:bee")
+    let .Some(.Barrel(b)) = srv.stage6.block_entities.get_view(p.offset(1,0,0)) else { assert false; return }
+    assert b.extra.get_long("LootTableSeed") == .Some(-3921i64)
+    assert b.extra.get_str("LootTable") == .Some("minecraft:barrels/abandoned_camp_barrel")
+    let .Some(.Chest(c)) = srv.stage6.block_entities.get_view(p.offset(2,0,0)) else { assert false; return }
+    assert c.extra.get_long("LootTableSeed") == .Some(7103i64)
+    assert c.extra.get_str("LootTable") == .Some("minecraft:chests/abandoned_camp_secret_chest")
+    assert srv.stage6.block_entities.get_view(p.offset(3,0,0)).is_none()
+    let key = s10_dim_key(srv,p.offset(4,0,0))
+    let .Some(find) = srv.stage10.brush_sources.get_view(key) else { assert false; return }
+    assert find.get_str("LootTable")==.Some("minecraft:archaeology/ocean_ruin_cold")
+    assert find.get_long("LootTableSeed")==.Some(7139i64)
+}
+
+test "779 camp supplies and nest occupants attach only to surviving blocks and persist" {
+    provide { std.sys.Host } {
+        let .Some(path) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(vd) = try xb_data.VanillaData.load(path) else { assert false; return }
+        let .Some(gravel) = vd.blocks.default_state_id("minecraft:suspicious_gravel") else { assert false; return }
+        let .Some(nest) = vd.blocks.default_state_id("minecraft:bee_nest") else { assert false; return }
+        let .Some(barrel) = vd.blocks.default_state_id("minecraft:barrel") else { assert false; return }
+        let .Some(copper) = vd.blocks.default_state_id("minecraft:oxidized_copper_chest") else { assert false; return }
+        let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move vd))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay) } {
+            let .Ok(store) = try xb_anvil.AnvilWorldStore.open("/supplies") else { assert false; return }
+            srv.anvil = .Some(move store)
+            srv.stage9.enabled = true
+            let p = xb_math.BlockPos.new(-31,73,-17)
+            let pos = p.chunk_pos()
+            let col = xb_world_core.ChunkColumn.empty(pos, -64, 24, 0)
+            let _ = col.set_block(1,p.y,15,nest)
+            let _ = col.set_block(2,p.y,15,barrel)
+            let _ = col.set_block(3,p.y,15,copper)
+            let _ = col.set_block(5,p.y,15,gravel)
+            let gc = xb_worldgen.GeneratedChunk {
+                chunk: move col, surface_y: [73i16; 256], primary_biome: 0,
+                structures: [], chest_markers: [], fingerprint: 0,
+                dungeon_markers: [
+                    .Nest(p, nest, [7,598]),
+                    .Loot(p.offset(4,0,0),gravel,7139,"minecraft:archaeology/ocean_ruin_cold"),
+                    .Loot(p.offset(1,0,0), barrel, -3921, "minecraft:barrels/abandoned_camp_barrel"),
+                    .Loot(p.offset(2,0,0), copper, 7103, "minecraft:chests/abandoned_camp_secret_chest"),
+                    .Nest(p.offset(3,0,0), nest, [7,598]),
+                    .Loot(p.offset(1,0,0), copper, 5, "minecraft:chests/abandoned_camp_common_chest"),
+                ],
+            }
+            srv.stage9.boot_results.insert(pos.pack_long(), s9_prepare_generated_item(move gc, srv.light, pos))
+            let _ = ensure_chunk_loaded_internal(mut srv, pos)
+            check_camp_and_nest(srv,p)
+            assert flush_chunk_list_sync(mut srv, [pos]).is_ok()
+            mine_reload(mut srv, pos)
+            check_camp_and_nest(srv,p)
+            s10_on_block_mutated(mut srv,p.offset(4,0,0),gravel,0)
+            assert srv.stage10.brush_sources.is_empty()
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}

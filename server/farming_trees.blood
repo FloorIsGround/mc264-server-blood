@@ -1,0 +1,82 @@
+// A new fruit or canopy occupies only untouched air. An explicit air
+// override belongs to a player's build just like a placed solid block.
+@derive(Copy)
+priv struct Shoot {
+    priv target: Block
+    priv value: u16
+}
+
+priv fn growing_room(w: World, peers: Vec<Peer>, p: Block) -> bool {
+    if !in_bounds(p) || protected_floor(p) || occupied(peers, p) ||
+       !farm_visible(w, peers, block_chunk(p)) || edit_limit(w, p) { return false }
+    let .Some(c) = w.chunks.get_view(block_chunk(p)) else { return false }
+    let i = local_cell(p.x, p.y, p.z)
+    cell_value(c, i) == 0 && !c.changes.contains(i.to_u32())
+}
+
+// Hold back all packets until the entire shape fits, including its root.
+// The largest footprint touches four columns and fewer than 64 blocks.
+priv fn expand_plant(mut w: World, mut peers: Vec<Peer>, p: Block, root: u16, additions: [Shoot]) -> bool {
+    if protected_floor(p) || occupied(peers, p) || edit_limit(w, p) || w.dirty > 252 { return false }
+    if w.path == "" && (w.memory_edits + additions.len() > 1048576 || w.memory_columns > 16380) {
+        return false
+    }
+    for add in additions {
+        if !growing_room(w, peers, add.target) { return false }
+    }
+    let written: u64 = 0
+    for add in additions {
+        if !set_block(mut w, add.target, add.value) { break }
+        written += 1
+    }
+    if written != additions.len() || !set_block(mut w, p, root) {
+        for i in 0..written { assert set_block(mut w, additions[i].target, 0) }
+        return false
+    }
+    report_change(mut peers, p, root)
+    for add in additions { report_change(mut peers, add.target, add.value) }
+    true
+}
+
+priv fn grow_fruit(mut w: World, mut peers: Vec<Peer>, p: Block, id: u16, block: u32) {
+    let turn = scatter(w.meta.seed, p.x, p.z) & 3
+    let .Some(fruit) = default_state(block - 4) else { return }
+    let .Some(stem) = default_state(block - 2) else { return }
+    for i in 0..4 {
+        let face = 2 + ((i + turn) & 3)
+        let target = offset(p, face.to_u32())
+        let soil = state_block(block_at(offset(target, 0), w))
+        if soil != FARMLAND_BLOCK && soil != 8 && soil != 9 { continue }
+        let root = with_property(stem, "facing", DIRECTION_KEYS[face]) ?? id
+        if expand_plant(mut w, mut peers, p, root, [Shoot { target, value: fruit }]) { return }
+    }
+}
+
+priv fn grow_tree(mut w: World, mut peers: Vec<Peer>, p: Block, id: u16) {
+    let species = state_block(id) - 26
+    let .Some(log) = default_state(51 + species) else { return }
+    let seed = scatter(w.meta.seed, p.x, p.z)
+    let color = if species == 9 { (seed % 3).to_u32() } else { 0u32 }
+    let .Some(leaves) = default_state(94 + species + color) else { return }
+    let conifer = species == 1
+    let h = (if conifer { 6i32 } else { 4i32 }) + (seed & 1).to_i32()
+    let shoots = Vec.with_capacity<Shoot>(64)
+    for dy in 1..h {
+        shoots.push(Shoot { target: Block { x: p.x, y: p.y + dy, z: p.z }, value: log })
+    }
+    let bottom = if conifer { h - 4 } else { h - 2 }
+    for dy in bottom..=h {
+        let r = if dy == h { 1i32 } else if conifer && (dy - bottom) % 2 == 1 { 1 } else { 2 }
+        for dz in -r..=r {
+            for dx in -r..=r {
+                if dx == 0 && dz == 0 && dy < h { continue }
+                if dx.abs() + dz.abs() > (if conifer { r } else { 2 * r - 1 }) { continue }
+                let distance = dx.abs() + dz.abs() + if dy == h { 1 } else { 0 }
+                let value = with_property(leaves, "distance", "$distance") ?? leaves
+                let target = Block { x: p.x + dx, y: p.y + dy, z: p.z + dz }
+                shoots.push(Shoot { target, value })
+            }
+        }
+    }
+    let _ = expand_plant(mut w, mut peers, p, log, shoots)
+}

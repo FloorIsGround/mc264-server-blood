@@ -1,0 +1,377 @@
+// The network owner schedules a bounded number of independent jobs. A
+// worker never borrows the world or a socket. The owner checks the revision
+// before publishing encoded bytes, and owns the only mutable copy of cells.
+pub const MAX_JOBS: u64 = 40
+
+@derive(Copy, Eq)
+pub enum WorkKind { Load, Rebuild, Light, Save, Release, Locate, Players, Import }
+
+pub struct Work {
+    pub kind: WorkKind
+    pub pos: ChunkPos
+    pub version: u64 = 0
+    pub edits: Vec<Edit> = []
+    pub tiles: Vec<Tile> = []
+    pub retired: Vec<Column> = []
+    pub lookup: Option<BiomeRequest> = .None
+    pub profile_data: Vec<u8> = []
+    pub cells: Vec<u8> = []
+    pub layout: Layout = Layout {}
+    pub direct: RegionPlanes = RegionPlanes {}
+    pub region_path: str = ""
+    pub base_record: Option<BaseRecord> = .None
+    pub faces: LightFaces = LightFaces {}
+    pub light_revision: u64 = 0
+    pub biomes: Vec<u8> = []
+}
+
+pub struct Completion {
+    pub kind: WorkKind
+    pub pos: ChunkPos
+    pub version: u64
+    pub worker: u64
+    pub ok: bool = true
+    pub load: Option<Column> = .None
+    pub located: Option<BiomeResult> = .None
+    pub frame_bytes: std.bytes.Bytes
+    pub faces: LightFaces = LightFaces {}
+    pub light_revision: u64 = 0
+    pub correction: std.bytes.Bytes
+}
+
+priv linear struct Worker {
+    priv jobs: std.sync.Receiver<Work>
+    priv results: std.sync.Sink<Completion>
+    priv path: str
+    priv meta: WorldMeta
+}
+
+priv fn execute_job(move job: Work, meta: WorldMeta, path: str, mut encoder: Compressor) -> Completion needs { std.sys.Fs } {
+    let Work { kind, pos, version, edits, tiles, cells, layout, direct, region_path, biomes, faces, light_revision, retired, lookup, profile_data, base_record } = move job
+    let done = Completion { kind, pos, version, worker: std.perf.thread_id(), frame_bytes: std.bytes.Bytes.new(), light_revision, correction: std.bytes.Bytes.new() }
+    if kind == .Rebuild || kind == .Light {
+        let packed = std.mem.replace(mut cells, [])
+        cells = expand_column(move packed, layout)
+        if direct.source {
+            restore_high(mut cells, direct, mut edits)
+            if kind == .Rebuild {
+                let compressed = std.mem.replace(mut biomes, [])
+                biomes = expand_column(move compressed, direct.zones)
+            }
+        }
+    }
+    match kind {
+        .Import => {
+            match try read_anvil(region_path, pos.x, pos.z) {
+                .Ok(.Some(data)) => compress_base(data, mut done.frame_bytes)
+                .Ok(.None) => ()
+                .Err(_) => done.ok = false
+            }
+        }
+        .Players => { done.ok = (try write_profiles(path, meta, profile_data)).is_ok() }
+        .Locate => {
+            if lookup is .Some(request) { done.located = .Some(locate_surface(meta, request)) }
+        }
+        .Release => {
+            // Dropping the owned batch on this thread is the job.
+            let _ = move retired
+        }
+        .Load => {
+            if path == "" {
+                if region_path != "" {
+                    match try read_anvil(region_path, pos.x, pos.z) {
+                        .Ok(.Some(base)) => {
+                            let AnvilColumn { cells: source, biomes: zones } = move base
+                            done.load = attach_tiles(region_column(pos, move source, move zones, edits, mut encoder), move tiles)
+                            return move done
+                        }
+                        .Ok(.None) => ()
+                        .Err(_) => {
+                            done.ok = false
+                            return move done
+                        }
+                    }
+                }
+                done.load = attach_tiles(build_column(meta, pos, edits, mut encoder), move tiles)
+            } else if load_record(path, pos.x, pos.z) is .Some(saved) {
+                let SavedColumn { edits: stored, tiles: contents } = move saved
+                if base_record is .Some(record) {
+                    let .Ok(data) = try read_base(path, record) else {
+                        done.ok = false
+                        return move done
+                    }
+                    let AnvilColumn { cells: source, biomes: zones } = move data
+                    done.load = attach_tiles(region_column(pos, move source, move zones, stored, mut encoder), move contents)
+                } else {
+                    done.load = attach_tiles(build_column(meta, pos, stored, mut encoder), move contents)
+                }
+            } else {
+                done.ok = false
+            }
+        }
+        .Rebuild => {
+            let data = Landscape { cells: move cells, biomes: move biomes }
+            let (bytes, edges, update) = encode_column(pos, data, edits, faces, true, mut encoder)
+            done.frame_bytes = move bytes
+            done.faces = move edges
+            done.correction = move update
+        }
+        .Light => {
+            done.faces = relight(mut done.correction, pos.x, pos.z, cells, edits, faces, mut encoder)
+        }
+        .Save => {
+            let result = try store_record(path, pos.x, pos.z, edits, tiles)
+            done.ok = result.is_ok()
+        }
+    }
+    done
+}
+
+priv fn worker_loop(move args: Worker) needs { std.sys.Fs } {
+    let Worker { jobs, results, path, meta } = move args
+    defer std.sync.Receiver.release(move jobs)
+    defer std.sync.Sink.release(move results)
+    let encoder = new_compressor()
+    loop {
+        let job = jobs.recv() catch { std.sync.ChannelClosed => return }
+        if jobs.is_closed() { return }
+        let output = execute_job(move job, meta, path, mut encoder)
+        if results.send(move output) is .Err(_) { return }
+    }
+}
+
+priv fn start_workers(jobs: std.sync.Channel<Work>, results: std.sync.Channel<Completion>,
+                      meta: WorldMeta, path: str, count: u64)
+    -> (Vec<std.sys.Thread<()>>, Option<std.sys.IoError>) needs { std.sys.Threads, std.sys.Fs } {
+    let sender = results.sink()
+    defer std.sync.Sink.release(move sender)
+    jobs.with_receiver { receiver =>
+        let threads = Vec.with_capacity<std.sys.Thread<()>>(count)
+        let error: Option<std.sys.IoError> = .None
+        for i in 0..count {
+            let worker = Worker { jobs: receiver.share(), results: sender.share(), path: path.clone(), meta }
+            let opts = std.sys.Thread.Options { name: .Some("terrain-$i") }
+            match std.sys.Thread.spawn(move worker, opts, worker_loop) {
+                .Ok(thread) => threads.push(move thread)
+                .Err(err) => {
+                    let std.sys.Thread.SpawnError { arg, error: reason } = move err
+                    let Worker { jobs: rx, results: tx, .. } = move arg
+                    std.sync.Receiver.release(move rx)
+                    std.sync.Sink.release(move tx)
+                    error = .Some(move reason)
+                    break
+                }
+            }
+        }
+        (move threads, move error)
+    }
+}
+
+pub fn run_workers(listener: std.os.Fd, stop_fd: std.os.BorrowedFd, mut w: World, count: u64)
+    needs { std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Threads }
+    fails { std.sys.IoError } {
+    // Roughly two refill intervals of CPU work. Leave headroom above
+    // that for saves, edits and new centers during fast movement.
+    w.work_limit = count * 6 + 2
+    let jobs = std.sync.Channel.new<Work>(MAX_JOBS)
+    let results = std.sync.Channel.new<Completion>(MAX_JOBS)
+    defer std.sync.Channel.release(move jobs)
+    defer std.sync.Channel.release(move results)
+    let (threads, error) = start_workers(jobs, results, w.meta, w.path, count)
+    let outcome: Result<(), std.sys.IoError> = if error is .Some(reason) {
+        .Err(reason.clone())
+    } else {
+        try {
+            run_network(listener, stop_fd, mut w, jobs, results)?
+            .Ok(())
+        } catch {
+            std.os.Errno { code } => .Err(std.sys.io_of(code, "poll"))
+            std.NotFound => .Err(std.sys.IoError { kind: .Invalid, path: "socket table" })
+        }
+    }
+    // All outstanding saves either finish or are covered by the final
+    // synchronous flush. Join first so an older write cannot win a race.
+    jobs.close()
+    // MAX_JOBS also bounds uncollected results, so pending sends fit.
+    for t in move threads { std.sys.Thread.join(move t) }
+    drain_completions(mut w, results, std.perf.now_ns() / 1000000)
+    let settled = settle_blocks(mut w)
+    let columns = try flush_world(w)
+    let clock = try store_clock(w)
+    let animals = try store_animals(w)
+    let profiles = try flush_profiles(w)
+    columns?
+    clock?
+    animals?
+    profiles?
+    if !settled {
+        std.sys.Stdio.eprintln("Saved block states, but pending simulation exceeded the shutdown budget.")
+        fail invalid_file("pending block updates")
+    }
+    outcome?
+}
+
+pub fn submit(jobs: std.sync.Channel<Work>, move job: Work) -> bool {
+    jobs.try_send(move job) is .Ok(_)
+}
+
+pub fn drain_completions(mut w: World, results: std.sync.Channel<Completion>, now: u64)
+    needs { std.sys.Stdio } {
+    let batch: Vec<Completion> = []
+    let _ = results.drain(mut batch)
+    for row in move batch {
+        let Completion { pos, kind, version, ok, worker, load, frame_bytes, faces, correction, light_revision, located } = move row
+        w.pending -= 1
+        // The result can introduce a stale load or release an eviction pin.
+        if kind != .Release && kind != .Locate && kind != .Players { w.sweep = true }
+        match kind {
+            .Import => assert false // handled only by the offline importer
+            .Players => finish_profiles(mut w.profiles, now, ok)
+            .Locate => if located is .Some(answer) { w.search_results.push(answer) }
+            .Release => w.retiring -= 1
+            .Load => {
+                let _ = w.loading.remove(pos)
+                let _ = w.workers.insert(worker)
+                let .Some(c) = move load else {
+                    w.unavailable.insert(pos, now + 5000)
+                    std.sys.Stdio.eprintln("Could not load chunk ${pos.x},${pos.z}. Keeping the source intact.")
+                    continue
+                }
+                w.chunks.insert(pos, move c)
+                register_farm(mut w, pos)
+                let _ = w.borders.insert(pos)
+                w.generated += 1
+            }
+            .Rebuild => {
+                let .Some(i) = w.chunks.index_of_opt(pos) else { continue }
+                let columns = w.chunks.values_view_mut()
+                columns[i].encoding = false
+                if columns[i].version == version && columns[i].light_revision == light_revision {
+                    let _ = w.rebuilds.remove(pos)
+                    columns[i].frame_bytes = move frame_bytes
+                    columns[i].faces = move faces
+                    columns[i].correction = move correction
+                    let _ = w.borders.insert(pos)
+                    let _ = w.lit.insert(pos)
+                } else { w.discarded += 1 }
+            }
+            .Light => {
+                let .Some(i) = w.chunks.index_of_opt(pos) else { continue }
+                let changed = !std.bytes.eq(w.chunks.values_view()[i].correction, correction)
+                let columns = w.chunks.values_view_mut()
+                columns[i].encoding = false
+                if columns[i].version == version && columns[i].light_revision == light_revision {
+                    if changed {
+                        columns[i].correction = move correction
+                        let _ = w.lit.insert(pos)
+                    }
+                    publish_relay(mut w, i, move faces)
+                } else { w.discarded += 1 }
+            }
+            .Save => {
+                w.pending_writes -= 1
+                let .Some(i) = w.chunks.index_of_opt(pos) else { continue }
+                let columns = w.chunks.values_view_mut()
+                columns[i].writing = false
+                if ok {
+                    if columns[i].failed {
+                        std.sys.Stdio.eprintln("Chunk storage recovered at ${pos.x},${pos.z}")
+                        columns[i].failed = false
+                    }
+                    columns[i].saved = version
+                    if columns[i].version == version { w.dirty -= 1 }
+                    w.saves += 1
+                } else {
+                    if !columns[i].failed {
+                        std.sys.Stdio.eprintln("Could not save chunk ${pos.x},${pos.z}. Retrying.")
+                    }
+                    columns[i].failed = true
+                    columns[i].next_save = now + 2000
+                    w.failed_saves += 1
+                }
+            }
+        }
+    }
+}
+
+pub fn queue_saves(mut w: World, jobs: std.sync.Channel<Work>, now: u64) {
+    if w.dirty == 0 || w.pending_writes > 0 { return }
+    let columns = w.chunks.values_view_mut()
+    for i in 0..columns.len() {
+        if w.pending >= MAX_JOBS { break }
+        if columns[i].version == columns[i].saved || columns[i].writing || now < columns[i].next_save { continue }
+        let edits = column_edits(columns[i])
+        let pos = columns[i].pos
+        if w.path == "" {
+            if edits.is_empty() && columns[i].tiles.is_empty() {
+                let _ = w.memory.remove(pos)
+            } else {
+                w.memory.insert(pos, SavedColumn { edits: move edits, tiles: columns[i].tiles.clone() })
+            }
+            columns[i].saved = columns[i].version
+            w.sweep = true
+            w.dirty -= 1
+        } else {
+            let job = Work { pos, kind: .Save, version: columns[i].version, edits: move edits, tiles: columns[i].tiles.clone() }
+            if !submit(jobs, move job) { break }
+            w.pending_writes += 1
+            columns[i].writing = true
+            columns[i].next_save = now + 1000
+            w.pending += 1
+            break
+        }
+    }
+}
+
+pub fn request_column(mut w: World, jobs: std.sync.Channel<Work>, pos: ChunkPos) -> bool {
+    if w.pending >= MAX_JOBS || w.loading.contains(pos) || w.unavailable.contains(pos) { return false }
+    if w.chunks.index_of_opt(pos) is .Some(i) {
+        let c = w.chunks.values_view()
+        if !c[i].frame_bytes.is_empty() || c[i].encoding { return false }
+        let faces = incoming_faces(w, pos, c[i].sides)
+        let job = Work { pos, kind: .Rebuild, direct: c[i].direct.clone(), version: c[i].version, light_revision: c[i].light_revision, faces: move faces,
+            layout: c[i].layout, edits: special_edits(c[i]), cells: c[i].data.cells.clone(), biomes: c[i].data.biomes.clone() }
+        if !submit(jobs, move job) { return false }
+        w.chunks.with_value_mut(i) { mut chunk => chunk.encoding = true }
+    } else {
+        let saved = if w.path == "" { w.memory.get(pos) ?? SavedColumn {} } else { SavedColumn {} }
+        let SavedColumn { edits, tiles } = move saved
+        if !submit(jobs, Work { pos, kind: .Load, edits: move edits, tiles: move tiles, region_path: w.region_path.clone(), base_record: w.base.lookup(pos) }) { return false }
+        let _ = w.loading.insert(pos)
+    }
+    w.pending += 1
+    true
+}
+
+// Edits are visible immediately via block updates. Rebuild their cached
+// packets and lighting before spending free slots on view expansion.
+pub fn queue_rebuilds(mut w: World, jobs: std.sync.Channel<Work>) {
+    if w.pending >= MAX_JOBS || w.rebuilds.is_empty() { return }
+    let needed: Vec<ChunkPos> = []
+    for pos in w.rebuilds.items_view() {
+        if needed.len() >= MAX_JOBS - w.pending { break }
+        let .Some(c) = w.chunks.get_view(pos) else { continue }
+        if c.frame_bytes.is_empty() && !c.encoding { needed.push(pos) }
+    }
+    for pos in needed {
+        if w.pending >= MAX_JOBS { break }
+        let _ = request_column(mut w, jobs, pos)
+    }
+}
+
+// A worker receives exclusive ownership of each retired batch. Bound the
+// number and size of these jobs so they cannot starve new terrain or saves.
+pub fn queue_releases(mut w: World, jobs: std.sync.Channel<Work>) {
+    while !w.retired.is_empty() && w.retiring < 4 && w.pending < MAX_JOBS {
+        let count = std.num.min(96, w.retired.len())
+        let batch = Vec.with_capacity<Column>(count)
+        for _ in 0..count {
+            let .Ok(col) = try w.retired.pop() else { break }
+            batch.push(move col)
+        }
+        let job = Work { kind: .Release, pos: ORIGIN, retired: move batch }
+        if !submit(jobs, move job) { break }
+        w.pending += 1
+        w.retiring += 1
+    }
+}

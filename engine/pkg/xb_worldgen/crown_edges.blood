@@ -1,0 +1,68 @@
+/// Keep the actual foliage placements of a border tree with its trunk.
+/// A later view may generate the adjoining column from a different order.
+/// The records are independent of worker completion and consume no RNG.
+namespace xb_worldgen
+
+// Header: packed trunk and witness positions, trunk and leaf states,
+// destination slot and leaf count. Each cell packs a 779 leaf state
+// above the 17-bit column offset, with Y relative to the Overworld floor.
+pub const CROWN_LIMIT: u64 = 8192
+
+priv fn remember_crown(
+    mut r: Region3x3, logs: [xb_math.BlockPos], leaves: [xb_math.BlockPos],
+) {
+    if r.dim != .Overworld || r.journal.is_empty() || logs.is_empty() || leaves.is_empty() { return }
+    let owner = xb_math.ChunkPos.new(r.center_cx, r.center_cz)
+    // Trunk placers may record the dirt beneath a tree first. Use an
+    // actual log in this column as the anchor, never the soil change.
+    let anchor: Option<xb_math.BlockPos> = .None
+    for p in logs {
+        if p.chunk_pos() != owner { continue }
+        let id = sc_read(r,p).to_u64()
+        if id < r.resolver.tree_categories.len() && (r.resolver.tree_categories[id] & 1) != 0 {
+            anchor = .Some(p)
+            break
+        }
+    }
+    let .Some(root) = anchor else { return }
+    let witness: Option<xb_math.BlockPos> = .None
+    let mask = 0u64
+    for p in leaves {
+        let pos = p.chunk_pos()
+        if pos == owner {
+            if witness.is_none() && r.is_leaf_state(sc_read(r,p)) { witness = .Some(p) }
+        } else {
+            let x = pos.x - owner.x + 1
+            let z = pos.z - owner.z + 1
+            if x >= 0 && x <= 2 && z >= 0 && z <= 2 { mask |= 1u64 << (z*3+x).to_u64() }
+        }
+    }
+    let .Some(near) = witness else { return }
+    if mask == 0 { return }
+    for slot in 0..9u64 {
+        if (mask & (1u64 << slot)) == 0 { continue }
+        let dest = xb_math.ChunkPos.new(owner.x + (slot%3).to_i32()-1, owner.z + (slot/3).to_i32()-1)
+        let start = r.crowns.len()
+        if start + 6 >= CROWN_LIMIT { break }
+        r.crowns.push(root.pack_long())
+        r.crowns.push(near.pack_long())
+        r.crowns.push(sc_read(r,root).to_i64())
+        r.crowns.push(sc_read(r,near).to_i64())
+        r.crowns.push(slot.to_i64())
+        r.crowns.push(0)
+        for p in leaves {
+            if p.chunk_pos() != dest || p.y < -64 || p.y >= 320 { continue }
+            let state = sc_read(r,p)
+            if !r.is_leaf_state(state) { continue }
+            if r.crowns.len() >= CROWN_LIMIT {
+                r.crowns.truncate(start)
+                return
+            }
+            let index = (p.y + 64)*256 + (p.z & 15)*16 + (p.x & 15)
+            r.crowns.push((state.to_i64() << 17) | index.to_i64())
+        }
+        let count = r.crowns.len() - start - 6
+        if count == 0 { r.crowns.truncate(start) }
+        else { r.crowns[start+5] = count.to_i64() }
+    }
+}

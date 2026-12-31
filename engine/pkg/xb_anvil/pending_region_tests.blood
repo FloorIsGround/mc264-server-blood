@@ -1,0 +1,67 @@
+namespace xb_anvil
+
+priv fn stage_entry(x: i32, state: u8, size: u64) -> PrecompressedRegionEntry {
+    PrecompressedRegionEntry {
+        pos: xb_math.ChunkPos.new(x, -32),
+        payload: Vec.filled<u8>(size, state),
+        timestamp: 190 + state.to_u32(),
+        codec: CODEC_NONE,
+    }
+}
+
+test "a pending region stays invisible until accepted and preserves every sibling" {
+    provide { std.sys.MemFs() } {
+        let dir = "/tmp/world/region"
+        let ref_dir = "/tmp/ref/region"
+        let opts = RegionOptions.default()
+        for d in [dir.clone(), ref_dir.clone()] {
+            let first: Vec<PrecompressedRegionEntry> = [stage_entry(-2, 4, 5000), stage_entry(-1, 6, 30)]
+            assert write_region_batch_precompressed(d, -1, -1, move first, opts)? == 2
+        }
+        let pos = xb_math.ChunkPos.new(-2, -32)
+        let set: Vec<PrecompressedRegionEntry> = [stage_entry(-2, 9, 4089), stage_entry(-30, 8, 4100)]
+        let .Some(pending) = stage_inline_region(dir, -1, -1, set.view_of(), opts, 44, 2)? else { assert false; return }
+        let .Some(before) = read_region_payload(dir, pos)? else { assert false; return }
+        assert before.payload.len() == 5000 && before.payload[0] == 4
+        let updates: Vec<PendingRegion> = [move pending]
+        assert (try publish_pending_regions(ref_dir, updates.view_of(), 2)) is .Err(_)
+        assert (try publish_pending_regions(dir, updates.view_of(), 1)) is .Err(_)
+        assert publish_pending_regions(dir, updates.view_of(), 2)? == 2
+        assert !file_exists(updates[0].staging)?
+        assert write_region_batch_precompressed(ref_dir, -1, -1, move set, opts)? == 2
+        let got = read_file_bytes(region_file_path(dir, -1, -1))?
+        let want = read_file_bytes(region_file_path(ref_dir, -1, -1))?
+        assert got.len() == want.len()
+        for i in 0..got.len() { assert got[i] == want[i] }
+        let .Some(after) = read_region_payload(dir, pos)? else { assert false; return }
+        assert after.timestamp == 199 && after.payload.len() == 4089 && after.payload[4088] == 9
+    }
+}
+
+test "cancellation never replaces a newer save or converts an external sibling" {
+    provide { std.sys.MemFs() } {
+        let dir = "/tmp/fallback/region"
+        let opts = RegionOptions.default()
+        opts.external_threshold_bytes = 60
+        let a: Vec<PrecompressedRegionEntry> = [stage_entry(1, 8, 64), stage_entry(2, 4, 43)]
+        let b: Vec<PrecompressedRegionEntry> = [stage_entry(2, 9, 21)]
+        let c: Vec<PrecompressedRegionEntry> = [stage_entry(1, 7, 10)]
+        assert write_region_batch_precompressed(dir, 0, -1, move a, opts)? == 2
+        assert stage_inline_region(dir, 0, -1, c.view_of(), opts, 12, 2)?.is_none()
+        let .Some(staged) = stage_inline_region(dir, 0, -1, b.view_of(), opts, 12, 2)? else { assert false; return }
+        let pending: Vec<PendingRegion> = [move staged]
+        assert file_exists(pending[0].staging)?
+        assert stage_inline_region(dir, 0, -1, b.view_of(), opts, 12, 2)?.is_none()
+        let newer: Vec<PrecompressedRegionEntry> = [stage_entry(2, 5, 26)]
+        let _ = write_region_batch_precompressed(dir, 0, -1, move newer, opts)?
+        discard_pending_regions(pending.view_of())
+        assert !file_exists(pending[0].staging)?
+        let .Some(after) = read_region_payload(dir, b[0].pos)? else { assert false; return }
+        let .Some(other) = read_region_payload(dir, c[0].pos)? else { assert false; return }
+        assert after.payload[0] == 5 && after.timestamp == 195
+        assert other.external && other.payload.len() == 64 && other.payload[63] == 8
+        let over: Vec<PrecompressedRegionEntry> = [stage_entry(2, 2, 61)]
+        assert stage_inline_region(dir, 0, -1, over.view_of(), opts, 12, 3)?.is_none()
+        assert (try stage_inline_region(dir, 1, -1, over.view_of(), opts, 12, 3)) is .Err(_)
+    }
+}

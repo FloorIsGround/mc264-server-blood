@@ -1,0 +1,579 @@
+/// Shared cache of unedited terrain and complete owner journals.
+/// Workers never expose a half-written column to another feature.
+namespace xb_worldgen
+
+priv const BASE_LIMIT: u64 = 512
+priv const FEATURE_LIMIT: u64 = 384
+
+// High byte: generation step. Bit 23 identifies a tag index in
+// "previous" instead of an exact state. Bit 22 adds an alternative
+// host in the upper 16 bits of that word. Bit 21 marks an open spring.
+// The remaining 21 bits hold the column cell index (at most 98,304 cells).
+priv const ORE_TAG_WRITE: u32 = 0x800000
+priv const ORE_EXTRA_HOST: u32 = 0x400000
+priv const OPEN_SPRING_WRITE: u32 = 0x200000
+
+@derive(Copy)
+priv struct FeatureWrite {
+    priv local: u32
+    priv previous: u32
+    priv state: u32
+}
+
+priv struct BareColumn {
+    priv village_mobs: Vec<VillageMob> = [],
+    priv levels: FrozenLevels = FrozenLevels {},
+    priv roots: Vec<FossilStart> = [],
+    priv chunk: xb_world_core.ChunkColumn
+    priv biome: u32
+}
+
+priv struct FeatureRecord {
+    crowns: Vec<i64> = [],
+    piece_bounds: Vec<u64> = [],
+    locals: Vec<VillageMob> = [],
+    slots: Vec<Vec<FeatureWrite>>,
+    markers: Vec<MineMarker>,
+    rooms: Vec<DungeonMarker>,
+    bastion_mobs: Vec<BastionMob>,
+}
+
+// Dungeon decorations can originate across a signed chunk edge.
+// Forward each marker only to the column that will own the final state.
+priv fn room_records_for_slot(
+    cx: i32, cz: i32, target: u64,
+    entries: [DungeonMarker], mut output: Vec<DungeonMarker>,
+) {
+    if entries.is_empty() { return }
+    let owner = xb_math.ChunkPos.new(cx + (target % 3).to_i32() - 1, cz + (target / 3).to_i32() - 1)
+    for entry in entries {
+        let p = match entry {
+            .Chest(q, _) => q,
+            .Loot(q, _, _, _) => q,
+            .Nest(q, _, _) => q,
+            .Template(q, _, _, _) => q,
+            .Spawner(q, _) => q,
+        }
+        if p.chunk_pos() == owner { output.push(entry.clone()) }
+    }
+}
+
+/// Separate wait sets for terrain and feature work. A decoration owner
+/// can ask for base columns, but base generation never asks for features.
+pub struct TerrainSharing {
+    priv mode: u8,
+    priv bases: std.sync.SingleFlight<i64, bool, bool>,
+    priv owners: std.sync.SingleFlight<i64, bool, bool>,
+}
+
+pub fn TerrainSharing.new(mode: u8) -> TerrainSharing {
+    TerrainSharing { mode, bases: std.sync.SingleFlight.new(), owners: std.sync.SingleFlight.new() }
+}
+
+pub fn TerrainSharing.release(move s: TerrainSharing) {
+    let TerrainSharing { mode: _, bases, owners } = move s
+    std.sync.SingleFlight.release(move bases)
+    std.sync.SingleFlight.release(move owners)
+}
+
+pub struct TerrainMemo {
+    priv stream: bool = false,
+    pub peaceful: bool = false,
+    priv peaceful_owners: Set<i64> = Set.new(),
+    priv active: Vec<xb_math.ChunkPos> = [],
+    priv visits: Map<i64,u64> = Map.new(),
+    priv serial: u64 = 0,
+    pub totals: [u64; 4] = [0; 4],
+    priv sites: Map<i64, Option<ScatterLayout>> = Map.new(),
+    priv site_keys: std.VecDeque<i64> = std.VecDeque.with_capacity(SCATTER_LIMIT),
+    priv villages: Map<i64, Option<VillagePlan>> = Map.new(),
+    priv strongholds: Map<i64, StrongholdPlan> = Map.new(),
+    priv underground: Map<i64, Option<VillagePlan>> = Map.new(),
+    priv underground_keys: std.VecDeque<i64> = std.VecDeque.with_capacity(UNDERGROUND_LIMIT),
+    priv village_keys: std.VecDeque<i64> = std.VecDeque.with_capacity(VILLAGE_LIMIT),
+    priv bastions: Map<i64, Option<BastionPlan>> = Map.new(),
+    priv bastion_keys: std.VecDeque<i64> = std.VecDeque.with_capacity(FORT_CACHE_LIMIT),
+    priv fossil_roots: Map<i64, Option<FossilStart>> = Map.new(),
+    priv fossil_keys: std.VecDeque<i64> = std.VecDeque.with_capacity(FOSSIL_CACHE),
+    priv fortresses: Map<i64, Option<FortPlan>> = Map.new(),
+    priv fort_keys: std.VecDeque<i64> = std.VecDeque.with_capacity(FORT_CACHE_LIMIT),
+    priv mines: Map<i64, Option<MineshaftPlan>>
+    priv mine_keys: std.VecDeque<i64>
+    priv climate: Map<i64, ClimateTile>
+    priv climate_keys: std.VecDeque<i64>
+    priv terrain: Map<i64, BareColumn>
+    priv base_keys: std.VecDeque<i64>
+    priv first_center: Option<xb_math.ChunkPos> = .None,
+    priv first_ready: bool = false,
+    priv features: Map<i64, FeatureRecord>
+    priv feature_keys: std.VecDeque<i64>
+}
+
+pub fn TerrainMemo.new() -> TerrainMemo {
+    TerrainMemo {
+        mines: Map.new(),
+        mine_keys: std.VecDeque.with_capacity(MINE_ROOT_LIMIT),
+        climate: Map.new(),
+        climate_keys: std.VecDeque.with_capacity(CLIMATE_LIMIT),
+        terrain: Map.new(),
+        base_keys: std.VecDeque.with_capacity(BASE_LIMIT),
+        features: Map.new(),
+        feature_keys: std.VecDeque.with_capacity(FEATURE_LIMIT),
+    }
+}
+
+// Never hold a lock while computing noise, carving, or placing features.
+// Simultaneous misses can race to produce the same immutable value.
+priv fn bare_column(
+    data: VanillaPipelineData,
+    eff_seed: i64,
+    dim: DimensionKind,
+    mut scratch: VanillaChunkScratch,
+    cache: view std.sync.Mutex<TerrainMemo>,
+    cx: i32,
+    cz: i32,
+) -> BareColumn {
+    bare_for_worker(data, eff_seed, dim, mut scratch, cache, cx, cz, .None)
+}
+
+priv fn bare_for_worker(
+    data: VanillaPipelineData,
+    eff_seed: i64,
+    dim: DimensionKind,
+    mut scratch: VanillaChunkScratch,
+    cache: view std.sync.Mutex<TerrainMemo>,
+    cx: i32,
+    cz: i32,
+    sharing: Option<view TerrainSharing>,
+) -> BareColumn {
+    let key = xb_math.ChunkPos.new(cx, cz).pack_long()
+    let seen = cache.with { mut m => m.terrain.get_cloned(key) }
+    if seen is .Some(hit) { return move hit }
+    if sharing is .Some(f) && (f.mode & 1) != 0 {
+        // Only misses enter the shared slow path. Never wait while the
+        // terrain cache mutex is held. Cancellation falls through to an
+        // independent computation, preserving the caller's delivery.
+        let ready: Option<BareColumn> = .None
+        let _ = try f.bases.run_cloned(key) {
+            let col = build_base(data, eff_seed, dim, mut scratch, cache, cx, cz, key)
+            ready = .Some(move col)
+            .Ok(true)
+        }
+        if ready is .Some(col) { return move col }
+        let other = cache.with { mut m => m.terrain.get_cloned(key) }
+        if other is .Some(col) { return move col }
+    }
+    build_base(data, eff_seed, dim, mut scratch, cache, cx, cz, key)
+}
+
+priv fn build_base(
+    data: VanillaPipelineData,
+    eff_seed: i64,
+    dim: DimensionKind,
+    mut scratch: VanillaChunkScratch,
+    cache: view std.sync.Mutex<TerrainMemo>,
+    cx: i32,
+    cz: i32, key: i64,
+) -> BareColumn {
+    let result = generate_bare_column(data, eff_seed, dim, mut scratch, cache, cx, cz)
+    cache.with { mut m =>
+        m.totals[0] += 1
+        if m.terrain.contains(key) {
+            m.totals[1] += 1
+        } else {
+            if m.terrain.len() >= BASE_LIMIT {
+                if m.base_keys.pop_front() is .Some(old) { let _ = m.terrain.remove(old) }
+            }
+            m.base_keys.push_back(key)
+            m.terrain.insert(key, result.clone())
+        }
+    }
+    result
+}
+
+priv fn origin_changes(
+    data: VanillaPipelineData,
+    eff_seed: i64,
+    dim: DimensionKind,
+    mut scratch: VanillaChunkScratch,
+    cache: view std.sync.Mutex<TerrainMemo>,
+    cx: i32,
+    cz: i32,
+    target: u64,
+    initial: Option<xb_math.ChunkPos>,
+    mut markers: Vec<MineMarker>,
+    mut rooms: Vec<DungeonMarker>, mut bastion_mobs: Vec<BastionMob>,
+) -> Vec<FeatureWrite> {
+    changes_for_worker(data, eff_seed, dim, mut scratch, cache, cx, cz, target, .None, initial,
+        mut markers, mut rooms, mut bastion_mobs)
+}
+
+priv fn changes_for_worker(
+    data: VanillaPipelineData,
+    eff_seed: i64,
+    dim: DimensionKind,
+    mut scratch: VanillaChunkScratch,
+    cache: view std.sync.Mutex<TerrainMemo>,
+    cx: i32,
+    cz: i32,
+    target: u64,
+    sharing: Option<view TerrainSharing>,
+    initial: Option<xb_math.ChunkPos>,
+    mut markers: Vec<MineMarker>,
+    mut rooms: Vec<DungeonMarker>, mut bastion_mobs: Vec<BastionMob>,
+) -> Vec<FeatureWrite> {
+    let key = xb_math.ChunkPos.new(cx, cz).pack_long()
+    let seen: Option<Vec<FeatureWrite>> = cache.with { mut m =>
+        if m.features.get_view(key) is .Some(record) {
+            if target == PREPARE_ONLY { return .Some(Vec.new<FeatureWrite>()) }
+            if target == 4 {
+                markers = record.markers.clone()
+                bastion_mobs = record.bastion_mobs.clone()
+            }
+            room_records_for_slot(cx, cz, target, record.rooms.view_of(), mut rooms)
+            .Some(record.slots[target].clone())
+        } else { .None }
+    }
+    if seen is .Some(hit) { return move hit }
+    if sharing is .Some(f) && (f.mode & 2) != 0 {
+        let ready: Option<Vec<FeatureWrite>> = .None
+        let _ = try f.owners.run_cloned(key) {
+            let rows = build_origin(data, eff_seed, dim, mut scratch, cache, cx, cz, target, initial,
+                mut markers, mut rooms, mut bastion_mobs, sharing, key)
+            ready = .Some(move rows)
+            .Ok(true)
+        }
+        if ready is .Some(result) { return move result }
+        // Only the owner may publish its full journal. Waiters read
+        // their own mirrored slot and markers through the ordinary cache.
+        return origin_changes(data, eff_seed, dim, mut scratch, cache, cx, cz, target, initial,
+            mut markers, mut rooms, mut bastion_mobs)
+    }
+    build_origin(data, eff_seed, dim, mut scratch, cache, cx, cz, target, initial,
+        mut markers, mut rooms, mut bastion_mobs, sharing, key)
+}
+
+priv fn build_origin(
+    data: VanillaPipelineData,
+    eff_seed: i64,
+    dim: DimensionKind,
+    mut scratch: VanillaChunkScratch,
+    cache: view std.sync.Mutex<TerrainMemo>,
+    cx: i32,
+    cz: i32,
+    target: u64,
+    initial: Option<xb_math.ChunkPos>,
+    mut markers: Vec<MineMarker>,
+    mut rooms: Vec<DungeonMarker>, mut bastion_mobs: Vec<BastionMob>,
+    sharing: Option<view TerrainSharing>, key: i64,
+) -> Vec<FeatureWrite> {
+    let (streaming, peaceful) = cache.with { mut m =>
+        (m.stream, if m.stream { m.peaceful_owners.contains(key) } else { m.peaceful })
+    }
+    let fossil_cells: Vec<FossilCell> = []
+    let residents: Vec<BastionMob> = []
+    let delta = false
+    let chunks = Vec.with_capacity<xb_world_core.ChunkColumn>(9)
+    let levels: Vec<FrozenLevels> = []
+    for slot in 0..9u64 {
+        let x = cx + (slot % 3).to_i32() - 1
+        let z = cz + (slot / 3).to_i32() - 1
+        let base = bare_for_worker(data, eff_seed, dim, mut scratch, cache, x, z, sharing)
+        if dim == .Overworld { levels.push(base.levels) }
+        if slot == 4 && !base.roots.is_empty() { fossil_cells = fossil_stamp(data, base.roots.view_of(), cx, cz) }
+        if slot == 4 && dim == .Nether && base.biome == BIOME_BASALT_DELTAS { delta = true }
+        chunks.push(move base.chunk)
+    }
+    let r = Region3x3.from_chunks(cx, cz, move chunks, dim, scratch.fast_resolver.without_registry())
+    r.levels = move levels
+    r.peaceful = peaceful
+    if streaming {
+        // Finish expensive base work before waiting for earlier decorations.
+        let preceding = owner_inputs(data,eff_seed,dim,mut scratch,cache,cx,cz,sharing,mut r.earlier_spawners)
+        project_inputs(mut r,preceding.view_of(),data.feature_pack.tags)
+        r.projected_deltas = true
+    } else if delta { delta_projection(data, eff_seed, mut scratch, cache, mut r) }
+    for _ in 0..9 { r.journal.push([]) }
+    r.scattered = scatter_near(data,mut scratch,cache,cx,cz)
+    if dim == .Overworld {
+        if !data.villages.variants.is_empty() { r.villages = village_slices(data, mut scratch, cache, cx, cz) }
+        r.stronghold = sh_slices(data, cache, cx, cz)
+        r.mines = mine_set_for_column(data, mut scratch, cache, cx, cz)
+        r.underground = underground_slices(data, mut scratch, cache, cx, cz)
+        if initial is .Some(p) { r.prior_plants = wave_inputs(cache, r, p) }
+    } else if dim == .Nether {
+        r.fort = fort_slices(data, mut scratch, cache, cx, cz)
+        r.bastion = bast_slices(data, mut scratch, cache, cx, cz, mut residents)
+        r.fossil_cells = move fossil_cells
+    }
+    apply_vanilla_decoration_with_scratch(eff_seed, dim, data.feature_pack, scratch.fast_resolver,
+        mut r, mut scratch.deco_scratch, true)
+    if dim==.TheEnd && cx==0 && cz==0 { first_end_fountain(mut r,data.feature_pack.end_fixtures) }
+    if std.mem.replace(mut r.fort,.None) is .Some(work) { finish_fort_fences(mut r,work) }
+    if std.mem.replace(mut r.mines,.None) is .Some(plans) {
+        finish_mine_shapes(mut r,plans)
+    }
+    let result = if target == PREPARE_ONLY { Vec.new<FeatureWrite>() } else { r.journal[target].clone() }
+    if target == 4 {
+        markers = r.mine_markers.clone()
+        bastion_mobs = residents.clone()
+    }
+    if target != PREPARE_ONLY { room_records_for_slot(cx, cz, target, r.dungeon_markers.view_of(), mut rooms) }
+    let owned: Option<FeatureRecord> = .Some(FeatureRecord {
+        crowns: move r.crowns,
+        piece_bounds: std.mem.replace(mut r.chunks[4].piece_bounds,[]),
+        locals: move r.locals,
+        slots: move r.journal, markers: move r.mine_markers, rooms: move r.dungeon_markers,
+        bastion_mobs: move residents,
+    })
+    cache.with { mut m =>
+        m.totals[2] += 1
+        if m.features.contains(key) {
+            m.totals[3] += 1
+        } else {
+            if !m.stream && m.features.len() >= FEATURE_LIMIT {
+                if m.feature_keys.pop_front() is .Some(old) {
+                    let _ = m.features.remove(old)
+                }
+            }
+            if std.mem.replace(mut owned, .None) is .Some(records) {
+                // Keep the nine initial journals in the existing cache budget.
+                // They must be available together after travel or eviction.
+                if !m.stream && initial.is_none() { m.feature_keys.push_back(key) }
+                m.features.insert(key, move records)
+            }
+        }
+    }
+    result
+}
+
+// Java overlap winners depend on which owner entered decoration first.
+// Fix one canonical order for underground ores so worker completion and
+// travel cannot affect regenerated material. Rank owners by distance
+// from the world origin to the center of the owning column, then X, Z.
+// Subtracting the receiving center's squared distance keeps arithmetic
+// small and preserves the same relative order across shared borders.
+priv fn ore_owner_order(cx: i32, cz: i32) -> [u64; 9] {
+    let rank: [i64; 9] = [0; 9]
+    let slots: [u64; 9] = [0; 9]
+    let x = 2 * cx.to_i64() + 1
+    let z = 2 * cz.to_i64() + 1
+    for n in 0..9u64 {
+        let dx = (n / 3).to_i64() - 1
+        let dz = (n % 3).to_i64() - 1
+        let score = dx * (x + dx) + dz * (z + dz)
+        let i = n
+        while i > 0 && rank[i - 1] > score {
+            rank[i] = rank[i - 1]
+            slots[i] = slots[i - 1]
+            i -= 1
+        }
+        rank[i] = score
+        slots[i] = (n % 3) * 3 + n / 3
+    }
+    slots
+}
+
+// Entries for a given origin are already ordered by feature step.
+// Only ore rules with a specific host tag may replace another state.
+// Keep strict precedence for other writes and never replay on player edits.
+priv fn replay_features(
+    mut col: xb_world_core.ChunkColumn, changes: Vec<Vec<FeatureWrite>>, steps: u64, tags: BlockTagTable,
+) -> Vec<xb_math.BlockPos> {
+    replay_ordered(mut col, changes, steps, tags, .None, false, [])
+}
+
+priv fn replay_ordered(
+    mut col: xb_world_core.ChunkColumn, changes: Vec<Vec<FeatureWrite>>, steps: u64, tags: BlockTagTable,
+    initial: Option<xb_math.ChunkPos>, by_owner: bool, tree_merge: [u8],
+) -> Vec<xb_math.BlockPos> {
+    let plants = wave_order(col.pos, initial)
+    let springs: Vec<xb_math.BlockPos> = []
+    let next: [u64; 9] = [0; 9]
+    let ordered = changes.len() == 9 && col.min_y == DimensionKind.Overworld.min_y()
+    let ore_order = ore_owner_order(col.pos.x, col.pos.z)
+    // Ordered Nether projections already include the preceding owners'
+    // later features. Apply the same whole journals on the final pass.
+    let passes = if by_owner { 1u64 } else { steps }
+    for step in 0..passes {
+        for slot in 0..changes.len() {
+            let origin = if step == 6 && ordered { ore_order[slot] }
+                else if step == VEGETATION_STEP && ordered { plants[slot] }
+                else { slot }
+            let entries = changes[origin]
+            let i = next[origin]
+            while i < entries.len() {
+                let write = entries[i]
+                if !by_owner && (write.local >> 24).to_u64() > step { break }
+                i += 1
+                let index = (write.local & (OPEN_SPRING_WRITE - 1)).to_u64()
+                let section = index >> 12
+                let cell = index & 4095
+                let current = col.sections[section].blocks.get_at(cell)
+                let accepts = if (write.local & ORE_TAG_WRITE) == 0 {
+                    // Adjacent tree journals may both have observed air.
+                    // A later trunk can replace earlier vegetation, but a
+                    // leaf or vine must never split an existing trunk.
+                    current == write.previous || (ordered && step == VEGETATION_STEP &&
+                        write.state.to_u64() < tree_merge.len() && tree_merge[write.state.to_u64()] == 1 &&
+                        current.to_u64() < tree_merge.len() && tree_merge[current.to_u64()] == 2)
+                } else if (write.local & ORE_EXTRA_HOST) != 0 {
+                    current == write.previous >> 16 || tags.contains_id(write.previous & 0xffff, current)
+                } else {
+                    tags.contains_id(write.previous, current)
+                }
+                if accepts {
+                    let _ = col.sections[section].set_block(cell & 15, cell >> 8, (cell >> 4) & 15, write.state)
+                    col.dirty = true
+                    if (write.local & OPEN_SPRING_WRITE) != 0 {
+                        springs.push(xb_math.BlockPos.new(
+                            col.pos.x * 16 + (cell & 15).to_i32(),
+                            col.min_y + (index >> 8).to_i32(),
+                            col.pos.z * 16 + ((cell >> 4) & 15).to_i32(),
+                        ))
+                    }
+                }
+            }
+            next[origin] = i
+        }
+    }
+    springs
+}
+
+priv fn fill_quart_border(col: xb_world_core.ChunkColumn, slot: u64, mut samples: [u32]) {
+    let x = slot % 3
+    let z = slot / 3
+    let x0: u64 = if x == 0 { 0 } else if x == 1 { 1 } else { 5 }
+    let z0: u64 = if z == 0 { 0 } else if z == 1 { 1 } else { 5 }
+    let x1 = x0 + if x == 1 { 4u64 } else { 1u64 }
+    let z1 = z0 + if z == 1 { 4u64 } else { 1u64 }
+    for si in 0..col.sections.len() {
+        let sec = col.sections[si]
+        for dy in 0..4u64 {
+            let offset = (si * 4 + dy) * 36
+            for qz in z0..z1 {
+                for qx in x0..x1 {
+                    samples[offset + qz * 6 + qx] = sec.get_biome((qx + 3) & 3, dy, (qz + 3) & 3)
+                }
+            }
+        }
+    }
+}
+
+priv fn expand_quarts(
+    data: VanillaPipelineData,
+    eff_seed: i64,
+    dim: DimensionKind,
+    mut scratch: VanillaChunkScratch,
+    cache: view std.sync.Mutex<TerrainMemo>,
+    mut output: xb_world_core.ChunkColumn,
+) {
+    let samples = Vec.filled<u32>(output.sections.len() * 144, 0)
+    for slot in 0..9u64 {
+        let x = output.pos.x + (slot % 3).to_i32() - 1
+        let z = output.pos.z + (slot / 3).to_i32() - 1
+        let key = xb_math.ChunkPos.new(x, z).pack_long()
+        let hit = cache.with { mut m =>
+            if m.terrain.get_view(key) is .Some(entry) {
+                fill_quart_border(entry.chunk, slot, mut samples.view_of_mut())
+                true
+            } else { false }
+        }
+        if !hit {
+            let base = bare_column(data, eff_seed, dim, mut scratch, cache, x, z)
+            fill_quart_border(base.chunk, slot, mut samples.view_of_mut())
+        }
+    }
+    zoom_generated_biomes(mut output, samples.view_of(), eff_seed)
+}
+
+pub fn generate_with_neighbors(
+    data: VanillaPipelineData,
+    seed: i64,
+    dim: DimensionKind,
+    wg_cfg: WorldgenConfig,
+    mut scratch: VanillaChunkScratch,
+    cache: view std.sync.Mutex<TerrainMemo>,
+    cx: i32,
+    cz: i32,
+) -> GeneratedChunk {
+    generate_sharing(data, seed, dim, wg_cfg, mut scratch, cache, cx, cz, .None)
+}
+
+pub fn generate_sharing(
+    data: VanillaPipelineData,
+    seed: i64,
+    dim: DimensionKind,
+    wg_cfg: WorldgenConfig,
+    mut scratch: VanillaChunkScratch,
+    cache: view std.sync.Mutex<TerrainMemo>,
+    cx: i32,
+    cz: i32,
+    sharing: Option<view TerrainSharing>,
+) -> GeneratedChunk {
+    let eff_seed = wg_cfg.effective_seed(seed)
+    let base = bare_for_worker(data, eff_seed, dim, mut scratch, cache, cx, cz, sharing)
+    let streaming = cache.with { mut m => m.stream }
+    let initial: Option<xb_math.ChunkPos> = if dim == .Overworld && !streaming {
+        first_wave(data, eff_seed, mut scratch, cache, cx, cz)
+    } else { .None }
+    let mine_markers: Vec<MineMarker> = []
+    let dungeon_markers: Vec<DungeonMarker> = []
+    let bastion_mobs: Vec<BastionMob> = []
+    let origins = Vec.with_capacity<Vec<FeatureWrite>>(9)
+    let delta: Option<xb_math.ChunkPos> = if !streaming && dim == .Nether && base.biome == BIOME_BASALT_DELTAS {
+        delta_center(data, cx, cz)
+    } else { .None }
+    let slots = if streaming { cache.with { mut m => visit_slots(mut m,cx,cz) } }
+        else { delta_slots(data,cx,cz,delta) }
+    for slot in slots {
+        let x = cx + (slot % 3).to_i32() - 1
+        let z = cz + (slot / 3).to_i32() - 1
+        // In a region centered on the neighbor, our slot is mirrored.
+        origins.push(changes_for_worker(data, eff_seed, dim, mut scratch, cache, x, z, 8 - slot, sharing, .None,
+            mut mine_markers, mut dungeon_markers, mut bastion_mobs))
+    }
+    let crowns: Vec<i64> = []
+    // Surface templates can add residents during decoration. Only the
+    // center journal owns these actors. Preserve terrain-stage residents.
+    cache.with { mut m =>
+        if m.features.get_view(xb_math.ChunkPos.new(cx,cz).pack_long()) is .Some(rec) {
+            for person in rec.locals { base.village_mobs.push(person) }
+            base.chunk.piece_bounds=rec.piece_bounds.clone()
+            crowns = rec.crowns.clone()
+        }
+    }
+    if streaming { cache.with { mut m => finish_visit(mut m,cx,cz) } }
+    let out_chunk = move base.chunk
+    let primary_biome = base.biome
+    let steps = data.feature_pack.step_features.len()
+    let open_springs = replay_ordered(mut out_chunk, origins, steps, data.feature_pack.tags, initial, streaming || delta.is_some(), data.feature_pack.tree_merge.view_of())
+    if dim == .Overworld {
+        let _ = finish_magma_columns(mut out_chunk, data.resolver)
+        // Adjacent feature journals may replace the soil or one half of a plant.
+        let _ = prune_ground_plants(data, mut out_chunk)
+    }
+    let blocks = data.blocks
+    let surface_y = if data.state_masks.is_empty() {
+        compute_surface_and_heightmaps(mut out_chunk, blocks)
+    } else {
+        xb_world_core.finish_registered_column(mut out_chunk, data.state_masks.view_of())
+    }
+    let surface_primary = pg_read_surface_primary_biome(out_chunk, surface_y, primary_biome)
+    expand_quarts(data, eff_seed, dim, mut scratch, cache, mut out_chunk)
+    let fingerprint = fingerprint_chunk(out_chunk)
+    GeneratedChunk {
+        chunk: move out_chunk,
+        surface_y,
+        primary_biome: surface_primary,
+        structures: Vec.new(),
+        chest_markers: Vec.new(),
+        mine_markers,
+        dungeon_markers,
+        bastion_mobs,
+        village_mobs: move base.village_mobs,
+        open_springs,
+        crowns: move crowns,
+        fingerprint,
+    }
+}

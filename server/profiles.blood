@@ -1,0 +1,220 @@
+// One small file per world keeps transient connection IDs out of the
+// save format. Identity uses the same login key as summoned animals.
+priv const PROFILE_LIMIT: u64 = 512
+priv const PROFILE_BYTES: u64 = 178
+priv const PROFILE_HEADER: u64 = 15
+priv const PROFILE_FILE_LIMIT: u64 = PROFILE_HEADER + PROFILE_LIMIT * (PROFILE_BYTES + 3) + 4
+
+priv struct SavedPlayer {
+    priv key: Summoner
+    priv pose: Pose
+    priv flying: bool
+    priv selected: u8
+    priv xp: u32
+    priv offhand: BlockStack = BlockStack {}
+    priv items: [u16; 36] = [0; 36]
+    priv counts: [u8; 36] = [0; 36]
+}
+
+pub struct Profiles {
+    priv players: Vec<SavedPlayer> = []
+    priv next_save: u64 = 0
+    priv failed: bool = false
+    priv writing: bool = false
+    priv dirty: bool = false
+}
+
+priv fn profile_index(data: Profiles, key: Summoner) -> Option<u64> {
+    for i in 0..data.players.len() {
+        if data.players[i].key == key { return .Some(i) }
+    }
+    .None
+}
+
+priv fn saved_pose(pos: Pose) -> bool {
+    pos.x.is_finite() && pos.z.is_finite() && pos.y.is_finite() &&
+        pos.x.abs() < BORDER.to_f64() && pos.z.abs() < BORDER.to_f64() &&
+        pos.y >= MIN_Y.to_f64() && pos.y <= 1024.0 &&
+        pos.yaw.is_finite() && pos.pitch.is_finite() &&
+        pos.yaw.abs() <= 10000000.0 && pos.pitch.abs() <= 90.1
+}
+
+priv fn same_player(a: SavedPlayer, b: SavedPlayer) -> bool {
+    a.pose.x == b.pose.x && a.pose.y == b.pose.y && a.pose.z == b.pose.z &&
+        a.pose.yaw == b.pose.yaw && a.pose.pitch == b.pose.pitch &&
+        a.flying == b.flying && a.selected == b.selected && a.xp == b.xp &&
+        a.items == b.items && a.counts == b.counts && a.offhand == b.offhand
+}
+
+pub fn remember_player(mut w: World, p: Peer) {
+    if w.path == "" || p.phase != .Play || p.guest { return }
+    let key = summon_profile(p)
+    let pos = if saved_pose(p.pose) { p.pose }
+        else { Pose { y: landing_height(w, 0, 0).to_f64(), pitch: 7.0 } }
+    let entry = SavedPlayer { key, pose: pos, flying: p.flying, selected: p.selected.to_u8(), xp: p.xp, offhand: p.offhand }
+    for i in 0..36 {
+        entry.items[i] = inventory_item(p, i)
+        entry.counts[i] = inventory_count(p, i)
+    }
+    if profile_index(w.profiles, key) is .Some(i) {
+        if same_player(w.profiles.players[i], entry) { return }
+        w.profiles.players[i] = move entry
+    } else {
+        if w.profiles.players.len() >= PROFILE_LIMIT { return }
+        w.profiles.players.push(move entry)
+    }
+    w.profiles.dirty = true
+}
+
+pub fn remember_all(mut w: World, peers: Vec<Peer>) {
+    if w.path == "" { return }
+    for p in peers { remember_player(mut w, p) }
+}
+
+pub fn returning_player(mut p: Peer, w: World) -> Option<Pose> {
+    if w.path == "" { return .None }
+    let .Some(index) = profile_index(w.profiles, summon_profile(p)) else {
+        p.guest = w.profiles.players.len() >= PROFILE_LIMIT
+        return .None
+    }
+    let saved: view SavedPlayer = w.profiles.players[index]
+    p.selected = saved.selected.to_u64()
+    p.xp = saved.xp
+    p.flying = saved.flying
+    p.offhand = saved.offhand
+    for i in 0..36 { set_inventory(mut p, i, saved.items[i], saved.counts[i]) }
+    .Some(saved.pose)
+}
+
+priv fn encode_profiles(data: Profiles, meta: WorldMeta) -> Vec<u8> {
+    let extended = for player in data.players {
+        if player.offhand.count != 0 { break true }
+    } else { false }
+    let stride = PROFILE_BYTES + if extended { 3 } else { 0 }
+    let out = std.bytes.Bytes.with_capacity(PROFILE_HEADER + stride * data.players.len() + 4)
+    out.push_str(if extended { "BCP2" } else { "BCP1" })
+    out.push_u64_be(meta.seed)
+    out.push_byte(if meta.legacy { 1 } else { 0 })
+    out.push_u16_be(data.players.len().to_u16())
+    for player in data.players {
+        put_uuid(mut out, player.key.uuid)
+        out.push_bytes(player.key.name)
+        put_position(mut out, player.pose)
+        out.push_u32_be(player.pose.yaw.to_bits())
+        out.push_u32_be(player.pose.pitch.to_bits())
+        out.push_byte(if player.flying { 1 } else { 0 })
+        out.push_byte(player.selected)
+        out.push_u32_be(player.xp)
+        for i in 0..36 {
+            out.push_u16_be(raw_state(player.items[i]).to_u16())
+            out.push_byte(player.counts[i])
+        }
+        if extended {
+            out.push_u16_be(raw_state(player.offhand.value).to_u16())
+            out.push_byte(player.offhand.count)
+        }
+    }
+    let crc = std.hash.crc32(out)
+    out.push_u32_be(crc)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn read_player(mut r: std.bytes.Reader, extended: bool) -> Option<SavedPlayer> {
+    let .Some(key) = read_summoner(mut r) else { return .None }
+    let .Some(x) = r.u64_be() else { return .None }
+    let .Some(y) = r.u64_be() else { return .None }
+    let .Some(z) = r.u64_be() else { return .None }
+    let .Some(yaw) = r.u32_be() else { return .None }
+    let .Some(pitch) = r.u32_be() else { return .None }
+    let pose = Pose { x: std.f64.from_bits(x), y: std.f64.from_bits(y), z: std.f64.from_bits(z),
+        yaw: std.f32.from_bits(yaw), pitch: std.f32.from_bits(pitch) }
+    let .Some(flags) = r.u8() else { return .None }
+    let .Some(selected) = r.u8() else { return .None }
+    let .Some(xp) = r.u32_be() else { return .None }
+    if !saved_pose(pose) || flags > 1 || selected > 8 || xp > 2147483647 { return .None }
+    let record = SavedPlayer { key, pose, flying: flags == 1, selected, xp }
+    for i in 0..36 {
+        let .Some(raw) = r.u16_be() else { return .None }
+        let .Some(id) = local_state(raw.to_u32()) else { return .None }
+        let .Some(count) = r.u8() else { return .None }
+        if (id == 0) != (count == 0) || count > stack_limit(id) { return .None }
+        record.items[i] = id
+        record.counts[i] = count
+    }
+    if extended {
+        let .Some(raw) = r.u16_be() else { return .None }
+        let .Some(id) = local_state(raw.to_u32()) else { return .None }
+        let .Some(count) = r.u8() else { return .None }
+        if (id == 0) != (count == 0) || count > stack_limit(id) { return .None }
+        record.offhand = BlockStack { value: id, count }
+    }
+    .Some(move record)
+}
+
+priv fn decode_profiles(raw: [u8], meta: WorldMeta) -> Option<Profiles> {
+    if raw.len() < PROFILE_HEADER + 4 || raw.len() > PROFILE_FILE_LIMIT { return .None }
+    let extended = std.bytes.eq(raw[..4], "BCP2")
+    if !extended && !std.bytes.eq(raw[..4], "BCP1") { return .None }
+    let stride = PROFILE_BYTES + if extended { 3 } else { 0 }
+    let end = raw.len() - 4
+    if std.bytes.load_u32_be(raw, end) != std.hash.crc32(raw[..end]) ||
+        std.bytes.load_u64_be(raw, 4) != meta.seed || raw[12] != (if meta.legacy { 1u8 } else { 0u8 }) { return .None }
+    let count = std.bytes.load_u16_be(raw, 13).to_u64()
+    if end != PROFILE_HEADER + count * stride { return .None }
+    let r = std.bytes.Reader.new(raw[PROFILE_HEADER..end])
+    let result = Profiles {}
+    for _ in 0..count {
+        let .Some(entry) = read_player(mut r, extended) else { return .None }
+        if profile_index(result, entry.key).is_some() { return .None }
+        result.players.push(move entry)
+    }
+    .Some(move result)
+}
+
+pub fn load_profiles(mut w: World) -> bool needs { std.sys.Fs } {
+    if w.path == "" { return true }
+    require_directory("${w.path}.d") catch { std.sys.IoError { .. } => return false }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow("${w.path}.d/players.bcp", PROFILE_FILE_LIMIT) catch {
+        std.sys.IoError { kind, .. } => return kind is .NotFound
+    }
+    let .Some(book) = decode_profiles(raw, w.meta) else { return false }
+    w.profiles = move book
+    true
+}
+
+priv fn write_profiles(path: str, meta: WorldMeta, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = "$path.d/players.bcp"
+    require_directory("$path.d")?
+    let _ = regular_exists(file)?
+    if decode_profiles(data, meta).is_none() { fail invalid_file(file) }
+    std.sys.Fs.write_durable(file, data, .Stable)?
+}
+
+pub fn flush_profiles(w: World) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if w.path != "" && w.profiles.dirty {
+        write_profiles(w.path, w.meta, encode_profiles(w.profiles, w.meta))?
+    }
+}
+
+// At most one profile write can be in flight. A later logout dirties
+// the book again and is never cleared by completion of the older job.
+pub fn queue_profiles(mut w: World, jobs: std.sync.Channel<Work>, now: u64) {
+    if !w.profiles.dirty || w.profiles.writing || now < w.profiles.next_save || w.pending >= MAX_JOBS { return }
+    let data = encode_profiles(w.profiles, w.meta)
+    if submit(jobs, Work { kind: .Players, pos: ORIGIN, profile_data: move data }) {
+        w.pending += 1
+        w.profiles.dirty = false
+        w.profiles.writing = true
+        w.profiles.next_save = now + 2000
+    }
+}
+
+priv fn finish_profiles(mut data: Profiles, now: u64, ok: bool) needs { std.sys.Stdio } {
+    data.writing = false
+    if !ok {
+        data.dirty = true
+        data.next_save = now + 2000
+        if !data.failed { std.sys.Stdio.eprintln("Player save failed. Retrying.") }
+    } else if data.failed { std.sys.Stdio.eprintln("Player storage recovered.") }
+    data.failed = !ok
+}

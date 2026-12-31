@@ -1,0 +1,97 @@
+/// Navigation and travel must agree about the size of a moving body.
+/// A negative age is a juvenile. Breeding cooldowns are positive.
+namespace xb_mobs
+
+priv fn young_undead(kind: MobKind) -> bool {
+    match kind {
+        .Zombie | .ZombieVillager | .Husk | .Drowned | .ZombifiedPiglin | .Frostbite => true,
+        _ => false,
+    }
+}
+
+priv fn walking_scale(kind: MobKind, age: i32) -> f64 {
+    if age < 0 && (young_undead(kind) || mob_spec(kind).can_breed || kind == .Piglin) {
+        return 0.5
+    }
+    1.0
+}
+
+priv fn actor_scale(mobs: MobWorld, id: u32, kind: MobKind) -> f64 {
+    let .Some(row) = mobs.row_of(id) else { return 1.0 }
+    walking_scale(kind, mobs.hot.view_of().age_ticks[row])
+}
+
+priv fn walk_span(width: f64) -> i32 {
+    std.num.max(1i32, xb_math.floor_f64(width+1.0))
+}
+
+priv fn compute_and_store_path(
+    mut mobs: MobWorld, world: xb_world_core.WorldMap, table: xb_ai.PathNodeTable,
+    id: u32, mx: f64, my: f64, mz: f64, tx: f64, ty: f64, tz: f64, kind: MobKind,
+) {
+    let spec = mob_spec(kind)
+    let scale = actor_scale(mobs, id, kind)
+    let span = walk_span(spec.width * scale)
+    let offset = (span-1).to_f64() * 0.5
+    let start = xb_math.BlockPos.new(xb_math.floor_f64(mx-offset), xb_math.floor_f64(my+0.5), xb_math.floor_f64(mz-offset))
+    let goal = xb_math.BlockPos.new(xb_math.floor_f64(tx-offset), xb_math.floor_f64(ty), xb_math.floor_f64(tz-offset))
+    let path = match mobs.paths.remove(id) {
+        .Some(previous) => move previous,
+        .None => xb_ai.Path.empty(),
+    }
+    if !world.contains_chunk(start.chunk_pos()) || !world.contains_chunk(goal.chunk_pos()) { return }
+    if is_solid_node(xb_ai.classify_raw(world, table, goal)) { goal = goal.offset(0,1,0) }
+    mobs.pathfinder.mob_height_blocks = std.num.max(1i32, (spec.height * scale).ceil().to_i32())
+    mobs.pathfinder.mob_width_blocks = span
+    xb_ai.find_path_into(mut mobs.pathfinder, world, table, start, goal, mob_path_caps(kind), 3, mut path)
+    if path.len() > 1 { path.advance() }
+    mobs.paths.insert(id, move path)
+}
+
+/// Sight alone is insufficient when a path ends at a gap. Once all
+/// safe nodes of a partial route are exhausted, wait for a new path.
+priv fn finished_route(mobs: MobWorld, id: u32) -> bool {
+    let .Some(path) = mobs.paths.get_view(id) else { return false }
+    path.reaches_target() && path.is_done()
+}
+
+priv fn follow_path(
+    mut mobs: MobWorld, world: xb_world_core.WorldMap, table: xb_ai.PathNodeTable,
+    eid: u32, mx: f64, my: f64, mz: f64, adult_width: f64,
+) -> Option<(f64, f64, f64)> {
+    let .Some(kind) = mobs.kind_of(eid) else { return .None }
+    let scale = actor_scale(mobs, eid, kind)
+    let width = adult_width * scale
+    let span = walk_span(width)
+    let center = span.to_f64() * 0.5
+    let .Some(path) = mobs.paths.remove(eid) else { return .None }
+    let near = if width > 0.75 { width * 0.5 } else { 0.75 - width * 0.5 }
+    if path.current_node() is .Some(p) {
+        if (mx - p.x.to_f64() - center).abs() < near
+            && (mz - p.z.to_f64() - center).abs() < near
+            && (my - p.y.to_f64()).abs() < 1.0 {
+            path.advance()
+        }
+    }
+    if path.current_node() is .Some(p) {
+        // A block can change after planning. Reject an invalid waypoint
+        // immediately and let the next AI tick request a replacement.
+        let height = (mob_spec(kind).height * scale).ceil().to_i32()
+        let caps = mob_path_caps(kind)
+        let supported = false
+        for dx in 0i32..span {
+            for dz in 0i32..span {
+                let surface = xb_ai.classify_block_pos(world, table, p.offset(dx,0,dz), height)
+                if xb_ai.node_malus(surface, caps) < 0.0f32 { return .None }
+                if surface != .Open { supported = true }
+            }
+        }
+        if !supported { return .None }
+        let top = table.top(world.get_block(p.offset(0,-1,0)))
+        let y = if top > 0.0f32 { (p.y-1).to_f64() + top.to_f64() } else { p.y.to_f64() }
+        mobs.paths.insert(eid, move path)
+        return .Some((p.x.to_f64()+center, y, p.z.to_f64()+center))
+    }
+    mobs.paths.insert(eid, move path)
+    .None
+}

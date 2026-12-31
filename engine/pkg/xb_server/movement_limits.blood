@@ -1,0 +1,110 @@
+/// Movement validation uses the first accepted position of the server tick.
+/// More than five packets in a tick get the ordinary one-packet allowance.
+namespace xb_server
+
+@derive(Copy)
+pub struct MovementWindow {
+    tick: u64 = 0,
+    count: u8 = 0,
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+    z: f64 = 0.0,
+}
+
+// A client frame may span multiple server ticks. A rotation or status
+// packet does not use its single position update.
+priv fn movement_frame(mut s: Session, packet: i32) -> bool {
+    if packet == xb_proto.PLAY_SB_CLIENT_TICK_END {
+        s.received_client_position = false
+    } else if packet == xb_proto.PLAY_SB_MOVE_PLAYER_POS || packet == xb_proto.PLAY_SB_MOVE_PLAYER_POS_ROT {
+        if s.received_client_position { return false }
+        s.received_client_position = true
+    }
+    true
+}
+
+priv fn movement_packet(mut s: Session, tick: u64) {
+    if s.motion.count == 0 || s.motion.tick != tick {
+        s.motion = MovementWindow { tick, count: 1, x: s.x, y: s.y, z: s.z }
+    } else if s.motion.count < 6 {
+        s.motion.count += 1
+    }
+}
+
+priv fn movement_too_fast(
+    srv: ServerState, s: Session, x: f64, y: f64, z: f64,
+) -> bool {
+    if !srv.stage7.gamerules.player_movement_check
+        || (s.gliding && !srv.stage7.gamerules.elytra_movement_check)
+        || srv.stage7.tick_ctrl.frozen || srv.stage8.rider_vehicle.contains(s.entity_id) { return false }
+    let dx = x - s.motion.x
+    let dy = y - s.motion.y
+    let dz = z - s.motion.z
+    let delta = dx * dx + dy * dy + dz * dz
+    let velocity = s.vel_x * s.vel_x + s.vel_y * s.vel_y + s.vel_z * s.vel_z
+    let impulse = if is_valid_finite_f64(velocity) { velocity } else { 0.0 }
+    let base = if s.gliding { 300.0 } else { 100.0 }
+    let count = if s.motion.count > 5 { 1.0 } else { s.motion.count.to_f64() }
+    delta - impulse > base * count
+}
+
+priv fn usable_glider(srv: ServerState, s: Session, slot: u64, key: str) -> bool {
+    let stack = s.inventory.slots[slot]
+    if xb_menu.is_empty(stack) || stack.components.contains("!minecraft:glider") { return false }
+    if stack.max_damage > 0 && stack.damage >= stack.max_damage - 1 { return false }
+    if !item_has_component(srv, stack, "minecraft:glider") {
+        return key == "chest" && item_name_by_id(srv, stack.item_id) == "minecraft:elytra"
+    }
+    if stack.components.get_view("minecraft:equippable") is .Some(.Compound(equipment)) {
+        return (equipment.get_str("slot") ?? "") == key
+    }
+    if srv.item_components.get_view(stack.item_id.to_u64()) is .Some(defaults)
+        && defaults.get_view("minecraft:equippable") is .Some(.Compound(equipment)) {
+        return (equipment.get_str("slot") ?? "") == key
+    }
+    false
+}
+
+/// Select one valid slot uniformly when applying wear. No randomness is
+/// consumed while checking eligibility, and ordinary Elytras need no list.
+priv fn glide_slot(mut srv: ServerState, s: Session, choose: bool) -> Option<u64> {
+    if s.on_ground || s.vitals.dead || s.inventory.sleeping || s.flying
+        || srv.stage8.rider_vehicle.contains(s.entity_id) || xb_player.has(s.vitals.effects, .Levitation) {
+        return .None
+    }
+    let selected: Option<u64> = .None
+    let count = 0i32
+    for i in 0u64..6u64 {
+        let slot = if i == 5 { xb_menu.selected_slot_index(s.inventory) } else { gear_menu_slot(i) }
+        let key = if i == 5 { "mainhand" } else { GEAR_KEYS[i] }
+        if !usable_glider(srv, s, slot, key) { continue }
+        if !choose { return .Some(slot) }
+        count += 1
+        if count == 1 || srv.stage8.rng.next_int_bounded(count) == 0 { selected = .Some(slot) }
+    }
+    selected
+}
+
+priv fn begin_glide(mut srv: ServerState, mut s: Session) {
+    if s.gliding || glide_slot(mut srv, s, false).is_none() { return }
+    let dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, s.conn_id.raw))
+    let env = pb_env_in_dimension(srv, dim, s.x, s.y, s.z)
+    if env.in_water_body || env.in_lava { return }
+    s.gliding = true
+    s.glide_ticks = 0
+}
+
+priv fn end_glide(mut s: Session) {
+    s.gliding = false
+    s.glide_ticks = 0
+}
+
+priv fn tick_glide(mut srv: ServerState, mut s: Session) needs { xb_net.NetTransport } {
+    if !s.gliding { return }
+    s.glide_ticks += 1
+    let wear = s.glide_ticks % 20 == 0
+    let .Some(slot) = glide_slot(mut srv, s, wear) else { end_glide(mut s); return }
+    if s.glide_ticks % 10 != 0 { return }
+    if wear { let _ = damage_held_tool(mut srv, mut s, slot, 1) }
+    game_event_dispatch(mut srv, srv.active_dim, GE_ELYTRA_GLIDE, s.x, s.y, s.z, s.entity_id)
+}

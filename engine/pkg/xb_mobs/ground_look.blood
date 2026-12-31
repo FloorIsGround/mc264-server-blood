@@ -1,0 +1,88 @@
+/// Ground mobs can look at a player while their feet follow a different heading.
+namespace xb_mobs
+
+priv fn ground_look(kind: MobKind) -> bool {
+    !is_flying(kind) && !moves_itself(kind) && kind != .Guardian && kind != .ElderGuardian
+}
+
+pub fn MobWorld.head_angle(mobs: MobWorld, eid: u32, yaw: f32) -> f32 {
+    if mobs.row_of(eid) is .Some(row) {
+        let v = mobs.hot.view_of()
+        if v.looking[row] { return v.head_yaw[row] }
+    }
+    yaw
+}
+
+priv fn aim_eyes(mut mobs: MobWorld, row: u64, dx: f64, dy: f64, dz: f64) {
+    let v = mobs.hot.view_of_mut()
+    let before = if v.looking[row] { v.head_yaw[row] } else { v.yaw[row] }
+    let flat = (dx*dx + dz*dz).sqrt()
+    let angle = if flat < 0.0001 { before } else { (xb_ai.atan2(-dx,dz)*xb_ai.RAD_TO_DEG_F64).to_f32() }
+    let tilt = if flat < 0.0001 && dy.abs() < 0.0001 { 0.0f32 } else {
+        -(xb_ai.atan2(dy,flat)*xb_ai.RAD_TO_DEG_F64).to_f32()
+    }
+    v.head_yaw[row] = xb_ai.rotlerp(before,angle,30.0f32)
+    v.looking[row] = true
+    v.pitch[row] = xb_ai.wrap_degrees(xb_ai.rotlerp(v.pitch[row],tilt,10.0f32))
+}
+
+priv fn relax_eyes(mut mobs: MobWorld, row: u64) {
+    let v = mobs.hot.view_of_mut()
+    if v.looking[row] {
+        v.head_yaw[row] = xb_ai.rotlerp(v.head_yaw[row],v.yaw[row],10.0f32)
+        if xb_ai.wrap_degrees(v.head_yaw[row]-v.yaw[row]).abs() < 0.01f32 {
+            v.looking[row] = false
+        }
+    }
+    if v.pitch[row] != 0.0f32 {
+        v.pitch[row] = xb_ai.wrap_degrees(xb_ai.rotlerp(v.pitch[row],0.0f32,10.0f32))
+    }
+}
+
+// A glance lasts a few seconds. Stagger the windows without consuming any
+// random numbers from navigation, combat or loot. Visitors include Creative
+// players, who must never enter the attack target list.
+priv fn idle_eyes(
+    mut mobs: MobWorld, world: xb_world_core.WorldMap, table: xb_ai.PathNodeTable,
+    row: u64, eid: u32, kind: MobKind, dim: u8, tick: u64, x: f64, y: f64, z: f64,
+) {
+    let phase = tick.wrapping_add(mob_roll(eid,0,120))
+    if !mobs.visitors.is_empty() && phase%120 < 40 + mob_roll(eid,phase/120,40) {
+        let eye = y + mob_eye_height(kind)
+        let best = if kind == .Villager { 64.0 } else { 36.0 }
+        let choice: Option<(f64,f64,f64)> = .None
+        for j in 0..mobs.visitors.len() {
+            let (other,px,py,pz) = mobs.visitors[j]
+            if dim != other { continue }
+            let dx = px-x
+            let dy = py-eye
+            let dz = pz-z
+            let d2 = dx*dx+dy*dy+dz*dz
+            if d2 < best && xb_ai.has_line_of_sight(world,table,x,eye,z,px,py,pz) {
+                best = d2
+                choice = .Some((dx,dy,dz))
+            }
+        }
+        if choice is .Some((dx,dy,dz)) {
+            aim_eyes(mut mobs,row,dx,dy,dz)
+            return
+        }
+    }
+    relax_eyes(mut mobs,row)
+}
+
+test "BAM gaze turns independently, crosses north and levels after losing sight" {
+    let mobs = MobWorld.new()
+    let id = mobs.spawn_mob(.Cow,0.5,64.0,0.5)
+    for _ in 0..6 { aim_eyes(mut mobs,0,0.1,2.0,-4.0) }
+    assert (mobs.head_angle(id,0.0f32)-181.43f32).abs() < 0.1f32
+    assert (mobs.hot.view_of().pitch[0]+26.56f32).abs() < 0.1f32
+    assert mobs.hot.view_of().yaw[0] == 0.0f32
+    aim_eyes(mut mobs,0,-0.1,-2.0,-4.0)
+    assert (mobs.head_angle(id,0.0f32)-178.57f32).abs() < 0.1f32
+    for _ in 0..6 { aim_eyes(mut mobs,0,-0.1,-2.0,-4.0) }
+    assert mobs.hot.view_of().pitch[0] > 26.0f32
+    for _ in 0..20 { relax_eyes(mut mobs,0) }
+    assert mobs.head_angle(id,0.0f32) == 0.0f32
+    assert mobs.hot.view_of().pitch[0] == 0.0f32
+}

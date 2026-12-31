@@ -1,0 +1,67 @@
+/// Find a global spawn from the same columns prepared for the first player.
+/// Keep selection independent of the order in which the workers finish.
+namespace xb_server
+
+// Cover the top of a block with the union of its collision boxes. Each strip
+// ends at the next X boundary, so coverage along Z is constant inside it.
+priv fn spawn_top_face(boxes: [xb_data.BlockBox]) -> bool {
+    let x = 0.0f64
+    while x < 1.0 {
+        let next = 1.0f64
+        for b in boxes {
+            if b.max_y < 1.0 || b.min_y >= 1.0 { continue }
+            if b.min_x > x { next = std.num.min(next, b.min_x) }
+            if b.max_x > x { next = std.num.min(next, b.max_x) }
+        }
+        let z = 0.0f64
+        while z < 1.0 {
+            let reach = z
+            for b in boxes {
+                if b.max_y < 1.0 || b.min_y >= 1.0 || b.min_x > x || b.max_x < next { continue }
+                if b.min_z <= z && b.max_z > reach { reach = b.max_z }
+            }
+            if reach == z { return false }
+            z = reach
+        }
+        x = next
+    }
+    true
+}
+
+priv fn spawn_surface(col: xb_world_core.ChunkColumn, reg: xb_data.BlockRegistry, x: u64, z: u64) -> Option<i32> {
+    let y = col.motion_blocking.first_available(x, z)
+    if y <= col.min_y { return .None }
+    while y >= col.min_y {
+        let id = col.get_block(x, y, z)
+        if id != 0u32 {
+            let .Some(state) = reg.state_by_id(id) else { return .None }
+            if state.has_fluid || state.liquid { return .None }
+            if spawn_top_face(reg.collision_boxes(id)) { return .Some(y + 1) }
+        }
+        y -= 1
+    }
+    .None
+}
+
+priv fn initial_spawn(srv: ServerState) -> Option<xb_math.BlockPos> {
+    let .Some(vgen) = srv.stage9.vanilla_gen else { return s9_resolve_spawn(srv.stage9) }
+    if vgen.dim != .Overworld { return s9_resolve_spawn(srv.stage9) }
+    let .Some(reg) = srv.block_registry else { return s9_resolve_spawn(srv.stage9) }
+    let origin = srv.stage9.boot_center
+    let center = xb_math.BlockPos.new(origin.x, 0, origin.z)
+    let order = xb_survival.portal_search_positions(center)
+    for i in 0..121u64 {
+        let chunk = xb_math.ChunkPos.new(order[i].x, order[i].z)
+        // Never jump past an unknown chunk. Expand to the remaining part
+        // of the 11-by-11 search only when the first window lacks land.
+        let .Some(col) = srv.world.get_chunk_view(chunk) else { return .None }
+        for x in 0..16u64 {
+            for z in 0..16u64 {
+                if spawn_surface(col, reg, x, z) is .Some(y) {
+                    return .Some(xb_math.BlockPos.new(16 * chunk.x + x.to_i32(), y, 16 * chunk.z + z.to_i32()))
+                }
+            }
+        }
+    }
+    .Some(xb_math.BlockPos.new(16 * origin.x + 8, vgen.data.rs.sea_level + 1, 16 * origin.z + 8))
+}

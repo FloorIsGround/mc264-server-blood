@@ -1,0 +1,120 @@
+namespace xb_server
+
+test "BAM preserves portal index paths across a rename and rollback" {
+    provide { std.sys.MemFs } {
+        let p = xb_math.BlockPos.new(-80, 120, 15)
+        let old = FrameIndex { legacy_path: true }
+        frame_record(mut old, 0, p, true)
+        assert frame_save(mut old, "legacy-world") is .Ok(_)
+        let loaded = FrameIndex {}
+        frame_restore(mut loaded, "legacy-world")
+        assert loaded.legacy_path && loaded.by_chunk.len() == 1
+        frame_record(mut loaded, 0, p, false)
+        assert frame_save(mut loaded, "legacy-world") is .Ok(_)
+        assert xb_anvil.read_saved_data("legacy-world", FRAME_DATA).is_none()
+        let reopened = FrameIndex {}
+        frame_restore(mut reopened, "legacy-world")
+        assert reopened.legacy_path && reopened.by_chunk.is_empty()
+        let fresh = FrameIndex {}
+        frame_restore(mut fresh, "new-world")
+        frame_record(mut fresh, 0, p, true)
+        assert frame_save(mut fresh, "new-world") is .Ok(_)
+        assert xb_anvil.read_saved_data("new-world", FRAME_DATA).is_some()
+        assert xb_anvil.read_saved_data("new-world", LEGACY_FRAME_DATA).is_none()
+    }
+}
+
+test "reopening preserves distant frame hints but deleting a frame invalidates it" {
+    provide { std.sys.MemFs } {
+        let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .None)
+        let a = xb_math.BlockPos.new(-80, 120, 15)
+        let b = a.offset(0, 0, 1)
+        let c = xb_math.BlockPos.new(-209, 63, 10)
+        assert !dim_has_chunk(srv, 0, a.chunk_pos()) && !dim_has_chunk(srv, 0, b.chunk_pos())
+        frame_record(mut srv.stage10.frames, 0, a, true)
+        frame_record(mut srv.stage10.frames, 0, b, true)
+        frame_record(mut srv.stage10.frames, 0, c, true)
+        frame_record(mut srv.stage10.frames, 1, a, true)
+        assert srv.stage10.frames.by_chunk.len() == 4
+        assert frame_save(mut srv.stage10.frames, "portal-test") is .Ok(_)
+        assert !srv.stage10.frames.changed
+        srv.stage10.frames = FrameIndex {}
+        frame_restore(mut srv.stage10.frames, "portal-test")
+        assert srv.stage10.frames.by_chunk.len() == 4
+        let origin = xb_math.BlockPos.new(24, 50, 21)
+        assert frame_nearest(srv, 0, origin) == .Some(b)
+        assert frame_neighbors(srv, 0, b).len() == 2
+        assert frame_nearest(srv, 1, origin).is_none()
+        assert frame_nearest(srv, 1, a) == .Some(a)
+        frame_record(mut srv.stage10.frames, 0, b, false)
+        assert frame_nearest(srv, 0, origin) == .Some(a)
+        let _ = srv.world.get_or_generate_flat(a.chunk_pos(), srv.flat_spec)
+        // A loaded chunk with no portal supersedes stale saved positions.
+        assert frame_nearest(srv, 0, origin).is_none()
+        frame_rescan(mut srv, 0, a.chunk_pos())
+        assert !srv.stage10.frames.by_chunk.contains(frame_key(0, a.chunk_pos()))
+        let _ = srv.world.set_block(a, srv.stage10.nether_portal_state_id)
+        frame_rescan(mut srv, 0, a.chunk_pos())
+        assert frame_nearest(srv, 0, origin) == .Some(a)
+        let _ = srv.world.set_block(a, 0)
+        frame_rescan(mut srv, 0, a.chunk_pos())
+        assert frame_save(mut srv.stage10.frames, "portal-test") is .Ok(_)
+        srv.stage10.frames = FrameIndex {}
+        frame_restore(mut srv.stage10.frames, "portal-test")
+        assert srv.stage10.frames.by_chunk.len() == 2
+        assert frame_nearest(srv, 1, a) == .Some(a)
+    }
+}
+
+test "player portal delay is ten ticks and mob delay is unchanged" {
+    let tracker = xb_survival.PortalTracker.new()
+    tracker.apply_player_delay(4)
+    tracker.apply_cooldown(8)
+    assert tracker.cooldown_remaining(4) == 10
+    assert tracker.cooldown_remaining(8) == 300
+    for _ in 0..10 {
+        let _ = tracker.tick_entity(4, .Outside)
+        let _ = tracker.tick_entity(8, .Outside)
+    }
+    assert tracker.cooldown_remaining(4) == 0 && tracker.cooldown_remaining(8) == 290
+    assert tracker.tick_entity(4, .CreativeInside) == .TransferReady
+}
+
+test "return loads the original frame without filling its entire search area" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let id = chunk_pacing_join(mut srv, hub, "ReturnTest")
+        let .Some(s) = srv.sessions.remove(id.raw) else { assert false; return }
+        s.x = -224.5
+        s.z = 203.5
+        s.y = 75.0
+        srv.sessions.insert(id.raw, move s)
+        let p = xb_math.BlockPos.new(-225, 75, 203)
+        srv.stage10.player_dims.insert(id.raw, .Nether)
+        srv.stage9.async_gen_active = true
+        let frame = xb_math.BlockPos.new(-1696, 105, 1600)
+        frame_record(mut srv.stage10.frames, 0, frame, true)
+        assert !door_prepare(mut srv, id.raw, p, 1u8, 1u8)
+        assert !door_hold_movement(srv, id.raw)
+        let .Some(job) = srv.stage10.doorways.waiting.lookup(id.raw) else { assert false; return }
+        assert job.frame == .Some(frame)
+        let batch = door_batch(srv, 0, 32)
+        assert batch.len() <= 17 && batch.contains(frame.chunk_pos())
+        for cp in batch {
+            if cp != frame.chunk_pos() { let _ = srv.world.get_or_generate_flat(cp, srv.flat_spec) }
+        }
+        assert !door_ready(srv, job)
+        let _ = srv.world.get_or_generate_flat(frame.chunk_pos(), srv.flat_spec)
+        assert door_ready(srv, job)
+        let fall = job
+        fall.kind = 2
+        srv.stage10.doorways.waiting.insert(id.raw, fall)
+        assert door_hold_movement(srv, id.raw)
+        srv.tick = job.deadline
+        assert !door_hold_movement(srv, id.raw)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

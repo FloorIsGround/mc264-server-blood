@@ -1,0 +1,169 @@
+/// Small standalone starts. Piece positions remain at their layout
+/// elevation until the structure pass reads the local terrain heights.
+namespace xb_worldgen
+
+priv const SITE_SHIPS: u64 = 0
+priv const SITE_RUINS: u64 = 1
+priv const SITE_TREASURE: u64 = 2
+
+@derive(Copy)
+priv struct ScatterPart {
+    id: u64,
+    pos: xb_math.BlockPos,
+    base: xb_math.BlockPos,
+    box: BoundingBox,
+    turn: Rotation,
+    flip: u64 = 0,
+    integrity: f32 = 1.0f32,
+    large: bool = false,
+    survey: i32 = 0,
+    first: bool = false,
+    direction: i32 = -1,
+    city_air: bool = false,
+    city_group: i32 = 0,
+    portal: PortalSetup = PortalSetup {},
+}
+
+priv struct ScatterLayout {
+    kind: u64,
+    center: xb_math.BlockPos,
+    pieces: Vec<ScatterPart> = [],
+    chambers: Vec<SeaChamber> = [],
+}
+
+priv fn scatter_part(
+    lib: ScatterPack, id: u64, pos: xb_math.BlockPos, turn: Rotation, flip: u64, px: i32, pz: i32,
+) -> ScatterPart {
+    let extent = lib.shapes[id].extent
+    let x = if flip==2 { -extent.x } else { extent.x }
+    let z = if flip==1 { -extent.z } else { extent.z }
+    let (dx,_,dz) = turn.rotate_pos(-px,0,-pz)
+    let base = pos.offset(px+dx,0,pz+dz)
+    let (w,h,d) = turn.rotate_pos(x,extent.y,z)
+    let box = BoundingBox.new(base.x,base.y,base.z,base.x+w,base.y+h,base.z+d)
+    ScatterPart { id,pos,base,box,turn,flip }
+}
+
+priv fn ruin_group(
+    lib: ScatterPack, mut out: Vec<ScatterPart>, p: xb_math.BlockPos, turn: Rotation,
+    mut rng: xb_rng.WorldgenRandom, warm: bool, large: bool,
+) {
+    let mode = if large { 1u64 } else { 0u64 }
+    let k = rng.next_int_bounded(lib.choices[2+mode].len().to_i32()).to_u64()
+    let start = if warm { 0u64 } else { 1u64 }
+    let end = if warm { 1u64 } else { 4u64 }
+    for layer in start..end {
+        let id = lib.choices[2+2*layer+mode][k].to_u64()
+        let part = scatter_part(lib,id,p,turn,0,0,0)
+        part.integrity = if layer==2 { 0.7f32 } else if layer==3 { 0.5f32 }
+            else if large { 0.9f32 } else { 0.8f32 }
+        part.large = large
+        out.push(part)
+    }
+}
+
+priv fn ruin_cluster(
+    lib: ScatterPack, mut out: Vec<ScatterPart>, p: xb_math.BlockPos, turn: Rotation,
+    mut rng: xb_rng.WorldgenRandom, warm: bool,
+) {
+    let (dx,_,dz) = turn.rotate_pos(15,0,15)
+    let center = BoundingBox.new(p.x,p.y,p.z,p.x+dx,p.y,p.z+dz)
+    let corner = xb_math.BlockPos.new(center.min_x,p.y,center.min_z)
+    // Three west, two central and three east candidates. The radii
+    // are asymmetric, and removing an attempted site preserves order.
+    let windows: [(i32,i32,i32,i32);8] = [
+        (-15,8,17,7),(-15,8,1,7),(-15,8,-12,5),(1,7,17,7),
+        (1,7,-12,3),(17,7,19,6),(17,7,1,7),(17,7,-12,5),
+    ]
+    let points = [corner;8]
+    for i in 0..8u64 {
+        let (x,xn,z,zn) = windows[i]
+        let u = x+rng.next_int_bounded(xn)
+        let v = z+rng.next_int_bounded(zn)
+        points[i] = corner.offset(u,0,v)
+    }
+    let count = 4+rng.next_int_bounded(5)
+    let n = 8u64
+    for _ in 0i32..count {
+        let i = rng.next_int_bounded(n.to_i32()).to_u64()
+        let q = points[i]
+        n -= 1
+        for j in i..n { points[j] = points[j+1] }
+        let rot = Rotation.random(mut rng)
+        let (x,_,z) = rot.rotate_pos(5,0,6)
+        if center.intersects(BoundingBox.new(q.x,q.y,q.z,q.x+x,q.y,q.z+z)) { continue }
+        ruin_group(lib,mut out,q,rot,mut rng,warm,false)
+    }
+}
+
+priv fn coastal_layout(
+    data: VanillaPipelineData, mut scratch: VanillaChunkScratch, at: xb_math.ChunkPos, kind: u64,
+) -> Option<ScatterLayout> {
+    let lib = data.feature_pack.scattered
+    let variant = lib.variants[kind]
+    let group = variant.group
+    let beached = variant.id == "minecraft:shipwreck_beached"
+    let x = at.x*16+8
+    let z = at.z*16+8
+    let survey = VillageSurvey {}
+    let y = structure_height(data,mut scratch.noise_scratch,mut survey,x,z,!beached)-1
+    let biome = scratch.biome_source.get_noise_biome_name(x>>2,y>>2,z>>2,data.rs)
+    if !variant.biomes.contains(biome) { return .None }
+    let layout = ScatterLayout { kind, center: xb_math.BlockPos.new(x,y,z) }
+    let p = xb_math.BlockPos.new(at.x*16,90,at.z*16)
+    if group == SITE_TREASURE {
+        let zero = xb_math.BlockPos.new(0,0,0)
+        layout.pieces.push(ScatterPart { id: std.u64.MAX, pos: zero, base:p.offset(9,0,9),
+            box: BoundingBox.from_pos(p.x+9,90,p.z+9), turn:.None })
+        return .Some(move layout)
+    }
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
+    rng.set_large_feature_seed(data.structure_state.level_seed,at.x,at.z)
+    let turn = Rotation.random(mut rng)
+    if group == SITE_SHIPS {
+        let row = lib.choices[if beached { 1u64 } else { 0u64 }]
+        let id = row[rng.next_int_bounded(row.len().to_i32()).to_u64()].to_u64()
+        layout.pieces.push(scatter_part(lib,id,p,turn,0,4,15))
+    } else {
+        let .Some(cfg) = data.structure_pack.get_structure(variant.id) else { return .None }
+        let large = rng.next_float() <= cfg.large_probability
+        let warm = cfg.is_warm_ocean_ruin
+        ruin_group(lib,mut layout.pieces,p,turn,mut rng,warm,large)
+        if large && rng.next_float() <= cfg.cluster_probability {
+            ruin_cluster(lib,mut layout.pieces,p,turn,mut rng,warm)
+        }
+    }
+    .Some(move layout)
+}
+
+priv fn scatter_choose(
+    data: VanillaPipelineData, mut scratch: VanillaChunkScratch, at: xb_math.ChunkPos, group: u64,
+) -> Option<ScatterLayout> {
+    let lib = data.feature_pack.scattered
+    let options: [u64;32] = [0;32]
+    let n = 0u64
+    for i in 0..lib.variants.len() {
+        if lib.variants[i].group == group { options[n] = i; n+=1 }
+    }
+    let state = std.mem.replace(mut scratch.biome_source.params,.None)
+    if state is .Some(params) {
+        let tree = params
+        tree.reset_cursor()
+        scratch.biome_source.params = .Some(move tree)
+    }
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
+    rng.set_large_feature_seed(data.structure_state.level_seed,at.x,at.z)
+    while n>0 {
+        let i = rng.next_int_bounded(n.to_i32()).to_u64()
+        let k = options[i]
+        let candidate: Option<ScatterLayout> = if group<=SITE_TREASURE { coastal_layout(data,mut scratch,at,k) }
+            else if group==SITE_PORTAL { portal_layout(data,mut scratch,at,k) }
+            else if group==SITE_END_CITY { end_city_plan(data,mut scratch,at,k) }
+            else if group==SITE_MANSION { manor_layout(data,mut scratch,at,k) }
+            else { surface_landmark(data,mut scratch,at,k) }
+        if candidate.is_some() { return move candidate }
+        n-=1
+        for j in i..n { options[j] = options[j+1] }
+    }
+    .None
+}

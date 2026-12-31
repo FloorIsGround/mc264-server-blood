@@ -1,0 +1,158 @@
+/// The island keeps its own fight record. An empty gateway list means all
+/// twenty slots were used. Only a missing list starts a new seeded order.
+namespace xb_server
+
+priv fn end_gateway_order(seed: i64) -> Vec<i32> {
+    let slots: Vec<i32> = []
+    for i in 0..20i32 { slots.push(i) }
+    let rng = xb_rng.LegacyRandom.new(seed)
+    for step in 0..19u64 {
+        let i = 19u64 - step
+        let j = rng.next_int_bounded(i.to_i32() + 1).to_u64()
+        let tmp = slots[i]
+        slots[i] = slots[j]
+        slots[j] = tmp
+    }
+    slots
+}
+
+// A logout may suspend the entity before the world metadata is written.
+// Retain the original UUID while the loaded row still owns its NBT.
+priv fn end_attach_dragon(mut srv: ServerState, eid: u32) {
+    srv.stage10.end_dragon_eid = eid.cast_signed()
+    srv.stage10.end_dragon_uuid = .Some(entity_uuid(srv, eid))
+}
+
+priv fn end_restore_progress(mut srv: ServerState, directory: str) needs { std.sys.Fs } {
+    let path = std.path.join(directory, "ender_dragon_fight.dat")
+    let .Some(state) = xb_anvil.read_saved_data_file(path) else { return }
+    srv.stage10.end_dragon_uuid = pb_uuid_from_ints(state.get_int_array("dragon_uuid"))
+    srv.stage10.end_dragon_killed = state.get_bool("dragon_killed") ?? false
+    srv.stage10.end_egg_spawned = state.get_bool("previously_killed") ?? srv.stage10.end_dragon_killed
+    if state.get_int_array("exit_portal_location") is .Some(pos) {
+        if pos.len() == 3 && pos[0] == 0 && pos[2] == 0 && pos[1] > 0 && pos[1] < 252 {
+            srv.stage10.end_origin_y = pos[1]
+        }
+    }
+    if state.get_list("gateways") is .Some(ids) {
+        if ids.len() > 20 { return }
+        let order: Vec<i32> = []
+        let seen: [bool;20] = [false;20]
+        for i in 0..ids.len() {
+            let .Some(.Int(id)) = ids.get_cloned(i) else { return }
+            if id < 0 || id >= 20 || seen[id.to_u64()] { return }
+            seen[id.to_u64()] = true
+            order.push(id)
+        }
+        srv.stage10.end_gateways = .Some(move order)
+    }
+}
+
+priv fn end_save_progress(srv: ServerState, directory: str) -> Result<(), str> needs { std.sys.Fs } {
+    // Keep an unvisited island or a suspended living dragon untouched.
+    if srv.stage10.end_respawning || (!srv.stage10.end_dragon_killed && srv.stage10.end_dragon_eid <= 0) { return .Ok(()) }
+    let path = std.path.join(directory, "ender_dragon_fight.dat")
+    let data = xb_anvil.read_saved_data_file(path) ?? xb_nbt.NbtCompound.new()
+    data.put_bool("dragon_killed", srv.stage10.end_dragon_killed)
+    data.put_bool("previously_killed", srv.stage10.end_egg_spawned)
+    data.put_bool("needs_state_scanning", false)
+    data.put_int("respawn_time", 0)
+    let _ = data.remove("respawn_stage")
+    let _ = data.remove("respawn_crystals")
+    if srv.stage10.end_dragon_killed {
+        let _ = data.remove("dragon_uuid")
+    } else {
+        let eid = srv.stage10.end_dragon_eid.cast_unsigned()
+        if srv.stage10.end_dragon_uuid is .Some(uuid) {
+            pb_put_uuid_named(mut data, "dragon_uuid", uuid)
+        } else if srv.stage8.mobs.contains(eid) {
+            pb_put_uuid_named(mut data, "dragon_uuid", entity_uuid(srv, eid))
+        }
+    }
+    if srv.stage10.end_origin_y >= 0 { data.put_int_array("exit_portal_location", [0, srv.stage10.end_origin_y, 0]) }
+    let order = srv.stage10.end_gateways ?? end_gateway_order(srv.level_dat.seed)
+    let ids = xb_nbt.NbtList.new()
+    for id in order { ids.push(.Int(id)) }
+    data.put_list("gateways", move ids)
+    xb_anvil.write_saved_data_file(path, move data, PB_DATA_VERSION) catch {
+        err => return .Err("failed to write ender_dragon_fight.dat: ${std.text.show(err)}"),
+    }
+    .Ok(())
+}
+
+priv fn end_next_gateway(mut srv: ServerState) -> Option<xb_math.BlockPos> {
+    let order = std.mem.replace(mut srv.stage10.end_gateways, .None) ?? end_gateway_order(srv.level_dat.seed)
+    if order.is_empty() {
+        srv.stage10.end_gateways = .Some(move order)
+        return .None
+    }
+    let i = order.len() - 1
+    let slot = order[i]
+    order.truncate(i)
+    srv.stage10.end_gateways = .Some(move order)
+    let angle = 2.0 * (-3.141592653589793 + 0.15707963267948966 * slot.to_f64())
+    .Some(xb_math.BlockPos.new(xb_math.floor_f64(96.0 * angle.cos()), 75, xb_math.floor_f64(96.0 * angle.sin())))
+}
+
+priv fn end_open_gateway(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTransport } {
+    let portal = srv.stage10.end_gateway_state_id
+    if portal == std.u32.MAX { return }
+    let .Some(origin) = end_next_gateway(mut srv) else { return }
+    for dx in -1i32..=1i32 {
+        for dz in -1i32..=1i32 {
+            dim_ensure_chunk(mut srv, 2u8, origin.offset(dx, 0, dz).chunk_pos())
+        }
+    }
+    let resume = dim_suspend(mut srv)
+    if dim_enter(mut srv, .TheEnd) {
+        for dy in -2i32..=2i32 {
+            for dx in -1i32..=1i32 {
+                for dz in -1i32..=1i32 {
+                    let axis = dx == 0 && dz == 0
+                    let frame = (axis && dy.abs() == 2) || (dy.abs() == 1 && (dx == 0 || dz == 0))
+                    let state = if dy == 0 && axis { portal } else if frame { srv.stage10.bedrock_state_id } else { 0u32 }
+                    let _ = set_block_and_propagate(mut srv, origin.offset(dx, dy, dz), state)
+                }
+            }
+        }
+        dim_leave(mut srv)
+    }
+    dim_resume(mut srv, resume)
+}
+
+/// Check the selected crystal on each healing pulse. Search independently
+/// so leaving a pillar does not instantly break a still-live connection.
+priv fn end_crystal_healing(mut srv: ServerState) needs { xb_net.NetTransport } {
+    let eid = srv.stage10.end_dragon_eid.cast_unsigned()
+    let .Some(row) = srv.stage8.mobs.row_of(eid) else { return }
+    let pulse = srv.tick % 10u64 == 0
+    let scan = srv.stage8.rng.next_int_bounded(10) == 0
+    if !pulse && !scan { return }
+    let .Some((x,y,z)) = srv.stage8.mobs.pos_of(eid) else { return }
+    let linked = false
+    let best = std.f64.INFINITY
+    let nearest = -1i32
+    for crystal in srv.stage8.extras {
+        if !crystal.alive || crystal.dim != 2 || crystal.kind != S8_EXTRA_END_CRYSTAL { continue }
+        if crystal.entity_id == srv.stage10.healing_crystal { linked = true }
+        if !scan { continue }
+        let dx = crystal.x - x
+        let dy = crystal.y - y
+        let dz = crystal.z - z
+        // The search expands the dragon's 16 by 8 box by 32 on each
+        // side. Crystals occupy a 2 by 2 box with their origin at its base.
+        if dx.abs() >= 41.0 || dz.abs() >= 41.0 || dy <= -34.0 || dy >= 40.0 { continue }
+        let d = dx*dx + dy*dy + dz*dz
+        if d < best { best = d; nearest = crystal.entity_id }
+    }
+    if scan { srv.stage10.healing_crystal = nearest }
+    else if !linked { srv.stage10.healing_crystal = -1 }
+    if pulse && linked {
+        {
+            let v = srv.stage8.mobs.hot.view_of_mut()
+            if !v.alive[row] || v.hp[row] >= v.max_hp[row] { return }
+            v.hp[row] = std.f32.min(v.max_hp[row], v.hp[row] + 1.0f32)
+        }
+        s8_sync_mob_metadata(mut srv, eid)
+    }
+}

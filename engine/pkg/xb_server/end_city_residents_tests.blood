@@ -1,0 +1,94 @@
+namespace xb_server
+
+// Positions and unopened chest seeds observed in the closed 779
+// reference world. This ship's mast is in the next owner.
+priv fn city_actors(srv:ServerState) -> (xb_proto.Uuid,xb_proto.Uuid) {
+    assert srv.stage8.mobs.len()==1
+    let hot=srv.stage8.mobs.hot.view_of()
+    let id=hot.entity_id[0]
+    assert srv.stage8.mobs.kind_of(id)==.Some(.Shulker)
+    assert s8_entity_dim_u8(srv,id.cast_signed())==2
+    assert hot.x[0]== -264.5 && hot.y[0]==140.0 && hot.z[0]==1349.5
+    let frame= -1i32
+    for e in srv.stage8.extras {
+        if !e.alive || e.kind!=S8_EXTRA_ITEM_FRAME { continue }
+        assert frame<0 && e.dim==2
+        assert e.x== -264.5 && e.y==141.5 && e.z==1350.96875
+        frame=e.entity_id
+    }
+    assert frame>=0
+    let details=decor_get_nbt(srv,frame)
+    assert details.get_byte("Facing")==.Some(2i8)
+    assert sf_item_name(srv,details,"Item")=="minecraft:elytra"
+    (entity_uuid(srv,id),entity_uuid(srv,frame.cast_unsigned()))
+}
+
+priv fn city_hold(srv:ServerState) {
+    for (x,seed) in [(-264i32,-3625709511288190956i64),(-266i32,-6048010167213019783i64)] {
+        let p=xb_math.BlockPos.new(x,140,1350)
+        let .Some(.Chest(box))=srv.stage6.block_entities.get_view(p) else { assert false; continue }
+        assert box.extra.get_str("LootTable")==.Some("minecraft:chests/end_city_treasure")
+        assert box.extra.get_long("LootTableSeed")==.Some(seed)
+        assert box.is_empty()
+    }
+}
+
+priv fn city_roundtrip(mut srv:ServerState,move gc:xb_worldgen.GeneratedChunk) needs { std.sys.Fs,xb_net.NetTransport } {
+    let .Ok(store)=try xb_anvil.AnvilWorldStore.open("/endship") else { assert false; return }
+    srv.anvil=.Some(move store)
+    srv.stage9.seed=34
+    srv.difficulty=0
+    srv.stage8.difficulty=0
+    let pos=xb_math.ChunkPos.new(-17,84)
+    assert dim_enter(mut srv,.TheEnd)
+    let terrain=move gc.chunk
+    terrain.dirty=false
+    use_registry_biomes(mut terrain,srv.gen_biome_ids.view_of())
+    srv.world.insert_chunk(move terrain)
+    s9_attach_rooms(mut srv,pos,gc.dungeon_markers.view_of())
+    s9_attach_city(mut srv,pos,gc.village_mobs.view_of())
+    s9_attach_city(mut srv,pos,gc.village_mobs.view_of())
+    city_hold(srv)
+    dim_leave(mut srv)
+    persistence_on_chunk_loaded(mut srv,.TheEnd,pos)
+    s8_despawn_hostiles_if_peaceful(mut srv)
+    let (mob,frame)=city_actors(srv)
+    let .Ok(count)=persistence_save_dimension_chunks(mut srv) else { assert false; return }
+    assert count==1
+    persistence_suspend_chunk_entities(mut srv,2,[pos.pack_long()])
+    assert srv.stage8.mobs.is_empty()
+    assert persistence_save_entities(mut srv).is_ok()
+    assert dim_enter(mut srv,.TheEnd)
+    let _=srv.world.unload_chunk(pos)
+    stage6_unload_chunk(mut srv,pos)
+    dim_leave(mut srv)
+    assert persistence_load_dim_chunk(mut srv,.TheEnd,pos)
+    let (m,f)=city_actors(srv)
+    assert mob.hi==m.hi && mob.lo==m.lo && frame.hi==f.hi && frame.lo==f.lo
+    assert dim_enter(mut srv,.TheEnd)
+    city_hold(srv)
+    dim_leave(mut srv)
+}
+
+test "779 End ship keeps its sentry elytra and sealed chests through saved reload" {
+    provide { std.sys.Host } {
+        let .Some(root)=std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        if !std.sys.Fs.exists(std.path.join(root,"worldgen/scattered-index.json"))? { return }
+        let .Ok(vd)=try xb_data.VanillaData.load(root) else { assert false; return }
+        let .Ok(reg)=try xb_data.BlockRegistry.load(root) else { assert false; return }
+        let resolver=xb_worldgen.BlockStateResolver.from_registry(move reg)
+        let cfg=xb_worldgen.WorldgenConfig.vanilla()
+        let .Ok(model)=try xb_worldgen.VanillaWorldGenerator.load(root,34,.TheEnd,cfg,move resolver)
+            else { assert false; return }
+        let gc=model.generate_chunk(-17,84)
+        assert gc.village_mobs.len()==2
+        let srv=ServerState.new_live(ServerConfig.default(),xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(),.Some(move vd))
+        let hub=std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay=hub.share()
+        provide { std.sys.MemFs,xb_net.NetTransport.Loopback(lay) } {
+            city_roundtrip(mut srv,move gc)
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}

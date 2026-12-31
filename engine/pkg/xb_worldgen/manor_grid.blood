@@ -1,0 +1,190 @@
+/// A mansion floor uses an 11 by 11 footprint. A two-cell border makes
+/// corridor lookahead and all diagonal tests independent of map edges.
+namespace xb_worldgen
+
+priv const SITE_MANSION: u64 = 9
+priv const MH_MAIN: i32 = 0x100000
+priv const MH_DOOR: i32 = 0x200000
+priv const MH_STAIR: i32 = 0x400000
+priv const MH_HALL: i32 = 0x800000
+
+priv struct ManorFloor {
+    tile: [i32;256] = [5;256],
+    room: [i32;256] = [0;256],
+}
+
+priv fn manor_index(x:i32,z:i32) -> i32 { (z+2)*16+x+2 }
+
+/// Clockwise, starting north. Random 2D direction IDs start at south.
+priv fn manor_step(d:i32) -> i32 {
+    match d&3 { 0 => -16, 1 => 1, 2 => 16, _ => -1 }
+}
+
+priv fn manor_has(g:ManorFloor,i:i32) -> bool {
+    let v = g.tile[i.to_u64()]
+    v>0 && v<5
+}
+
+priv fn manor_aisle(g:ManorFloor,i:i32) -> bool {
+    for d in [-16i32,1,16,-1] { if g.tile[(i+d).to_u64()]==1 { return true } }
+    false
+}
+
+priv fn manor_corridor(mut g:ManorFloor,mut rng:xb_rng.WorldgenRandom,i:i32,dir:i32,depth:i32) {
+    if depth<=0 { return }
+    let ahead = manor_step(dir)
+    let side = manor_step(dir+1)
+    g.tile[i.to_u64()] = 1
+    let front = i+ahead
+    if g.tile[front.to_u64()]==0 { g.tile[front.to_u64()]=1 }
+    for _ in 0..8 {
+        let d = (rng.next_int_bounded(4)+2)&3
+        if d==((dir+2)&3) || (d==1 && rng.next_bool()) { continue }
+        let delta = manor_step(d)
+        if g.tile[(front+delta).to_u64()]==0 && g.tile[(front+2*delta).to_u64()]==0 {
+            manor_corridor(mut g,mut rng,front+delta,d,depth-1)
+            break
+        }
+    }
+    for delta in [side,-side,ahead+side,ahead-side,2*ahead,2*side,-2*side] {
+        let j = (i+delta).to_u64()
+        if g.tile[j]==0 { g.tile[j]=2 }
+    }
+}
+
+priv fn manor_enclose(mut g:ManorFloor) {
+    let changed = true
+    while changed {
+        changed = false
+        for i in 34i32..205i32 {
+            if g.tile[i.to_u64()]!=0 { continue }
+            let sides = 0i32
+            for d in [-16i32,1,16,-1] { if manor_has(g,i+d) { sides+=1 } }
+            if sides<2 { continue }
+            if sides==2 {
+                let corners = 0i32
+                for d in [-17i32,-15,15,17] { if manor_has(g,i+d) { corners+=1 } }
+                if corners>1 { continue }
+            }
+            g.tile[i.to_u64()]=2
+            changed = true
+        }
+    }
+}
+
+priv fn manor_base(mut rng:xb_rng.WorldgenRandom) -> ManorFloor {
+    let g = ManorFloor {}
+    for z in 2i32..=8i32 {
+        for x in 0i32..=10i32 {
+            let value = if x>=9 && z<8 { 5i32 }
+                else if z==4 || z==5 {
+                    if x>=7 { 3i32 } else if x==6 { 2i32 } else { 0i32 }
+                } else if (x==8 && z<8) || (x==6 && (z==3 || z==6)) { 1i32 }
+                else { 0i32 }
+            g.tile[manor_index(x,z).to_u64()] = value
+        }
+    }
+    for z in [2i32,7,3,6] {
+        let long = z==2 || z==7
+        manor_corridor(mut g,mut rng,manor_index(if long { 7 } else { 5 },z),3,if long { 6 } else { 3 })
+    }
+    manor_enclose(mut g)
+    g
+}
+
+priv fn manor_free(g:ManorFloor,i:i32) -> bool {
+    g.tile[i.to_u64()]==2 && g.room[i.to_u64()]==0
+}
+
+/// Room numbers are local to a floor. Try to merge up to four tiles
+/// before picking the first corner with access to a corridor.
+priv fn manor_partition(mut g:ManorFloor,mut rng:xb_rng.WorldgenRandom) {
+    let order:Vec<i32> = []
+    for i in 34i32..205i32 { if manor_free(g,i) { order.push(i) } }
+    let n = order.len()
+    while n>1 {
+        let pick = rng.next_int_bounded(n.to_i32()).to_u64()
+        n-=1
+        let old = order[n]
+        order[n] = order[pick]
+        order[pick] = old
+    }
+    let id = 10i32
+    for i in order {
+        if !manor_free(g,i) { continue }
+        let lo = i
+        let hi = i
+        let kind = 1i32
+        for (a,b) in [(1i32,16i32),(-1i32,16i32),(-1i32,-16i32)] {
+            if manor_free(g,i+a) && manor_free(g,i+b) && manor_free(g,i+a+b) {
+                lo = i+(if a<0 { a } else { 0 })+(if b<0 { b } else { 0 })
+                hi = lo+17
+                kind=4
+                break
+            }
+        }
+        if kind==1 {
+            for d in [1i32,16,-1,-16] {
+                if manor_free(g,i+d) {
+                    lo = if d<0 { i+d } else { i }
+                    hi = if d>0 { i+d } else { i }
+                    kind=2
+                    break
+                }
+            }
+        }
+        let dx = (hi-lo)&15
+        let dz = hi-lo-dx
+        let x = if rng.next_bool() { 0i32 } else { dx }
+        let z = if rng.next_bool() { 0i32 } else { dz }
+        let main = lo
+        let flags = MH_MAIN
+        for j in [lo+x+z,hi-x-z,lo+dx-x+z,lo+x+dz-z] {
+            if manor_aisle(g,j) {
+                main=j
+                flags |= MH_DOOR
+                break
+            }
+        }
+        let bits = id|(kind<<16)
+        for j in [lo,lo+dx,lo+dz,hi] { g.room[j.to_u64()]=bits }
+        g.room[main.to_u64()] = bits|flags
+        id+=1
+    }
+}
+
+priv fn manor_shares(g:ManorFloor,i:i32,j:i32) -> bool {
+    (g.room[i.to_u64()]&65535)==(g.room[j.to_u64()]&65535)
+}
+
+priv fn manor_other(g:ManorFloor,i:i32) -> i32 {
+    for d in 0i32..4i32 { if manor_shares(g,i,i+manor_step(d)) { return d } }
+    -1
+}
+
+priv fn manor_attic(mut second:ManorFloor,mut rng:xb_rng.WorldgenRandom) -> ManorFloor {
+    let slots:Vec<i32> = []
+    for i in 34i32..205i32 {
+        let bits = second.room[i.to_u64()]
+        if ((bits>>16)&15)==2 && (bits&MH_DOOR)!=0 { slots.push(i) }
+    }
+    if slots.is_empty() { return ManorFloor {} }
+    let a = slots[rng.next_int_bounded(slots.len().to_i32()).to_u64()]
+    let b = a+manor_step(manor_other(second,a))
+    let g = ManorFloor {}
+    for i in 34i32..205i32 { if manor_has(second,i) { g.tile[i.to_u64()]=0 } }
+    g.tile[a.to_u64()]=3
+    g.tile[b.to_u64()]=3
+    g.room[b.to_u64()]=MH_HALL
+    let choices:Vec<i32> = []
+    for d in 0i32..4i32 {
+        if g.tile[(b+manor_step(d)).to_u64()]==0 { choices.push(d) }
+    }
+    if choices.is_empty() { return ManorFloor {} }
+    second.room[a.to_u64()] |= MH_STAIR
+    let dir = choices[rng.next_int_bounded(choices.len().to_i32()).to_u64()]
+    manor_corridor(mut g,mut rng,b+manor_step(dir),dir,4)
+    manor_enclose(mut g)
+    manor_partition(mut g,mut rng)
+    g
+}

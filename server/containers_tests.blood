@@ -1,0 +1,193 @@
+priv const TEST_CONTAINER: Block = Block { x: 1, y: 65, z: 2 }
+
+test "sparse portable records only admit sorted, canonical plain items" {
+    assert valid_container(b"\x01\x00\x00\x01")
+    assert !valid_container(b"")
+    assert !valid_container(b"\x01")
+    assert !valid_container(b"\x02\x00\x00\x01")
+    assert !valid_container(b"\x01\x1b\x00\x01")
+    assert !valid_container(b"\x01\x00\x00\x00")
+    assert !valid_container(b"\x01\x00\xff\xff")
+    assert !valid_container(b"\x01\x00\x00\x01\x00\x00\x01")
+    assert !valid_container(b"\x01\x05\x00\x01\x04\x00\x01")
+    assert !valid_container(b"\x01\x00\x00\x01\x03\x00")
+    let w = entity_world()
+    let chest = named_state("chest") ?? 0
+    assert set_block(mut w, TEST_CONTAINER, chest)
+    let slots: [BlockStack; 27] = [BlockStack { value: 1, count: 1 }; 27]
+    slots[2] = BlockStack { value: HOTBAR[6], count: 1 }
+    assert store_container(mut w, TEST_CONTAINER, slots)
+    assert w.memory_tile_bytes == 82
+    let .Some(saved) = load_container(w, TEST_CONTAINER) else { assert false; return }
+    assert saved[2] == slots[2]
+    assert store_container(mut w, TEST_CONTAINER, [BlockStack {}; 27])
+    assert w.memory_tile_bytes == 0
+}
+
+test "menus validate reach, loaded view and closure" {
+    let w = entity_world()
+    let peers: Vec<Peer> = [entity_peer(1), entity_peer(2)]
+    for name in ["chest", "trapped_chest", "barrel", "green_shulker_box", "shulker_box", "oxidized_copper_chest"] {
+        let id = named_state(name) ?? 0
+        assert container_kind(id)
+        assert set_block(mut w, TEST_CONTAINER, id)
+        assert open_container(mut peers, 0, w, TEST_CONTAINER, 0)
+        assert peers[0].menu.active
+        tick_containers(mut peers, w)
+        assert peers[0].menu.active
+        leave_container(mut peers, 0)
+        assert !peers[0].menu.active
+    }
+    assert !container_kind(named_state("ender_chest") ?? 0)
+    assert !container_kind(named_state("furnace") ?? 0)
+    assert !container_kind(1)
+    assert open_container(mut peers, 0, w, TEST_CONTAINER, 1)
+    assert !peers[0].menu.active
+    peers[0].crouch = true
+    assert !open_container(mut peers, 0, w, TEST_CONTAINER, 0)
+    peers[0].crouch = false
+    assert open_container(mut peers, 0, w, TEST_CONTAINER, 0)
+    peers[0].pose.x = 10.0
+    tick_containers(mut peers, w)
+    assert !peers[0].menu.active
+    peers[0].pose.x = 0.5
+    assert open_container(mut peers, 0, w, TEST_CONTAINER, 0)
+    assert open_container(mut peers, 1, w, TEST_CONTAINER, 0)
+    close_block_containers(mut peers, TEST_CONTAINER)
+    assert !peers[0].menu.active && !peers[1].menu.active
+}
+
+priv fn click_packet(mut peers: Vec<Peer>, i: u64, mut w: World, slot: u16, mode: u8, button: u8) {
+    let b = std.bytes.Bytes.new()
+    put_var(mut b, peers[i].menu.id)
+    put_var(mut b, peers[i].menu.revision)
+    b.push_u16_be(slot)
+    b.push_byte(button)
+    b.push_byte(mode)
+    b.push_u16_be(0)
+    let r = std.bytes.Reader.new(b)
+    assert container_packet(mut peers, i, mut w, 18, mut r)
+}
+
+test "two viewers cannot commit a pickup from the same source twice" {
+    let w = entity_world()
+    let peers: Vec<Peer> = [entity_peer(1), entity_peer(2)]
+    assert set_block(mut w, TEST_CONTAINER, named_state("chest") ?? 0)
+    peers[1].slots[0] = 0
+    assert open_container(mut peers, 0, w, TEST_CONTAINER, 0)
+    assert open_container(mut peers, 1, w, TEST_CONTAINER, 0)
+    click_packet(mut peers, 0, mut w, 54, 0, 0)
+    assert peers[0].menu.picked == 54 && peers[0].slots[0] == 1
+    click_packet(mut peers, 0, mut w, 3, 0, 1)
+    assert peers[0].menu.picked == NO_PICK && peers[0].slots[0] == 0
+    assert peers[1].menu.contents[3].value == 1 && w.memory_tile_bytes == 4
+    click_packet(mut peers, 1, mut w, 3, 0, 0)
+    assert peers[1].menu.picked == 3
+    let stale = peers[1].menu.revision
+    click_packet(mut peers, 0, mut w, 3, 1, 0)
+    assert peers[0].slots[0] == 1 && w.memory_tile_bytes == 0
+    assert peers[1].menu.picked == NO_PICK
+    let b = std.bytes.Bytes.new()
+    put_var(mut b, peers[1].menu.id)
+    put_var(mut b, stale)
+    b.push_bytes(b"\x00\x36\x00\x00\x00\x00")
+    let r = std.bytes.Reader.new(b)
+    assert container_packet(mut peers, 1, mut w, 18, mut r)
+    assert peers[1].slots[0] == 0 && peers[1].menu.picked == NO_PICK
+}
+
+test "click hashes admit only bounded plain predictions" {
+    // Protocol 779, left-click hotbar slot 0, one changed slot, held stone.
+    let pickup = std.bytes.Reader.new(b"\x00\x36\x00\x00\x01\x00\x36\x00\x01\x01\x01\x00\x00")
+    let .Some(p) = menu_click(mut pickup, 63) else { assert false; return }
+    assert p.slot == 54 && p.button == 0 && p.mode == 0
+    let place = std.bytes.Reader.new(b"\x00\x05\x01\x00\x02\x00\x36\x00\x00\x05\x01\x8d\x01\x01\x00\x00\x00")
+    let .Some(q) = menu_click(mut place, 63) else { assert false; return }
+    assert q.slot == 5 && q.button == 1
+    let missing = std.bytes.Reader.new(b"\x00\x36\x00\x00\x00")
+    assert menu_click(mut missing, 63).is_none()
+    let trailing = std.bytes.Reader.new(b"\x00\x36\x00\x00\x00\x00\x01")
+    assert menu_click(mut trailing, 63).is_none()
+    let component = std.bytes.Reader.new(b"\x00\x36\x00\x00\x00\x01\x01\x01\x01\x00")
+    assert menu_click(mut component, 63).is_none()
+    let repeated = std.bytes.Reader.new(b"\x00\x36\x00\x00\x02\x00\x36\x00\x00\x36\x00\x00")
+    assert menu_click(mut repeated, 63).is_none()
+    let over = std.bytes.Reader.new(b"\x00\x36\x00\x00\x40\x00")
+    assert menu_click(mut over, 63).is_none()
+}
+
+test "failed writes roll back inventory swaps and retain the source" {
+    let w = entity_world()
+    let peers: Vec<Peer> = [entity_peer(1)]
+    assert set_block(mut w, TEST_CONTAINER, named_state("barrel") ?? 0)
+    assert open_container(mut peers, 0, w, TEST_CONTAINER, 0)
+    click_packet(mut peers, 0, mut w, 54, 0, 1)
+    w.memory_tile_bytes = MEMORY_TILE_BYTES
+    click_packet(mut peers, 0, mut w, 0, 0, 0)
+    assert peers[0].menu.picked == 54 && peers[0].slots[0] == 1
+    assert peers[0].menu.contents[0].value == 0 && tile_data(w, TEST_CONTAINER, TILE_CONTAINER).is_empty()
+    w.memory_tile_bytes = 0
+    click_packet(mut peers, 0, mut w, 0, 0, 0)
+    assert peers[0].slots[0] == 0 && peers[0].menu.contents[0].value == 1
+    // Displacing a second item reserves it at the previous source.
+    click_packet(mut peers, 0, mut w, 55, 0, 0)
+    click_packet(mut peers, 0, mut w, 0, 0, 0)
+    assert peers[0].menu.picked == 55 && peers[0].slots[1] == 1
+    assert peers[0].menu.contents[0].value == HOTBAR[1]
+    leave_container(mut peers, 0)
+    assert peers[0].slots[1] == 1
+    let .Some(saved) = load_container(w, TEST_CONTAINER) else { assert false; return }
+    assert saved[0].value == HOTBAR[1]
+}
+
+test "full destinations, nested shulkers and unowned slots leave inventories untouched" {
+    let w = entity_world()
+    let peers: Vec<Peer> = [entity_peer(1)]
+    assert set_block(mut w, TEST_CONTAINER, named_state("shulker_box") ?? 0)
+    peers[0].slots[0] = named_state("red_shulker_box") ?? 0
+    assert peers[0].slots[0] != 0
+    let slots = peers[0].slots
+    assert open_container(mut peers, 0, w, TEST_CONTAINER, 0)
+    click_packet(mut peers, 0, mut w, 54, 1, 0)
+    click_packet(mut peers, 0, mut w, 0, 2, 0)
+    click_packet(mut peers, 0, mut w, 55, 3, 2)
+    click_packet(mut peers, 0, mut w, 27, 2, 9)
+    click_packet(mut peers, 0, mut w, 63, 2, 1)
+    click_packet(mut peers, 0, mut w, 0, 2, 9)
+    assert peers[0].slots == slots && w.memory_tile_bytes == 0
+    leave_container(mut peers, 0)
+    for i in 1..36 { set_inventory(mut peers[0], i, 1, 64) }
+    let full = peers[0].slots
+    assert store_container(mut w, TEST_CONTAINER, [BlockStack { value: 1, count: 64 }; 27])
+    assert open_container(mut peers, 0, w, TEST_CONTAINER, 0)
+    click_packet(mut peers, 0, mut w, 55, 1, 0)
+    click_packet(mut peers, 0, mut w, 0, 1, 0)
+    assert peers[0].slots == full && peers[0].menu.contents == [BlockStack { value: 1, count: 64 }; 27]
+}
+
+test "hotbar changes, obstruction, chunk removal and flooding invalidate menu actions" {
+    let w = entity_world()
+    let peers: Vec<Peer> = [entity_peer(1)]
+    assert set_block(mut w, TEST_CONTAINER, named_state("chest") ?? 0)
+    assert open_container(mut peers, 0, w, TEST_CONTAINER, 0)
+    click_packet(mut peers, 0, mut w, 54, 0, 0)
+    peers[0].slots[0] = HOTBAR[1]
+    click_packet(mut peers, 0, mut w, 0, 0, 0)
+    assert peers[0].menu.picked == NO_PICK && w.memory_tile_bytes == 0
+    let wall = Block { x: 1, y: 66, z: 1 }
+    assert set_block(mut w, wall, 1)
+    tick_containers(mut peers, w)
+    assert !peers[0].menu.active
+    assert set_block(mut w, wall, 0)
+    assert open_container(mut peers, 0, w, TEST_CONTAINER, 0)
+    let _ = peers[0].view.seen.remove(ORIGIN)
+    click_packet(mut peers, 0, mut w, 55, 1, 0)
+    assert !peers[0].menu.active && w.memory_tile_bytes == 0
+    let _ = peers[0].view.seen.insert(ORIGIN)
+    assert open_container(mut peers, 0, w, TEST_CONTAINER, 0)
+    for _ in 0..13 { click_packet(mut peers, 0, mut w, 0, 0, 0) }
+    assert !peers[0].menu.active
+    assert open_container(mut peers, 0, w, TEST_CONTAINER, 0) && !peers[0].menu.active
+    tick_containers(mut peers, w)
+    assert open_container(mut peers, 0, w, TEST_CONTAINER, 0) && peers[0].menu.active
+}

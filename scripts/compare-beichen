@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Compare one installed ARM build with interleaved 1..4 thread counts.
+# Restore the primary server before doing the local offline analysis.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if [[ $# -lt 3 || $# -gt 4 || ( $# == 4 && $4 != --split ) || $1 == -* || ! $2 =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ || ! $3 =~ ^[a-zA-Z0-9_-]+$ ]]; then
+    echo "Usage: scripts/compare-beichen user@host bind-ip label [--split]" >&2
+    exit 2
+fi
+host=$1
+ip=$2
+dir="build/beichen/benchmark-$3"
+extra=()
+if [[ ${4:-} == --split ]]; then extra+=(--split); fi
+mkdir "$dir"
+exec 8>build/.arm64.lock
+flock 8
+sha256sum build/bam-arm64 > "$dir/release.sha256"
+sha256sum --quiet --check "$dir/release.sha256"
+scripts/box "$host" status
+
+(
+    paused=no
+    resume() {
+        local rc=$?
+        trap - EXIT INT TERM HUP
+        set +e
+        if [[ $paused == yes ]]; then
+            grep '  build/bam-arm64$' "$dir/release.sha256" | sha256sum --quiet --check - &&
+                scripts/box "$host" start "$ip" || rc=1
+        fi
+        exit "$rc"
+    }
+    trap resume EXIT
+    trap 'exit 130' INT TERM HUP
+    scripts/box "$host" pause-current "$ip"
+    paused=yes
+    sha256sum --quiet --check "$dir/release.sha256"
+    nice -n 18 python3 -Bu tests/beichen_benchmark.py "$dir" --host "$host" "${extra[@]}" 2>&1 | tee "$dir/measure.log"
+)
+scripts/box "$host" status
+nice -n 18 python3 -B tests/beichen_benchmark.py "$dir"

@@ -1,0 +1,166 @@
+/// Structure starts survive independently of loaded chunks. Cache a small
+/// immutable set of recently referenced plans, including rejected roots.
+namespace xb_worldgen
+
+priv const MINE_ROOT_LIMIT: u64 = 64
+priv const MINE_REFERENCE_RANGE: i32 = 8
+priv const MINE_DECORATION_STEP: u32 = 3
+
+priv struct MineRecord {
+    roots: Vec<MineshaftPlan>,
+    regular: MineBlocks,
+    mesa: MineBlocks,
+    regular_index: i32,
+    mesa_index: i32,
+}
+
+priv fn mine_start(
+    data: VanillaPipelineData, mut scratch: VanillaChunkScratch,
+    cache: view std.sync.Mutex<TerrainMemo>, cx: i32, cz: i32,
+) -> Option<MineshaftPlan> {
+    let seed = data.structure_state.level_seed
+    let low = data.rs.min_y
+    let sea = data.rs.sea_level
+    let normal = plan_mineshaft(seed, cx, cz, false, low, sea, sea)
+    let climate = surface_tile(data, mut scratch, cache, cx, cz)
+    let y = xb_math.clamp_i32(50 + normal.shift, low, low + data.rs.height - 1)
+    let id = climate.samples[((y - low) >> 2).to_u64() * 16 + 2].to_u32()
+    let valid = data.structure_pack.is_biome_allowed("minecraft:mineshaft", id)
+    let roll = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
+    roll.set_large_feature_seed(seed, cx, cz)
+    if valid && roll.next_int_bounded(2) == 0 { return .Some(move normal) }
+
+    // Mesa relocation samples the midpoint of the whole network. Most
+    // columns have no badlands quart at any plausible relocation height.
+    let may_be_mesa = false
+    for qi in 0..(climate.samples.len() / 16) {
+        let b = climate.samples[qi * 16 + 2].to_u32()
+        if data.structure_pack.is_biome_allowed("minecraft:mineshaft_mesa", b) {
+            may_be_mesa = true
+            break
+        }
+    }
+    if may_be_mesa {
+        let x = normal.bbox.min_x + normal.bbox.x_span() / 2
+        let z = normal.bbox.min_z + normal.bbox.z_span() / 2
+        let mid = bare_column(data, seed, .Overworld, mut scratch, cache, x >> 4, z >> 4)
+        let top = low + data.rs.height
+        while top > low && data.resolver.is_air(mid.chunk.get_block((x & 15).to_u64(), top - 1, (z & 15).to_u64())) {
+            top -= 1
+        }
+        let mesa = plan_mineshaft(seed, cx, cz, true, low, sea, top)
+        let my = xb_math.clamp_i32(50 + mesa.shift, low, low + data.rs.height - 1)
+        let mid_id = climate.samples[((my - low) >> 2).to_u64() * 16 + 2].to_u32()
+        if data.structure_pack.is_biome_allowed("minecraft:mineshaft_mesa", mid_id) { return .Some(move mesa) }
+    }
+    if valid { .Some(move normal) } else { .None }
+}
+
+priv fn mine_root(
+    data: VanillaPipelineData, mut scratch: VanillaChunkScratch,
+    cache: view std.sync.Mutex<TerrainMemo>, x: i32, z: i32,
+) -> Option<MineshaftPlan> {
+    let key = xb_math.ChunkPos.new(x, z).pack_long()
+    let seen = cache.with { mut m => m.mines.get_cloned(key) }
+    if seen is .Some(record) { return move record }
+    let result = mine_start(data, mut scratch, cache, x, z)
+    cache.with { mut m =>
+        if !m.mines.contains(key) {
+            if m.mines.len() >= MINE_ROOT_LIMIT {
+                if m.mine_keys.pop_front() is .Some(old) { let _ = m.mines.remove(old) }
+            }
+            m.mine_keys.push_back(key)
+            m.mines.insert(key, result.clone())
+        }
+    }
+    result
+}
+
+priv fn mine_set_for_column(
+    data: VanillaPipelineData, mut scratch: VanillaChunkScratch,
+    cache: view std.sync.Mutex<TerrainMemo>, cx: i32, cz: i32,
+) -> Option<MineRecord> {
+    let .Some(set_idx) = data.structure_state.set_index_by_id.get_cloned("minecraft:mineshafts") else { return .None }
+    let roots: Vec<MineshaftPlan> = []
+    let x0 = cx << 4
+    let z0 = cz << 4
+    for x in (cx - MINE_REFERENCE_RANGE)..=(cx + MINE_REFERENCE_RANGE) {
+        for z in (cz - MINE_REFERENCE_RANGE)..=(cz + MINE_REFERENCE_RANGE) {
+            if !data.structure_state.is_structure_chunk_at(set_idx, x, z) { continue }
+            if mine_root(data, mut scratch, cache, x, z) is .Some(plan) {
+                if plan.bbox.intersects_xz(x0, z0, x0 + 15, z0 + 15) {
+                    roots.push(move plan)
+                }
+            }
+        }
+    }
+    if roots.is_empty() { return .None }
+
+    // Data files can arrive in any filesystem order. Decoration seeds use
+    // the stable registry order within this generation step.
+    let normal_idx = 0i32
+    let mesa_idx = 0i32
+    for entry in data.structure_pack.structures {
+        if entry.step == "underground_structures" {
+            if entry.id < "minecraft:mineshaft" { normal_idx += 1 }
+            if entry.id < "minecraft:mineshaft_mesa" { mesa_idx += 1 }
+        }
+    }
+    .Some(MineRecord {
+        roots, regular: mine_palette(data.resolver, false), mesa: mine_palette(data.resolver, true),
+        regular_index: normal_idx, mesa_index: mesa_idx,
+    })
+}
+
+priv fn decorate_mines(mut r: Region3x3, mines: MineRecord, tags: BlockTagTable, decoration_seed: i64) {
+    let x0 = r.center_cx << 4
+    let z0 = r.center_cz << 4
+    for mesa in [false, true] {
+        let blocks = if mesa { mines.mesa } else { mines.regular }
+        let index = if mesa { mines.mesa_index } else { mines.regular_index }
+        let random = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(0))
+        let before = r.modified_blocks
+        random.set_feature_seed(decoration_seed, index, MINE_DECORATION_STEP.to_i32())
+        let keys:Vec<i64> = []
+        let indices:Vec<u64> = []
+        for k in 0..mines.roots.len() {
+            if mines.roots[k].mesa!=mesa { continue }
+            keys.push(xb_math.ChunkPos.new(mines.roots[k].cx,mines.roots[k].cz).pack_long())
+            indices.push(k)
+        }
+        let order=if r.inspect && r.stored_roots { restored_references(keys.view_of()) }
+            else { reference_order(keys.view_of()) }
+        for k in order {
+            let plan=mines.roots[indices[k]]
+            for piece in plan.pieces {
+                if !piece.bbox.intersects_xz(x0, z0, x0 + 15, z0 + 15) || mine_blocked(r, piece.bbox) { continue }
+                match piece.kind {
+                    .Room => mine_room(mut r, blocks, piece.bbox, plan.entrances.view_of()),
+                    .Stairs => mine_stairs(mut r, blocks, piece),
+                    .Crossing => mine_crossing(mut r, blocks, tags, piece.bbox),
+                    .Corridor => mine_corridor(mut r, blocks, tags, piece, mut random),
+                }
+            }
+        }
+        if r.inspect && (random.count != 0 || before != r.modified_blocks) {
+            // Reserve the higher step numbers for structure traces.
+            r.inspection.push((128+MINE_DECORATION_STEP,index.to_u32(),random.count.to_u32(),
+                (r.modified_blocks-before).to_u32()))
+        }
+    }
+}
+
+// Generation keeps the outward face until the postprocessing pass.
+// Changes at this point can no longer influence other features.
+priv fn finish_mine_shapes(mut r:Region3x3,mines:MineRecord) {
+    let x0 = r.center_cx<<4
+    let z0 = r.center_cz<<4
+    for plan in mines.roots {
+        let blocks = if plan.mesa { mines.mesa } else { mines.regular }
+        for piece in plan.pieces {
+            if piece.kind == .Corridor && piece.bbox.intersects_xz(x0, z0, x0 + 15, z0 + 15) {
+                mine_finish_supports(mut r, blocks, piece)
+            }
+        }
+    }
+}

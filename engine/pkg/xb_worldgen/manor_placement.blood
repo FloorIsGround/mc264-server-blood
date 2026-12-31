@@ -1,0 +1,91 @@
+namespace xb_worldgen
+
+priv fn manor_party(mut r:Region3x3,seed:i64) -> i32 {
+    let local = std.mem.replace(mut r.local_random,.None) ?? {
+        let root = xb_rng.RandomSource.xoroshiro(seed)
+        let group = root.fork_positional().from_hash_of("minecraft:worldgen_region_random")
+        group.fork_positional().at(r.center_cx*16,0,r.center_cz*16)
+    }
+    let count = local.next_int_bounded(3)+1
+    r.local_random = .Some(local)
+    count
+}
+
+priv fn landmark_payload(mut r:Region3x3,lib:ScatterPack,cell:ScatterPixel) {
+    if cell.label==0 { return }
+    let tag = lib.labels[cell.label]
+    if tag.starts_with("{") {
+        r.dungeon_markers.push(.Template(cell.p,cell.state,0,tag.clone()))
+    } else if tag=="minecraft:spider" && cell.state==r.resolver.blocks.spawner {
+        r.dungeon_markers.push(.Spawner(cell.p,"minecraft:spider"))
+    }
+}
+
+priv fn manor_draw(
+    mut r:Region3x3,pack:FeatureDataPack,layout:ScatterLayout,seed:i64,mut rng:xb_rng.WorldgenRandom,
+) {
+    let lib = pack.scattered
+    let level = layout.center.y
+    let pads:[bool;256] = [false;256]
+    for part in layout.pieces {
+        let signs:Vec<ScatterPixel> = []
+        let rows = scatter_pixels(r,lib,part,part.pos.y,true,mut signs)
+        for cell in rows {
+            let p = cell.p
+            if !scatter_owns(r,p) { continue }
+            let _ = r.set_block(p.x,p.y,p.z,cell.state)
+            if cell.state>=lib.chest_min && cell.state<=lib.chest_max { let _ = rng.next_long() }
+            landmark_payload(mut r,lib,cell)
+        }
+        fill_template_water(mut r,rows.view_of(),false)
+        template_edges(mut r,pack,rows.view_of(),false)
+        for mark in signs {
+            let p = mark.p
+            if !scatter_owns(r,p) { continue }
+            let role = lib.labels[mark.label]
+            if role.starts_with("Chest") {
+                if dungeon_chest(r,sc_read(r,p)) { continue }
+                let dir = match role { "ChestEast" => 1i32,"ChestSouth" => 2,"ChestWest" => 3,_ => 0 }
+                let face:[u64;4] = [0,3,1,2]
+                let state = r.resolver.dungeon_faces[face[((dir+part.turn.to_index())&3).to_u64()]]
+                temple_into(mut r,p,state,"minecraft:chests/woodland_mansion",mut rng)
+            } else {
+                if r.peaceful && (role=="Mage" || role=="Warrior") { continue }
+                let _ = r.set_block(p.x,p.y,p.z,r.resolver.blocks.air)
+                if role=="Group of Allays" {
+                    let count = manor_party(mut r,seed)
+                    for slot in 0i32..count {
+                        r.locals.push(scatter_resident(p,RESIDENT_ALLAY+slot.to_u32()))
+                    }
+                } else if role=="Mage" || role=="Warrior" {
+                    let who = if role=="Mage" { RESIDENT_EVOKER } else { RESIDENT_VINDICATOR }
+                    r.locals.push(scatter_resident(p,who))
+                }
+            }
+        }
+        let b = part.box
+        if b.min_y<=level && b.max_y>=level {
+            for z in b.min_z..=b.max_z {
+                if (z>>4)!=r.center_cz { continue }
+                for x in b.min_x..=b.max_x {
+                    if (x>>4)==r.center_cx { pads[((z&15)*16+(x&15)).to_u64()]=true }
+                }
+            }
+        }
+    }
+    // Only occupied cells inside ground-floor boxes get pilings. Check
+    // once after all pieces, including ones which carve doorways.
+    for i in 0..256u64 {
+        if !pads[i] { continue }
+        let x = r.center_cx*16+(i.to_i32()&15)
+        let z = r.center_cz*16+(i.to_i32()>>4)
+        if r.resolver.is_air(r.get_block(x,level,z)) { continue }
+        let y=level-1
+        while y>r.min_y {
+            let old = r.get_block(x,y,z)
+            if !r.resolver.is_air(old) && !r.resolver.is_fluid(old) { break }
+            let _ = r.set_block(x,y,z,r.resolver.blocks.cobblestone)
+            y-=1
+        }
+    }
+}

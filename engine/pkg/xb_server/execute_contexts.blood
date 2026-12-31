@@ -1,0 +1,748 @@
+/// A command builds each layer of contexts before it can write to a world.
+/// The fork limit applies to the entire layer. A rejected product has no
+/// partial effects, even if the first pair alone would fit.
+namespace xb_server
+
+priv struct CommandRoute {
+    ctx: CmdExecCtx,
+    observer: u64,
+}
+
+priv struct StoreAddress {
+    ctx: CmdExecCtx,
+    step: u64,
+    prior: u64,
+}
+
+priv struct CommandPlan {
+    next: Vec<CommandRoute>,
+    stores: Vec<StoreAddress>,
+    observer: u64,
+    limit: u64,
+    overflow: bool,
+}
+
+priv fn queue_context(ctx: CmdExecCtx, mut plan: CommandPlan) -> (str, bool, u64) {
+    if plan.next.len() + 1 >= plan.limit {
+        plan.overflow = true
+        return ("", false, 0)
+    }
+    plan.next.push(CommandRoute { ctx: clone_exec_ctx(ctx), observer: plan.observer })
+    ("", false, 1)
+}
+
+/// A store sees the executor and position at the point it was declared.
+priv fn queue_store(ctx: CmdExecCtx, step: u64, mut plan: CommandPlan) -> (str, bool, u64) {
+    plan.stores.push(StoreAddress { ctx: clone_exec_ctx(ctx), step, prior: plan.observer })
+    plan.observer = plan.stores.len()
+    queue_context(ctx, mut plan)
+}
+
+priv fn commit_store(
+    mut srv: ServerState, subcommands: [xb_commands.ExecuteSub], idx: u64,
+    ctx: CmdExecCtx, r: str, cnt: u64,
+) needs { xb_net.NetTransport } {
+    match subcommands[idx] {
+        .StoreResultScore { target, obj } | .StoreSuccessScore { target, obj } => {
+            let is_result = match subcommands[idx] {
+                .StoreResultScore { .. } => true,
+                _ => false,
+            }
+            let holders = resolve_holder_names(mut srv, target, ctx)
+            if !holders.is_empty() {
+                let val: i32 = if is_result {
+                    if cnt > 2147483647u64 { 2147483647 } else { cnt.to_i32() }
+                } else {
+                    if !command_reply_succeeded(r) { 0 } else { 1 }
+                }
+                for holder in holders {
+                    let _ = srv.stage7.scoreboard.set_score(obj, holder, val)
+                }
+            }
+        },
+        .StoreResultStorage { id, path, kind, scale } | .StoreSuccessStorage { id, path, kind, scale } => {
+            let is_result = match subcommands[idx] {
+                .StoreResultStorage { .. } => true,
+                _ => false,
+            }
+            let val: i64 = if is_result {
+                let scaled = cnt.to_f64() * scale
+                scaled.floor().to_i64()
+            } else {
+                if !command_reply_succeeded(r) { 0 } else { 1 }
+            }
+            let mut_root = s7_data_storage_compound(srv, id)
+            let p_opt = s7_nbt_path_parse(path)
+            if p_opt is .Some(p) {
+                let tag = s7_store_typed_tag(kind, val)
+                let _ = p.modify(mut mut_root, xb_commands.NbtModifyOp.Set, move tag)
+                srv.stage7.scoreboard.set_storage(id, move mut_root)
+            }
+        },
+        .StoreResultEntity { target, path, kind, scale } | .StoreSuccessEntity { target, path, kind, scale } => {
+            let is_result = match subcommands[idx] {
+                .StoreResultEntity { .. } => true,
+                _ => false,
+            }
+            let eids = resolve_selector_entities(mut srv, target, ctx)
+            if !eids.is_empty() {
+                let eid = eids[0]
+                let val: i64 = if is_result {
+                    (cnt.to_f64() * scale).floor().to_i64()
+                } else {
+                    if !command_reply_succeeded(r) { 0 } else { 1 }
+                }
+                let p_opt = s7_nbt_path_parse(path)
+                if p_opt is .Some(p) {
+                    let mut_root = s7_data_entity_compound(srv, eid)
+                    let tag = s7_store_typed_tag(kind, val)
+                    let _ = p.modify(mut mut_root, xb_commands.NbtModifyOp.Set, move tag)
+                    let _ = s7_set_data_entity(mut srv, eid, mut_root)
+                }
+            }
+        },
+        .StoreResultBossbar { id } => {
+            let _ = srv.stage7.scoreboard.set_bossbar_value(id, cnt.to_i32())
+        },
+        .StoreSuccessBossbar { id } => {
+            let ok = command_reply_succeeded(r)
+            let _ = srv.stage7.scoreboard.set_bossbar_value(id, if ok { 1 } else { 0 })
+        },
+        _ => {},
+    }
+}
+
+priv fn apply_command_stores(
+    mut srv: ServerState, plan: CommandPlan, subs: [xb_commands.ExecuteSub],
+    observer: u64, reply: str, count: u64,
+) needs { xb_net.NetTransport } {
+    let current = observer
+    while current > 0 {
+        let store = plan.stores[current - 1]
+        commit_store(mut srv, subs, store.step, store.ctx, reply, count)
+        current = store.prior
+    }
+}
+
+priv fn dispatch_leaf(
+    mut srv: ServerState, run_raw: Option<str>, ctx: CmdExecCtx, mut budget: u32,
+) -> (str, bool, u64) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    if budget == 0u32 {
+        return ("Failed: command chain budget exceeded", false, 0u64)
+    }
+    budget -= 1u32
+    let .Some(tail) = run_raw else {
+        return ("Test passed", false, 1u64)
+    }
+    let next_depth = ctx.depth + 1u32
+    if next_depth > xb_commands.MAX_EXECUTE_DEPTH {
+        return ("Failed: execute depth limit exceeded", false, 0u64)
+    }
+    if adv_is_command(tail) {
+        if s7_validate_command_line(srv, tail) is .Some(err) {
+            return (err, false, 0u64)
+        }
+        let child_ctx = clone_exec_ctx(ctx)
+        return (adv_handle_command(mut srv, tail, child_ctx), false, 1u64)
+    }
+    if s7_try_exec_spectate(mut srv, tail, ctx) is .Some(spec_reply) {
+        return (spec_reply, false, 1u64)
+    }
+    if s7_validate_command_line(srv, tail) is .Some(err) {
+        return (err, false, 0u64)
+    }
+    let parsed_opt: Option<xb_commands.ParsedCommand> = try {
+        .Some(xb_commands.parse_command_with_depth(tail, next_depth)?)
+    } catch {
+        xb_commands.ParseError { message, cursor: _ } => {
+            return ("Syntax error in execute run: $message", false, 0u64)
+        },
+    }
+    let .Some(parsed) = parsed_opt else {
+        return ("Syntax error in execute run", false, 0u64)
+    }
+    let child_ctx = clone_exec_ctx(ctx)
+    child_ctx.depth = next_depth
+    let (reply, should_stop) = exec_s7_parsed_with_budget(mut srv, move parsed, child_ctx, mut budget)
+    let count = if command_reply_succeeded(reply) { 1u64 } else { 0u64 }
+    (reply, should_stop, count)
+}
+
+priv fn execute_contexts(
+    mut srv: ServerState, move chain: xb_commands.ExecuteChain, start: CmdExecCtx, mut budget: u32,
+) -> (str, bool, u64) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    // An additional execute redirect continues the same set of contexts.
+    // Keep it in this plan instead of resetting the limit in each branch.
+    for _ in 0..xb_commands.MAX_EXECUTE_DEPTH {
+        let .Some(tail) = chain.run_raw else { break }
+        let nested = tail.trim()
+        if !nested.starts_with("execute ") && !nested.starts_with("/execute ") { break }
+        let parsed = xb_commands.parse_command(nested) catch {
+            xb_commands.ParseError { message, cursor } => { return (s7_error_reply(nested, message, cursor), false, 0) },
+        }
+        let .Execute(next) = move parsed else { break }
+        for step in move next.subcommands { chain.subcommands.push(move step) }
+        chain.run_raw = move next.run_raw
+    }
+    let plan = CommandPlan {
+        next: [CommandRoute { ctx: clone_exec_ctx(start), observer: 0 }],
+        stores: [], observer: 0, limit: srv.stage7.gamerules.max_command_forks.to_u64(), overflow: false,
+    }
+    let replies = std.text.Builder.with_capacity(128)
+    let terminal: Vec<(u64, str, u64)> = []
+    let stop = false
+    let succeeded = 0u64
+    for idx in 0..chain.subcommands.len() {
+        let previous = std.mem.replace(mut plan.next, [])
+        for route in previous {
+            plan.observer = route.observer
+            let before = plan.next.len()
+            let (msg, _, n) = collect_contexts(mut srv, chain.subcommands.view_of(), idx,
+                chain.run_raw, route.ctx, mut plan)
+            if plan.overflow {
+                // The Java command queue drops this layer without replying to
+                // the player. An operator console still gets a diagnostic.
+                if start.is_rcon {
+                    let limit = plan.limit
+                    return ("Failed: command fork limit reached ($limit)", false, 0)
+                }
+                return ("", false, 0)
+            }
+            if plan.next.len() == before {
+                if route.observer != 0 { terminal.push((route.observer, msg.clone(), n)) }
+                if !msg.is_empty() {
+                    replies.push_str(msg)
+                    replies.push_str("\n")
+                }
+                if n > 0 { succeeded += 1 }
+            }
+        }
+        if plan.next.is_empty() { break }
+    }
+
+    for (observer, msg, count) in terminal {
+        apply_command_stores(mut srv, plan, chain.subcommands.view_of(), observer, msg, count)
+    }
+    for route in plan.next {
+        if budget == 0 {
+            replies.push_str("Failed: command chain budget exceeded")
+            break
+        }
+        let (msg, halt, count) = dispatch_leaf(mut srv, chain.run_raw, route.ctx, mut budget)
+        if route.observer != 0 {
+            apply_command_stores(mut srv, plan, chain.subcommands.view_of(), route.observer, msg, count)
+        }
+        if !msg.is_empty() {
+            replies.push_str(msg)
+            replies.push_str("\n")
+        }
+        if halt { stop = true }
+        succeeded += count
+    }
+    let result = replies.finish()
+    if result.is_empty() && chain.run_raw.is_none() {
+        if succeeded == 0 { return ("Test failed", false, 0) }
+        return ("Executed ($succeeded)", stop, succeeded)
+    }
+    (result.trim().clone(), stop, succeeded)
+}
+
+priv fn collect_contexts(
+    mut srv: ServerState, subcommands: [xb_commands.ExecuteSub], idx: u64, run_raw: Option<str>,
+    ctx: CmdExecCtx, mut plan: CommandPlan,
+) -> (str, bool, u64) {
+    let last = s7_exec_step_is_last(subcommands, idx, run_raw)
+    match subcommands[idx] {
+        .As(sel) | .At(sel) | .PositionedAs(sel) | .FacingEntity(sel) | .RotatedAs(sel) => {
+            let targets = resolve_selector_entities(mut srv, sel, ctx)
+            for eid in targets {
+                let sub = clone_exec_ctx(ctx)
+                if subcommands[idx] is .As(_) {
+                    sub.origin_id = eid
+                    sub.origin_name = s7_entity_display_name(srv, eid)
+                    if find_conn_by_entity_id(srv, eid) is .Some(cid) {
+                        if srv.sessions.get_view(cid) is .Some(s) { sub.origin_name = s.name.clone() }
+                    }
+                } else {
+                    let .Some((x, y, z, yaw, pitch)) = s7_entity_pos(srv, eid) else { continue }
+                    match subcommands[idx] {
+                        .At(_) => {
+                            sub.ox = x
+                            sub.oy = y
+                            sub.oz = z
+                            sub.yaw = yaw
+                            sub.pitch = pitch
+                            sub.dim = s8_entity_dim(srv, eid)
+                        },
+                        .PositionedAs(_) => {
+                            sub.ox = x
+                            sub.oy = y
+                            sub.oz = z
+                        },
+                        .FacingEntity(_) => {
+                            let (ry, rp) = s7_look_angles(ctx.ox, ctx.oy, ctx.oz, x, y, z)
+                            sub.yaw = ry
+                            sub.pitch = rp
+                        },
+                        .RotatedAs(_) => {
+                            sub.yaw = yaw
+                            sub.pitch = pitch
+                        },
+                        _ => {},
+                    }
+                }
+                let _ = queue_context(sub, mut plan)
+                if plan.overflow { break }
+            }
+            ("", false, 0)
+        },
+        .Positioned(coord) => {
+            let v = coord.resolve_vec3(ctx.ox, ctx.oy, ctx.oz, ctx.yaw, ctx.pitch)
+            let sub_ctx = clone_exec_ctx(ctx)
+            sub_ctx.ox = v.x
+            sub_ctx.oy = v.y
+            sub_ctx.oz = v.z
+            queue_context(sub_ctx, mut plan)
+        },
+        .Align(axes) => {
+            let sub_ctx = clone_exec_ctx(ctx)
+            for i in 0..axes.len() {
+                let b = axes.byte(i)
+                if b == 120u8 {
+                    sub_ctx.ox = floor_to_i32(sub_ctx.ox).to_f64()
+                } else if b == 121u8 {
+                    sub_ctx.oy = floor_to_i32(sub_ctx.oy).to_f64()
+                } else if b == 122u8 {
+                    sub_ctx.oz = floor_to_i32(sub_ctx.oz).to_f64()
+                }
+            }
+            queue_context(sub_ctx, mut plan)
+        },
+        .FacingPos(coord) => {
+            let v = coord.resolve_vec3(ctx.ox, ctx.oy, ctx.oz, ctx.yaw, ctx.pitch)
+            let (ny, np) = s7_look_angles(ctx.ox, ctx.oy, ctx.oz, v.x, v.y, v.z)
+            let sub_ctx = clone_exec_ctx(ctx)
+            sub_ctx.yaw = ny
+            sub_ctx.pitch = np
+            queue_context(sub_ctx, mut plan)
+        },
+        .RotatedRot(yaw, pitch) => {
+            let sub_ctx = clone_exec_ctx(ctx)
+            sub_ctx.yaw = yaw
+            sub_ctx.pitch = pitch
+            queue_context(sub_ctx, mut plan)
+        },
+        .In(dim_name) => {
+            match s7_dim_name_id(dim_name) {
+                .Some(d) => {
+                    let sub_ctx = clone_exec_ctx(ctx)
+                    sub_ctx.dim = d
+                    queue_context(sub_ctx, mut plan)
+                },
+                .None => ("", false, 0u64),
+            }
+        },
+        .StoreResultScore { obj, .. } | .StoreSuccessScore { obj, .. } => {
+            if srv.stage7.scoreboard.get_objective_view(obj).is_none() {
+                return ("Unknown scoreboard objective '$obj'", false, 0)
+            }
+            queue_store(ctx, idx, mut plan)
+        },
+        .StoreResultStorage { .. } | .StoreSuccessStorage { .. }
+        | .StoreResultEntity { .. } | .StoreSuccessEntity { .. }
+        | .StoreResultBossbar { .. } | .StoreSuccessBossbar { .. } => queue_store(ctx, idx, mut plan),
+        .IfEntity(sel) => {
+            let eids = resolve_selector_entities(mut srv, sel, ctx)
+            let cnt = eids.len()
+            if cnt > 0u64 {
+                if last {
+                    return (s7_exec_pass_reply(true, true, cnt), false, cnt)
+                }
+                queue_context(ctx, mut plan)
+            } else {
+                s7_exec_cond_fail(last, true, true, cnt)
+            }
+        },
+        .UnlessEntity(sel) => {
+            let eids = resolve_selector_entities(mut srv, sel, ctx)
+            let cnt = eids.len()
+            if cnt == 0u64 {
+                if last {
+                    return (s7_exec_pass_reply(false, true, 0u64), false, 1u64)
+                }
+                queue_context(ctx, mut plan)
+            } else {
+                s7_exec_cond_fail(last, false, true, cnt)
+            }
+        },
+        .IfLoaded { pos } => {
+            let bpos = s7_resolve_block_pos(pos, ctx)
+            let loaded = s7_valid_block_xz(bpos.x, bpos.z)
+                && bpos.y >= srv.light.min_y()
+                && bpos.y < srv.light.max_y()
+                && cmd_world_has_chunk(srv, ctx.dim, bpos.chunk_pos())
+            if loaded {
+                if last {
+                    return ("Test passed", false, 1u64)
+                }
+                queue_context(ctx, mut plan)
+            } else {
+                s7_exec_cond_fail(last, true, true, 0u64)
+            }
+        },
+        .UnlessLoaded { pos } => {
+            let bpos = s7_resolve_block_pos(pos, ctx)
+            let loaded = s7_valid_block_xz(bpos.x, bpos.z)
+                && bpos.y >= srv.light.min_y()
+                && bpos.y < srv.light.max_y()
+                && cmd_world_has_chunk(srv, ctx.dim, bpos.chunk_pos())
+            if !loaded {
+                if last {
+                    return ("Test passed", false, 1u64)
+                }
+                queue_context(ctx, mut plan)
+            } else {
+                s7_exec_cond_fail(last, true, true, 0u64)
+            }
+        },
+        .IfBlock { pos, block } => {
+            let bpos = s7_resolve_block_pos(pos, ctx)
+            if !s7_valid_block_xz(bpos.x, bpos.z) || bpos.y < srv.light.min_y() || bpos.y >= srv.light.max_y() {
+                return s7_exec_cond_fail(last, true, true, 0u64)
+            }
+            if s7_dim_block_matches(srv, ctx.dim, bpos, block) {
+                if last {
+                    return ("Test passed", false, 1u64)
+                }
+                queue_context(ctx, mut plan)
+            } else {
+                s7_exec_cond_fail(last, true, true, 0u64)
+            }
+        },
+        .UnlessBlock { pos, block } => {
+            let bpos = s7_resolve_block_pos(pos, ctx)
+            if !s7_valid_block_xz(bpos.x, bpos.z) || bpos.y < srv.light.min_y() || bpos.y >= srv.light.max_y() {
+                return ("Test passed", false, 1u64)
+            }
+            if !s7_dim_block_matches(srv, ctx.dim, bpos, block) {
+                if last {
+                    return ("Test passed", false, 1u64)
+                }
+                queue_context(ctx, mut plan)
+            } else {
+                s7_exec_cond_fail(last, true, true, 0u64)
+            }
+        },
+        .IfBlocks { from, to, dest, masked } | .UnlessBlocks { from, to, dest, masked } => {
+            let is_if = match subcommands[idx] {
+                .IfBlocks { .. } => true,
+                _ => false,
+            }
+            let fp = s7_resolve_block_pos(from, ctx)
+            let tp = s7_resolve_block_pos(to, ctx)
+            let dp = s7_resolve_block_pos(dest, ctx)
+            let cnt_opt = s7_if_blocks_count(mut srv, ctx.dim, fp, tp, dp, masked)
+            let ok = cnt_opt is .Some(_)
+            let cnt = match cnt_opt { .Some(n) => n, .None => 0u64 }
+            if is_if {
+                if ok {
+                    if last {
+                        return (s7_exec_pass_reply(true, true, cnt), false, cnt)
+                    }
+                    queue_context(ctx, mut plan)
+                } else {
+                    s7_exec_cond_fail(last, true, true, 0u64)
+                }
+            } else {
+                if !ok {
+                    if last {
+                        return (s7_exec_pass_reply(false, true, 0u64), false, 1u64)
+                    }
+                    queue_context(ctx, mut plan)
+                } else {
+                    s7_exec_cond_fail(last, false, true, cnt)
+                }
+            }
+        },
+        .IfDataBlock { pos, path } | .UnlessDataBlock { pos, path } => {
+            let is_if = match subcommands[idx] {
+                .IfDataBlock { .. } => true,
+                _ => false,
+            }
+            let bpos = s7_resolve_block_pos(pos, ctx)
+            let away = dim_enter(mut srv, ctx.dim)
+            let comp = s7_data_block_compound(srv, ctx.dim, bpos)
+            if away {
+                dim_leave(mut srv)
+            }
+            let cnt: u64 = 0u64
+            if s7_nbt_path_parse(path) is .Some(p) {
+                cnt = p.count_matching(comp)
+            }
+            if is_if {
+                if cnt > 0u64 {
+                    if last {
+                        return (s7_exec_pass_reply(true, true, cnt), false, cnt)
+                    }
+                    queue_context(ctx, mut plan)
+                } else {
+                    s7_exec_cond_fail(last, true, true, 0u64)
+                }
+            } else {
+                if cnt == 0u64 {
+                    if last {
+                        return (s7_exec_pass_reply(false, true, 0u64), false, 1u64)
+                    }
+                    queue_context(ctx, mut plan)
+                } else {
+                    s7_exec_cond_fail(last, false, true, cnt)
+                }
+            }
+        },
+        .IfDataEntity { target, path } | .UnlessDataEntity { target, path } => {
+            let is_if = match subcommands[idx] {
+                .IfDataEntity { .. } => true,
+                _ => false,
+            }
+            let eids = resolve_selector_entities(mut srv, target, ctx)
+            let cnt: u64 = 0u64
+            if !eids.is_empty() {
+                let comp = s7_data_entity_compound(srv, eids[0])
+                if s7_nbt_path_parse(path) is .Some(p) {
+                    cnt = p.count_matching(comp)
+                }
+            }
+            if is_if {
+                if cnt > 0u64 {
+                    if last {
+                        return (s7_exec_pass_reply(true, true, cnt), false, cnt)
+                    }
+                    queue_context(ctx, mut plan)
+                } else {
+                    s7_exec_cond_fail(last, true, true, 0u64)
+                }
+            } else {
+                if cnt == 0u64 {
+                    if last {
+                        return (s7_exec_pass_reply(false, true, 0u64), false, 1u64)
+                    }
+                    queue_context(ctx, mut plan)
+                } else {
+                    s7_exec_cond_fail(last, false, true, cnt)
+                }
+            }
+        },
+        .IfDataStorage { id, path } | .UnlessDataStorage { id, path } => {
+            let is_if = match subcommands[idx] {
+                .IfDataStorage { .. } => true,
+                _ => false,
+            }
+            let comp = s7_data_storage_compound(srv, id)
+            let cnt: u64 = 0u64
+            if s7_nbt_path_parse(path) is .Some(p) {
+                cnt = p.count_matching(comp)
+            }
+            if is_if {
+                if cnt > 0u64 {
+                    if last {
+                        return (s7_exec_pass_reply(true, true, cnt), false, cnt)
+                    }
+                    queue_context(ctx, mut plan)
+                } else {
+                    s7_exec_cond_fail(last, true, true, 0u64)
+                }
+            } else {
+                if cnt == 0u64 {
+                    if last {
+                        return (s7_exec_pass_reply(false, true, 0u64), false, 1u64)
+                    }
+                    queue_context(ctx, mut plan)
+                } else {
+                    s7_exec_cond_fail(last, false, true, cnt)
+                }
+            }
+        },
+        .IfItemsEntity { target, slot, predicate } | .UnlessItemsEntity { target, slot, predicate } => {
+            let is_if = match subcommands[idx] {
+                .IfItemsEntity { .. } => true,
+                _ => false,
+            }
+            let cnt = s7_if_items_entity_count(mut srv, target, slot, predicate, ctx)
+            if is_if {
+                if cnt > 0u64 {
+                    if last {
+                        return (s7_exec_pass_reply(true, true, cnt), false, cnt)
+                    }
+                    queue_context(ctx, mut plan)
+                } else {
+                    s7_exec_cond_fail(last, true, true, 0u64)
+                }
+            } else {
+                if cnt == 0u64 {
+                    if last {
+                        return (s7_exec_pass_reply(false, true, 0u64), false, 1u64)
+                    }
+                    queue_context(ctx, mut plan)
+                } else {
+                    s7_exec_cond_fail(last, false, true, cnt)
+                }
+            }
+        },
+        .IfItemsBlock { pos, slot, predicate } | .UnlessItemsBlock { pos, slot, predicate } => {
+            let is_if = match subcommands[idx] {
+                .IfItemsBlock { .. } => true,
+                _ => false,
+            }
+            let cnt = s7_if_items_block_count(srv, pos, slot, predicate, ctx)
+            if is_if {
+                if cnt > 0u64 {
+                    if last {
+                        return (s7_exec_pass_reply(true, true, cnt), false, cnt)
+                    }
+                    queue_context(ctx, mut plan)
+                } else {
+                    s7_exec_cond_fail(last, true, true, 0u64)
+                }
+            } else {
+                if cnt == 0u64 {
+                    if last {
+                        return (s7_exec_pass_reply(false, true, 0u64), false, 1u64)
+                    }
+                    queue_context(ctx, mut plan)
+                } else {
+                    s7_exec_cond_fail(last, false, true, cnt)
+                }
+            }
+        },
+        .IfDimension(id) | .UnlessDimension(id) => {
+            let is_if = match subcommands[idx] {
+                .IfDimension(_) => true,
+                _ => false,
+            }
+            let want = s7_dim_name_id(id)
+            let ok = match want {
+                .Some(d) => d == ctx.dim,
+                .None => false,
+            }
+            if is_if {
+                if ok {
+                    if last {
+                        return ("Test passed", false, 1u64)
+                    }
+                    queue_context(ctx, mut plan)
+                } else {
+                    s7_exec_cond_fail(last, true, true, 0u64)
+                }
+            } else {
+                if !ok {
+                    if last {
+                        return ("Test passed", false, 1u64)
+                    }
+                    queue_context(ctx, mut plan)
+                } else {
+                    s7_exec_cond_fail(last, true, true, 0u64)
+                }
+            }
+        },
+        .IfBiome { pos, biome } | .UnlessBiome { pos, biome } => {
+            let is_if = match subcommands[idx] {
+                .IfBiome { .. } => true,
+                _ => false,
+            }
+            let bpos = s7_resolve_block_pos(pos, ctx)
+            let actual = s7_biome_at(srv, ctx.dim, bpos)
+            let is_tag = biome.starts_with("#")
+            let id = if is_tag { biome[1..biome.len()] } else { biome[0..biome.len()] }
+            let want = if id.contains(":") { id.clone() } else { "minecraft:$id" }
+            let ok = if is_tag { sf_biome_has_tag(srv, actual, want) } else { actual == want }
+            if is_if {
+                if ok {
+                    if last {
+                        return ("Test passed", false, 1u64)
+                    }
+                    queue_context(ctx, mut plan)
+                } else {
+                    s7_exec_cond_fail(last, true, true, 0u64)
+                }
+            } else {
+                if !ok {
+                    if last {
+                        return ("Test passed", false, 1u64)
+                    }
+                    queue_context(ctx, mut plan)
+                } else {
+                    s7_exec_cond_fail(last, true, true, 0u64)
+                }
+            }
+        },
+        .IfScore { target, obj, cmp, rhs_target, rhs_obj } => {
+            let lh = resolve_holder_names(mut srv, target, ctx)
+            let rh = resolve_holder_names(mut srv, rhs_target, ctx)
+            if lh.is_empty() || rh.is_empty() {
+                return s7_exec_cond_fail(last, true, true, 0u64)
+            }
+            let .Some(lv) = srv.stage7.scoreboard.get_score(obj, lh[0]) else { return s7_exec_cond_fail(last, true, true, 0u64) }
+            let .Some(rv) = srv.stage7.scoreboard.get_score(rhs_obj, rh[0]) else { return s7_exec_cond_fail(last, true, true, 0u64) }
+            if s7_score_cmp(lv, cmp, rv) {
+                if last {
+                    return ("Test passed", false, 1u64)
+                }
+                queue_context(ctx, mut plan)
+            } else {
+                s7_exec_cond_fail(last, true, true, 0u64)
+            }
+        },
+        .UnlessScore { target, obj, cmp, rhs_target, rhs_obj } => {
+            let lh = resolve_holder_names(mut srv, target, ctx)
+            let rh = resolve_holder_names(mut srv, rhs_target, ctx)
+            let matched = if !lh.is_empty() && !rh.is_empty() {
+                match (srv.stage7.scoreboard.get_score(obj, lh[0]), srv.stage7.scoreboard.get_score(rhs_obj, rh[0])) {
+                    (.Some(lv), .Some(rv)) => s7_score_cmp(lv, cmp, rv),
+                    _ => false,
+                }
+            } else {
+                false
+            }
+            if !matched {
+                if last {
+                    return ("Test passed", false, 1u64)
+                }
+                queue_context(ctx, mut plan)
+            } else {
+                s7_exec_cond_fail(last, true, true, 0u64)
+            }
+        },
+        .IfScoreMatches { target, obj, range } => {
+            let lh = resolve_holder_names(mut srv, target, ctx)
+            if lh.is_empty() { return s7_exec_cond_fail(last, true, true, 0u64) }
+            let .Some(lv) = srv.stage7.scoreboard.get_score(obj, lh[0]) else { return s7_exec_cond_fail(last, true, true, 0u64) }
+            if range.matches(lv) {
+                if last {
+                    return ("Test passed", false, 1u64)
+                }
+                queue_context(ctx, mut plan)
+            } else {
+                s7_exec_cond_fail(last, true, true, 0u64)
+            }
+        },
+        .UnlessScoreMatches { target, obj, range } => {
+            let lh = resolve_holder_names(mut srv, target, ctx)
+            let matched = if !lh.is_empty() {
+                match srv.stage7.scoreboard.get_score(obj, lh[0]) {
+                    .Some(lv) => range.matches(lv),
+                    .None => false,
+                }
+            } else {
+                false
+            }
+            if !matched {
+                if last {
+                    return ("Test passed", false, 1u64)
+                }
+                queue_context(ctx, mut plan)
+            } else {
+                s7_exec_cond_fail(last, true, true, 0u64)
+            }
+        },
+    }
+}

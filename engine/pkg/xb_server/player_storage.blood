@@ -1,0 +1,105 @@
+/// Player storage in protocol 779. Inventory slots 0 through 35 and the
+/// equipped stacks have separate namespaces. Menu slots 0 through 4 are
+/// crafting slots, and never appear in either saved collection.
+namespace xb_server
+
+priv const GEAR_KEYS: [str; 5] = ["head", "chest", "legs", "feet", "offhand"]
+
+priv fn gear_menu_slot(index: u64) -> u64 {
+    if index == 4 { xb_menu.SLOT_OFFHAND } else { xb_menu.SLOT_ARMOR_START + index }
+}
+
+priv fn inventory_menu_slot(number: i32) -> Option<u64> {
+    if number >= 0 && number < 9 {
+        return .Some(xb_menu.SLOT_HOTBAR_START + number.to_u64())
+    }
+    if number >= 9 && number < 36 { return .Some(number.to_u64()) }
+    // Read older inline armor (boots first) and both offhand encodings.
+    if number >= 36 && number <= 39 { return .Some(xb_menu.SLOT_ARMOR_END - (number - 36).to_u64()) }
+    if number >= 100 && number <= 103 { return .Some(xb_menu.SLOT_ARMOR_END - (number - 100).to_u64()) }
+    if number == 40 || number == -106 { return .Some(xb_menu.SLOT_OFFHAND) }
+    .None
+}
+
+priv fn load_player_items(mut srv: ServerState, mut s: Session, p: xb_nbt.NbtCompound) {
+    for elem in mut s.inventory.slots {
+        let _ = std.mem.replace(mut elem, xb_menu.ItemStack.empty())
+    }
+    let may_fly = s.vitals.gamemode.allows_flying()
+    s.flying = s.vitals.gamemode == .Spectator
+    if may_fly && p.get_compound("abilities") is .Some(abilities) {
+        s.flying = s.flying || (abilities.get_bool("flying") ?? false)
+    }
+    s.gliding = !s.flying && !s.on_ground && (p.get_bool("FallFlying") ?? false)
+    let gear = p.get_compound("equipment")
+    if p.get_list("Inventory") is .Some(items) {
+        for i in 0..items.len() {
+            let .Some(entry) = items.get_compound(i) else { continue }
+            let number = pb_get_i32_any(entry, "Slot") ?? -1
+            let .Some(slot) = inventory_menu_slot(number) else { continue }
+            let item = pb_parse_item_stack(srv, entry)
+            if xb_menu.is_empty(item) { continue }
+            // Early BAM writers assigned helmet through boots to 7 through 4
+            // before serializing the hotbar. Only a duplicate gives us evidence
+            // of a collision. An unpaired entry always stays in the hotbar.
+            if number >= 4 && number <= 7 && !xb_menu.is_empty(s.inventory.slots[slot]) {
+                let armor = xb_menu.SLOT_ARMOR_START + (7 - number).to_u64()
+                if xb_menu.is_empty(s.inventory.slots[armor]) {
+                    let prior = std.mem.replace(mut s.inventory.slots[slot], xb_menu.ItemStack.empty())
+                    s.inventory.slots[armor] = move prior
+                }
+            }
+            s.inventory.slots[slot] = move item
+        }
+    }
+    if gear is .Some(equipped) {
+        for i in 0..GEAR_KEYS.len() {
+            let .Some(entry) = equipped.get_compound(GEAR_KEYS[i]) else { continue }
+            let item = pb_parse_item_stack(srv, entry)
+            if !xb_menu.is_empty(item) { s.inventory.slots[gear_menu_slot(i)] = move item }
+        }
+    }
+    let selected = p.get_int("SelectedItemSlot") ?? 0
+    s.inventory.selected = if selected < 0 { 0u8 } else if selected > 8 { 8u8 } else { selected.to_u8() }
+    s.inventory.recipe_book = match p.get_compound("recipeBook") {
+        .Some(book) => xb_menu.PlayerRecipeBook.from_nbt(book),
+        .None => xb_menu.PlayerRecipeBook.new(),
+    }
+    let chest = xb_menu.EnderChestContainer.new()
+    if p.get_list("EnderItems") is .Some(items) {
+        for i in 0..items.len() {
+            let .Some(entry) = items.get_compound(i) else { continue }
+            let slot = pb_get_i32_any(entry, "Slot") ?? -1
+            if slot >= 0 && slot < 27 {
+                chest.slots[slot.to_u64()] = pb_parse_item_stack(srv, entry)
+            }
+        }
+    }
+    srv.ender_chests.insert(s.conn_id.raw, move chest)
+}
+
+priv fn save_player_items(srv: ServerState, inv: xb_menu.PlayerInventory, mut root: xb_nbt.NbtCompound) {
+    let inventory = xb_nbt.NbtList.new()
+    for number in 0i32..36i32 {
+        let .Some(slot) = inventory_menu_slot(number) else { continue }
+        if xb_menu.is_empty(inv.slots[slot]) { continue }
+        let entry = s7_item_stack_compound(srv, inv.slots[slot])
+        entry.put_byte("Slot", number.to_i8())
+        inventory.push(.Compound(move entry))
+    }
+    root.put_list("Inventory", move inventory)
+    // Use the live stack even when an earlier disk image contains equipment.
+    // Keep any unrecognized equipment keys for forward compatibility.
+    let gear = root.get_compound("equipment") ?? xb_nbt.NbtCompound.new()
+    for i in 0..GEAR_KEYS.len() {
+        let key = GEAR_KEYS[i]
+        let slot = gear_menu_slot(i)
+        if xb_menu.is_empty(inv.slots[slot]) {
+            let _ = gear.remove(key)
+        } else {
+            gear.put_compound(key.clone(), s7_item_stack_compound(srv, inv.slots[slot]))
+        }
+    }
+    if gear.is_empty() { let _ = root.remove("equipment") }
+    else { root.put_compound("equipment", move gear) }
+}

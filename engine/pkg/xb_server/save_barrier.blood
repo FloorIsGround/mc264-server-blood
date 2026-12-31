@@ -1,0 +1,57 @@
+namespace xb_server
+
+// The game thread owns the rename so an old worker cannot replace a manual
+// save. Directory sync can wait for storage. Do it on the save worker, and
+// leave all tickets in flight until that worker reports success or failure.
+priv fn complete_directory_barrier(move job: SaveJob) -> Option<SaveJobResult> needs { std.sys.Fs } {
+    let .Some(batch) = move job.barrier else { return .None }
+    let n = batch.items.len()
+    let synced: Result<u64, str> = if job.region_dir is .Some(dir) {
+        try {
+            xb_anvil.sync_region_directory(dir)?
+            .Ok(n)
+        } catch { e => .Err("region directory sync failed: ${std.text.show(e)}") }
+    } else {
+        .Err("missing region directory")
+    }
+    batch.published = .Some(move synced)
+    .Some(move batch)
+}
+
+priv fn publish_or_finish(mut srv: ServerState, pool: SavePool, move batch: SaveJobResult) needs { std.sys.Fs } {
+    if batch.published.is_some() || batch.staged.is_empty() || batch.seq == 0
+        || batch.seq != srv.save_work.active_seq || srv.save_work.outstanding_seq != .Some(batch.seq)
+        || srv.anvil.is_none() {
+        handle_save_result(mut srv, move batch)
+        return
+    }
+    for i in 0..batch.items.len() {
+        if batch.items[i].result.is_err() || persistence_is_unreadable(srv, .Overworld, batch.items[i].pos) {
+            handle_save_result(mut srv, move batch)
+            return
+        }
+    }
+    let dir = match srv.anvil {
+        .Some(store) => store.region_dir.clone(),
+        .None => "",
+    }
+    let n = batch.items.len()
+    let installed = try xb_anvil.install_pending_regions(dir, batch.staged.view_of(), n)
+    if installed is .Err(e) {
+        batch.published = .Some(.Err("region installation failed: ${std.text.show(e)}"))
+        handle_save_result(mut srv, move batch)
+        return
+    }
+    let id = batch.seq
+    let request = SaveJob { seq: id, epoch: 0, region_dir: .Some(move dir), items: [], barrier: .Some(move batch) }
+    // No second job is dispatched while the sequence is outstanding. If the
+    // queue closes concurrently, finish the durability step here before ack.
+    let fallback = match pool.input.try_send(move request) {
+        .Ok(_) => return,
+        .Err(.Full { item }) => move item,
+        .Err(.Closed { item }) => move item,
+    }
+    if complete_directory_barrier(move fallback) is .Some(done) {
+        handle_save_result(mut srv, move done)
+    }
+}

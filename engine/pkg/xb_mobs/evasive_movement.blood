@@ -1,0 +1,95 @@
+/// A spider that has seen its target can press against a wall to climb.
+/// Check the near face and footing before overriding an incomplete ground path.
+namespace xb_mobs
+
+priv fn spider_family(kind: MobKind) -> bool {
+    kind == .Spider || kind == .CaveSpider
+}
+
+priv fn climb_face(
+    world: xb_world_core.WorldMap, table: xb_ai.PathNodeTable,
+    x: f64, y: f64, z: f64, tx: f64, tz: f64, width: f64,
+) -> bool {
+    let dx = tx-x
+    let dz = tz-z
+    let length = (dx*dx+dz*dz).sqrt()
+    if length < 0.1 { return false }
+    let reach = std.f64.min(length, width*0.5+1.0) / length
+    let cell = xb_math.BlockPos.new(xb_math.floor_f64(x+dx*reach),xb_math.floor_f64(y),xb_math.floor_f64(z+dz*reach))
+    if !world.contains_chunk(cell.chunk_pos()) { return false }
+    let face = xb_ai.classify_raw(world,table,cell)
+    if face == .Blocked || face == .Fence { return true }
+    // Crossing the lip still requires a push even when the line of sight
+    // has just cleared and the pathfinder's start height is changing.
+    let below = xb_ai.classify_raw(world,table,cell.offset(0,-1,0))
+    below == .Blocked && y-xb_math.floor_f64(y).to_f64() > 0.01
+}
+
+priv fn fear_radius(kind: MobKind) -> f64 {
+    match kind {
+        .Zombie | .ZombieVillager | .Husk | .Drowned | .Vex => 8.0,
+        .Pillager | .Vindicator | .Evoker | .Ravager => 12.0,
+        _ => 0.0,
+    }
+}
+
+/// Spread sight checks across ticks. A villager keeps running to safety
+/// after leaving the detection radius, even if the threat is now hidden.
+priv fn villager_escape(
+    mut mobs: MobWorld, world: xb_world_core.WorldMap, table: xb_ai.PathNodeTable,
+    id: u32, x: f64, y: f64, z: f64, dim: u8, dims: Map<i32,u8>, tick: u64, speed: f64,
+) -> bool {
+    let until = mobs.escape_until.lookup(id) ?? 0u64
+    if until > tick {
+        if follow_path(mut mobs,world,table,id,x,y,z,0.6) is .Some((tx,ty,tz)) {
+            mob_walk_to(mut mobs,id,tx,ty,tz,speed*0.75)
+            return true
+        }
+    }
+    if until != 0 {
+        let _ = mobs.escape_until.remove(id)
+        let _ = mobs.paths.remove(id)
+    }
+    if (tick+id.to_u64())%10 != 0 { return false }
+    let nearest = 145.0
+    let dx = 0.0
+    let dz = 0.0
+    {
+        let v = mobs.hot.view_of()
+        for other in 0..mobs.hot.len() {
+            if !v.alive[other] || v.entity_id[other] == id { continue }
+            let .Some(k) = MobKind.from_id(v.kind_id[other]) else { continue }
+            let radius = fear_radius(k)
+            if radius == 0.0 { continue }
+            let ax = x-v.x[other]
+            let ay = y-v.y[other]
+            let az = z-v.z[other]
+            let d2 = ax*ax + ay*ay + az*az
+            if d2 >= nearest || d2 > radius*radius { continue }
+            if (dims.lookup(v.entity_id[other].cast_signed()) ?? 0u8) != dim { continue }
+            if !xb_ai.has_line_of_sight(world,table,x,y+1.62,z,v.x[other],v.y[other]+mob_eye_height(k),v.z[other]) { continue }
+            nearest = d2
+            dx = ax
+            dz = az
+        }
+    }
+    if nearest > 144.0 { return false }
+    if dx*dx+dz*dz < 0.01 { dx = 1.0 }
+    let scale = 9.0/(dx*dx+dz*dz).sqrt()
+    let _ = mobs.stroll_targets.remove(id)
+    // Try a straight escape first. If a ravine cuts it off, try flanking
+    // on either side. Never fall back to steering directly into the gap.
+    let turns = [0.0f64,0.8,-0.8]
+    for i in 0..turns.len() {
+        let tx = x + (dx-dz*turns[i])*scale
+        let tz = z + (dz+dx*turns[i])*scale
+        compute_and_store_path(mut mobs,world,table,id,x,y,z,tx,y,tz,.Villager)
+        if follow_path(mut mobs,world,table,id,x,y,z,0.6) is .Some((wx,wy,wz)) {
+            mobs.escape_until.insert(id,tick+100u64)
+            mob_walk_to(mut mobs,id,wx,wy,wz,speed*0.75)
+            return true
+        }
+    }
+    let _ = mobs.paths.remove(id)
+    false
+}

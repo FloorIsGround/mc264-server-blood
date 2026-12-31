@@ -1,0 +1,383 @@
+/// Stock held-stack placement probe. Supply XBEICHEN_VANILLA_DATA and
+/// optionally XBEICHEN_PLACEMENT_REPORT for a tab-separated diagnostic.
+namespace xb_server
+
+priv struct PlacementCase {
+    item: str,
+    block: str,
+    face: i32,
+    support: u32,
+    wet: bool,
+    survival: bool,
+    wall: bool,
+    pair: bool,
+    count: i32,
+    has_be: bool,
+    restricted: bool,
+}
+
+priv fn matrix_support(name: str, wall: bool) -> (i32, str) {
+    if wall { return (3, "stone") }
+    if name.ends_with("_hanging_sign") { return (0, "stone") }
+    match name {
+        "cocoa" => (3, "jungle_log"),
+        "ladder" | "vine" | "tripwire_hook" | "shelf_mushroom" => (3, "stone"),
+        "glow_berries" | "cave_vines" | "hanging_roots" | "weeping_vines" | "spore_blossom" => (0, "stone"),
+        "pale_hanging_moss" => (0, "pale_oak_leaves"),
+        "wheat" | "carrots" | "potatoes" | "beetroots" | "pitcher_crop" | "torchflower_crop"
+            | "pumpkin_stem" | "melon_stem" => (1, "farmland"),
+        "small_dripleaf" => (1, "clay"),
+        "brown_mushroom" | "red_mushroom" => (1, "mycelium"),
+        "cactus" | "dead_bush" | "tall_dry_grass" | "short_dry_grass" => (1, "sand"),
+        "cactus_flower" => (1, "cactus"),
+        "chorus_plant" | "chorus_flower" => (1, "end_stone"),
+        "nether_wart" => (1, "soul_sand"),
+        "warped_fungus" | "warped_roots" | "nether_sprouts" => (1, "warped_nylium"),
+        "crimson_fungus" | "crimson_roots" => (1, "crimson_nylium"),
+        "frogspawn" | "lily_pad" => (1, "water"),
+        _ => (1, "grass_block"),
+    }
+}
+
+priv fn matrix_cases(blocks: xb_data.BlockRegistry, items: xb_data.ItemRegistry) -> Vec<PlacementCase> {
+    let cases: Vec<PlacementCase> = []
+    for b in blocks.blocks {
+        let .Some(item) = b.item else { continue }
+        let .Some(rec) = items.by_name(item) else { assert false; continue }
+        let name = strip_mc_prefix(b.name)
+        let wall = name.contains("_wall_") || name.starts_with("wall_")
+        // Filled cauldrons and dripleaf stems are not primary placement forms.
+        if b.name != item && !wall && blocks.block_id_by_name(item).is_some() { continue }
+        let (face, base) = matrix_support(name, wall)
+        let .Some(support) = blocks.default_state_id(base) else { assert false; continue }
+        let pair = name.ends_with("_bed") || name.ends_with("_door") || name == "sunflower"
+            || name == "lilac" || name == "peony" || name == "rose_bush" || name == "tall_grass"
+            || name == "large_fern" || name == "pitcher_plant" || name == "small_dripleaf"
+        let restricted = name == "command_block" || name == "chain_command_block" || name == "repeating_command_block"
+            || name == "test_block" || name == "test_instance_block" || name == "jigsaw" || name == "structure_block"
+        for mode in 0..3u64 {
+            if mode == 2 && !b.property_keys.contains("waterlogged") { continue }
+            cases.push(PlacementCase {
+                item: item.clone(), block: b.name.clone(), support, face, wall, pair, has_be: b.has_block_entity, restricted,
+                wet: mode == 2, survival: mode == 1, count: if rec.max_stack_size > 1 { 2 } else { 1 },
+            })
+        }
+    }
+    cases
+}
+
+priv fn matrix_click(
+    mut srv: ServerState,
+    cid: xb_net.ConnId,
+    c: PlacementCase,
+    water: u32,
+    sequence: i32,
+    mut report: std.bytes.Bytes,
+) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let target = xb_math.BlockPos.new(8, 65, 8)
+    let hit = if c.face == 0 { target.offset(0, 1, 0) }
+        else if c.face == 3 { target.offset(0, 0, -1) } else { target.offset(0, -1, 0) }
+    let col = xb_world_core.ChunkColumn.empty(target.chunk_pos(), -64, 24, 0)
+    let _ = col.set_block(hit.x.to_u64(), hit.y, hit.z.to_u64(), c.support)
+    if c.block.ends_with("_bed") { let _ = col.set_block(8, 64, 7, c.support) }
+    if c.block == "minecraft:sugar_cane" { let _ = col.set_block(7, 64, 8, water) }
+    if c.wet || c.block == "minecraft:kelp" || c.block == "minecraft:seagrass" {
+        let _ = col.set_block(8, 65, 8, water)
+    }
+    srv.world.insert_chunk(move col)
+    srv.world.dirty_tracker.clear()
+    srv.stage6.block_entities = xb_block_entities.BlockEntityStore.new()
+    srv.stage6.obu_level = .Some(xb_blocks.obu_live_level_new(0, "minecraft:overworld", false, false, 0))
+    let s = Session.new(cid, "loopback")
+    s.phase = .Play
+    s.loaded = true
+    s.name = "Builder"
+    s.vitals.gamemode = .Creative
+    s.op_level = 4
+    s.x = 8.5
+    s.y = 65.0
+    s.z = 11.5
+    s.yaw = if c.block == "minecraft:small_dripleaf" && c.wet { -90.0f32 } else { 180.0f32 }
+    s.pitch = if c.face == 0 { -45.0f32 } else if c.face == 3 { 0.0f32 } else { 45.0f32 }
+    srv.sessions.insert(cid.raw, move s)
+    dust_equip(mut srv, cid, c.item, c.count)
+    if c.survival {
+        let .Some(player) = srv.sessions.remove(cid.raw) else { assert false; return }
+        player.vitals.gamemode = .Survival
+        player.op_level = 0
+        srv.sessions.insert(cid.raw, move player)
+    }
+    let w = xb_proto.PacketWriter.new()
+    w.write_varint(xb_proto.PLAY_SB_USE_ITEM_ON)
+    xb_proto.UseItemOn {
+        hand: 0, sequence,
+        block_hit: xb_proto.BlockHitResult {
+            pos: hit, direction: c.face, cursor_x: 0.5f32,
+            cursor_y: if c.face == 0 { 0.0f32 } else if c.face == 3 { 0.5f32 } else { 1.0f32 },
+            cursor_z: if c.face == 3 { 1.0f32 } else { 0.5f32 },
+            inside: false, world_border_hit: false,
+        },
+    }.encode(mut w)
+    handle_frame(mut srv, cid, w.view_of())
+    let .Some(player) = srv.sessions.get_view(cid.raw) else { assert false; return }
+    let stack = player.inventory.slots[36]
+    let rem = if xb_menu.is_empty(stack) { 0 } else { stack.count.to_i32() }
+    let rem_name = if rem == 0 { "-" } else { item_name_by_id(srv, stack.item_id) }
+    let st = srv.world.get_block(target)
+    let actual = s6_block_name_for_state(srv, st)
+    let mode = if c.survival { "survival" } else if c.wet { "water" } else { "creative" }
+    let pair = if !c.pair { "-" } else {
+        let second = if c.block.ends_with("_bed") { target.offset(0, 0, -1) } else { target.offset(0, 1, 0) }
+        s6_block_name_for_state(srv, srv.world.get_block(second))
+    }
+    let refused = c.survival && c.restricted
+    if refused {
+        assert actual == "minecraft:air"
+    } else {
+        let expected = if c.block == "minecraft:bamboo" { "minecraft:bamboo_sapling" } else { c.block }
+        assert actual == expected
+        assert s6_prop_bool(srv, st, "waterlogged") == c.wet
+        if c.wall {
+            let facing = s6_prop_value(srv, st, "facing") ?? ""
+            if c.block.ends_with("_wall_hanging_sign") { assert facing == "east" || facing == "west" }
+            else { assert facing == "south" }
+        }
+        if c.pair {
+            assert pair == c.block
+            let bed = c.block.ends_with("_bed")
+            let second = if bed { target.offset(0, 0, -1) } else { target.offset(0, 1, 0) }
+            let st2 = srv.world.get_block(second)
+            if bed {
+                assert s6_prop_value(srv, st, "part") == .Some("foot")
+                assert s6_prop_value(srv, st2, "part") == .Some("head")
+            } else {
+                assert s6_prop_value(srv, st, "half") == .Some("lower")
+                assert s6_prop_value(srv, st2, "half") == .Some("upper")
+                assert s6_prop_value(srv, st, "facing") == s6_prop_value(srv, st2, "facing")
+                if c.block == "minecraft:small_dripleaf" {
+                    let facing = if c.wet { "west" } else { "south" }
+                    assert s6_prop_value(srv, st, "facing") == .Some(facing)
+                }
+            }
+        }
+        if c.block == "minecraft:pitcher_crop" { assert srv.world.get_block(target.offset(0, 1, 0)) == 0 }
+        if c.block == "minecraft:vine" { assert s6_prop_bool(srv, st, "north") }
+        if c.block == "minecraft:ladder" { assert s6_prop_value(srv, st, "facing") == .Some("south") }
+        if c.has_be {
+            let entries = s6_chunk_block_entity_wires(srv, target.chunk_pos())
+            assert entries.len() == (if c.block.ends_with("_bed") { 2u64 } else { 1u64 })
+            if c.block == "minecraft:decorated_pot" {
+                let .Ok(tag) = try xb_nbt.decode_network(entries[0].nbt_bytes.view_of()) else { assert false; return }
+                assert !tag.contains("item")
+                let .Some(parts) = tag.get_compound("sherds") else { assert false; return }
+                for key in ["back", "left", "right", "front"] {
+                    let .Some(side) = parts.get_compound(key) else { assert false; return }
+                    assert side.get_str("id") == .Some("minecraft:brick")
+                }
+            }
+        }
+    }
+    if c.survival && c.item == "minecraft:powder_snow_bucket" {
+        assert rem == 1 && rem_name == "minecraft:bucket"
+    } else {
+        let used = if c.survival && !refused { 1 } else { 0 }
+        assert rem == c.count - used && (rem == 0 || rem_name == c.item)
+    }
+    let .Some(blocks) = srv.block_registry else { assert false; return }
+    let state = blocks.format_state(st) ?? ""
+    let support = s6_block_name_for_state(srv, c.support)
+    let be = srv.stage6.block_entities.get_view(target).is_some()
+    report.push_str("$mode\t${c.item}\t${c.block}\t${c.face}\t$support\t$actual\t${c.count}\t$rem\t$rem_name\t$pair\t$be\t$state\n")
+}
+
+priv fn matrix_use_air(
+    mut srv: ServerState, cid: xb_net.ConnId, support: u32, item: str, sequence: i32,
+) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let pos = xb_math.BlockPos.new(8, 65, 8)
+    let col = xb_world_core.ChunkColumn.empty(pos.chunk_pos(), -64, 24, 0)
+    let _ = col.set_block(8, 64, 8, support)
+    srv.world.insert_chunk(move col)
+    let s = Session.new(cid, "loopback")
+    s.phase = .Play
+    s.loaded = true
+    s.name = "Builder"
+    s.x = 8.5
+    s.y = 65.0
+    s.z = 11.5
+    s.vitals.gamemode = .Creative
+    srv.sessions.insert(cid.raw, move s)
+    dust_equip(mut srv, cid, item, 2)
+    let .Some(player) = srv.sessions.remove(cid.raw) else { assert false; return }
+    player.vitals.gamemode = .Survival
+    player.vitals.food.food = 12
+    srv.sessions.insert(cid.raw, move player)
+    let w = xb_proto.PacketWriter.new()
+    w.write_varint(xb_proto.PLAY_SB_USE_ITEM)
+    xb_proto.UseItem { hand: 0, sequence, y_rot: 180.0f32, x_rot: 29.0f32 }.encode(mut w)
+    handle_frame(mut srv, cid, w.view_of())
+    let .Some(after) = srv.sessions.get_view(cid.raw) else { assert false; return }
+    assert srv.world.get_block(pos.offset(0, -1, 0)) == support
+    if item == "minecraft:carrot" {
+        assert after.is_using_item && after.inventory.slots[36].count == 2
+        assert srv.world.get_block(pos) == 0
+    } else {
+        assert s6_state_name_is(srv, srv.world.get_block(pos), item)
+        assert after.inventory.slots[36].count == 1
+    }
+}
+
+test "779 held placement matrix in creative, survival and source water" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let .Some(water) = data.blocks.default_state_id("minecraft:water") else { assert false; return }
+        let .Some(soil) = data.blocks.default_state_id("minecraft:farmland") else { assert false; return }
+        let cases = matrix_cases(data.blocks, data.items)
+        let primary: Set<str> = Set.new()
+        let wall: u64 = 0
+        let wet: u64 = 0
+        let pairs: u64 = 0
+        for c in cases {
+            if c.wet { wet += 1 }
+            else if !c.survival {
+                if c.wall { wall += 1 }
+                else { let _ = primary.insert(c.item.clone()) }
+                if c.pair { pairs += 1 }
+            }
+        }
+        assert primary.len() == 1166 && wall == 63 && wet == 521 && pairs == 47
+        let cfg = ServerConfig.default()
+        cfg.spawn_protection = 0
+        let srv = ServerState.new_live(move cfg, xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        let report = std.bytes.Bytes.new()
+        provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+            let cid = xb_net.client_connect(hub, "127.0.0.1:45000")
+            let _ = srv.play_conns.insert(cid.raw)
+            assert s6_live_ensure(mut srv)
+            assert wi_placeable_state(srv, "minecraft:wheat").is_none()
+            for i in 0..cases.len() {
+                matrix_click(mut srv, cid, cases[i], water, i.to_i32() + 1, mut report)
+                let frames = drain_s2c(hub, cid)
+                assert s5_count_pkt(frames.view_of(), xb_proto.PLAY_CB_BLOCK_CHANGED_ACK) == 1
+            }
+            matrix_use_air(mut srv, cid, water, "minecraft:lily_pad", 3000)
+            matrix_use_air(mut srv, cid, water, "minecraft:frogspawn", 3001)
+            matrix_use_air(mut srv, cid, soil, "minecraft:carrot", 3002)
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+        std.sys.Stdio.eprintln("PLACEMENTS ${cases.len()} with ${primary.len()} items, $wall wall forms, $wet waterlogged and $pairs paired")
+        if std.sys.Env.var("XBEICHEN_PLACEMENT_REPORT") is .Some(path) {
+            let result = try std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move report))
+            assert result.is_ok()
+        }
+    }
+}
+
+priv fn matrix_height(
+    mut srv: ServerState, cid: xb_net.ConnId, block: str, support: u32, min_y: i32,
+    sections: u64, top: bool, occupied: bool,
+) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let owner = xb_math.ChunkPos.new(-1, 0)
+    let col = xb_world_core.ChunkColumn.empty(owner, min_y, sections, 0)
+    let floor = col.max_y() - (if top { 2 } else { 3 })
+    let _ = col.set_block(15, floor, 8, support)
+    if occupied { let _ = col.set_block(15, floor + 2, 8, support) }
+    srv.world.insert_chunk(move col)
+    let player = Session.new(cid, "loopback")
+    player.phase = .Play
+    player.loaded = true
+    player.name = "Builder"
+    player.x = -0.5
+    player.y = (floor + 1).to_f64()
+    player.z = 11.5
+    player.yaw = 180.0f32
+    player.pitch = 30.0f32
+    player.vitals.gamemode = .Creative
+    srv.sessions.insert(cid.raw, move player)
+    dust_equip(mut srv, cid, block, 2)
+    let .Some(s) = srv.sessions.remove(cid.raw) else { assert false; return }
+    s.vitals.gamemode = .Survival
+    srv.sessions.insert(cid.raw, move s)
+    dust_click(mut srv, cid, -1, floor, 8)
+    let pos = xb_math.BlockPos.new(-1, floor + 1, 8)
+    let lower = srv.world.get_block(pos)
+    let upper = srv.world.get_block(pos.offset(0, 1, 0))
+    let .Some(after) = srv.sessions.get_view(cid.raw) else { assert false; return }
+    if top || occupied {
+        assert lower == 0 && upper == (if occupied { support } else { 0 })
+        assert after.inventory.slots[36].count == 2
+    } else {
+        assert s6_state_name_is(srv, lower, block) && s6_state_name_is(srv, upper, block)
+        assert after.inventory.slots[36].count == 1
+    }
+}
+
+priv fn matrix_cross_chunk_bed(
+    mut srv: ServerState, cid: xb_net.ConnId, support: u32, occupied: bool,
+) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let foot = xb_math.BlockPos.new(-1, 65, 8)
+    let head = foot.offset(1, 0, 0)
+    for pos in [foot, head] {
+        let col = xb_world_core.ChunkColumn.empty(pos.chunk_pos(), -64, 24, 0)
+        let _ = col.set_block((pos.x & 15).to_u64(), 64, 8, support)
+        if pos == head && occupied { let _ = col.set_block(0, 65, 8, support) }
+        srv.world.insert_chunk(move col)
+    }
+    let player = Session.new(cid, "loopback")
+    player.phase = .Play
+    player.loaded = true
+    player.name = "Builder"
+    player.x = -3.5
+    player.y = 65.0
+    player.z = 8.5
+    player.yaw = -90.0f32
+    player.pitch = 30.0f32
+    player.vitals.gamemode = .Creative
+    srv.sessions.insert(cid.raw, move player)
+    dust_equip(mut srv, cid, "minecraft:red_bed", 1)
+    let .Some(s) = srv.sessions.remove(cid.raw) else { assert false; return }
+    s.vitals.gamemode = .Survival
+    srv.sessions.insert(cid.raw, move s)
+    dust_click(mut srv, cid, -1, 64, 8)
+    let .Some(after) = srv.sessions.get_view(cid.raw) else { assert false; return }
+    let a = srv.world.get_block(foot)
+    let b = srv.world.get_block(head)
+    if occupied {
+        assert a == 0 && b == support && after.inventory.slots[36].count == 1
+    } else {
+        assert s6_prop_value(srv, a, "part") == .Some("foot")
+        assert s6_prop_value(srv, b, "part") == .Some("head")
+        assert xb_menu.is_empty(after.inventory.slots[36])
+    }
+}
+
+test "doors and double plants reserve both cells before consumption at the dimension limit" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let .Some(grass) = data.blocks.default_state_id("minecraft:grass_block") else { assert false; return }
+        let cfg = ServerConfig.default()
+        cfg.spawn_protection = 0
+        let srv = ServerState.new_live(move cfg, xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+            let cid = xb_net.client_connect(hub, "127.0.0.1:45000")
+            let _ = srv.play_conns.insert(cid.raw)
+            matrix_cross_chunk_bed(mut srv, cid, grass, true)
+            matrix_cross_chunk_bed(mut srv, cid, grass, false)
+            for name in ["minecraft:oak_door", "minecraft:sunflower"] {
+                matrix_height(mut srv, cid, name, grass, -64, 24, true, false)
+                matrix_height(mut srv, cid, name, grass, -64, 24, false, false)
+                matrix_height(mut srv, cid, name, grass, -64, 24, false, true)
+                matrix_height(mut srv, cid, name, grass, 0, 16, true, false)
+                matrix_height(mut srv, cid, name, grass, 0, 16, false, false)
+            }
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}

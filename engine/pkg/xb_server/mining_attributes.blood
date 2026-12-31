@@ -1,0 +1,70 @@
+/// The miner and the client consume the same base and modifier list.
+namespace xb_server
+
+priv fn is_mining_attribute(key: str) -> bool {
+    key == "block_break_speed" || key == "mining_efficiency" || key == "submerged_mining_speed"
+}
+
+priv fn dirty_mining_attribute(mut srv: ServerState, eid: i32, key: str) {
+    if !is_mining_attribute(key) { return }
+    if find_conn_by_entity_id(srv, eid) is .Some(cid) && srv.sessions.remove(cid) is .Some(s) {
+        // Command changes invalidate the baseline even if the final value
+        // is identical, e.g. removing an add-zero modifier.
+        s.last_sent_attr_hash = 0u64
+        srv.sessions.insert(cid, move s)
+    }
+}
+
+priv fn mining_snapshot(srv: ServerState, s: Session, key: str) -> xb_proto.AttributeSnapshot {
+    let name = "minecraft:$key"
+    let fallback = if key == "block_break_speed" { 7 } else if key == "mining_efficiency" { 24 } else { 34 }
+    let lookup = s7_attr_key(s.entity_id, key)
+    let base = srv.stage7.player_attributes.lookup(lookup) ?? s7_attr_default(srv, s.entity_id, key)
+    let mods = attr_modifier_list(srv, s, name)
+    if mods.is_empty() {
+        // Minimal registries used in small worlds may lack enchantment definitions.
+        if key == "mining_efficiency" {
+            let index = xb_menu.selected_slot_index(s.inventory)
+            if index < s.inventory.slots.len() {
+                let level = xb_menu.level_of(s.inventory.slots[index], "minecraft:efficiency")
+                if level > 0 && srv.stage7.loot_reg.enchantments.get_def("minecraft:efficiency").is_none() {
+                    mods.push(xb_proto.AttributeModifierWire {
+                        id: "minecraft:enchantment.efficiency/mainhand",
+                        amount: level.to_f64() * level.to_f64() + 1.0, op: 0,
+                    })
+                }
+            }
+        } else if key == "submerged_mining_speed" && has_aqua_affinity(srv, s)
+            && srv.stage7.loot_reg.enchantments.get_def("minecraft:aqua_affinity").is_none() {
+            let level = xb_menu.level_of(s.inventory.slots[xb_menu.SLOT_ARMOR_START], "minecraft:aqua_affinity")
+            mods.push(xb_proto.AttributeModifierWire {
+                id: "minecraft:enchantment.aqua_affinity/head", amount: 4.0 * level.to_f64(), op: 2,
+            })
+        }
+    }
+    if !srv.stage7.attr_modifiers.is_empty() {
+        let prefix = "$lookup|"
+        for k in srv.stage7.attr_modifiers.keys_view() {
+            if k.starts_with(prefix) && srv.stage7.attr_modifiers.get_view(k) is .Some(pair) {
+                let op = if pair.0 == "add_value" { 0 } else if pair.0 == "add_multiplied_base" { 1 } else { 2 }
+                mods.push(xb_proto.AttributeModifierWire { id: k[prefix.len()..k.len()].clone(), amount: pair.1, op })
+            }
+        }
+    }
+    xb_proto.AttributeSnapshot { attr_id: attr_id_or(srv, name, fallback), base, modifiers: move mods }
+}
+
+priv fn mining_attribute(srv: ServerState, s: Session, key: str) -> f64 {
+    let snap = mining_snapshot(srv, s, key)
+    let sum = snap.base
+    let base = 0.0
+    let factor = 1.0
+    for m in snap.modifiers {
+        if m.op == 0 { sum += m.amount }
+        else if m.op == 1 { base += m.amount }
+        else { factor *= 1.0 + m.amount }
+    }
+    let limit = if key == "submerged_mining_speed" { 20.0 } else { 1024.0 }
+    let v = (sum + sum * base) * factor
+    if !(v >= 0.0) { 0.0 } else if v > limit { limit } else { v }
+}

@@ -1,0 +1,116 @@
+// Protocol 779 stores source, horizontal depth and falling states.
+// A fall fills the receiving cell. Only a true source can also spill
+// sideways at the top of a falling stream.
+priv fn flow_level(id: u16, kind: u8) -> u32 {
+    raw_state(id) - state_id(if kind == 1 { WATER } else { LAVA })
+}
+
+priv fn flow_id(kind: u8, level: u32) -> u16 {
+    local_state(state_id(if kind == 1 { WATER } else { LAVA }) + level) ?? 0
+}
+
+priv fn horizontal_loss(kind: u8) -> u32 { if kind == 1 { 1 } else { 2 } }
+
+priv fn flow_ground(w: World, p: Block, kind: u8) -> bool {
+    let below = block_at(offset(p, 0), w)
+    below != 0 && (pure_fluid(below) != kind || flow_level(below, kind) == 0)
+}
+
+priv fn flow_supply(w: World, p: Block, kind: u8) -> u16 {
+    let above = offset(p, 1)
+    let ceiling = block_at(above, w)
+    if edited_liquid(w, above, ceiling) == kind { return flow_id(kind, 8) }
+    // After a removal, unsupported neighbors can sustain a weaker
+    // stream for several rounds. They always lose pressure in the process.
+    let best = 8u32
+    for side in 2..6 {
+        let q = offset(p, side.to_u32())
+        let id = block_at(q, w)
+        if edited_liquid(w, q, id) != kind { continue }
+        let strength = flow_level(id, kind)
+        if strength != 0 && !flow_ground(w, q, kind) { continue }
+        let next = (strength & 7) + horizontal_loss(kind)
+        if next < best { best = next }
+    }
+    if best < 8 { flow_id(kind, best) } else { 0 }
+}
+
+priv fn liquid_touching_water(w: World, p: Block) -> bool {
+    for side in 0..6 {
+        if pure_fluid(block_at(offset(p, side.to_u32()), w)) == 1 { return true }
+    }
+    false
+}
+
+priv fn change_liquid(mut w: World, mut peers: Vec<Peer>, target: Block, value: u16) -> u64 {
+    if protected_floor(target) || !set_block(mut w, target, value) { return 0 }
+    report_change(mut peers, target, value)
+    refresh_links(mut peers, mut w, target)
+    check_support(mut w, target)
+    power_changed(mut w, target)
+    fluid_changed(mut w, target, false)
+    1
+}
+
+priv fn spread_liquid(mut w: World, mut peers: Vec<Peer>, target: Block, kind: u8, level: u32) -> u64 {
+    // Never replace an existing block, even a replaceable plant. A new
+    // cell must fit its work queue before it can become a persisted edit.
+    if !in_bounds(target) || block_at(target, w) != 0 { return 0 }
+    let key = block_chunk(target)
+    if !w.chunks.contains(key) { return 0 }
+    let lane = if kind == 1 { w.fluids.water.order.len() } else { w.fluids.lava.order.len() }
+    if w.fluids.remaining == 0 || lane >= FLUID_LANE_LIMIT ||
+        w.fluids.columns.len() >= FLUID_COLUMNS && !w.fluids.columns.contains(key) {
+        w.fluids.skipped += 1
+        return 0
+    }
+    let written = change_liquid(mut w, mut peers, target, flow_id(kind, level))
+    w.fluids.remaining -= written
+    written
+}
+
+priv fn flow_step(mut w: World, mut peers: Vec<Peer>, p: Block, id: u16, kind: u8) -> u64 {
+    let level = flow_level(id, kind)
+    if kind == 2 && liquid_touching_water(w, p) {
+        if occupied(peers, p) { return 0 }
+        let rock = if level == 0 { OBSIDIAN } else { COBBLESTONE }
+        return change_liquid(mut w, mut peers, p, rock.to_u16())
+    }
+    if level != 0 {
+        let next = flow_supply(w, p, kind)
+        if next != id { return change_liquid(mut w, mut peers, p, next) }
+    }
+    let distance = level & 7
+    if !flow_ground(w, p, kind) {
+        let below = offset(p, 0)
+        let cell = block_at(below, w)
+        if cell == 0 { return spread_liquid(mut w, mut peers, below, kind, 8) }
+        if level != 0 || edited_liquid(w, below, cell) != kind { return 0 }
+    }
+    let depth = distance + horizontal_loss(kind)
+    if depth >= 8 { return 0 }
+    // Prefer an immediate drop to flooding the rest of a shelf.
+    // An established waterfall remains an outlet on subsequent steps.
+    let drops = 0u64
+    let open = 0u64
+    for side in 2..6 {
+        let q = offset(p, side.to_u32())
+        if !in_bounds(q) || !w.chunks.contains(block_chunk(q)) { continue }
+        let value = block_at(q, w)
+        if value == 0 { open |= 1 << side }
+        else if edited_liquid(w, q, value) != kind || flow_level(value, kind) == 0 { continue }
+        let floor = offset(q, 0)
+        let floor_state = block_at(floor, w)
+        if in_bounds(floor) && !protected_floor(floor) && (floor_state == 0 ||
+            edited_liquid(w, floor, floor_state) == kind && flow_level(floor_state, kind) >= 8) {
+            drops |= 1 << side
+        }
+    }
+    if drops != 0 { open &= drops }
+    let writes: u64 = 0
+    for side in 2..6 {
+        if open & (1 << side) == 0 { continue }
+        writes += spread_liquid(mut w, mut peers, offset(p, side.to_u32()), kind, depth)
+    }
+    writes
+}

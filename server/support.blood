@@ -1,0 +1,173 @@
+// Only changed blocks and their dependents enter this queue. The order is
+// FIFO, and repeated notifications update the expected state in place.
+priv const SUPPORT_LIMIT: u64 = 4096
+priv const SUPPORT_BUDGET: u64 = 64
+
+pub struct SupportQueue {
+    priv order: std.VecDeque<u64> = std.VecDeque.new()
+    priv expected: Map<u64, u16> = Map.new()
+    priv columns: Map<ChunkPos, u64> = Map.new()
+    pub skipped: u64 = 0
+}
+
+pub fn support_pending(w: World) -> bool { !w.support.order.is_empty() }
+
+pub fn support_in_chunk(w: World, key: ChunkPos) -> bool {
+    support_pending(w) && w.support.columns.contains(key)
+}
+
+// Low 16 bits encode the dependent block's rule: 0 none, 1 falling,
+// otherwise a one-based predicate index followed by a three-bit direction.
+// High bits describe the support predicates satisfied by this state.
+priv fn support_data(id: u16) -> u64 {
+    let block = state_block(id).to_u64()
+    let entry = SUPPORT_OFFSETS[block]
+    let base = (entry & 0x7fff).to_u64()
+    if entry & 0x8000 == 0 { return SUPPORT_DATA[base] }
+    SUPPORT_DATA[base + raw_state(id).to_u64() - BLOCK_FIRST[block].to_u64()]
+}
+
+priv fn supported_by(rule: u16, substrate: u16) -> bool {
+    let bit = 15 + (rule >> 3).to_u64()
+    (support_data(substrate) & (1 << bit)) != 0
+}
+
+pub fn placement_supported(w: World, target: Block, value: u16) -> bool {
+    if !in_bounds(target) || value.to_u64() >= STATE_COUNT { return false }
+    let rule = support_data(value).to_u16()
+    if rule <= 1 { return true }
+    let .Some(substrate) = adjacent_cell(w, target, (rule & 7).to_u32()) else { return false }
+    supported_by(rule, substrate)
+}
+
+priv fn enqueue_support(mut q: SupportQueue, p: Block, value: u16) {
+    let packed = pack(p)
+    if q.expected.contains(packed) {
+        q.expected.insert(packed, value)
+        return
+    }
+    if q.order.len() >= SUPPORT_LIMIT {
+        q.skipped += 1
+        return
+    }
+    q.order.push_back(packed)
+    q.expected.insert(packed, value)
+    let key = block_chunk(p)
+    let count = q.columns.get(key) ?? 0
+    q.columns.insert(key, count + 1)
+}
+
+priv fn can_descend(w: World, p: Block) -> bool {
+    let below = offset(p, 0)
+    if !in_bounds(below) || protected_floor(below) { return false }
+    let .Some(id) = adjacent_cell(w, p, 0) else { return false }
+    // Never destroy liquids, a planted crop, a torch or another build.
+    state_traits(id) & 16384 != 0
+}
+
+/// Notify after the edit is committed. A pre-existing unsupported block
+/// is left alone unless the changed cell was its actual attachment point.
+pub fn support_changed(mut w: World, target: Block) {
+    if !in_bounds(target) || !w.chunks.contains(block_chunk(target)) { return }
+    check_support(mut w, target)
+    power_changed(mut w, target)
+    fluid_changed(mut w, target, true)
+}
+
+priv fn check_support(mut w: World, target: Block) {
+    let current = block_at(target, w)
+    if support_data(current).to_u16() == 1 && can_descend(w, target) {
+        enqueue_support(mut w.support, target, current)
+    }
+    for face in 0..6 {
+        let d = face.to_u32()
+        let .Some(id) = adjacent_cell(w, target, d) else { continue }
+        if id == 0 { continue }
+        let rule = support_data(id).to_u16()
+        if rule == 0 { continue }
+        let other = offset(target, d)
+        if rule == 1 {
+            if d != 1 || !can_descend(w, other) { continue }
+        } else if (rule & 7).to_u32() != (d ^ 1) || supported_by(rule, current) {
+            continue
+        }
+        enqueue_support(mut w.support, other, id)
+    }
+}
+
+priv fn notify_support(mut w: World, mut peers: Vec<Peer>, p: Block, value: u16) {
+    report_change(mut peers, p, value)
+    refresh_links(mut peers, mut w, p)
+    support_changed(mut w, p)
+}
+
+// No change is visible to clients or save workers until both writes
+// succeed. Restore the first cell if the edit budget rejects the second.
+priv fn change_support_pair(mut w: World, mut peers: Vec<Peer>, p: Block, old: u16, next: u16,
+                            other: Block, alternate: u16) {
+    if protected_floor(other) || edit_limit(w, p) || edit_limit(w, other) { return }
+    if !set_block(mut w, p, next) { return }
+    if !set_block(mut w, other, alternate) {
+        assert set_block(mut w, p, old)
+        return
+    }
+    notify_support(mut w, mut peers, p, next)
+    notify_support(mut w, mut peers, other, alternate)
+}
+
+priv fn process_support(mut w: World, mut peers: Vec<Peer>, p: Block, value: u16) {
+    if protected_floor(p) || block_at(p, w) != value { return }
+    let rule = support_data(value).to_u16()
+    if rule == 0 { return }
+    if rule == 1 {
+        if !can_descend(w, p) { return }
+        let below = offset(p, 0)
+        if occupied(peers, below) {
+            enqueue_support(mut w.support, p, value)
+            return
+        }
+        change_support_pair(mut w, mut peers, p, value, 0, below, value)
+        return
+    }
+    // A replacement support may have arrived before this tick, or the
+    // supporting column may no longer be resident.
+    let .Some(substrate) = adjacent_cell(w, p, (rule & 7).to_u32()) else { return }
+    if supported_by(rule, substrate) { return }
+    let next = after_break(value)
+    if companion(p, value) is .Some((other, matching)) {
+        if !in_bounds(other) || !w.chunks.contains(block_chunk(other)) { return }
+        if block_at(other, w) == matching {
+            change_support_pair(mut w, mut peers, p, value, next, other, after_break(matching))
+            return
+        }
+    }
+    if set_block(mut w, p, next) { notify_support(mut w, mut peers, p, next) }
+}
+
+/// Process a fixed snapshot. Each falling block moves by at most one cell
+/// per tick, even during an idle drain with a paused world clock.
+pub fn tick_support(mut w: World, mut peers: Vec<Peer>) {
+    if !support_pending(w) { return }
+    let count = std.num.min(SUPPORT_BUDGET, w.support.order.len())
+    let positions: [u64; 64] = [0; 64]
+    let expected: [u16; 64] = [0; 64]
+    for i in 0..count {
+        let .Some(key) = w.support.order.pop_front() else { assert false; return }
+        let .Some(id) = w.support.expected.remove(key) else { assert false; return }
+        let p = unpack(key)
+        positions[i] = key
+        // Discard stale work before moving anything. A block arriving in
+        // a vacated cell must not inherit that cell's old ticket.
+        if block_at(p, w) == id { expected[i] = id }
+        let chunk = block_chunk(p)
+        let n = w.support.columns.get(chunk) ?? 0
+        if n <= 1 {
+            let _ = w.support.columns.remove(chunk)
+        } else {
+            w.support.columns.insert(chunk, n - 1)
+        }
+    }
+    for i in 0..count {
+        if expected[i] != 0 { process_support(mut w, mut peers, unpack(positions[i]), expected[i]) }
+    }
+}

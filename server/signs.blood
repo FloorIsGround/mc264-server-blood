@@ -1,0 +1,207 @@
+// Protocol 779. A sign's block entity type is independent of the wood
+// species and wall attachment. Its slot is 0 for back and 1 for front.
+priv const SIGN: u8 = 7
+priv const HANGING_SIGN: u8 = 8
+priv const SIGN_LINE_BYTES: u64 = 240
+
+@derive(Copy)
+pub struct SignEdit {
+    priv target: Block
+    priv state: u16
+    priv front: bool
+    priv teleport: u32
+    priv until: u64
+}
+
+priv struct SignText {
+    priv kind: u8
+    priv lines: [str; 8] = ["", "", "", "", "", "", "", ""]
+}
+
+pub fn sign_type(id: u16) -> Option<u8> {
+    if id.to_u64() >= STATE_COUNT || state_traits(id) & 32768 == 0 { return .None }
+    let name = state_name(id)
+    if name.ends_with("_hanging_sign") { return .Some(HANGING_SIGN) }
+    if name.ends_with("_sign") { return .Some(SIGN) }
+    .None
+}
+
+priv fn sign_line(text: str) -> bool {
+    if text.len() > SIGN_LINE_BYTES { return false }
+    for c in text.chars() {
+        if c < 32 || (c >= 127 && c <= 159) || c == 167 || c == 0x2028 || c == 0x2029 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_sign(data: [u8]) -> Option<SignText> {
+    if data.len() > 2 + 8 * (SIGN_LINE_BYTES + 2) { return .None }
+    let r = std.bytes.Reader.new(data)
+    if r.u8() != .Some(1) { return .None }
+    let .Some(kind) = r.u8() else { return .None }
+    if kind != SIGN && kind != HANGING_SIGN { return .None }
+    let text = SignText { kind }
+    for i in 0..8 {
+        let .Some(line) = get_text(mut r, SIGN_LINE_BYTES) else { return .None }
+        if !sign_line(line) { return .None }
+        text.lines[i] = move line
+    }
+    if !r.is_empty() { return .None }
+    .Some(move text)
+}
+
+pub fn valid_sign(data: [u8]) -> bool { parse_sign(data).is_some() }
+
+priv fn store_sign(text: SignText) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(1)
+    out.push_byte(text.kind)
+    let blank = true
+    for line in text.lines {
+        if !line.is_empty() { blank = false }
+        put_text(mut out, line)
+    }
+    if blank { return [] }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// A list of NBT strings is a list of literal text components. Preserve the
+// existing modified UTF-8 encoder, omitting its per-string NBT type byte.
+priv fn sign_side(mut b: std.bytes.Bytes, name: str, lines: [str]) {
+    b.push_byte(10)
+    b.push_u16_be(name.len().to_u16())
+    b.push_str(name)
+    b.push_bytes(b"\x08\x00\x05color\x00\x05black")
+    b.push_bytes(b"\x01\x00\x10has_glowing_text\x00")
+    b.push_bytes(b"\x09\x00\x08messages\x08\x00\x00\x00\x04")
+    let literal = std.bytes.Bytes.new()
+    for line in lines {
+        literal.clear()
+        component(mut literal, line)
+        b.push_bytes(literal.view_range(1, literal.len()))
+    }
+    b.push_byte(0)
+}
+
+priv fn sign_packet(mut out: std.bytes.Bytes, pos: Block, text: SignText) {
+    let b = packet(7)
+    b.push_u64_be(pack(pos))
+    put_var(mut b, text.kind.to_u32())
+    b.push_byte(10) // Nameless network compound
+    sign_side(mut b, "front_text", text.lines[..4])
+    sign_side(mut b, "back_text", text.lines[4..])
+    b.push_bytes(b"\x01\x00\x08is_waxed\x00\x00")
+    session_frame(mut out, b)
+}
+
+pub fn send_saved_sign(mut out: std.bytes.Bytes, pos: Block, data: [u8]) {
+    if parse_sign(data) is .Some(text) { sign_packet(mut out, pos, text) }
+}
+
+priv fn sign_front(pose: Pose, pos: Block, state: u16) -> bool {
+    let dx = pose.x - pos.x.to_f64() - 0.5
+    let dz = pose.z - pos.z.to_f64() - 0.5
+    if state_property(state, "facing") is .Some(facing) {
+        // Ordinary wall signs sit 7/16 of a block toward the support.
+        // The hanging wall variant is centered on its block.
+        let inset = if sign_type(state) == .Some(SIGN) { 0.4375f64 } else { 0.0 }
+        return match facing {
+            "north" => dz <= inset
+            "south" => dz >= -inset
+            "west" => dx <= inset
+            _ => dx >= -inset
+        }
+    }
+    let steps = std.num.parse_u64(state_property(state, "rotation") ?? "0") ?? 0
+    let angle = steps.to_f64() * 0.39269908169872414
+    dz * angle.cos() - dx * angle.sin() >= -0.000000001
+}
+
+priv fn sign_reachable(p: Peer, w: World, target: Block) -> bool {
+    p.phase == .Play && !p.waiting && p.travel.is_none() && w.age >= p.load_until &&
+        p.view.seen.contains(block_chunk(target)) && in_bounds(target) && close_enough(p.pose, target)
+}
+
+priv fn sign_active(p: Peer, w: World, edit: SignEdit) -> bool {
+    p.teleport == edit.teleport && w.age < edit.until && sign_reachable(p, w, edit.target) &&
+        block_at(edit.target, w) == edit.state
+}
+
+pub fn invalidate_sign(mut p: Peer, target: Block) {
+    if p.sign_edit is .Some(edit) && edit.target == target { p.sign_edit = .None }
+}
+
+pub fn use_sign(mut peers: Vec<Peer>, i: u64, w: World, target: Block, placed: bool) -> bool {
+    let state = block_at(target, w)
+    let .Some(kind) = sign_type(state) else { return false }
+    if !placed && peers[i].crouch && peers[i].slots[peers[i].selected] != 0 { return false }
+    if !sign_reachable(peers[i], w, target) || (!placed && peers[i].edits >= 8) { return true }
+    if !placed { peers[i].edits += 1 }
+    // An editor belongs to one connection and reserves both sides.
+    for j in 0..peers.len() {
+        let .Some(edit) = peers[j].sign_edit else { continue }
+        if !sign_active(peers[j], w, edit) {
+            peers[j].sign_edit = .None
+        } else if j != i && edit.target == target {
+            message(mut peers[i].out, "Someone else is editing this sign.")
+            return true
+        }
+    }
+    let front = placed || sign_front(peers[i].pose, target, state)
+    peers[i].sign_edit = .Some(SignEdit { target, state, front, teleport: peers[i].teleport, until: w.age + 1200 })
+    let data = tile_data(w, target, TILE_SIGN)
+    let text = parse_sign(data) ?? SignText { kind }
+    sign_packet(mut peers[i].out, target, text)
+    let b = packet(62)
+    b.push_u64_be(pack(target))
+    b.push_byte(if front { 1 } else { 0 })
+    session_frame(mut peers[i].out, b)
+    true
+}
+
+pub fn sign_update(mut peers: Vec<Peer>, i: u64, mut w: World, mut r: std.bytes.Reader) -> bool {
+    let .Some(pos) = r.u64_be() else { return false }
+    let lines: [str; 4] = ["", "", "", ""]
+    let valid = true
+    for j in 0..4 {
+        // Wire limit is 384 UTF-16 units. The server uses a tighter
+        // stored-byte bound and always consumes the entire packet first.
+        let .Some(line) = get_text(mut r, 1152) else { return false }
+        if !sign_line(line) { valid = false }
+        lines[j] = move line
+    }
+    let .Some(front) = r.bool() else { return false }
+    if !r.is_empty() { return false }
+    let .Some(edit) = peers[i].sign_edit else { return true }
+    peers[i].sign_edit = .None
+    if pack(edit.target) != pos || edit.front != front || !sign_active(peers[i], w, edit) { return true }
+    let .Some(kind) = sign_type(edit.state) else { return true }
+    let old = tile_data(w, edit.target, TILE_SIGN)
+    let text = parse_sign(old) ?? SignText { kind }
+    if !valid {
+        sign_packet(mut peers[i].out, edit.target, text)
+        message(mut peers[i].out, "Use plain text, up to $SIGN_LINE_BYTES UTF-8 bytes per line.")
+        return true
+    }
+    let start: u64 = if front { 0 } else { 4 }
+    for j in 0..4 { text.lines[start + j] = lines[j].clone() }
+    let data = store_sign(text)
+    if std.bytes.eq(data, old) { return true }
+    if !set_tile_data(mut w, edit.target, TILE_SIGN, data) {
+        let previous = parse_sign(old) ?? SignText { kind }
+        sign_packet(mut peers[i].out, edit.target, previous)
+        message(mut peers[i].out, "Sign storage is full. No text changed.")
+        return true
+    }
+    let update = std.bytes.Bytes.new()
+    sign_packet(mut update, edit.target, text)
+    let key = block_chunk(edit.target)
+    for p in mut peers {
+        if p.phase == .Play && p.view.seen.contains(key) && p.out.len() <= MAX_QUEUE {
+            p.out.push_bytes(update)
+        }
+    }
+    true
+}

@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# Linux x86-64 host. Everything installed by this script lives in .tools.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+[[ $(uname -sm) == "Linux x86_64" ]] || { echo 'Expected Linux x86-64 build host' >&2; exit 1; }
+mkdir -p build .tools
+cd .tools
+
+download() {
+  local name=$1 digest=$2 url=$3
+  if [[ ! -f "$name" ]]; then
+    curl -q --proto '=https' --proto-redir '=https' -fsSL --retry 3 "$url" -o "$name.part"
+    echo "$digest  $name.part" | sha256sum --check --quiet
+    mv "$name.part" "$name"
+  fi
+  echo "$digest  $name" | sha256sum --check --quiet
+}
+
+[[ $# == 0 ]] || { echo 'Usage: scripts/setup' >&2; exit 2; }
+
+download blood-0.0.26.tar.gz 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6 \
+  https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-linux-x86_64.tar.gz
+if [[ ! -x compiler-0.0.26/blood || ! -s compiler-0.0.26/std-store/sysroot.k2 ]]; then
+  mkdir -p compiler-0.0.26
+  tar -xzf blood-0.0.26.tar.gz -C compiler-0.0.26
+fi
+compiler-0.0.26/blood --version | grep -F 'blood 0.0.26 '
+
+download musl.deb 384ea029e3694baac696d3993d93246f9a4b3741c493697e1ceb7256d8820748 \
+  https://deb.debian.org/debian/pool/main/m/musl/musl-dev_1.2.5-3.1~deb13u1_arm64.deb
+download gcc.deb 44d31567993f2f138638e3088cc75240d13c7d8a2ebe69032aafd37bc35c7a6f \
+  https://deb.debian.org/debian/pool/main/g/gcc-14-cross/libgcc-14-dev-arm64-cross_14.2.0-19cross1_all.deb
+mkdir -p arm64
+if [[ ! -f arm64/usr/lib/aarch64-linux-musl/libc.a ]]; then
+  ar p musl.deb data.tar.xz | tar -xJf - -C arm64
+fi
+if [[ ! -f arm64/usr/lib/gcc-cross/aarch64-linux-gnu/14/libgcc.a ]]; then
+  ar p gcc.deb data.tar.xz | tar -xJf - -C arm64
+fi
+
+# A newer driver can still load older system libraries. Check the actual
+# compiler banner in the same environment used by scripts/blood.
+unsafe_clang() {
+  local banner
+  banner=$(clang --version)
+  [[ $banner =~ clang[[:space:]]version[[:space:]]23\.1\.[0-6]([^0-9]|$) ]]
+}
+if [[ -x fedora/usr/bin/clang ]] || ! command -v clang >/dev/null || ! command -v ld.lld >/dev/null || unsafe_clang; then
+  export PATH="$PWD/fedora/usr/bin:$PATH"
+  export LD_LIBRARY_PATH="$PWD/fedora/usr/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  if [[ ! -x fedora/usr/bin/clang || ! -x fedora/usr/bin/ld.lld ]] || unsafe_clang; then
+    if ! command -v dnf >/dev/null; then
+      echo 'Install Clang 16+ and LLD. Avoid Clang 23.1.0 through 23.1.6.' >&2
+      exit 1
+    fi
+    # Extract matching signed Fedora packages without updating the OS.
+    mkdir -p fedora
+    (
+      cd fedora
+      packages=$(mktemp -d "$PWD/packages.XXXXXXXX")
+      dnf download --arch=x86_64 --destdir="$packages" --setopt=cachedir="$PWD/cache" --setopt=logdir="$PWD" \
+        --repo=fedora --repo=updates clang clang-libs clang-resource-filesystem llvm-libs lld lld-libs
+      for rpm in "$packages"/*.x86_64.rpm; do rpmkeys --checksig "$rpm"; done
+      for rpm in "$packages"/*.x86_64.rpm; do rpm2cpio "$rpm" | cpio -idmu --quiet; done
+    )
+  fi
+fi
+if unsafe_clang; then
+  echo 'This Clang has a loop-vectorization defect. Use Clang 23.1.8+ or another supported release.' >&2
+  exit 1
+fi
+clang --version | sed -n '1p'
+ld.lld --version
+# A new checkout has no local receipt for the locked verify dependency.
+cd ..
+lock=$(sha256sum engine/package.lock)
+scripts/blood pkg fetch
+printf '%s\n' "$lock" | sha256sum -c --quiet
+scripts/blood --frozen pkg fetch
+echo "Ready. Run scripts/build arm64 from the project root."

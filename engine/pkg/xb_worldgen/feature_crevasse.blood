@@ -1,0 +1,213 @@
+/// Connected, tapering ice fractures. Build the complete footprint
+/// before placing brittle ice so that neighboring cuts share a fill level.
+namespace xb_worldgen
+
+@derive(Copy, Show)
+pub struct CrevasseConfig {
+    length: i32,
+    width: i32,
+    min_cells: i32,
+    cursor_span: i32,
+    column_span: i32,
+    twist: f32,
+    turn: f32,
+    taper: f32,
+    depth: u32,
+    wet: u32,
+    surface: u32,
+    fill: u32,
+    ice: u32,
+    wall: u32,
+}
+
+priv fn crevasse_config(
+    c: std.json.Cursor, mut pack: FeatureDataPack, resolver: BlockStateResolver,
+) -> ConfiguredFeatureKind {
+    let .Some(depth) = st_opt_cursor_field(c,"carve_depth") else { return .NoOp }
+    let .Some(fill) = st_opt_cursor_field(c,"fill_depth") else { return .NoOp }
+    let .Some(surface) = st_opt_cursor_field(c,"surface_block") else { return .NoOp }
+    let .Some(water) = st_opt_cursor_field(c,"fill_block") else { return .NoOp }
+    let .Some(ice) = st_opt_cursor_field(c,"carvable_blocks") else { return .NoOp }
+    let .Some(wall) = st_opt_cursor_field(c,"acceptable_barrier") else { return .NoOp }
+    .Crevasse(CrevasseConfig {
+        length: std.num.clamp(st_opt_i64_field(c,"max_length") ?? 16,1,32).to_i32(),
+        width: std.num.clamp(st_opt_i64_field(c,"max_width") ?? 4,1,16).to_i32(),
+        min_cells: std.num.clamp(st_opt_i64_field(c,"min_footprint") ?? 10,1,1024).to_i32(),
+        cursor_span: std.num.clamp(st_opt_i64_field(c,"cursor_surface_search_range") ?? 8,1,64).to_i32(),
+        column_span: std.num.clamp(st_opt_i64_field(c,"column_surface_search_range") ?? 8,1,64).to_i32(),
+        twist: drip_float(c,"twistiness",4.0).to_f32(),
+        turn: drip_float(c,"turn_factor",0.05).to_f32(),
+        taper: drip_float(c,"tapering",0.6).to_f32(),
+        depth: ft_parse_int_provider(depth,mut pack.int_arena),
+        wet: ft_parse_int_provider(fill,mut pack.int_arena),
+        surface: ft_parse_state_provider(surface,mut pack.state_arena,resolver),
+        fill: ft_parse_state_provider(water,mut pack.state_arena,resolver),
+        ice: ft_parse_block_predicate(ice,mut pack.pred_arena,mut pack.tags,resolver),
+        wall: ft_parse_block_predicate(wall,mut pack.pred_arena,mut pack.tags,resolver),
+    })
+}
+
+@derive(Copy)
+priv struct IceCut {
+    x: i32,
+    z: i32,
+    y: i32,
+    base: i32,
+    state: u32,
+    linked: bool = false,
+}
+
+priv fn cut_top(r: Region3x3, c: CrevasseConfig, pack: FeatureDataPack, p: xb_math.BlockPos, limit: i32) -> Option<i32> {
+    let y = p.y + limit/2
+    let end = std.num.max(r.min_y,y-limit)
+    let open = r.is_air(p.x,y+1,p.z)
+    while y >= end {
+        if open && pack.pred_arena.test(c.ice,r,pack.tags,p.x,y,p.z) { return .Some(y) }
+        open = r.is_air(p.x,y,p.z)
+        y -= 1
+    }
+    .None
+}
+
+// One-cell border allows face tests at the outer edge without wrap.
+priv fn cut_key(r: Region3x3, x: i32, z: i32) -> u64 {
+    let dx = x-r.center_cx*16+17
+    let dz = z-r.center_cz*16+17
+    (50*dx+dz).to_u64()
+}
+
+priv fn cut_branch(
+    mut r: Region3x3, c: CrevasseConfig, pack: FeatureDataPack, p: xb_math.BlockPos, depth: i32, heading: f32,
+    mut grid: Vec<i32>, mut cuts: Vec<IceCut>, mut rng: xb_rng.WorldgenRandom,
+) {
+    let sx = p.x.to_f64()
+    let sz = p.z.to_f64()
+    let sy = p.y
+    let drift = 0.0f32
+    let steps = c.length / 2
+    let angle = heading
+    for i in 0i32..steps {
+        sx += std.f64.cos(angle.to_f64())
+        sz += std.f64.sin(angle.to_f64())
+        let noise = ice_deviation(mut r,mut rng)
+        drift = drift*0.5f32 + noise*rng.next_float()*c.twist
+        angle += drift*c.turn
+        let cx = xb_math.floor_f64(sx)
+        let cz = xb_math.floor_f64(sz)
+        let .Some(y) = cut_top(r,c,pack,xb_math.BlockPos.new(cx,sy,cz),c.cursor_span) else { continue }
+        sy = y
+        let weight = 1.0f32 - (i.to_f32()/steps.to_f32())*c.taper
+        let span = std.num.max(0.5f32,c.width.to_f32()*0.5f32*weight)
+        let length = std.num.max(1,(depth.to_f32()*weight).to_i32())
+        let radius = xb_math.ceil_f64(span.to_f64())
+        for dx in (-radius)..=radius {
+            for dz in (-radius)..=radius {
+                if (dx*dx+dz*dz).to_f32() > span*span { continue }
+                let x = cx+dx
+                let z = cz+dz
+                if r.chunk_slot(x,z) < 0 { continue }
+                let slot = cut_key(r,x,z)
+                if grid[slot] >= 0 { continue }
+                let .Some(top) = cut_top(r,c,pack,xb_math.BlockPos.new(x,sy,z),c.column_span) else { continue }
+                let base = top
+                while base > top-length+1 && pack.pred_arena.test(c.ice,r,pack.tags,x,base-1,z) { base -= 1 }
+                grid[slot] = cuts.len().to_i32()
+                cuts.push(IceCut { x,z,y:top,base,state:r.get_block(x,top,z) })
+            }
+        }
+    }
+}
+
+priv fn cut_stable(r: Region3x3, cuts: Vec<IceCut>, grid: Vec<i32>, at: IceCut) -> bool {
+    for (dx,dz) in [(1i32,0i32),(-1,0),(0,1),(0,-1)] {
+        let idx = grid[cut_key(r,at.x+dx,at.z+dz)]
+        if idx >= 0 && (cuts[idx.to_u64()].y-at.y).abs() > 1 { return false }
+    }
+    true
+}
+
+priv fn cut_apply(
+    mut r: Region3x3, c: CrevasseConfig, pack: FeatureDataPack, cuts: Vec<IceCut>, grid: Vec<i32>,
+    at: IceCut, level: i32, mut rng: xb_rng.WorldgenRandom,
+) {
+    let y = at.y
+    let carved = false
+    let sides = [(0i32,-1i32),(1,0),(0,1),(-1,0)]
+    while y >= at.base {
+        let fill = pack.state_arena.get_state(c.fill,mut rng,at.x,y,at.z)
+        let wet = y <= level
+        if !wet {
+            let exposed = false
+            for (dx,dz) in sides {
+                let st = r.get_block(at.x+dx,y,at.z+dz)
+                if r.resolver.is_fluid(st) || (st.to_u64()<pack.tags.faces.len() && (pack.tags.faces[st.to_u64()] & 128)!=0) {
+                    exposed = true
+                    break
+                }
+            }
+            if exposed { break }
+        }
+        let state = if wet { fill } else { r.resolver.blocks.air }
+        for (dx,dz) in sides {
+            let x = at.x+dx
+            let z = at.z+dz
+            if pack.pred_arena.test(c.wall,r,pack.tags,x,y,z) { continue }
+            let idx = grid[cut_key(r,x,z)]
+            if idx >= 0 {
+                let near = cuts[idx.to_u64()]
+                if near.linked && near.base <= y && y <= near.y { continue }
+            }
+            if r.get_block(x,y,z) != state { let _ = r.set_block(x,y,z,at.state) }
+        }
+        let _ = r.set_block(at.x,y,at.z,state)
+        if wet && y == at.base {
+            if !pack.pred_arena.test(c.wall,r,pack.tags,at.x,y-1,at.z) && r.get_block(at.x,y-1,at.z) != state {
+                let _ = r.set_block(at.x,y-1,at.z,at.state)
+            }
+        }
+        carved = true
+        y -= 1
+    }
+    if carved {
+        let top = pack.state_arena.get_state(c.surface,mut rng,at.x,at.y,at.z)
+        let _ = r.set_block(at.x,at.y,at.z,top)
+    }
+}
+
+priv fn place_crevasse_feature(
+    mut r: Region3x3, p: xb_math.BlockPos, c: CrevasseConfig, pack: FeatureDataPack, mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let depth = std.num.clamp(pack.int_arena.sample(c.depth,mut rng),1,64)
+    if p.y <= r.min_y+depth || r.chunk_slot(p.x,p.z)<0 { return false }
+    let heading = rng.next_float()*6.2831855f32
+    let water = pack.int_arena.sample(c.wet,mut rng)
+    let grid = Vec.filled<i32>(2500,-1)
+    let cuts: Vec<IceCut> = []
+    for i in 0i32..2i32 {
+        cut_branch(mut r,c,pack,p,depth,heading+i.to_f32()*3.1415927f32,mut grid,mut cuts,mut rng)
+    }
+    let start = grid[cut_key(r,p.x,p.z)]
+    if start < 0 || !cut_stable(r,cuts,grid,cuts[start.to_u64()]) { return false }
+    let order: Vec<u64> = [cut_key(r,p.x,p.z)]
+    cuts[start.to_u64()].linked = true
+    let level = std.num.min(p.y-water,cuts[start.to_u64()].y-1)
+    let i = 0u64
+    while i < order.len() {
+        let slot = order[i]
+        for next in [slot-1,slot+50,slot+1,slot-50] {
+            if grid[next] < 0 { continue }
+            let j = grid[next].to_u64()
+            if cuts[j].linked || !cut_stable(r,cuts,grid,cuts[j]) { continue }
+            cuts[j].linked = true
+            level = std.num.min(level,cuts[j].y-1)
+            order.push(next)
+        }
+        i += 1
+    }
+    if order.len() < c.min_cells.to_u64() { return false }
+    order.sort()
+    for slot in order {
+        cut_apply(mut r,c,pack,cuts,grid,cuts[grid[slot].to_u64()],level,mut rng)
+    }
+    true
+}

@@ -1,0 +1,76 @@
+namespace xb_server
+
+test "BAM swarm slime landings spare both players and only record standing falls" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let reg_json = """
+    {
+      "state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],
+      "shapes":[],
+      "blocks":[
+        {"name":"minecraft:air","id":0,"state_min":0,"state_max":0,"default_state":0},
+        {"name":"minecraft:slime_block","id":1,"state_min":1,"state_max":1,"default_state":1},
+        {"name":"minecraft:stone","id":2,"state_min":2,"state_max":2,"default_state":2}
+      ],
+      "states":[
+        [[],0.0,0.0,0,0,false,false,false,false,true,true,false,0],
+        [[],0.0,0.0,0,0,false,true,true,false,false,false,false,0],
+        [[],1.5,6.0,0,15,true,true,true,false,false,false,false,0]
+      ]
+    }
+    """
+    let .Ok(reg) = try xb_data.BlockRegistry.parse(std.bytes.of_str(reg_json).view_of(), "test:slime") else {
+        assert false
+        return
+    }
+    srv.block_registry = .Some(move reg)
+    let block = xb_math.BlockPos.new(0, 63, 0)
+    srv.world.insert_chunk(xb_world_core.ChunkColumn.empty(block.chunk_pos(), -64, 24, 0))
+    let _ = srv.world.set_block(block, 1u32)
+    assert srv.world.get_block(block) == 1u32
+
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { xb_net.NetTransport.Loopback(layer) } {
+        let cid = xb_net.client_connect(hub, "loopback")
+        for (name, sneak, distance, expected_stat) in [
+            ("Standing", false, 8.0f64, 800i32),
+            ("Crouched", true, 8.0, 0),
+            ("Short", false, 1.875, 0),
+            ("Threshold", false, 2.0, 200),
+        ] {
+            let player = Session.new(cid, "loopback")
+            player.name = name.clone()
+            player.y = 64.5
+            player.on_ground = false
+            player.sneaking = sneak
+            player.fall_distance = distance - 0.5
+            assert validate_and_apply_player_move(mut srv, mut player, 0.5, 64.125, 0.5, false)
+            update_player_move_and_fall(mut srv, mut player, 64.125, false)
+            assert player.fall_distance == distance - 0.125
+            assert validate_and_apply_player_move(mut srv, mut player, 0.5, 64.0, 0.5, true)
+            assert player.fall_distance == distance
+            update_player_move_and_fall(mut srv, mut player, 64.0, false)
+            assert player.vitals.health == 20.0f32 && player.fall_distance == 0.0
+            assert stats_get_custom(srv, name, "minecraft:fall_one_cm") == expected_stat
+        }
+
+        assert srv.world.set_block(block, 2u32) == 1u32
+        let player = Session.new(cid, "loopback")
+        player.name = "Stone"
+        player.y = 64.125
+        player.on_ground = false
+        player.sneaking = true
+        player.fall_distance = 7.875
+        assert validate_and_apply_player_move(mut srv, mut player, 0.5, 64.0, 0.5, true)
+        update_player_move_and_fall(mut srv, mut player, 64.0, false)
+        assert player.vitals.health == 15.0f32 && player.fall_distance == 0.0
+        assert stats_get_custom(srv, "Stone", "minecraft:fall_one_cm") == 800
+        assert validate_and_apply_player_move(mut srv, mut player, 0.5, 63.875, 0.5, true)
+        assert player.fall_distance == 0.0
+        player.fall_distance = 1.875
+        update_player_move_and_fall(mut srv, mut player, player.y, false)
+        assert stats_get_custom(srv, "Stone", "minecraft:fall_one_cm") == 800
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}

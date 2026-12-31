@@ -1,0 +1,70 @@
+/// Pending block events identified by the scheduled block and its position.
+namespace xb_blocks
+
+pub struct LiveBlockTick {
+    pub pos: xb_math.BlockPos,
+    pub name: str,
+    pub delay: i32,
+    pub priority: i32,
+}
+
+@derive(Copy, Eq, Hash)
+priv struct BlockTickKey {
+    packed: i64,
+    id: u32,
+}
+
+// Only resume entries for which the live block dispatcher has a handler.
+// Unknown and extended entries remain untouched in the Anvil record.
+pub fn live_timed_block(name: str) -> bool {
+    match name {
+        "minecraft:repeater" | "minecraft:comparator" | "minecraft:observer"
+        | "minecraft:redstone_lamp" | "minecraft:redstone_torch" | "minecraft:redstone_wall_torch"
+        | "minecraft:dispenser" | "minecraft:dropper" | "minecraft:crafter"
+        | "minecraft:tripwire" | "minecraft:tripwire_hook"
+        | "minecraft:sand" | "minecraft:red_sand" | "minecraft:gravel"
+        | "minecraft:anvil" | "minecraft:scaffolding" | "minecraft:fire"
+        | "minecraft:water" | "minecraft:lava" | "minecraft:bubble_column"
+        | "minecraft:sugar_cane" | "minecraft:cactus" | "minecraft:kelp" | "minecraft:kelp_plant"
+        | "minecraft:bamboo" | "minecraft:bamboo_sapling" => true,
+        _ => name.ends_with("_anvil") || name.ends_with("_concrete_powder")
+            || name.ends_with("_leaves") || name.ends_with("_pressure_plate"),
+    }
+}
+
+pub fn live_block_owners(level: ObuLevel) -> [i64] {
+    level.block_counts.keys_view()
+}
+
+pub fn live_block_snapshot(level: ObuLevel, key: i64, now: i64) -> Vec<LiveBlockTick> {
+    let .Some(n) = level.block_counts.lookup(key) else { return [] }
+    let out: Vec<LiveBlockTick> = Vec.with_capacity(n.to_u64())
+    for tick in level.bt {
+        let pos = xb_math.BlockPos.new(tick.x, tick.y, tick.z)
+        if pos.chunk_pos().pack_long() != key || !live_timed_block(tick.name) { continue }
+        let delay = std.num.clamp(tick.trigger - now, -2147483648i64, 2147483647i64)
+        out.push(LiveBlockTick { pos, name: tick.name.clone(), delay: delay.to_i32(), priority: tick.priority })
+    }
+    out
+}
+
+pub fn live_restore_block_ticks(mut level: ObuLevel, blocks: BlockSemanticsTable, ticks: [LiveBlockTick]) {
+    if ticks.is_empty() { return }
+    let seen = Set.new<BlockTickKey>()
+    for tick in level.bt {
+        let packed = xb_math.BlockPos.new(tick.x, tick.y, tick.z).pack_long()
+        let _ = seen.insert(BlockTickKey { packed, id: blocks.block_id_of_name(tick.name) })
+    }
+    for row in ticks {
+        if row.priority < -3 || row.priority > 3 || !live_timed_block(row.name) { continue }
+        let p = row.pos
+        let id = blocks.block_id_of_name(row.name)
+        if id == 0 || !seen.insert(BlockTickKey { packed: p.pack_long(), id }) { continue }
+        level.next_order += 1
+        track_scheduled_tick(mut level.block_counts, p)
+        level.bt.push(ObuPendingTick {
+            x: p.x, y: p.y, z: p.z, name: row.name.clone(), trigger: level.time + row.delay.to_i64(),
+            priority: row.priority, order: level.next_order,
+        })
+    }
+}

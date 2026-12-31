@@ -1,0 +1,156 @@
+// Pack light properties before flooding. The low nibble is attenuation,
+// the high nibble is emission. Sparse block overrides use the same format
+// as terrain so the propagation loop never needs a registry lookup.
+priv fn light_fields(cells: [u8], extra: [Edit], top: u64) -> Vec<u8> {
+    let properties: [u8; 256] = [0; 256]
+    for i in 0..BLOCK_COUNT { properties[i] = (TRAITS[i] & 255).to_u8() }
+    let fields = Vec.filled<u8>(cells.len(), 0)
+    let end = top * 4096
+    let bytes = fields.view_of_mut()
+    for i in 0..end { bytes[i] = properties[cells[i].to_u64()] }
+    for e in extra { fields[e.index.to_u64()] = (state_traits(e.value) & 255).to_u8() }
+    move fields
+}
+
+// Keep light values unpacked while propagating. The work queue only contains
+// cells whose new level can still illuminate another cell.
+@inline
+priv fn light_step(mut light: Vec<u8>, mut work: Vec<u32>, cells: [u8], p: u64, level: u8) {
+    if light[p] >= level - 1 { return }
+    let loss = std.num.max(1, (cells[p] & 15))
+    if loss >= level { return }
+    let next = level - loss
+    if next <= light[p] { return }
+    light[p] = next
+    if next > 1 { work.push(p.to_u32()) }
+}
+
+priv fn spread_light(mut light: Vec<u8>, mut work: Vec<u32>, cells: [u8]) {
+    // Strict improvements only, with a maximum level of 15. A chunk edge
+    // is closed until the neighboring chunk's cells are available.
+    let cursor: u64 = 0
+    while cursor < work.len() {
+        let p = work[cursor].to_u64()
+        cursor += 1
+        let level = light[p]
+        if (p & 15) != 0 { light_step(mut light, mut work, cells, p - 1, level) }
+        if (p & 15) != 15 { light_step(mut light, mut work, cells, p + 1, level) }
+        if (p & 240) != 0 { light_step(mut light, mut work, cells, p - 16, level) }
+        if (p & 240) != 240 { light_step(mut light, mut work, cells, p + 16, level) }
+        if p >= 256 { light_step(mut light, mut work, cells, p - 256, level) }
+        if p + 256 < light.len() { light_step(mut light, mut work, cells, p + 256, level) }
+    }
+    work.clear()
+}
+
+priv fn sky_light(mut light: Vec<u8>, mut work: Vec<u32>, cells: [u8]) {
+    // Direct sunlight travels down transparent shafts at level 15. Save the
+    // first shaded height so we only seed the flood at exposed faces.
+    let caps: [u64; 256] = [0; 256]
+    for col in 0..256 {
+        let y = light.len() / 256
+        while y > 0 {
+            let p = (y - 1) * 256 + col
+            if (cells[p] & 15) != 0 { break }
+            light[p] = 15
+            y -= 1
+        }
+        caps[col] = y
+    }
+    for col in 0..256 {
+        let top = caps[col]
+        if top == 0 { continue }
+        let low = top - 1
+        if (col & 15) != 0 { low = std.num.min(low, caps[col - 1]) }
+        if (col & 15) != 15 { low = std.num.min(low, caps[col + 1]) }
+        if col >= 16 { low = std.num.min(low, caps[col - 16]) }
+        if col < 240 { low = std.num.min(low, caps[col + 16]) }
+        for y in low..top { light_step(mut light, mut work, cells, y * 256 + col, 15) }
+    }
+    spread_light(mut light, mut work, cells)
+}
+
+priv fn block_light(mut light: Vec<u8>, mut work: Vec<u32>, cells: [u8], emit: u32) {
+    let mask = emit
+    while mask != 0 {
+        let base = mask.trailing_zeros().to_u64() * 4096
+        mask &= mask - 1
+        for i in base..base + 4096 {
+            let level = cells[i] >> 4
+            if level == 0 { continue }
+            light[i] = level
+            if level > 1 { work.push(i.to_u32()) }
+        }
+    }
+    spread_light(mut light, mut work, cells)
+}
+
+// The border sections use bits 0 and 25. Actual world data starts at bit 1.
+priv fn lit_sections(light: [u8]) -> u32 {
+    let mask: u32 = 0
+    let dark: [u8; 4096] = [0; 4096]
+    for i in 0..light.len() / 4096 {
+        if !std.bytes.eq(light[i * 4096..(i + 1) * 4096], dark) {
+            mask |= 2 << i.to_u32()
+        }
+    }
+    mask
+}
+
+priv fn light_mask(mut b: std.bytes.Bytes, mask: u32) {
+    // Protocol 779 BitSet uses a byte count followed by little-endian bytes.
+    let n = (39 - mask.leading_zeros()) / 8
+    b.push_byte(n.to_u8())
+    for i in 0..n { b.push_byte((mask >> (i * 8)).to_u8()) }
+}
+
+priv fn light_layers(mut b: std.bytes.Bytes, values: [u8], mask: u32) {
+    let bits = mask
+    b.push_byte(bits.popcount().to_u8())
+    while bits != 0 {
+        let base = (bits.trailing_zeros().to_u64() - 1) * 4096
+        bits &= bits - 1
+        put_var(mut b, 2048)
+        if base >= values.len() {
+            // Open sky above the highest non-air block.
+            b.resize(b.len() + 2048, 255)
+        } else {
+            let layer = values[base..base + 4096]
+            let start = b.len()
+            b.resize(start + 2048, 0)
+            let dst = b.slice_mut(start, start + 2048)
+            for i in 0..2048 { dst[i] = layer[2 * i] | (layer[2 * i + 1] << 4) }
+        }
+    }
+}
+
+priv struct LightVolume {
+    priv sky: Vec<u8>
+    priv block: Vec<u8>
+}
+
+priv fn local_light(cells: [u8], top: u64, emit: u32) -> LightVolume {
+    let sky = Vec.filled<u8>(top * 4096, 0)
+    let work: Vec<u32> = []
+    sky_light(mut sky, mut work, cells)
+    // A source cannot reach more than one section above the highest emitter.
+    let layers = if emit == 0 { 0 } else { std.num.min(24, 33 - emit.leading_zeros()) }
+    let block = Vec.filled<u8>(layers.to_u64() * 4096, 0)
+    if emit != 0 { block_light(mut block, mut work, cells, emit) }
+    LightVolume { sky: move sky, block: move block }
+}
+
+priv fn write_light(mut b: std.bytes.Bytes, data: LightVolume, reset_sky: bool) {
+    let above: u32 = 2 << (data.sky.len() / 4096).to_u32()
+    // Removing a high block may lower the last populated section. Replace
+    // old shadow layers with full sun when sending an edit correction.
+    let covered: u32 = if reset_sky { 0x03ffffff } else { (above << 1) - 1 }
+    let sky_bits = lit_sections(data.sky) | (covered ^ (above - 1))
+    let block_bits = lit_sections(data.block)
+    light_mask(mut b, sky_bits)
+    light_mask(mut b, block_bits)
+    light_mask(mut b, covered ^ sky_bits)
+    light_mask(mut b, 0x03ffffff ^ block_bits)
+    light_layers(mut b, data.sky, sky_bits)
+    light_layers(mut b, data.block, block_bits)
+}

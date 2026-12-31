@@ -1,0 +1,119 @@
+priv fn menu_lids(mut peers: Vec<Peer>, i: u64, opened: bool) {
+    let at = peers[i].menu.anchor
+    let id = peers[i].menu.block
+    menu_lid(mut peers, at, id, opened)
+    if peers[i].menu.second is .Some(other) {
+        let value = peers[i].menu.other
+        menu_lid(mut peers, other, value, opened)
+    }
+}
+
+priv fn menu_lid(mut peers: Vec<Peer>, at: Block, id: u16, opened: bool) {
+    let data = std.bytes.Bytes.new()
+    if state_name(id) == "barrel" {
+        let value = if opened { with_property(id, "open", "true") ?? id } else { id }
+        send_block(mut data, pack(at), value)
+    } else {
+        let b = packet(8)
+        b.push_u64_be(pack(at))
+        b.push_byte(1)
+        b.push_byte(if opened { 1 } else { 0 })
+        put_var(mut b, state_block(id))
+        session_frame(mut data, b)
+    }
+    for p in mut peers {
+        if p.phase == .Play && p.view.seen.contains(block_chunk(at)) && p.out.len() < MAX_QUEUE {
+            p.out.push_bytes(data)
+        }
+    }
+}
+
+priv fn menu_open(mut p: Peer) {
+    let b = packet(61)
+    put_var(mut b, p.menu.id)
+    let box = shulker(p.menu.block)
+    put_var(mut b, if box { 21 } else if p.menu.second.is_some() { 5 } else { 2 })
+    let name = state_name(p.menu.block)
+    if p.menu.second.is_some() {
+        component(mut b, if name.ends_with("copper_chest") { "Large Copper Chest" } else { "Large Chest" })
+    } else if box { component(mut b, "Shulker Box") }
+    else if name == "barrel" { component(mut b, "Barrel") }
+    else if name.ends_with("copper_chest") { component(mut b, "Copper Chest") }
+    else { component(mut b, "Chest") }
+    session_frame(mut p.out, b)
+}
+
+priv fn menu_sync(mut p: Peer) {
+    let b = packet(19)
+    put_var(mut b, p.menu.id)
+    p.menu.revision = (p.menu.revision + 1) & 32767
+    put_var(mut b, p.menu.revision)
+    let total = menu_size(p.menu) + 36
+    put_var(mut b, total.to_u32())
+    let cursor = BlockStack {}
+    for i in 0..total {
+        let s = menu_stack(p, i)
+        if i == p.menu.picked {
+            if p.menu.held > s.count { release_pick(mut p) }
+            cursor = BlockStack { value: s.value, count: p.menu.held }
+            s.count -= p.menu.held
+        }
+        put_stack(mut b, s)
+    }
+    put_stack(mut b, cursor)
+    session_frame(mut p.out, b)
+    p.menu.previous = p.slots
+    p.menu.previous_pack = p.pack
+    p.menu.previous_counts = p.counts
+}
+
+priv fn menu_close(mut p: Peer, forced: bool) {
+    if forced {
+        let close = packet(18)
+        put_var(mut close, p.menu.id)
+        session_frame(mut p.out, close)
+    }
+    let clear = packet(99)
+    clear.push_byte(0)
+    session_frame(mut p.out, clear)
+    send_inventory(mut p)
+}
+
+@derive(Copy)
+priv struct MenuClick {
+    priv slot: u64
+    priv button: u8
+    priv mode: u32
+}
+
+// The predictions contain hashed stacks, unlike the clientbound content
+// list. Decode only bounded, plain stack shapes. Never adopt their values.
+priv fn plain_prediction(mut r: std.bytes.Reader) -> bool {
+    let .Some(flag) = r.u8() else { return false }
+    if flag == 0 { return true }
+    if flag != 1 { return false }
+    let .Some(item) = get_var(mut r) else { return false }
+    let .Some(count) = get_var(mut r) else { return false }
+    let .Some(value) = item_state(item) else { return false }
+    count > 0 && count <= stack_limit(value).to_u32() && r.u16_be() == .Some(0)
+}
+
+priv fn menu_click(mut r: std.bytes.Reader, total: u64) -> Option<MenuClick> {
+    let .Some(slot) = r.u16_be() else { return .None }
+    let .Some(button) = r.u8() else { return .None }
+    let .Some(mode) = get_var(mut r) else { return .None }
+    let .Some(n) = get_var(mut r) else { return .None }
+    if total > 90 || n.to_u64() > total || mode > 2 || button > (if mode == 2 { 8 } else { 1 }) { return .None }
+    if slot.to_u64() >= total { return .None }
+    let changed: [u64; 2] = [0; 2]
+    for _ in 0..n.to_u64() {
+        let .Some(index) = r.u16_be() else { return .None }
+        if index.to_u64() >= total || !plain_prediction(mut r) { return .None }
+        let word = index.to_u64() / 64
+        let mask: u64 = 1 << (index.to_u64() % 64)
+        if changed[word] & mask != 0 { return .None }
+        changed[word] |= mask
+    }
+    if !plain_prediction(mut r) || !r.is_empty() { return .None }
+    .Some(MenuClick { slot: slot.to_u64(), button, mode })
+}

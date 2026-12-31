@@ -1,0 +1,212 @@
+namespace xb_server
+
+test "peaceful End entry and dragon suspension never award a kill" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let id = chunk_pacing_join(mut srv, hub, "EndFight")
+        srv.stage10.player_dims.insert(id.raw, .TheEnd)
+        srv.difficulty = 0u8
+        s10_ensure_end_chunk(mut srv.stage10, xb_math.ChunkPos.new(6, 0))
+        s10_tick_end_fight(mut srv)
+        assert srv.stage10.end_dragon_eid < 0
+        s10_ensure_end_chunk(mut srv.stage10, xb_math.ChunkPos.new(0, 0))
+        s10_tick_end_fight(mut srv)
+        let dragon = srv.stage10.end_dragon_eid
+        assert dragon > 0
+        s8_despawn_hostiles_if_peaceful(mut srv)
+        s10_tick_end_fight(mut srv)
+        assert srv.stage8.mobs.contains(dragon.cast_unsigned())
+        assert srv.stage8.mobs.despawn_mob(dragon.cast_unsigned())
+        s10_tick_end_fight(mut srv)
+        assert !srv.stage10.end_dragon_killed && !srv.stage10.end_egg_spawned
+        let resumed = srv.stage8.mobs.spawn_mob_persistent(.EnderDragon, 0.5, 66.0, 0.5)
+        srv.stage8.entity_dims.insert(resumed.cast_signed(), 2u8)
+        s10_tick_end_fight(mut srv)
+        assert srv.stage10.end_dragon_eid == resumed.cast_signed()
+        assert !srv.stage10.end_egg_spawned
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "BAM End credits wait for the client once and preserve the living player" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let id = join_offline_player(mut srv, hub, "Winner")
+        let _ = drain_s2c(hub, id)
+        assert !show_first_credits(mut srv, id.raw)
+        srv.stage10.player_dims.insert(id.raw, .TheEnd)
+        if srv.sessions.remove(id.raw) is .Some(s) {
+            s.xp_total = 123
+            s.vitals.health = 11.0f32
+            srv.sessions.insert(id.raw, move s)
+        }
+        assert show_first_credits(mut srv, id.raw)
+        assert show_first_credits(mut srv, id.raw)
+        let packets = drain_s2c(hub, id)
+        assert s5_count_pkt(packets.view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 1
+        assert s5_count_pkt(packets.view_of(), xb_proto.PLAY_CB_RESPAWN) == 0
+        handle_client_command_pkt(mut srv, id.raw, xb_proto.CLIENT_CMD_PERFORM_RESPAWN)
+        assert stage10_player_dim(srv.stage10, id.raw) == .Overworld
+        let after = drain_s2c(hub, id)
+        assert s5_count_pkt(after.view_of(), xb_proto.PLAY_CB_RESPAWN) == 1
+        let .Some(session) = srv.sessions.get_view(id.raw) else { assert false; return }
+        assert !session.awaiting_credits && session.seen_credits && session.xp_total == 123
+        assert session.vitals.health == 11.0f32 && !session.vitals.dead
+        let data = xb_nbt.NbtCompound.new()
+        pb_build_player_root(srv, session, mut data)
+        assert data.get_bool("seenCredits") == .Some(true)
+        srv.stage10.player_dims.insert(id.raw, .TheEnd)
+        assert !show_first_credits(mut srv, id.raw)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "BAM End dragon parts reserve IDs and apply distinct reach and melee damage" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let parent = srv.stage8.mobs.spawn_mob_persistent(.EnderDragon, 0.5, 66.0, 0.5)
+    s8_sync_next_id_out(mut srv)
+    assert srv.next_entity_id == parent.cast_signed() + 9
+    let next = srv.stage8.mobs.spawn_mob_persistent(.Enderman, 3.0, 66.0, 0.0)
+    assert next == parent + 9
+    assert melee_dragon_part(srv, parent.cast_signed()) == 0
+    for i in 1i32..=8i32 {
+        assert melee_dragon_part(srv, parent.cast_signed()+i) == i
+        let amount = if i <= 2 { 7.0f32 } else { 2.75f32 }
+        assert melee_dragon_damage(i, 7.0f32) == amount
+    }
+    assert melee_dragon_damage(3, 0.5f32) == 0.625f32
+    assert melee_dragon_part(srv, next.cast_signed()) == 0
+    assert melee_dragon_distance(1, 0.0f32, 0.0, 0.0, -6.5) < 0.01
+    assert melee_dragon_distance(3, 0.0f32, 0.0, -1.0, 3.0) == 2.0
+    assert melee_dragon_distance(1, 0.0f32, 0.0, 0.0, 3.0) > 36.0
+    assert srv.stage8.mobs.despawn_mob(parent)
+    assert melee_dragon_part(srv, parent.cast_signed()+1) == 0
+}
+
+test "BAM End frame lifts only players touching the new eye" {
+    let p = xb_math.BlockPos.new(-237, 2, -1461)
+    assert uo_over_eye(-236.5, 2.8125, -1460.8, p)
+    assert !uo_over_eye(-236.5, 3.0, -1460.8, p)
+    assert !uo_over_eye(-236.5, 1.0, -1460.8, p)
+    assert !uo_over_eye(-235.9, 2.8125, -1460.8, p)
+}
+
+test "BAM End first victory persists the egg and remaining seeded gateways" {
+    provide { std.sys.MemFs } {
+        let dir = "/victory/dimensions/minecraft/the_end/data/minecraft"
+        let a = ServerState.minimal(ServerConfig.default())
+        a.level_dat.seed = 5
+        assert end_kill_reward(a.stage10.end_egg_spawned) == 12000
+        assert end_next_gateway(mut a) == .Some(xb_math.BlockPos.new(-57,75,77))
+        a.stage10.end_dragon_killed = true
+        a.stage10.end_egg_spawned = true
+        a.stage10.end_origin_y = 59
+        assert end_save_progress(a, dir).is_ok()
+        let b = ServerState.minimal(ServerConfig.default())
+        end_restore_progress(mut b, dir)
+        assert b.stage10.end_dragon_killed && b.stage10.end_egg_spawned && b.stage10.end_origin_y == 59
+        assert end_kill_reward(b.stage10.end_egg_spawned) == 500
+        for i in 0..19u64 {
+            assert end_next_gateway(mut a) == end_next_gateway(mut b)
+        }
+        assert end_next_gateway(mut b).is_none()
+        assert end_save_progress(b, dir).is_ok()
+        let c = ServerState.minimal(ServerConfig.default())
+        end_restore_progress(mut c, dir)
+        assert end_next_gateway(mut c).is_none()
+    }
+}
+
+test "BAM End waits for a saved dragon west of the center before spawning" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    for x in -2i32..=1i32 {
+        for z in -2i32..=1i32 {
+            if x != -2 || z != 0 { s10_ensure_end_chunk(mut srv.stage10, xb_math.ChunkPos.new(x,z)) }
+        }
+    }
+    assert !end_orbit_loaded(srv)
+    s10_ensure_end_chunk(mut srv.stage10, xb_math.ChunkPos.new(-2,0))
+    assert end_orbit_loaded(srv)
+}
+
+test "BAM End dragon resists breath and heals only with a live crystal" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(lay) } {
+        s10_spawn_end_dragon(mut srv)
+        let dragon = srv.stage10.end_dragon_eid
+        let .Some(row) = srv.stage8.mobs.row_of(dragon.cast_unsigned()) else { assert false; return }
+        let result = hurt_mob(mut srv, dragon.cast_unsigned(), MobHit {
+            amount: 6.0f32, kind: .Magic, attacker: dragon, from_x: 0.5, from_z: 0.5,
+        })
+        assert !result.applied
+        smp_apply_effect_to_entity(mut srv, dragon, .Poison, 1, 120)
+        assert !srv.stage8.mob_effects.contains(dragon.cast_unsigned())
+        let .Some(crystal) = pb_load_extra_entity(mut srv, "minecraft:end_crystal", xb_nbt.NbtCompound.new(), 2u8) else { assert false; return }
+        srv.stage10.healing_crystal = crystal
+        { let v = srv.stage8.mobs.hot.view_of_mut(); v.hp[row] = 190.0f32 }
+        srv.tick = 10
+        end_crystal_healing(mut srv)
+        { let v = srv.stage8.mobs.hot.view_of(); assert v.hp[row] == 191.0f32 }
+        srv.stage8.extras[0].alive = false
+        srv.tick = 20
+        end_crystal_healing(mut srv)
+        { let v = srv.stage8.mobs.hot.view_of(); assert v.hp[row] == 191.0f32 }
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "BAM End cloud starts at its base and does not reach into the tunnel" {
+    assert !cloud_height_overlap(59.0, 57.0, 58.8)
+    assert !cloud_height_overlap(59.0, 57.2, 59.0)
+    assert cloud_height_overlap(59.0, 59.0, 60.8)
+    assert cloud_height_overlap(59.0, 59.4, 61.2)
+    assert !cloud_height_overlap(59.0, 59.5, 61.3)
+}
+
+test "BAM End fight keeps the loaded UUID even after the entity is suspended" {
+    provide { std.sys.MemFs } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let dragon = srv.stage8.mobs.spawn_mob_persistent(.EnderDragon, 0.5, 66.0, 0.5)
+        let stored = xb_proto.Uuid.offline_player("SavedDragon")
+        let tag = xb_nbt.NbtCompound.new()
+        pb_put_uuid(mut tag, stored)
+        srv.stage8.mob_nbt_extra.insert(dragon, move tag)
+        end_attach_dragon(mut srv, dragon)
+        let _ = srv.stage8.mob_nbt_extra.remove(dragon)
+        assert srv.stage8.mobs.despawn_mob(dragon)
+        assert end_save_progress(srv, "/arena").is_ok()
+        let fresh = ServerState.minimal(ServerConfig.default())
+        end_restore_progress(mut fresh, "/arena")
+        assert fresh.stage10.end_dragon_uuid == .Some(stored)
+    }
+}
+
+test "BAM End living return uses the saved Overworld point or normal spawn" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay) } {
+        let conn = 3u64
+        srv.spawn_x = 2.5
+        srv.spawn_y = 65.0
+        srv.spawn_z = -1.5
+        srv.extra.spawn_angle = 90.0f32
+        let fallback = end_home(mut srv, conn, .Survival)
+        assert fallback == (2.5,65.0,-1.5,90.0f32)
+        srv.stage7.respawn_points.insert(conn,(xb_survival.SurvivalDim.Overworld,6,72,8,34.0f32))
+        assert end_home(mut srv, conn, .Survival) == fallback
+        let _ = srv.stage7.respawn_forced.insert(conn)
+        assert end_home(mut srv, conn, .Survival) == (6.5,72.1,8.5,34.0f32)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

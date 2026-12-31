@@ -1,0 +1,144 @@
+// Dust has 3^4 shapes and 16 levels in protocol 779. The four strides
+// follow face order north, south, west, east. Digits 0, 1, 2 are up,
+// side, none. All arithmetic is on wire IDs rather than local IDs.
+priv const WIRE_STRIDE: [u32; 4] = [144, 3, 1, 432]
+
+priv fn wire_level(id: u16) -> u32 {
+    (raw_state(id) - BLOCK_FIRST[DUST_BLOCK.to_u64()].to_u32()) / 9 % 16
+}
+
+priv fn wire_connected(id: u16, direction: u32) -> bool {
+    let shape = raw_state(id) - BLOCK_FIRST[DUST_BLOCK.to_u64()].to_u32()
+    shape / WIRE_STRIDE[direction.to_u64() - 2] % 3 != 2
+}
+
+priv fn wire_shape(level: u32, sides: u32, rises: u32) -> u16 {
+    // A single endpoint extends to the opposite side. Free standing
+    // dust starts as a cross. Two neighboring endpoints make a bend.
+    let arms = if sides == 0 { 15u32 }
+        else if sides & 3 == 0 { 12 }
+        else if sides & 12 == 0 { 3 }
+        else { sides }
+    let raw = BLOCK_FIRST[DUST_BLOCK.to_u64()].to_u32() + level * 9
+    for i in 0..4 {
+        let bit = 1u32 << i.to_u32()
+        let digit: u32 = if rises & bit != 0 { 0 } else if arms & bit != 0 { 1 } else { 2 }
+        raw += digit * WIRE_STRIDE[i]
+    }
+    local_state(raw) ?? 0
+}
+
+priv fn powered_input(id: u16, block: u32) -> bool {
+    block == CONSTANT_BLOCK || (power_input(block) && state_property(id, "powered") == .Some("true"))
+}
+
+// The target receives directly from six neighbors. Wire only sends down
+// or out a connected side. Through a solid, only its attached controls
+// and dust pointing into it can supply power. No two solids relay it.
+priv fn sends_into(id: u16, from: u32, mounted: bool, dust: bool) -> bool {
+    if id == 0 { return false }
+    let block = state_block(id)
+    if block == DUST_BLOCK {
+        return dust && wire_level(id) > 0 && (from == 1 || (from >= 2 && wire_connected(id, from ^ 1)))
+    }
+    if pulse_device(block) { return pulse_sends(id, block, from, mounted) }
+    if !powered_input(id, block) { return false }
+    !mounted || (block != CONSTANT_BLOCK && (support_data(id) & 7).to_u32() == (from ^ 1))
+}
+
+priv fn power_side(w: World, p: Block, d: u32, dust: bool, keep_unknown: bool) -> bool {
+    let .Some(id) = adjacent_cell(w, p, d) else { return keep_unknown }
+    if sends_into(id, d, false, dust) { return true }
+    if !power_solid(id) { return false }
+    let mount = offset(p, d)
+    for side in 0..6 {
+        let s = side.to_u32()
+        if s == (d ^ 1) { continue }
+        let .Some(other) = adjacent_cell(w, mount, s) else {
+            if keep_unknown { return true }
+            continue
+        }
+        if sends_into(other, s, true, dust) { return true }
+    }
+    false
+}
+
+priv fn power_receives(w: World, p: Block, keep_unknown: bool) -> bool {
+    let dust = state_block(block_at(p, w)) != DUST_BLOCK
+    for face in 0..6 {
+        if power_side(w, p, face.to_u32(), dust, keep_unknown) { return true }
+    }
+    false
+}
+
+// Return the actual wire endpoint. A full step may be climbed when
+// there is headroom. Both directions use the same obstruction test.
+priv fn wire_endpoint(w: World, p: Block, d: u32, side: u16) -> Option<Block> {
+    let other = offset(p, d)
+    if state_block(side) == DUST_BLOCK { return .Some(other) }
+    if power_solid(side) {
+        if power_solid(block_at(offset(p, 1), w)) { return .None }
+        other.y += 1
+    } else {
+        if !power_solid(block_at(offset(p, 0), w)) { return .None }
+        other.y -= 1
+    }
+    if state_block(block_at(other, w)) == DUST_BLOCK { .Some(other) } else { .None }
+}
+
+priv fn evaluate_wire(w: World, p: Block, id: u16, staged: Map<u64, u16>) -> u16 {
+    let level: u32 = if power_receives(w, p, false) { 15 } else { 0 }
+    let sides: u32 = 0
+    let rises: u32 = 0
+    for face in 2..6 {
+        let d = face.to_u32()
+        let bit = 1u32 << (d - 2)
+        let .Some(side) = adjacent_cell(w, p, d) else {
+            // An absent column is not evidence of an open circuit.
+            level = std.num.max(level, wire_level(id))
+            if wire_connected(id, d) {
+                sides |= bit
+                if state_property(id, DIRECTION_KEYS[face]) == .Some("up") { rises |= bit }
+            }
+            continue
+        }
+        if pulse_connects(side, d) { sides |= bit }
+        let .Some(other) = wire_endpoint(w, p, d, side) else { continue }
+        sides |= bit
+        if other.y > p.y { rises |= bit }
+        let neighbor = staged.get(pack(other)) ?? block_at(other, w)
+        let strength = wire_level(neighbor)
+        if strength > level { level = strength - 1 }
+    }
+    wire_shape(level, sides, rises)
+}
+
+priv fn tick_wires(mut w: World, mut peers: Vec<Peer>, budget: u64) -> u64 {
+    if w.power.wires.order.is_empty() || budget == 0 { return 0 }
+    let staged = Map.new<u64, u16>()
+    let spent: u64 = 0
+    for _ in 0..budget {
+        let .Some(p) = pop_power(mut w.power, true) else { break }
+        spent += 1
+        let id = block_at(p, w)
+        if state_block(id) != DUST_BLOCK || protected_floor(p) || edit_limit(w, p) { continue }
+        let old = staged.get(pack(p)) ?? id
+        let next = evaluate_wire(w, p, id, staged)
+        if next == old { continue }
+        staged.insert(pack(p), next)
+        if wire_level(old) == wire_level(next) { continue }
+        for face in 2..6 {
+            let d = face.to_u32()
+            let .Some(side) = adjacent_cell(w, p, d) else { continue }
+            if wire_endpoint(w, p, d, side) is .Some(other) { push_power(mut w.power, other, true) }
+        }
+    }
+    // Even when counting down a loop, publish at most one state per
+    // changed wire per simulation step. Signal clients via normal edits.
+    for key in staged.keys_view() {
+        let .Some(next) = staged.lookup(key) else { continue }
+        let p = unpack(key)
+        if power_publish(mut w, mut peers, p, next) { power_neighbors(mut w, p, false) }
+    }
+    spent
+}

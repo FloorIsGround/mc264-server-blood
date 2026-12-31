@@ -1,0 +1,196 @@
+namespace xb_server
+
+priv fn bastion_marker(x: i32, y: i32, z: i32, rotation: u8, template: u32) -> xb_worldgen.BastionMob {
+    xb_worldgen.BastionMob { pos: xb_math.BlockPos.new(x, y, z), rotation, template }
+}
+
+test "structure mob turns rotate the fractional part independently of block position" {
+    assert bastion_turn(0, 0.25, 0.625) == (0.25, 0.625, 0.0f32)
+    assert bastion_turn(1, 0.25, 0.625) == (0.375, 0.25, 90.0f32)
+    assert bastion_turn(2, 0.25, 0.625) == (0.75, 0.375, 180.0f32)
+    assert bastion_turn(3, 0.25, 0.625) == (0.625, 0.75, 270.0f32)
+    assert bastion_resident(70).is_none()
+    assert xb_mobs.spawn_kind_allowed_peaceful(.Piglin)
+    assert !xb_mobs.spawn_kind_allowed_peaceful(.Hoglin)
+    assert !xb_mobs.spawn_kind_allowed_peaceful(.PiglinBrute)
+}
+
+// These three residents occur in a single seed-1 treasure column. The
+// saved bonus remains distinct even after the animals have moved.
+priv fn bastion_treasure_check(srv: ServerState) -> Vec<xb_proto.Uuid> {
+    let bonuses: [f64; 3] = [0.006825046537031708, 0.0006575652851217502, -0.02701492829886902]
+    let hot = srv.stage8.mobs.hot.view_of()
+    let ids: Vec<xb_proto.Uuid> = []
+    assert srv.stage8.mobs.len() == 3
+    for j in 0..3u64 {
+        let id = hot.entity_id[j]
+        assert s8_entity_dim_u8(srv, id.cast_signed()) == 1
+        assert srv.stage8.mobs.kind_of(id) == .Some(.Piglin)
+        assert hot.persistent[j] && hot.on_ground[j] && hot.yaw[j] == 270.0f32
+        assert hot.age_ticks[j] == 0 && hot.hp[j] == 16.0f32
+        let slot: u64 = if hot.y[j] == 55.0 { 0 } else if hot.y[j] == 82.0 { 1 } else { 2 }
+        let .Some(tag) = srv.stage8.mob_nbt_extra.get_view(id) else { assert false; continue }
+        assert tag.get_bool("CannotHunt") == .Some(true)
+        let .Some(equipment) = tag.get_compound("equipment") else { assert false; continue }
+        let hand = sf_item_name(srv, equipment, "mainhand")
+        if slot == 0 {
+            assert hot.x[j] == 200.46887144474232 && hot.z[j] == -25.527217940763826
+            assert hand == "minecraft:crossbow"
+        } else { assert hand == "minecraft:golden_sword" }
+        assert srv.stage8.mobs.equipment_ranged.lookup(id) == .Some(slot == 0)
+        assert equipment.contains("legs") == (slot == 1)
+        let .Some(attrs) = tag.get_list("attributes") else { assert false; continue }
+        let .Some(range) = attrs.get_compound(1) else { assert false; continue }
+        let .Some(mods) = range.get_list("modifiers") else { assert false; continue }
+        let .Some(value) = mods.get_compound(0) else { assert false; continue }
+        assert value.get_double("amount") == .Some(bonuses[slot])
+        ids.push(entity_uuid(srv, id))
+    }
+    ids
+}
+
+priv fn bastion_roundtrip(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTransport } {
+    let .Ok(store) = try xb_anvil.AnvilWorldStore.open("/bastion") else { assert false; return }
+    srv.anvil = .Some(move store)
+    srv.stage9.seed = 1
+    srv.difficulty = 0
+    srv.stage8.difficulty = 0
+    srv.stage7.gamerules.do_mob_spawning = false
+    let owner = xb_math.ChunkPos.new(12, -2)
+    let markers: Vec<xb_worldgen.BastionMob> = [
+        bastion_marker(200, 55, -26, 3, 69),
+        bastion_marker(200, 55, -26, 3, 69),
+        bastion_marker(194, 52, -29, 0, 72),
+        bastion_marker(195, 51, -29, 2, 71),
+        bastion_marker(196, 82, -25, 3, 74),
+        bastion_marker(196, 63, -23, 3, 74),
+        bastion_marker(210, 55, -26, 0, 69),
+        bastion_marker(198, 55, -26, 4, 74),
+    ]
+    s9_attach_bastion_mobs(mut srv, owner, markers.view_of())
+    assert srv.stage8.mobs.is_empty()
+    assert dim_enter(mut srv, .Nether)
+    let column = xb_world_core.ChunkColumn.empty(owner, 0, 16, 0)
+    srv.world.insert_chunk(move column)
+    s9_attach_bastion_mobs(mut srv, owner, markers.view_of())
+    s9_attach_bastion_mobs(mut srv, owner, markers.view_of())
+    dim_leave(mut srv)
+    persistence_on_chunk_loaded(mut srv, .Nether, owner)
+    s8_despawn_hostiles_if_peaceful(mut srv)
+    let before = bastion_treasure_check(srv)
+    let .Ok(saved) = persistence_save_dimension_chunks(mut srv) else { assert false; return }
+    assert saved == 1
+    persistence_suspend_chunk_entities(mut srv, 1, [owner.pack_long()])
+    assert srv.stage8.mobs.is_empty()
+    assert persistence_save_entities(mut srv).is_ok()
+    assert dim_enter(mut srv, .Nether)
+    let _ = srv.world.unload_chunk(owner)
+    stage6_unload_chunk(mut srv, owner)
+    dim_leave(mut srv)
+    assert persistence_load_dim_chunk(mut srv, .Nether, owner)
+    let after = bastion_treasure_check(srv)
+    for id in after {
+        let found = false
+        for old in before { if old.hi == id.hi && old.lo == id.lo { found = true } }
+        assert found
+    }
+}
+
+priv fn bastion_standard(mut srv: ServerState) needs { xb_net.NetTransport } {
+    srv.difficulty = 2
+    srv.stage8.difficulty = 2
+    let cp = xb_math.ChunkPos.new(-1, -1)
+    let markers: Vec<xb_worldgen.BastionMob> = [
+        bastion_marker(-13, 54, -14, 2, 71),
+        bastion_marker(-9, 54, -11, 0, 72),
+        bastion_marker(-7, 54, -11, 1, 73),
+    ]
+    assert dim_enter(mut srv, .Nether)
+    srv.world.insert_chunk(xb_world_core.ChunkColumn.empty(cp, 0, 16, 0))
+    s9_attach_bastion_mobs(mut srv, cp, markers.view_of())
+    dim_leave(mut srv)
+    assert srv.stage8.mobs.len() == 6
+    let removed: Vec<i32> = []
+    {
+        let hot = srv.stage8.mobs.hot.view_of()
+        for i in 3..6u64 {
+            let id = hot.entity_id[i]
+            removed.push(id.cast_signed())
+            assert hot.persistent[i] && s8_entity_dim_u8(srv, id.cast_signed()) == 1
+            if i == 3 {
+                assert srv.stage8.mobs.kind_of(id) == .Some(.Hoglin)
+                assert mob_extra_bool(srv, id, "CannotBeHunted")
+                assert hot.x[i] > -13.0 && hot.x[i] < -12.0 && hot.z[i] > -14.0 && hot.z[i] < -13.0
+            } else {
+                assert srv.stage8.mobs.kind_of(id) == .Some(.PiglinBrute)
+                let .Some(tag) = srv.stage8.mob_nbt_extra.get_view(id) else { assert false; continue }
+                let .Some(gear) = tag.get_compound("equipment") else { assert false; continue }
+                assert sf_item_name(srv, gear, "mainhand") == "minecraft:golden_axe"
+            }
+        }
+    }
+    srv.difficulty = 0
+    srv.stage8.difficulty = 0
+    s8_despawn_hostiles_if_peaceful(mut srv)
+    assert srv.stage8.mobs.len() == 3
+    for id in removed { assert !srv.stage8.entity_dims.contains(id) }
+}
+
+test "779 bastion residents keep position equipment and identity after a Nether reload" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay) } {
+            bastion_roundtrip(mut srv)
+            bastion_standard(mut srv)
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "Nether crossbow arrows only hit local players while peaceful piglins stay passive" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay) } {
+        srv.stage10.nether_world.insert_chunk(blaze_floor())
+        srv.stage7.gamerules.do_mob_spawning = false
+        let remote = xb_net.client_connect(hub, "127.0.0.1:46650")
+        let local = xb_net.client_connect(hub, "127.0.0.1:46651")
+        let _ = blaze_viewer(mut srv, remote, .Overworld, 4.5, .Survival)
+        let player = blaze_viewer(mut srv, local, .Nether, 4.5, .Survival)
+        s8_sync_next_id_in(mut srv)
+        let id = srv.stage8.mobs.spawn_mob(.Piglin, 3.5, 154.0, 8.5)
+        s8_sync_next_id_out(mut srv)
+        s8_set_entity_dim(mut srv, id.cast_signed(), .Nether)
+        srv.stage8.mobs.equipment_ranged.insert(id, true)
+        srv.difficulty = 0
+        srv.stage8.difficulty = 0
+        for tick in 1u64..=24u64 {
+            srv.tick = tick
+            step_stage8_tick(mut srv)
+        }
+        assert srv.stage8.mobs.contains(id) && srv.stage8.extras.is_empty()
+        assert srv.sessions.get_view(local.raw) is .Some(p) && p.vitals.health == 20.0f32
+        srv.difficulty = 2
+        srv.stage8.difficulty = 2
+        assert et_fire_mob_projectile(mut srv, id, player.cast_unsigned(), .Piglin, (3.5, 155.0, 8.5), (4.5, 155.0, 8.5))
+        let shot = srv.stage8.extras[0].entity_id
+        let meta = s8_extra_meta_of(srv, shot, S8_EXTRA_ARROW)
+        assert meta.pickup == 0 && meta.owner_eid == id.cast_signed()
+        assert tr_is_tracked(srv, local.raw, shot) && !tr_is_tracked(srv, remote.raw, shot)
+        srv.stage8.extras[0].vx = 1.5
+        srv.stage8.extras[0].vy = 0.0
+        srv.stage8.extras[0].vz = 0.0
+        s8_tick_extras(mut srv)
+        assert srv.sessions.get_view(local.raw) is .Some(a) && a.vitals.health < 20.0f32
+        assert srv.sessions.get_view(remote.raw) is .Some(b) && b.vitals.health == 20.0f32
+        assert srv.stage8.extras.is_empty()
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

@@ -1,0 +1,142 @@
+/// Deferred block entities for completed monster rooms. Consumers must
+/// check the final block before installing the corresponding record.
+namespace xb_worldgen
+
+@derive(Eq, Show)
+pub enum DungeonMarker {
+    Spawner(xb_math.BlockPos, str)
+    Chest(xb_math.BlockPos, i64)
+    Loot(xb_math.BlockPos, u32, i64, str)
+    Nest(xb_math.BlockPos, u32, Vec<i32>)
+    Template(xb_math.BlockPos, u32, i64, str)
+}
+
+priv fn dungeon_chest_faces(reg: xb_data.BlockRegistry, fallback: u32) -> [u32; 4] {
+    let names = ["north", "south", "west", "east"]
+    let faces = [fallback; 4]
+    for i in 0..4u64 {
+        let props: Map<str, str> = Map.new()
+        props.insert("facing", names[i].clone())
+        faces[i] = reg.state_from_name_and_props("minecraft:chest", props) ?? fallback
+    }
+    faces
+}
+
+priv fn dungeon_chest(r: Region3x3, state: u32) -> bool {
+    if state == r.resolver.blocks.chest { return true }
+    for face in r.resolver.dungeon_faces {
+        if face == state { return true }
+    }
+    false
+}
+
+// Count solid neighbors for admission. The facing uses a different
+// rule: only opaque faces can turn the chest away from a wall. A
+// second chest adjacent to an existing chest keeps its default facing.
+priv fn dungeon_facing(r:Region3x3,p:xb_math.BlockPos,tags:BlockTagTable) -> Option<u32> {
+    let mask=0u32
+    let adjacent=false
+    let count=0i32
+    for i in 0u8..4u8 {
+        let state=sc_read(r,sc_side(p,i+2))
+        if patch_support(tags,r,state,6) { count+=1 }
+        if dungeon_chest(r,state) { adjacent=true }
+        let opaque=if state.to_u64()<r.resolver.tree_categories.len() {
+            (r.resolver.tree_categories[state.to_u64()]&32)!=0
+        } else { r.is_solid_state(state) }
+        if opaque { mask |= 1u32 << i }
+    }
+    if count!=1 { return .None }
+    if adjacent { return .Some(r.resolver.blocks.chest) }
+    .Some(r.resolver.dungeon_faces[fort_facing_index(mask)])
+}
+
+pub fn place_monster_room_feature(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    dungeon_with_rules(mut r,origin,BlockTagTable.empty(),mut rng)
+}
+
+priv fn dungeon_with_rules(
+    mut r:Region3x3,origin:xb_math.BlockPos,tags:BlockTagTable,mut rng:xb_rng.WorldgenRandom,
+) -> bool {
+    let dx = 3 + rng.next_int_bounded(2)
+    let dz = 3 + rng.next_int_bounded(2)
+    let left = origin.x - dx
+    let right = origin.x + dx
+    let back = origin.z - dz
+    let front = origin.z + dz
+    let floor = origin.y - 1
+    let ceiling = origin.y + 4
+    if !r.is_in_bounds(left, floor, back) || !r.is_in_bounds(right, ceiling, front) { return false }
+
+    preview_mine_neighbors(mut r, tags, BoundingBox.new(left, floor, back, right, ceiling, front))
+
+    // Probe first, so failed enclosure checks cannot leave a partial room.
+    let entrances = 0i32
+    for x in left..=right {
+        for z in back..=front {
+            if !patch_support(tags,r,r.get_block(x, floor, z),6) ||
+               !patch_support(tags,r,r.get_block(x, ceiling, z),6) { return false }
+            if (x == left || x == right || z == back || z == front) &&
+               r.is_air(x, origin.y, z) && r.is_air(x, origin.y + 1, z) {
+                entrances += 1
+                if entrances > 5 { return false }
+            }
+        }
+    }
+    if entrances == 0 { return false }
+
+    // Descend through intact layers. Existing floors such as mine rails
+    // do not become cobblestone and must not consume a floor draw.
+    let protected=tags.find_tag("minecraft:features_cannot_replace") ?? std.u32.MAX
+    for x in left..=right {
+        for rise in 1i32..=5i32 {
+            for z in back..=front {
+                let edge = x == left || x == right || z == back || z == front
+                let y = ceiling - rise
+                let host = r.get_block(x, y, z)
+                let next = r.resolver.cave_air
+                if edge || y == floor {
+                    if !patch_support(tags,r,r.get_block(x,y-1,z),6) {
+                        let _=r.set_block(x,y,z,next)
+                        continue
+                    }
+                    if !patch_support(tags,r,host,6) || dungeon_chest(r,host) { continue }
+                    next = if y == floor && rng.next_int_bounded(4) != 0 {
+                        r.resolver.mossy_cobblestone
+                    } else { r.resolver.blocks.cobblestone }
+                }
+                if !tags.contains_id(protected,host) && !dungeon_chest(r,host) && host!=r.resolver.blocks.spawner {
+                    let _ = r.set_block(x, y, z, next)
+                }
+            }
+        }
+    }
+
+    for _ in 0..2 {
+        for _ in 0..3 {
+            let x = left + 1 + rng.next_int_bounded(2 * dx - 1)
+            let z = back + 1 + rng.next_int_bounded(2 * dz - 1)
+            if !r.is_air(x, origin.y, z) { continue }
+            let p = xb_math.BlockPos.new(x, origin.y, z)
+            if dungeon_facing(r, p,tags) is .Some(chest) {
+                if r.set_block(x, origin.y, z, chest) {
+                    r.dungeon_markers.push(.Chest(p, rng.next_long()))
+                }
+                break
+            }
+        }
+    }
+    let mob = match rng.next_int_bounded(4) {
+        0 => "minecraft:skeleton",
+        3 => "minecraft:spider",
+        _ => "minecraft:zombie",
+    }
+    if r.set_block(origin.x, origin.y, origin.z, r.resolver.blocks.spawner) {
+        r.dungeon_markers.push(.Spawner(origin, mob))
+    }
+    true
+}

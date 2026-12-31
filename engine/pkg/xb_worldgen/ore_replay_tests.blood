@@ -1,0 +1,78 @@
+namespace xb_worldgen
+
+test "ore origin distance ties and signed coordinates have a stable order" {
+    let at_zero = ore_owner_order(0, 0)
+    let expected = [0u64, 3, 1, 4, 6, 7, 2, 5, 8]
+    for i in 0..9u64 { assert at_zero[i] == expected[i] }
+    for center in [(29i32, -51i32), (-17731, 9276), (1874999, -1874999)] {
+        let order = ore_owner_order(center.0, center.1)
+        let seen = 0u16
+        let previous = -1i64
+        for slot in order {
+            let x = center.0.to_i64() + (slot % 3).to_i64() - 1
+            let z = center.1.to_i64() + (slot / 3).to_i64() - 1
+            let dist = (2 * x + 1) * (2 * x + 1) + (2 * z + 1) * (2 * z + 1)
+            assert dist >= previous
+            previous = dist
+            seen |= 1u16 << slot.to_u16()
+        }
+        assert seen == 511
+    }
+}
+
+test "a neighboring tuff vein accepts only the output selected at its height" {
+    let rs = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let r = Region3x3.empty(0, 0, .Overworld, BIOME_PLAINS, move rs.without_registry())
+    let pack = FeatureDataPack.empty(rs)
+    let deep = pack.tags.find_tag("minecraft:deepslate_ore_replaceables") ?? 9999u32
+    let special = pack.tags.find_tag("minecraft:height_specific_ore_replaceables") ?? 9999u32
+    let host = pack.rule_arena.push_node(.TagMatch(deep))
+    let tuff = pack.rule_arena.push_node(.TagMatch(special))
+    let high = pack.rule_arena.push_node(.HeightMatch(4, 319))
+    pack.rule_arena.children.push(high)
+    pack.rule_arena.children.push(tuff)
+    let upper = pack.rule_arena.push_node(.AllOf(0, 2))
+    let cfg = OreConfigDef {
+        size: 5, discard_chance_on_air_exposure: 0.0f32,
+        targets: [
+            OreTargetDef { rule_test_idx: host, state_id: rs.deepslate_iron_ore },
+            OreTargetDef { rule_test_idx: upper, state_id: rs.blocks.iron_ore },
+            OreTargetDef { rule_test_idx: tuff, state_id: rs.deepslate_iron_ore },
+        ],
+    }
+    let col = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 24, BIOME_PLAINS)
+    for y in [-1i32, 5] {
+        let _ = r.set_block(1, y, 1, rs.blocks.deepslate)
+        let _ = col.set_block(1, y, 1, rs.tuff)
+    }
+    for _ in 0..9 { r.journal.push([]) }
+    r.journal_step = 6
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(34))
+    for y in [-1i32, 5] {
+        assert ft_ug_try_place_ore_in_bounds(mut r, 1, y, 1, cfg, pack.rule_arena, pack.tags, mut rng)
+    }
+    assert rng.count == 0
+    let records: Vec<Vec<FeatureWrite>> = [r.journal[4].clone()]
+    replay_features(mut col, records, 11, pack.tags)
+    assert col.get_block(1, -1, 1) == rs.deepslate_iron_ore
+    assert col.get_block(1, 5, 1) == rs.tuff
+}
+
+test "only ore replay changes cross-column precedence" {
+    let rs = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let tags = BlockTagTable.default_fallback(rs)
+    let rock = tags.find_tag("minecraft:base_stone_overworld") ?? 9999u32
+    let chunk = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(-9, -8), -64, 24, BIOME_PLAINS)
+    let _ = chunk.set_block(1, 0, 0, rs.blocks.stone)
+    let writes: Vec<Vec<FeatureWrite>> = []
+    for _ in 0..9 { writes.push([]) }
+    let structure = (3u32 << 24) | (64u32 * 256)
+    let ore = (6u32 << 24) | ORE_TAG_WRITE | (64u32 * 256 + 1)
+    writes[0].push(FeatureWrite { local: structure, previous: 0, state: rs.blocks.chest })
+    writes[0].push(FeatureWrite { local: ore, previous: rock, state: rs.granite })
+    writes[8].push(FeatureWrite { local: structure, previous: 0, state: rs.blocks.spawner })
+    writes[8].push(FeatureWrite { local: ore, previous: rock, state: rs.andesite })
+    replay_features(mut chunk, writes, 11, tags)
+    assert chunk.get_block(0, 0, 0) == rs.blocks.chest
+    assert chunk.get_block(1, 0, 0) == rs.granite
+}

@@ -1,0 +1,120 @@
+namespace xb_worldgen
+
+test "secondary placement anchors use the generation span inside a taller world" {
+    let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let pack = FeatureDataPack.empty(resolver)
+    let top = pack.height_arena.push_node(.Constant(.BelowTop(0)))
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(3))
+    let origin = xb_math.BlockPos.new(0, 0, 0)
+    let dims: [DimensionKind; 3] = [.TheEnd, .Nether, .Overworld]
+    for dim in dims {
+        let r = Region3x3.empty(0, 0, dim, dim.default_biome_id(), move resolver.without_registry())
+        let positions: Vec<xb_math.BlockPos> = []
+        eval_placement_chain([.HeightRange(top)], pack.fixed_positions, pack.int_arena, pack.height_arena,
+            pack.pred_arena, pack.tags, r, mut rng, origin, 0, true, 3, mut positions)
+        assert positions.len() == 1
+        assert positions[0].y == (if dim == .Overworld { 319 } else { 127 })
+        assert r.height == dim.height()
+    }
+}
+
+test "the End arrival platform clears three cells of headroom across the signed Z edge" {
+    let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let r = Region3x3.empty(6, 0, .TheEnd, BIOME_THE_END, move resolver.without_registry())
+    let b = resolver.blocks
+    for z in -3i32..=3i32 {
+        for x in 97i32..=103i32 {
+            for y in 47i32..=52i32 { let _ = r.set_block(x, y, z, b.end_stone) }
+        }
+    }
+    assert place_end_platform_feature(mut r, xb_math.BlockPos.new(100, 49, 0))
+    for z in -3i32..=3i32 {
+        for x in 97i32..=103i32 {
+            for y in 47i32..=52i32 {
+                let outside = x < 98 || x > 102 || z < -2 || z > 2 || y == 47 || y == 52
+                let state = if outside { b.end_stone } else if y == 48 { b.obsidian } else { b.air }
+                assert r.get_block(x, y, z) == state
+            }
+        }
+    }
+}
+
+// Numeric observations from the supplied 26.4.1 generator. Fold the
+// material class along 16 vertical lines through the raw noise column.
+@overflow(wrap)
+priv fn secondary_density_digest(c: xb_world_core.ChunkColumn, b: WorldgenBlocks) -> u64 {
+    let h = 14695981039346656037u64
+    for x in 0..16u64 {
+        let z = (x * 5 + 3) % 16
+        for y in 0i32..128i32 {
+            let s = c.get_block(x, y, z)
+            let v: u64 = if s == b.air { 0 } else if s == b.lava { 2 } else if s == b.water { 3 } else { 1 }
+            h = (h ^ v) * 1099511628211u64
+        }
+    }
+    h
+}
+
+// Compare every resolved biome cell by its position in the dimension's
+// possible-biomes list. This includes the eight padded air sections.
+@overflow(wrap)
+priv fn secondary_climate_digest(c: xb_world_core.ChunkColumn, names: [str]) -> u64 {
+    let lookup: [u64; 128] = [255; 128]
+    for j in 0..names.len() { lookup[biome_id_from_name(names[j]).to_u64()] = j }
+    let h = 14695981039346656037u64
+    for sec in c.sections {
+        for i in 0..4096u64 {
+            let id = sec.biomes.get_cell(i).to_u64()
+            h = (h ^ lookup[id]) * 1099511628211u64
+        }
+    }
+    h
+}
+
+test "secondary noise, biome halos and heightmaps match the supplied data in full height columns" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = std.sys.Env.var("XBEICHEN_VANILLA_DATA") ?? "vanilla-data"
+        if !std.sys.Fs.exists(std.path.join(root, "worldgen/worldgen/noise_settings"))? { return }
+        let cfg = WorldgenConfig.vanilla()
+        let cases: [(DimensionKind, i64, i32, i32, u64, u64); 2] = [
+            (.Nether, 1, 65, 0, 2923692916506249871, 1524788933628081047),
+            (.TheEnd, -903298721, 65, 0, 12209322269219960800, 16812556452354756433),
+        ]
+        for (dim, seed, cx, cz, density, climate) in cases {
+            let .Ok(reg) = try xb_data.BlockRegistry.load(root) else { assert false; return }
+            let resolver = BlockStateResolver.from_registry(move reg)
+            let .Ok(data) = try VanillaPipelineData.load(root, seed, dim, cfg, move resolver) else { assert false; return }
+            assert data.rs.height == 128
+            assert data.rs.ore_vein_fields.is_empty()
+            assert data.feature_pack.step_sort_ok
+            let feature_count = 0u64
+            for ids in data.feature_pack.step_features { feature_count += ids.len() }
+            assert feature_count == (if dim == .Nether { 37u64 } else { 5u64 })
+            let b = data.blocks
+            let scratch = VanillaChunkScratch.new(data)
+            let c = fill_chunk_vanilla_264(data.rs, cx, cz, data.default_block, data.default_fluid, b.water, b.lava,
+                b.air, data.vein_blocks, scratch.beard, mut scratch.noise_scratch)
+            assert c.height() == 256 && c.min_y == 0
+            assert c.sections.len() == 16
+            assert secondary_density_digest(c, b) == density
+            let cache = std.sync.Mutex.new(TerrainMemo.new())
+            let result = generate_with_neighbors(data, seed, dim, cfg, mut scratch, cache, cx, cz)
+            let spawn = generate_with_neighbors(data, seed, dim, cfg, mut scratch, cache, 6, 0)
+            let _ = std.sync.Mutex.into_inner(move cache)
+            let chunk = result.chunk
+            assert chunk.sections.len() == 16 && spawn.chunk.sections.len() == 16
+            assert chunk.world_surface.bits == 9 && chunk.world_surface.data.len() == 37
+            assert chunk.motion_blocking.bits == 9 && chunk.motion_blocking.data.len() == 37
+            let names = data.biome_source.climate_biomes()
+            assert secondary_climate_digest(chunk, names.view_of()) == climate
+            for i in 8..16u64 { assert chunk.sections[i].has_only_air() }
+            if dim == .Nether {
+                assert spawn.chunk.get_block(4, 0, 0) == b.bedrock
+                assert spawn.chunk.get_block(4, 127, 0) == b.bedrock
+            } else {
+                assert spawn.chunk.get_block(4, 48, 0) == b.obsidian
+                for y in 49i32..=51i32 { assert spawn.chunk.get_block(4, y, 0) == b.air }
+            }
+        }
+    }
+}

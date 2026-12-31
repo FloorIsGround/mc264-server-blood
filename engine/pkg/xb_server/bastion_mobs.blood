@@ -1,0 +1,151 @@
+/// Convert accepted structure placements into dimension-owned residents.
+/// Only generated terrain calls this hook. A restored column owns its mobs.
+namespace xb_server
+
+// Template indices follow the 779 bastion pool index. The block position
+// was rotated by the layout engine. Rotate the remaining fractional offset
+// inside the block, keeping negative owner coordinates stable at corners.
+priv fn bastion_resident(template: u32) -> Option<(xb_mobs.MobKind, f64, f64)> {
+    match template {
+        69 => .Some((.Piglin, 0.5272179407638271, 0.46887144474230524)),
+        71 => .Some((.Hoglin, 0.073411384585281, 0.1394129662400587)),
+        72 => .Some((.PiglinBrute, 0.4888331539427959, 0.5101283104439602)),
+        73 => .Some((.PiglinBrute, 0.514131830906629, 0.4899480814774648)),
+        74 => .Some((.Piglin, 0.42657198469696844, 0.343531353223554)),
+        _ => .None,
+    }
+}
+
+priv fn bastion_turn(turn: u8, x: f64, z: f64) -> (f64, f64, f32) {
+    match turn {
+        1 => (1.0 - z, x, 90.0f32),
+        2 => (1.0 - x, 1.0 - z, 180.0f32),
+        3 => (z, 1.0 - x, 270.0f32),
+        _ => (x, z, 0.0f32),
+    }
+}
+
+// These 779 placements use the Nether region's legacy source. Consume
+// the stream in the layout's order, skipping disallowed residents first.
+priv fn bastion_stream(seed: i64, owner: xb_math.ChunkPos) -> xb_rng.RandomSource {
+    let seed_rng = xb_rng.LegacyRandom.new(seed)
+    let named = seed_rng.fork_positional().from_hash_of("minecraft:worldgen_region_random")
+    let factory = named.fork_positional()
+    factory.at(owner.x << 4, 0, owner.z << 4)
+}
+
+priv fn bastion_outfit(
+    mut srv: ServerState, id: u32, pos: xb_math.BlockPos, crossbow: bool,
+    mut tag: xb_nbt.NbtCompound, mut rng: xb_rng.RandomSource,
+) {
+    let timer = xb_mobs.PIGLIN_HUNT_COOLDOWN_MIN + rng.next_int_bounded(1801)
+    let armor: [bool; 4] = [false; 4]
+    for i in 0..4u64 { armor[i] = rng.next_float() < 0.1f32 }
+    let slots: [str; 5] = ["mainhand", "head", "chest", "legs", "feet"]
+    let hand = if crossbow { "minecraft:crossbow" } else { "minecraft:golden_sword" }
+    let kinds: [str; 5] = [hand, "minecraft:golden_helmet", "minecraft:golden_chestplate",
+        "minecraft:golden_leggings", "minecraft:golden_boots"]
+    let special = s8_difficulty_instance(srv, 1, pos).special_multiplier()
+    let gear = xb_nbt.NbtCompound.new()
+    for i in 0..5u64 {
+        if i > 0 && !armor[i - 1] { continue }
+        let chance = if i == 0 { 0.25f32 } else { 0.5f32 }
+        let enchanted = rng.next_float() < special * chance
+        let .Some(item) = new_item_stack_by_name(srv, kinds[i], 1u8) else { continue }
+        if enchanted {
+            let enchants = xb_rng.XoroshiroRandom.new(rng.next_long())
+            item = sf_apply_spawn_enchant(srv, item, kinds[i], i.to_i32(), special, mut enchants)
+        }
+        gear.put_compound(slots[i].clone(), s7_item_stack_compound(srv, item))
+    }
+    let bonus = 0.11485000000000001f64 * (rng.next_double() - rng.next_double())
+    let spec = xb_mobs.mob_spec(.Piglin)
+    let attrs = xb_nbt.NbtList.new()
+    let range = sf_attr_base("minecraft:follow_range", spec.follow_range)
+    sf_attr_mod(mut range, "minecraft:random_spawn_bonus", bonus, "add_multiplied_base")
+    sf_attr_add(mut attrs, sf_attr_base("minecraft:movement_speed", spec.movement_speed.to_f32().to_f64()))
+    sf_attr_add(mut attrs, move range)
+    tag.put_list("attributes", move attrs)
+    tag.put_compound("equipment", move gear)
+    tag.put_bool("IsBaby", false)
+    tag.put_bool("LeftHanded", rng.next_float() < 0.05f32)
+    tag.put_list("Inventory", xb_nbt.NbtList.new())
+    let hunted = xb_nbt.NbtCompound.new()
+    hunted.put_bool("value", true)
+    hunted.put_long("ttl", timer.to_i64())
+    let memories = xb_nbt.NbtCompound.new()
+    memories.put_compound("minecraft:hunted_recently", move hunted)
+    let brain = xb_nbt.NbtCompound.new()
+    brain.put_compound("memories", move memories)
+    tag.put_compound("Brain", move brain)
+    srv.stage8.mobs.follow_range_override.insert(id, spec.follow_range * (1.0 + bonus))
+}
+
+priv fn s9_attach_bastion_mobs(
+    mut srv: ServerState, owner: xb_math.ChunkPos, entries: [xb_worldgen.BastionMob],
+) {
+    let key = owner.pack_long()
+    if entries.is_empty() || srv.active_dim != 1 || !srv.world.contains_chunk(owner)
+        || persistence_is_unreadable(srv, .Nether, owner) || entity_chunk_is_dirty(srv, 1, key)
+        || srv.stage8.suspended_entities[1].contains(key) { return }
+    let peaceful = srv.difficulty == 0 || srv.stage8.difficulty == 0
+    let saved = srv.stage8.rng
+    let draws = bastion_stream(srv.stage9.seed, owner)
+    let consumed = false
+    let spawned = false
+    s8_sync_next_id_in(mut srv)
+    for marker in entries {
+        let p = marker.pos
+        if p.chunk_pos() != owner || marker.rotation > 3 || p.y < 0 || p.y >= 256 { continue }
+        let .Some((kind, u, v)) = bastion_resident(marker.template) else { continue }
+        consumed = true
+        if peaceful && !xb_mobs.spawn_kind_allowed_peaceful(kind) { continue }
+        if srv.stage8.mobs.len() >= MAX_S8_MOBS { break }
+        let uuid = xb_proto.Uuid.offline_player("bastion:${srv.stage9.seed}:${p.pack_long()}:${marker.template}")
+        if pb_find_mob_by_uuid(srv, uuid).is_some() { continue }
+        let (dx, dz, yaw) = bastion_turn(marker.rotation, u, v)
+        let x = p.x.to_f64() + dx
+        let y = p.y.to_f64()
+        let z = p.z.to_f64() + dz
+        let id = srv.stage8.mobs.spawn_mob(kind, x, y, z)
+        s8_set_entity_dim_u8(mut srv, id.cast_signed(), 1)
+        if srv.stage8.mobs.row_of(id) is .Some(row) {
+            let hot = srv.stage8.mobs.hot.view_of_mut()
+            hot.persistent[row] = true
+            hot.yaw[row] = yaw
+            hot.on_ground[row] = true
+            hot.vy[row] = -0.0784000015258789
+        }
+        let tag = xb_nbt.NbtCompound.new()
+        pb_put_uuid(mut tag, uuid)
+        tag.put_bool("PersistenceRequired", true)
+        tag.put_bool("CanPickUpLoot", kind != .Hoglin)
+        if kind == .Hoglin { tag.put_bool("CannotBeHunted", true) }
+        else { tag.put_bool("CannotHunt", true) }
+        tag.put_bool("IsImmuneToZombification", false)
+        tag.put_int("TimeInOverworld", 0)
+        if kind == .Piglin {
+            bastion_outfit(mut srv, id, p, marker.template == 69, mut tag, mut draws)
+            srv.stage8.mob_nbt_extra.insert(id, move tag)
+            s8_refresh_mob_equipment_stats(mut srv, id)
+        } else {
+            srv.stage8.mob_nbt_extra.insert(id, move tag)
+            srv.stage8.rng = xb_rng.XoroshiroRandom.new(srv.stage9.seed ^ xb_rng.block_seed(p.x, p.y, p.z))
+            s8_finalize_spawn(mut srv, id, kind, 1, x, y, z, .Structure)
+        }
+        s8_register_species_state(mut srv, id, kind, 1, x, y, z)
+        if kind == .Hoglin { srv.stage8.hostile_store.hoglins.insert(id, xb_mobs.HoglinState.new(false, true)) }
+        srv.stage8.last_sent_pos.insert(id, (x, y, z))
+        srv.stage8.pending_mob_first_tick.push((id, srv.tick))
+        spawned = true
+    }
+    srv.stage8.rng = saved
+    s8_sync_next_id_out(mut srv)
+    // A peaceful visit also consumes markers for disallowed kinds. Changing
+    // difficulty or moving the last resident cannot repopulate the structure.
+    if consumed { stage6_mark_chunk_dirty(mut srv, owner) }
+    if spawned {
+        mark_entity_chunk_dirty(mut srv, 1, key)
+        tr_mark_all_scan_now(mut srv)
+    }
+}

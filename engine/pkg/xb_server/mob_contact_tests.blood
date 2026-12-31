@@ -1,0 +1,142 @@
+namespace xb_server
+
+priv fn contact_player(mut srv: ServerState, cid: xb_net.ConnId) {
+    let s = Session.new(cid, "loopback")
+    s.phase = .Play
+    s.loaded = true
+    s.name = "Near"
+    s.entity_id = srv.next_entity_id
+    srv.next_entity_id += 1
+    s.x = 14.5
+    s.y = -60.0
+    s.z = 4.5
+    s.on_ground = true
+    s.ticks_since_attack = 20
+    s.vitals.gamemode = .Survival
+    srv.sessions.insert(cid.raw, move s)
+    let _ = srv.play_conns.insert(cid.raw)
+    let entered: Vec<xb_math.ChunkPos> = []
+    srv.streamer.add_player(cid.raw, xb_math.ChunkPos.new(0, 0), 2, mut entered)
+}
+
+test "mob melee requires both delivered terrain and an active pairing" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(lay) } {
+        let cid = xb_net.client_connect(hub, "127.0.0.1:46201")
+        contact_player(mut srv, cid)
+        let id = match summon_mob_raw(mut srv, "minecraft:cow", 16.5, -60.0, 4.5) { .Ok((_, v)) => v, .Err(_) => 0u32 }
+        assert id != 0
+        let owner = xb_math.ChunkPos.new(1, 0)
+        let hp = srv.stage8.mobs.hp_of(id) ?? 0.0f32
+        let eid = id.cast_signed()
+        tr_reconcile_conn_now(mut srv, cid.raw)
+        assert !tr_is_tracked(srv, cid.raw, eid)
+        handle_attack_pkt(mut srv, cid.raw, eid)
+        assert srv.stage8.mobs.hp_of(id) == .Some(hp)
+        srv.streamer.restore_loaded_keys(cid.raw, [owner.pack_long()])
+        handle_attack_pkt(mut srv, cid.raw, eid)
+        assert srv.stage8.mobs.hp_of(id) == .Some(hp)
+        tr_reconcile_conn_now(mut srv, cid.raw)
+        assert tr_is_tracked(srv, cid.raw, eid)
+        // The chunk is forgotten, but the next entity scan has not run.
+        let left: Vec<xb_math.ChunkPos> = []
+        srv.streamer.remove_player(cid.raw, mut left)
+        assert tr_is_tracked(srv, cid.raw, eid)
+        handle_attack_pkt(mut srv, cid.raw, eid)
+        assert srv.stage8.mobs.hp_of(id) == .Some(hp)
+        let entered: Vec<xb_math.ChunkPos> = []
+        srv.streamer.add_player(cid.raw, owner, 2, mut entered)
+        srv.streamer.restore_loaded_keys(cid.raw, [owner.pack_long()])
+        tr_reconcile_conn_now(mut srv, cid.raw)
+        handle_attack_pkt(mut srv, cid.raw, eid)
+        assert (srv.stage8.mobs.hp_of(id) ?? hp) < hp
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn contact_food(srv: ServerState, cid: xb_net.ConnId) -> u8 {
+    let .Some(s) = srv.sessions.get_view(cid.raw) else { assert false; return 0 }
+    s.inventory.slots[xb_menu.selected_slot_index(s.inventory)].count
+}
+
+priv fn contact_refeed(
+    mut srv: ServerState, cid: xb_net.ConnId, wheat: u32,
+) needs { std.sys.Fs, xb_net.NetTransport } {
+    contact_player(mut srv, cid)
+    let owner = xb_math.ChunkPos.new(1, 0)
+    srv.streamer.restore_loaded_keys(cid.raw, [owner.pack_long()])
+    let .Some(player) = srv.sessions.remove(cid.raw) else { assert false; return }
+    let slot = xb_menu.selected_slot_index(player.inventory)
+    player.inventory.slots[slot] = xb_menu.ItemStack.new(wheat, 8, 64)
+    srv.sessions.insert(cid.raw, move player)
+    let .Ok((_, cow)) = summon_mob_raw(mut srv, "minecraft:cow", 16.5, -60.0, 4.5) else { assert false; return }
+    tr_reconcile_conn_now(mut srv, cid.raw)
+    assert handle_stage8_mob_interact(mut srv, cid.raw, cow.cast_signed(), 0)
+    assert !handle_stage8_mob_interact(mut srv, cid.raw, cow.cast_signed(), 0)
+    assert contact_food(srv, cid) == 7
+    let .Some(saved) = pb_live_entity_nbt(srv, cow.cast_signed()) else { assert false; return }
+    assert saved.get_int("InLove") == .Some(600)
+    persistence_suspend_chunk_entities(mut srv, 0, [owner.pack_long()])
+    persistence_on_chunk_loaded(mut srv, .Overworld, owner)
+    tr_reconcile_conn_now(mut srv, cid.raw)
+    let id = srv.stage8.mobs.hot.view_of().entity_id[0]
+    assert srv.stage8.mobs.hot.view_of().love_ticks[0] == 600
+    assert !handle_stage8_mob_interact(mut srv, cid.raw, id.cast_signed(), 0)
+    {
+        let rows = srv.stage8.mobs.hot.view_of_mut()
+        rows.love_ticks[0] = 0
+        rows.breed_cooldown[0] = 237
+    }
+    let .Some(waiting) = pb_live_entity_nbt(srv, id.cast_signed()) else { assert false; return }
+    assert waiting.get_int("Age") == .Some(237)
+    assert waiting.get_int("InLove") == .Some(0)
+    persistence_suspend_chunk_entities(mut srv, 0, [owner.pack_long()])
+    persistence_on_chunk_loaded(mut srv, .Overworld, owner)
+    tr_reconcile_conn_now(mut srv, cid.raw)
+    let second = srv.stage8.mobs.hot.view_of().entity_id[0].cast_signed()
+    assert srv.stage8.mobs.hot.view_of().breed_cooldown[0] == 237
+    assert !handle_stage8_mob_interact(mut srv, cid.raw, second, 0)
+    assert contact_food(srv, cid) == 7
+    {
+        let rows = srv.stage8.mobs.hot.view_of_mut()
+        rows.breed_cooldown[0] = 0
+        rows.age_ticks[0] = -24000
+    }
+    assert handle_stage8_mob_interact(mut srv, cid.raw, second, 0)
+    assert srv.stage8.mobs.hot.view_of().age_ticks[0] == -21600
+    assert handle_stage8_mob_interact(mut srv, cid.raw, second, 0)
+    assert srv.stage8.mobs.hot.view_of().age_ticks[0] == -19440
+    assert contact_food(srv, cid) == 5
+}
+
+test "feeding uses one handler and preserves breeding and cooldown on reload" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay) } {
+        let cid = xb_net.client_connect(hub, "127.0.0.1:46202")
+        contact_refeed(mut srv, cid, S8_FB_WHEAT)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "779 registered food tags respect breeding cooldown on reload" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let .Some(stack) = new_item_stack_by_name(srv, "minecraft:wheat", 1) else { assert false; return }
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay) } {
+            let cid = xb_net.client_connect(hub, "127.0.0.1:46203")
+            contact_refeed(mut srv, cid, stack.item_id)
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}

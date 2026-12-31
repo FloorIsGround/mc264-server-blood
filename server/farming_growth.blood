@@ -1,0 +1,86 @@
+// Moisture can only fall after ruling out a water source in every
+// neighboring column. A known source is sufficient to irrigate a field.
+priv fn irrigated(w: World, p: Block) -> Option<bool> {
+    let missing = false
+    for z in p.z - 4..=p.z + 4 {
+        for x in p.x - 4..=p.x + 4 {
+            let .Some(c) = w.chunks.get_view(chunk_of(x, z)) else {
+                missing = true
+                continue
+            }
+            let i = local_cell(x, p.y, z)
+            if state_fluid(cell_value(c, i)) == 1 ||
+               (p.y < MAX_Y && state_fluid(cell_value(c, i + 256)) == 1) { return .Some(true) }
+        }
+    }
+    if missing { .None } else { .Some(false) }
+}
+
+priv fn publish_growth(mut w: World, mut peers: Vec<Peer>, p: Block, id: u16) {
+    if !protected_floor(p) && set_block(mut w, p, id) { report_change(mut peers, p, id) }
+}
+
+priv fn water_soil(mut w: World, mut peers: Vec<Peer>, p: Block, id: u16) {
+    let .Some(wet) = irrigated(w, p) else { return }
+    let first = BLOCK_FIRST[FARMLAND_BLOCK.to_u64()].to_u32()
+    let moisture = raw_state(id) - first
+    if wet && moisture == 7 || !wet && moisture == 0 { return }
+    let next = first + if wet { 7 } else { moisture - 1 }
+    if local_state(next) is .Some(value) { publish_growth(mut w, mut peers, p, value) }
+}
+
+// Read local emission and a vertical sky ray, without rebuilding a
+// light volume or waiting for a worker to finish a packet revision.
+priv fn growth_light(w: World, p: Block) -> bool {
+    for face in 0..6 {
+        let .Some(id) = adjacent_cell(w, p, face.to_u32()) else { continue }
+        if ((state_traits(id) >> 4) & 15) >= 10 { return true }
+    }
+    let time = w.daytime % DAY
+    if time >= 12500 && time < 23500 { return false }
+    let .Some(c) = w.chunks.get_view(block_chunk(p)) else { return false }
+    let i = local_cell(p.x, p.y, p.z) + 256
+    let light: u16 = 15
+    while i < CHUNK_CELLS {
+        let loss = state_traits(cell_value(c, i)) & 15
+        if loss + 9 > light { return false }
+        light -= loss
+        i += 256
+    }
+    true
+}
+
+priv fn growth_speed(w: World, p: Block, id: u16, block: u32) -> u8 {
+    let soil = block_at(offset(p, 0), w)
+    if block == 438 { return if state_block(soil) == 339 { 2 } else { 0 } }
+    if sapling_block(block) || block == 961 {
+        if !placement_supported(w, p, id) || !growth_light(w, p) { return 0 }
+        return 3
+    }
+    if state_block(soil) != FARMLAND_BLOCK || !growth_light(w, p) { return 0 }
+    if raw_state(soil) == BLOCK_FIRST[FARMLAND_BLOCK.to_u64()].to_u32() { 1 } else { 3 }
+}
+
+priv fn grow_plant(mut w: World, mut peers: Vec<Peer>, p: Block, id: u16, block: u32) {
+    if sapling_block(block) {
+        publish_growth(mut w, mut peers, p, with_property(id, "stage", "1") ?? id)
+        return
+    }
+    if block == 416 || block == 417 {
+        let .Some(fruit) = adjacent_cell(w, p, horizontal_facing(id)) else { return }
+        if state_block(fruit) != block - 2 {
+            let value = BLOCK_FIRST[block.to_u64() + 2].to_u32() + 7
+            publish_growth(mut w, mut peers, p, local_state(value) ?? id)
+        }
+        return
+    }
+    let current = raw_state(id)
+    let age = current - BLOCK_FIRST[block.to_u64()].to_u32()
+    if age < crop_limit(block) {
+        publish_growth(mut w, mut peers, p, local_state(current + 1) ?? id)
+    } else if block == 729 {
+        publish_growth(mut w, mut peers, p, default_state(202) ?? id)
+    } else if block == 418 || block == 419 {
+        grow_fruit(mut w, mut peers, p, id, block)
+    }
+}

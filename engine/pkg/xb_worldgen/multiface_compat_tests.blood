@@ -1,0 +1,93 @@
+namespace xb_worldgen
+
+test "face placement requires an approved support and retains water and prior faces" {
+    let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let r = Region3x3.empty(0, 0, .Overworld, BIOME_PLAINS, move resolver.without_registry())
+    let stone = resolver.blocks.stone
+    let cfg = MultifaceGrowthDef {
+        first: 701, masks: [], states: [], supports: [(stone, stone)], active: 62, search: true, chance: 0.0f32,
+    }
+    for i in 0..128u32 {
+        cfg.masks.push(i.to_u8())
+        cfg.states.push(cfg.first + i)
+    }
+    let p = xb_math.BlockPos.new(15, -4, 0)
+    let _ = r.set_block(15, -4, 0, resolver.blocks.water)
+    let _ = r.set_block(16, -4, 0, resolver.blocks.dirt)
+    assert !growth_face(mut r, cfg, p, .East, false, [])
+    let _ = r.set_block(16, -4, 0, stone)
+    assert growth_face(mut r, cfg, p, .East, false, [])
+    assert r.get_block(15, -4, 0) == cfg.first + 64 + 32
+    assert !growth_face(mut r, cfg, p, .East, false, [])
+    let _ = r.set_block(15, -3, 0, stone)
+    assert growth_face(mut r, cfg, p, .Up, false, [])
+    assert r.get_block(15, -4, 0) == cfg.first + 64 + 32 + 2
+}
+
+@overflow(wrap)
+priv fn growth_digest(r: Region3x3) -> u64 {
+    let hash = 14695981039346656037u64
+    for i in 0..20u64 {
+        for j in 0..20u64 {
+            for k in 0..133u64 {
+                let state = r.get_block(16 * r.center_cx + i.to_i32() - 2, k.to_i32() - 64, 16 * r.center_cz + j.to_i32() - 2)
+                if state == r.resolver.blocks.stone || state == r.resolver.blocks.water || state == r.resolver.blocks.air { continue }
+                hash = (hash ^ (i + 20 * j + 400 * k)) * 1099511628211u64
+                hash = (hash ^ state.to_u64()) * 1099511628211u64
+            }
+        }
+    }
+    hash
+}
+
+// Independent public feature calls on shelves, pillars, diagonal walls and
+// intersecting planes, each with a dry upper half and flooded lower half.
+test "cave growth draws, face combinations and cell positions track the loaded registry" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = std.sys.Env.var("XBEICHEN_VANILLA_DATA") ?? "vanilla-data"
+        if !std.sys.Fs.exists(std.path.join(root, "worldgen/worldgen/biome"))? { return }
+        let .Ok(blocks) = try xb_data.BlockRegistry.load(root) else { assert false; return }
+        let resolver = BlockStateResolver.from_registry(move blocks)
+        let names = xb_worldgen_noise.BiomeSource264.overworld().climate_biomes()
+        let .Ok(pack) = try FeatureDataPack.load_for_biomes(root, resolver, names.view_of()) else { assert false; return }
+        let cases: [(i64, i32, i32, i32, i32, u64); 6] = [
+            (0, 0, 0, 0, 1400, 9822041886353934222u64),
+            (9177, 813, 21, 2, 734, 18006360862353529564u64),
+            (-247895, -212, -537, 2, 885, 15519770066563293343u64),
+            (1, 1, -1, 4, 1470, 10412518257372915527u64),
+            (35, 3, 1, 1, 982, 13655247530985564592u64),
+            (5555, -11, 14, 3, 843, 14472061334138907744u64),
+        ]
+        for (seed, cx, cz, profile, draws, expected) in cases {
+            let r = Region3x3.empty(cx, cz, .Overworld, BIOME_PLAINS, move resolver.without_registry())
+            for i in 0..22i32 {
+                for j in 0..22i32 {
+                    let x = cx * 16 + i - 3
+                    let z = cz * 16 + j - 3
+                    for y in (-64i32)..69i32 {
+                        let solid = match profile {
+                            0 => (y & 15) == 0,
+                            1 => ((x + z * 3) & 7) == 0,
+                            2 => ((y + 2 * z - 7 * x) & 15) < 3,
+                            3 => (y & 7) == 0 || ((x + z * 3) & 15) == 0,
+                            _ => (y & 31) == 0 || (x & 31) == 0 || (z & 31) == 0,
+                        }
+                        if solid || y == 68 || y == -64 {
+                            let _ = r.set_block(x, y, z, resolver.blocks.stone)
+                        } else if y <= -4 {
+                            let _ = r.set_block(x, y, z, resolver.blocks.water)
+                        }
+                    }
+                }
+            }
+            let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(0))
+            let decoration = rng.set_decoration_seed(seed, cx * 16, cz * 16)
+            rng.set_feature_seed(decoration, 0, 9)
+            let idx = pack.step_features[9][0]
+            let origin = xb_math.BlockPos.new(cx * 16, -64, cz * 16)
+            assert execute_placed_feature(pack, idx, mut r, origin, mut rng, seed, false, 0)
+            assert rng.count == draws
+            assert growth_digest(r) == expected
+        }
+    }
+}

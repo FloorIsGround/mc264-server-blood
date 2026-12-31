@@ -1,0 +1,166 @@
+/// Clip the selected templates to the column that owns their block
+/// entities. Expand only the strips that overlap the current chunk.
+namespace xb_worldgen
+
+@derive(Copy)
+priv struct BastionCell {
+    at: xb_math.BlockPos,
+    state: u32,
+    label: u64,
+}
+
+priv struct BastionWork {
+    bounds: Vec<BoundingBox> = [],
+    cells: Vec<BastionCell> = [],
+    labels: Vec<str>,
+    index: i32,
+}
+
+priv fn bastion_library(
+    root: str, dim: DimensionKind, pack: StructureDataPack,
+) -> BastionLibrary needs { std.sys.Fs } fails { xb_worldgen_noise.WorldgenDataError } {
+    if dim != .Nether { return BastionLibrary {} }
+    let path = std.path.join(root, BASTION_PATH)
+    let found = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => fail xb_worldgen_noise.WorldgenDataError.Io("cannot read $path"),
+    }
+    if !found { return BastionLibrary {} }
+    let lib = bastion_read(path)?
+    for entry in pack.structures {
+        if entry.step == "surface_structures" && entry.id < "minecraft:bastion_remnant" { lib.step_index += 1 }
+    }
+    lib
+}
+
+priv fn bast_root(
+    data: VanillaPipelineData, mut scratch: VanillaChunkScratch, cache: view std.sync.Mutex<TerrainMemo>,
+    pos: xb_math.ChunkPos,
+) -> Option<BastionPlan> {
+    let key = pos.pack_long()
+    let existing = cache.with { mut m => m.bastions.get_cloned(key) }
+    if existing is .Some(value) { return move value }
+    let next: Option<BastionPlan> = if fort_select(data, mut scratch, cache, pos) { .None }
+        else { .Some(bast_plan(data.bastions, data.structure_state.level_seed, pos)) }
+    cache.with { mut m =>
+        if !m.bastions.contains(key) {
+            if m.bastions.len() >= FORT_CACHE_LIMIT {
+                if m.bastion_keys.pop_front() is .Some(old) { let _ = m.bastions.remove(old) }
+            }
+            m.bastion_keys.push_back(key)
+            m.bastions.insert(key, next.clone())
+        }
+    }
+    next
+}
+
+// The rule RNG starts at the transformed world position of this block.
+// A nonmatching material consumes no draw. Only the first matching rule
+// can replace a block, even if its replacement also appears in the list.
+priv fn bast_weather(
+    rules: [i32], input: i32, p: xb_math.BlockPos, pivot_y: i32,
+) -> u32 {
+    let rng = xb_rng.LegacyRandom.new(xb_rng.block_seed(p.x, p.y, p.z))
+    for i in 0..(rules.len()/4) {
+        let k = i * 4
+        let base = rules[k]
+        let end = rules[k+1]
+        let chance = std.f32.from_bits(rules[k+2].cast_unsigned())
+        if base < 0 {
+            let t = std.num.min((p.y - pivot_y).abs(), end).to_f32() / end.to_f32()
+            if rng.next_float() <= t * chance { return rules[k+3].to_u32() }
+        } else if input >= base && input <= end && rng.next_float() < chance {
+            return rules[k+3].to_u32()
+        }
+    }
+    input.to_u32()
+}
+
+priv fn bast_slice_part(
+    lib: BastionLibrary, part: BastionPiece, ox: i32, oz: i32, y0: i32,
+    mut cells: Vec<BastionCell>, mut mobs: Vec<BastionMob>,
+) {
+    let shape = lib.shapes[part.id]
+    let rotation = part.rot.to_index().to_u64()
+    let dx = part.rot.rotate_dir(.South).step_x()
+    let dz = part.rot.rotate_dir(.South).step_z()
+    if shape.mob is .Some(mob) {
+        let pos = bast_transform(part.origin, part.rot, mob)
+        if pos.x >= ox && pos.x < ox+16 && pos.z >= oz && pos.z < oz+16 {
+            mobs.push(BastionMob { pos, rotation: rotation.to_u8(), template: part.id.to_u32() })
+        }
+    }
+    for k in 0..(shape.runs.len() / 2) {
+        let key = shape.runs[2*k]
+        let pixel = shape.runs[2*k+1]
+        let lx = (key >> 6) & 63
+        let ly = (key >> 12) & 63
+        let lz = key & 63
+        let n = (key >> 18) + 1
+        let (x, y, z) = part.rot.rotate_pos(lx, ly, lz)
+        let start = part.origin.offset(x, y, z)
+        if dx == 0 && (start.x < ox || start.x >= ox + 16) { continue }
+        if dz == 0 && (start.z < oz || start.z >= oz + 16) { continue }
+        let offset = if dx != 0 { start.x - ox } else { start.z - oz }
+        let forward = dx + dz > 0
+        let lo = std.num.max(0, if forward { -offset } else { offset - 15 })
+        let hi = std.num.min(n, if forward { 16 - offset } else { offset + 1 })
+        if lo >= hi { continue }
+        let input = lib.palette[(pixel & 65535).to_u64()][rotation]
+        for i in lo..hi {
+            let p = start.offset(dx * i, 0, dz * i)
+            let state = if part.rules == 0 { input.to_u32() }
+                else { bast_weather(lib.processors[part.rules].view_of(), input, p, y0) }
+            cells.push(BastionCell { at: p, state, label: (pixel >> 16).to_u64() })
+        }
+    }
+}
+
+priv fn bast_slices(
+    data: VanillaPipelineData, mut scratch: VanillaChunkScratch, cache: view std.sync.Mutex<TerrainMemo>,
+    cx: i32, cz: i32, mut mobs: Vec<BastionMob>,
+) -> Option<BastionWork> {
+    if data.bastions.shapes.is_empty() { return .None }
+    let state = data.structure_state
+    let .Some(idx) = state.set_index_by_id.get_cloned("minecraft:nether_complexes") else { return .None }
+    let .RandomSpread(grid) = state.sets[idx].placement else { return .None }
+    if grid.spacing <= 0 { return .None }
+    let ox = cx * 16
+    let oz = cz * 16
+    let cells: Vec<BastionCell> = []
+    let bounds: Vec<BoundingBox> = []
+    for gx in st_floor_div_i32(cx - 7, grid.spacing)..=st_floor_div_i32(cx + 7, grid.spacing) {
+        for gz in st_floor_div_i32(cz - 7, grid.spacing)..=st_floor_div_i32(cz + 7, grid.spacing) {
+            let pos = grid.potential_chunk_in_grid(state.level_seed, gx, gz)
+            if (pos.x - cx).abs() > 7 || (pos.z - cz).abs() > 7 { continue }
+            let .Some(plan) = bast_root(data, mut scratch, cache, pos) else { continue }
+            if !plan.box.intersects_xz(ox, oz, ox+15, oz+15) { continue }
+            let y0 = plan.parts[0].box.min_y
+            for part in plan.parts {
+                if part.box.intersects_xz(ox, oz, ox+15, oz+15) {
+                    bounds.push(part.box)
+                    bast_slice_part(data.bastions, part, ox, oz, y0, mut cells, mut mobs)
+                }
+            }
+        }
+    }
+    if cells.is_empty() { return .None }
+    .Some(BastionWork { bounds: move bounds, cells: move cells, labels: data.bastions.labels.clone(), index: data.bastions.step_index })
+}
+
+priv fn bast_draw(mut r: Region3x3, work: BastionWork, decoration: i64) {
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(0))
+    rng.set_feature_seed(decoration, work.index, 4)
+    for b in work.bounds { mark_location_piece(mut r,xb_world_core.FOUND_BASTION,b) }
+    for cell in work.cells {
+        let p = cell.at
+        let _ = r.set_block(p.x, p.y, p.z, cell.state)
+        if cell.label != 0 {
+            let key = work.labels[cell.label]
+            if key == "minecraft:magma_cube" {
+                r.dungeon_markers.push(.Spawner(p, key.clone()))
+            } else {
+                r.dungeon_markers.push(.Loot(p, cell.state, rng.next_long(), key.clone()))
+            }
+        }
+    }
+}

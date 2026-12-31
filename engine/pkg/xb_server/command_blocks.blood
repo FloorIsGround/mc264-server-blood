@@ -1,0 +1,260 @@
+/// Execution and redstone state for command blocks. Commands keep a block
+/// source at permission level two, including while executing as an entity.
+namespace xb_server
+
+priv fn is_command_block_name(name: str) -> bool {
+    name == "minecraft:command_block" || name == "minecraft:repeating_command_block"
+        || name == "minecraft:chain_command_block"
+}
+
+priv fn circuit_facing(srv: ServerState, state: u32) -> xb_math.Direction {
+    if srv.stage6.blocks.state_prop_is(state, "facing", "up") { return .Up }
+    es_facing(srv, state) ?? xb_math.Direction.Down
+}
+
+priv fn command_in_range(srv: ServerState, pos: xb_math.BlockPos) -> bool {
+    let chunk = pos.chunk_pos()
+    if !srv.world.contains_chunk(chunk) { return false }
+    if cmd_is_chunk_forced(srv, dim_of_code(srv.active_dim), chunk) { return true }
+    let radius = configured_simulation_distance(srv).to_i32()
+    for cid in srv.play_conns.items_view() {
+        if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != srv.active_dim { continue }
+        if srv.sessions.get_view(cid) is .Some(s) {
+            let x = xb_math.floor_f64(s.x) >> 4
+            let z = xb_math.floor_f64(s.z) >> 4
+            if chunk.x >= x - radius && chunk.x <= x + radius
+                && chunk.z >= z - radius && chunk.z <= z + radius { return true }
+        }
+    }
+    false
+}
+
+priv fn command_condition(srv: ServerState, pos: xb_math.BlockPos, state: u32) -> bool {
+    if !s6_prop_bool(srv, state, "conditional") { return true }
+    let prior = pos.offset_dir(circuit_facing(srv, state).opposite(), 1)
+    if srv.stage6.block_entities.get_view(prior) is .Some(.CommandBlock(cb)) {
+        return cb.success > 0
+    }
+    false
+}
+
+/// Use the player dispatcher with an explicit block origin. Neither a console
+/// session nor the identity of the player editing the block grants permissions.
+priv fn command_run(
+    mut srv: ServerState, pos: xb_math.BlockPos, command: str,
+) -> (str, i32) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let text = command.trim()
+    let raw = if text.starts_with("/") { text[1..text.len()].trim() } else { text }
+    if raw.is_empty() || !srv.stage7.gamerules.command_blocks_work { return ("", 0) }
+    let ctx = CmdExecCtx {
+        origin_id: -1, origin_name: "@",
+        ox: pos.x.to_f64() + 0.5, oy: pos.y.to_f64() + 0.5, oz: pos.z.to_f64() + 0.5,
+        yaw: 0.0f32, pitch: 0.0f32, is_rcon: false, op_level: 2u8, depth: 0u32,
+        dim: dim_of_code(srv.active_dim),
+    }
+    if s7_validate_command_line(srv, raw) is .Some(err) { return (err, 0) }
+    let parsed = xb_commands.parse_command(raw) catch {
+        xb_commands.ParseError { message, cursor } => { return (s7_error_reply(raw, message, cursor), 0) },
+    }
+    // The dispatcher performs its own dimension switches.
+    let active = dim_suspend(mut srv)
+    let (reply, success) = match move parsed {
+        .Execute(chain) => {
+            let budget = s7_initial_execute_budget(srv)
+            let (msg, _, passed) = execute_contexts(mut srv, move chain, ctx, mut budget)
+            (move msg, passed.to_i32())
+        },
+        other => {
+            let (msg, _) = exec_s7_parsed(mut srv, move other, ctx)
+            let count: i32 = if command_reply_succeeded(msg) { 1 } else { 0 }
+            (move msg, count)
+        },
+    }
+    dim_resume(mut srv, active)
+    if success > 0 && srv.stage7.gamerules.command_block_output {
+        s7_broadcast_admin_tc(mut srv, .None, "@", xb_proto.TextComponent.plain(reply))
+    }
+    (reply, success)
+}
+
+priv fn command_reply_succeeded(reply: str) -> bool {
+    !reply.is_empty() && !reply.starts_with("Test failed") && !reply.starts_with("Failed:")
+        && !reply.starts_with("Could not ") && !reply.starts_with("Unknown ")
+        && !reply.starts_with("Syntax error") && !reply.starts_with("No entity")
+        && !reply.starts_with("No player") && !reply.starts_with("No blocks")
+        && !reply.starts_with("That position is not loaded") && !reply.starts_with("Too many blocks")
+}
+
+/// Do not hold the block entity across execution. A valid command can replace
+/// its own block or change the next link, including by moving a whole region.
+priv fn command_run_one(
+    mut srv: ServerState, pos: xb_math.BlockPos, state: u32, chain: bool,
+) -> bool needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let now = srv.stage7.world_time.world_age
+    let key = pos.pack_long()
+    let program = ""
+    if srv.stage6.block_entities.get_view(pos) is .Some(.CommandBlock(cb)) {
+        if chain && !cb.powered && !cb.automatic { return true }
+        if cb.update_execution && now == cb.last_execution { return false }
+        program = cb.command.clone()
+    } else { return false }
+    let pass = command_condition(srv, pos, state)
+    let (reply, success) = if pass {
+        command_run(mut srv, pos, program)
+    } else { ("", 0i32) }
+    if srv.stage6.block_entities.entries.remove(key) is .Some(record) {
+        match move record {
+            .CommandBlock(cb) => {
+                if cb.command == program {
+                    cb.condition_met = pass
+                    cb.success = success
+                    if pass && !program.is_empty() {
+                        cb.last_execution = if cb.update_execution { now } else { -1i64 }
+                        if cb.track_output && !reply.is_empty() && srv.stage7.gamerules.send_command_feedback {
+                            cb.extra.put_str("LastOutput", reply.clone())
+                        }
+                    }
+                }
+                srv.stage6.block_entities.entries.insert(key, .CommandBlock(move cb))
+                stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+            },
+            other => srv.stage6.block_entities.entries.insert(key, move other),
+        }
+    }
+    true
+}
+
+priv fn command_pulse(mut srv: ServerState, pos: xb_math.BlockPos)
+    needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader }
+{
+    let state = srv.world.get_block(pos)
+    if !command_run_one(mut srv, pos, state, false) { return }
+    let limit = srv.stage7.gamerules.max_command_chain_length
+    if limit <= 0 { return }
+    let next = pos.offset_dir(circuit_facing(srv, state), 1)
+    let visited: Set<i64> = Set.new()
+    for _ in 0..limit.to_u32() {
+        if !visited.insert(next.pack_long()) { break }
+        let st = srv.world.get_block(next)
+        if !s6_state_name_is(srv, st, "minecraft:chain_command_block") || !command_in_range(srv, next) {
+            break
+        }
+        if !command_run_one(mut srv, next, st, true) { break }
+        next = next.offset_dir(circuit_facing(srv, st), 1)
+    }
+}
+
+/// Sample all powered edges before applying any writes from this tick's programs.
+priv fn command_world_tick(mut srv: ServerState)
+    needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader }
+{
+    if srv.stage6.block_entities.command_keys.is_empty() { return }
+    let keys = srv.stage6.block_entities.command_keys.items_view()
+    let due: Vec<i64> = []
+    for key in keys {
+        let pos = xb_math.BlockPos.unpack_long(key)
+        if !command_in_range(srv, pos) { continue }
+        let state = srv.world.get_block(pos)
+        let chain = s6_state_name_is(srv, state, "minecraft:chain_command_block")
+        let repeat = s6_state_name_is(srv, state, "minecraft:repeating_command_block")
+        let power = s6_has_neighbor_signal_with_rails(srv, pos)
+        let .Some(entry) = srv.stage6.block_entities.entries.remove(key) else { continue }
+        match move entry {
+            .CommandBlock(cb) => {
+                let rising = power && !cb.powered && !cb.automatic
+                if cb.powered != power { stage6_mark_chunk_dirty(mut srv, pos.chunk_pos()) }
+                cb.powered = power
+                if !chain && cb.pending { due.push(key) }
+                cb.pending = !chain && (rising || (repeat && (power || cb.automatic)))
+                srv.stage6.block_entities.entries.insert(key, .CommandBlock(move cb))
+            },
+            other => srv.stage6.block_entities.entries.insert(key, move other),
+        }
+    }
+    for key in due {
+        let pos = xb_math.BlockPos.unpack_long(key)
+        if srv.stage6.block_entities.get_view(pos) is .Some(.CommandBlock(_)) {
+            command_pulse(mut srv, pos)
+        }
+    }
+}
+
+priv fn command_blocks_tick(mut srv: ServerState)
+    needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader }
+{
+    command_world_tick(mut srv)
+    for code in 1u8..3u8 {
+        let active = if code == 1 {
+            match srv.stage10.nether_blocks {
+                .Some(n) => !n.block_entities.command_keys.is_empty(),
+                .None => false,
+            }
+        } else {
+            match srv.stage10.end_blocks {
+                .Some(e) => !e.block_entities.command_keys.is_empty(),
+                .None => false,
+            }
+        }
+        if active && dim_enter(mut srv, dim_of_code(code)) {
+            command_world_tick(mut srv)
+            dim_leave(mut srv)
+        }
+    }
+}
+
+priv fn command_send_editor(
+    mut srv: ServerState, conn: xb_net.ConnId, pos: xb_math.BlockPos,
+) needs { xb_net.NetTransport } {
+    if inspector_block_data(srv, pos) is .Some(tag) {
+        let _ = s6_send_be_data_one(mut srv, conn, pos, 23, tag)
+    }
+}
+
+priv fn command_install_edit(
+    mut srv: ServerState, pos: xb_math.BlockPos, move be: xb_block_entities.BlockEntity,
+) {
+    match move be {
+        .CommandBlock(updated) => {
+            if srv.stage6.block_entities.get_view(pos) is .Some(.CommandBlock(old)) {
+                updated.pending = old.pending || (!old.automatic && updated.automatic && !updated.powered)
+            }
+            srv.stage6.block_entities.insert(pos, .CommandBlock(move updated))
+        },
+        other => srv.stage6.block_entities.insert(pos, move other),
+    }
+}
+
+priv fn command_edit(
+    mut srv: ServerState, conn: xb_net.ConnId, pkt: xb_proto.SbSetCommandBlock,
+) needs { xb_net.NetTransport } {
+    let pos = pkt.pos
+    let state = srv.world.get_block(pos)
+    if !is_command_block_name(s6_block_name_for_state(srv, state)) { return }
+    let name = match pkt.mode {
+        0 => "minecraft:chain_command_block",
+        1 => "minecraft:repeating_command_block",
+        2 => "minecraft:command_block",
+        _ => return,
+    }
+    let .Some(next) = play_command_block_next_state(srv, state, name, pkt.conditional) else { return }
+    if state != next && !set_block_and_propagate(mut srv, pos, next) { return }
+    let changed_mode = !s6_state_name_is(srv, state, name)
+    let record = match srv.stage6.block_entities.remove(pos) {
+        .Some(.CommandBlock(previous)) => previous,
+        _ => xb_block_entities.CommandBlockBe.new(false),
+    }
+    let was_auto = record.automatic
+    record.automatic = pkt.automatic
+    record.command = pkt.command.clone()
+    record.success = 0
+    record.track_output = pkt.track_output
+    if !pkt.track_output { let _ = record.extra.remove("LastOutput") }
+    record.pending = pkt.mode != 0 && ((!was_auto && pkt.automatic && !record.powered)
+        || (changed_mode && pkt.mode == 1 && (record.powered || record.automatic)))
+    srv.stage6.block_entities.insert(pos, .CommandBlock(move record))
+    stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+    command_send_editor(mut srv, conn, pos)
+    if !pkt.command.is_empty() {
+        let _ = send_system_chat(mut srv, conn, "Command set: ${pkt.command}", .None, false)
+    }
+}

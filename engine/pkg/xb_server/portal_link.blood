@@ -1,0 +1,250 @@
+/// Live portal placement on loaded columns. Use registry flags for support
+/// and replaceability, and never fill a missing neighbor with a void chunk.
+namespace xb_server
+
+@derive(Copy)
+priv struct GateSite {
+    pos: xb_math.BlockPos,
+    axis_x: bool,
+    fallback: bool,
+}
+
+@inline(always)
+priv fn gate_clear(states: [xb_data.BlockStateRecord], state: u32) -> bool {
+    if state == 0u32 { return true }
+    let id = state.to_u64()
+    if id >= states.len() { return false }
+    states[id].is_air || (states[id].replaceable && !states[id].has_fluid)
+}
+
+@inline(always)
+priv fn gate_floor(states: [xb_data.BlockStateRecord], state: u32) -> bool {
+    if state == 0u32 { return false }
+    if state.to_u64() >= states.len() { return states.is_empty() }
+    states[state.to_u64()].is_solid
+}
+
+priv fn gate_lane(
+    world: xb_world_core.WorldMap, states: [xb_data.BlockStateRecord], pos: xb_math.BlockPos,
+    dx: i32, dz: i32, side: i32,
+) -> bool {
+    for along in -1i32..=2i32 {
+        let base = pos.offset(dx * along + dz * side, 0, dz * along + dx * side)
+        if !gate_floor(states, world.get_block(base.offset(0, -1, 0))) { return false }
+        for h in 0i32..=3i32 {
+            if !gate_clear(states, world.get_block(base.offset(0, h, 0))) { return false }
+        }
+    }
+    true
+}
+
+@inline(always)
+priv fn gate_distance(a: xb_math.BlockPos, b: xb_math.BlockPos) -> i64 {
+    let dx = a.x.to_i64() - b.x.to_i64()
+    let dy = a.y.to_i64() - b.y.to_i64()
+    let dz = a.z.to_i64() - b.z.to_i64()
+    dx*dx + dy*dy + dz*dz
+}
+
+// Search the same ring order used by the portal parity probe. Only test
+// the first clear cell above each floor. A full landing outranks one with
+// a clear frame but no clearance on one side.
+priv fn gate_site(
+    srv: ServerState, origin: xb_math.BlockPos, axis_x: bool, bottom: i32, top: i32,
+) -> GateSite {
+    let dx = if axis_x { 1i32 } else { 0i32 }
+    let dz = 1i32 - dx
+    let full: Option<xb_math.BlockPos> = .None
+    let part: Option<xb_math.BlockPos> = .None
+    let best = std.i64.MAX
+    let alt = std.i64.MAX
+    if srv.block_registry is .Some(reg) {
+        let states = reg.states.view_of()
+        let spiral = xb_survival.portal_search_positions(origin)
+        for cell in spiral {
+            let .Some(col) = srv.world.get_chunk_view(cell.chunk_pos()) else { continue }
+            let lx = (cell.x & 15).to_u64()
+            let lz = (cell.z & 15).to_u64()
+            let y = std.num.min(top - 4, col.motion_blocking.first_available(lx, lz))
+            if y <= bottom { continue }
+            if !srv.stage7.world_border.is_inside(srv.tick, cell.x.to_f64(), cell.z.to_f64()) ||
+                !srv.stage7.world_border.is_inside(srv.tick, (cell.x+dx).to_f64(), (cell.z+dz).to_f64()) { continue }
+            // When the target is high above the surface, walking farther
+            // down this column cannot improve on the best valid frame.
+            let clear = gate_clear(states, col.get_block(lx, y, lz))
+            while y > bottom {
+                let base = xb_math.BlockPos.new(cell.x, y, cell.z)
+                let dist = gate_distance(base, origin)
+                if y <= origin.y && dist >= best { break }
+                let under = col.get_block(lx, y-1, lz)
+                if clear && dist < best && gate_floor(states, under)
+                    && gate_lane(srv.world, states, base, dx, dz, 0) {
+                    if gate_lane(srv.world, states, base, dx, dz, -1)
+                        && gate_lane(srv.world, states, base, dx, dz, 1) {
+                        full = .Some(base)
+                        best = dist
+                    } else if dist < alt {
+                        part = .Some(base)
+                        alt = dist
+                    }
+                }
+                clear = gate_clear(states, under)
+                y -= 1
+            }
+        }
+    }
+    if full is .Some(pos) { return GateSite { pos, axis_x, fallback: false } }
+    if part is .Some(pos) { return GateSite { pos, axis_x, fallback: false } }
+    let min_start = if srv.stage9.enabled { std.num.max(70i32, bottom + 1) } else { bottom + 1 }
+    let position_y = xb_math.clamp_i32(origin.y, min_start, top - 9)
+    let shift = if srv.stage9.enabled { 1i32 } else { 0i32 }
+    let pos = xb_math.BlockPos.new(origin.x - dx*shift, position_y, origin.z - dz*shift)
+    GateSite { pos, axis_x, fallback: true }
+}
+
+priv fn gate_rectangle(srv: ServerState, pos: xb_math.BlockPos, code: u8, axis_x: bool) -> (xb_math.BlockPos, i32, i32) {
+    let dx = if axis_x { 1i32 } else { 0i32 }
+    let dz = 1i32 - dx
+    let sid = if axis_x { srv.stage10.nether_portal_state_id } else { srv.stage10.nether_portal_z }
+    let p = if dim_get_block(srv, code, pos) == sid { pos } else { pos.offset(0, 1, 0) }
+    if dim_get_block(srv, code, p) != sid { return (pos, 2, 3) }
+    for i in 0..20 {
+        let below = p.offset(0, -1, 0)
+        if dim_get_block(srv, code, below) != sid { break }
+        p = below
+    }
+    for i in 0..20 {
+        let left = p.offset(-dx, 0, -dz)
+        if dim_get_block(srv, code, left) != sid { break }
+        p = left
+    }
+    let w = 1i32
+    let h = 1i32
+    while w < 21 && dim_get_block(srv, code, p.offset(dx*w, 0, dz*w)) == sid { w += 1 }
+    while h < 21 && dim_get_block(srv, code, p.offset(0, h, 0)) == sid { h += 1 }
+    (p, w, h)
+}
+
+// Portals normally occupy very few sections. Skip palettes that contain
+// neither orientation, even when a large neighboring area is resident.
+priv fn gate_find(srv: ServerState, origin: xb_math.BlockPos, radius: i32) -> Option<GateSite> {
+    let hit: Option<GateSite> = .None
+    let best = std.i64.MAX
+    let best_y = std.i32.MAX
+    for cx in ((origin.x-radius) >> 4)..=((origin.x+radius) >> 4) {
+        for cz in ((origin.z-radius) >> 4)..=((origin.z+radius) >> 4) {
+            let cp = xb_math.ChunkPos.new(cx, cz)
+            let .Some(col) = srv.world.get_chunk_view(cp) else { continue }
+            for i in 0..col.sections.len() {
+                let section = col.sections[i]
+                if !frame_section_possible(srv.stage10, section) { continue }
+                for n in 0..4096u64 {
+                    let sid = section.blocks.get_at(n)
+                    if !is_nether_portal(srv.stage10, sid) { continue }
+                    let x = (cx << 4) + (n & 15).to_i32()
+                    let z = (cz << 4) + ((n >> 4) & 15).to_i32()
+                    if (x-origin.x).abs() > radius || (z-origin.z).abs() > radius { continue }
+                    let y = col.min_y + 16*i.to_i32() + (n >> 8).to_i32()
+                    let p = xb_math.BlockPos.new(x, y, z)
+                    let d = gate_distance(origin, p)
+                    if d > best || (d == best && y >= best_y) { continue }
+                    if !srv.stage7.world_border.is_inside(srv.tick, x.to_f64(), z.to_f64()) { continue }
+                    best = d
+                    best_y = y
+                    hit = .Some(GateSite { pos: p, axis_x: sid == srv.stage10.nether_portal_state_id, fallback: false })
+                }
+            }
+        }
+    }
+    hit
+}
+
+priv fn gate_write(
+    mut srv: ServerState, site: GateSite,
+) needs { xb_net.NetTransport } {
+    let dx = if site.axis_x { 1i32 } else { 0i32 }
+    let dz = 1i32 - dx
+    let obsidian = srv.stage10.obsidian_state_id
+    let air = srv.stage6.blocks.ids.air
+    let portal = if site.axis_x { srv.stage10.nether_portal_state_id } else { srv.stage10.nether_portal_z }
+    if site.fallback {
+        for side in -1i32..=1i32 {
+            for w in 0i32..=1i32 {
+                for h in -1i32..=2i32 {
+                    let p = site.pos.offset(w*dx + side*dz, h, w*dz + side*dx)
+                    let state = if h < 0 { obsidian } else { air }
+                    if srv.world.get_block(p) != srv.stage10.bedrock_state_id {
+                        s6_apply_block_state(mut srv, p, state)
+                    }
+                }
+            }
+        }
+    }
+    for w in -1i32..=2i32 {
+        for h in -1i32..=3i32 {
+            let p = site.pos.offset(w*dx, h, w*dz)
+            let edge = w == -1 || w == 2 || h == -1 || h == 3
+            if srv.world.get_block(p) == srv.stage10.bedrock_state_id { continue }
+            s6_apply_block_state(mut srv, p, if edge { obsidian } else { portal })
+        }
+    }
+    srv.stage10.portal_count += 1
+    srv.stage10.portal_cache_gen = srv.stage10.portal_cache_gen.wrapping_add(1u64)
+}
+
+// Use one path for players, mobs and dropped items. Direct callers only
+// load the small footprint that may be written. A queued player already
+// has the wider terrain neighborhood.
+priv fn gate_link(
+    mut srv: ServerState, from_dim: xb_survival.SurvivalDim, to_dim: xb_survival.SurvivalDim,
+    x: f64, y: f64, z: f64,
+) -> (f64, f64, f64, f32) needs { std.sys.Fs, xb_net.NetTransport } {
+    let old = dim_suspend(mut srv)
+    let src = s8_dim_to_u8(from_dim)
+    let dst = s8_dim_to_u8(to_dim)
+    let start = xb_math.BlockPos.new(floor_to_i32(x), floor_to_i32(y), floor_to_i32(z))
+    let axis_x = source_frame_x(srv, src, start)
+    let rect = gate_rectangle(srv, start, src, axis_x)
+    // A previously unknown portal can be supplied by a loaded Java save.
+    // Preserve its entire footprint, including a frame crossing a chunk edge.
+    for i in 0..rect.1 {
+        let cell = if axis_x { rect.0.offset(i, 0, 0) } else { rect.0.offset(0, 0, i) }
+        for h in 0..rect.2 {
+            let point = cell.offset(0, h, 0)
+            if is_nether_portal(srv.stage10, dim_get_block(srv, src, point)) {
+                frame_record(mut srv.stage10.frames, src, point, true)
+            }
+        }
+    }
+    let (sx, sz) = xb_survival.scale_nether_coords_at_tick(x, z, from_dim, to_dim, srv.stage7.world_border, srv.tick)
+    let tx = floor_to_i32(sx)
+    let tz = floor_to_i32(sz)
+    let height = if srv.stage9.enabled { floor_to_i32(y) }
+        else if to_dim == .Nether { 64 } else { srv.flat_spec.surface_y() }
+    let origin = xb_math.BlockPos.new(tx, height, tz)
+    let use_nether = to_dim == .Nether
+    let radius = if use_nether { xb_survival.NETHER_PORTAL_SEARCH_RADIUS_NETHER } else { xb_survival.NETHER_PORTAL_SEARCH_RADIUS_OVERWORLD }
+    for cx in ((tx-2) >> 4)..=((tx+2) >> 4) {
+        for cz in ((tz-2) >> 4)..=((tz+2) >> 4) {
+            let cp = xb_math.ChunkPos.new(cx, cz)
+            if !dim_has_chunk(srv, dst, cp) {
+                cmd_ensure_chunk_loaded(mut srv, to_dim, cp)
+            }
+        }
+    }
+    let _ = dim_enter(mut srv, to_dim)
+    let site = if gate_find(srv, origin, radius) is .Some(prev) {
+        prev
+    } else {
+        let lower = if use_nether { 0 } else { -64 }
+        let upper = if use_nether { 127 } else { 319 }
+        let created = gate_site(srv, origin, axis_x, lower, upper)
+        gate_write(mut srv, created)
+        created
+    }
+    let dest_rect = gate_rectangle(srv, site.pos, dst, site.axis_x)
+    let arrival = xb_survival.portal_relative_arrival(rect, axis_x, (x, y, z), dest_rect, site.axis_x)
+    dim_leave(mut srv)
+    dim_resume(mut srv, old)
+    arrival
+}

@@ -1,0 +1,73 @@
+/// Age and courtship are separate at runtime. On disk and in /data,
+/// children have negative age and a parent's cooldown is positive.
+namespace xb_server
+
+priv fn animal_load_age(mut srv: ServerState, id: u32, tag: xb_nbt.NbtCompound) {
+    let .Some(row) = srv.stage8.mobs.row_of(id) else { return }
+    if tag.get_bool("AgeLocked") is .Some(locked) {
+        if locked {
+            let _ = srv.stage8.mobs.age_locked.insert(id)
+        } else {
+            let _ = srv.stage8.mobs.age_locked.remove(id)
+        }
+    }
+    let v = srv.stage8.mobs.hot.view_of_mut()
+    if pb_get_i32_any(tag, "Age") is .Some(age) {
+        v.age_ticks[row] = std.num.min(age, 0)
+        v.breed_cooldown[row] = std.num.clamp(age, 0, 65535).to_u16()
+    }
+    if v.age_ticks[row] < 0 || v.breed_cooldown[row] != 0 {
+        v.love_ticks[row] = 0
+    } else if pb_get_i32_any(tag, "InLove") is .Some(duration) {
+        v.love_ticks[row] = std.num.clamp(duration, 0, 600).to_u16()
+    }
+}
+
+priv fn animal_store_age(srv: ServerState, row: u64, mut tag: xb_nbt.NbtCompound) {
+    let v = srv.stage8.mobs.hot.view_of()
+    let age = if v.age_ticks[row] < 0 { v.age_ticks[row] } else {
+        std.num.max(v.age_ticks[row], v.breed_cooldown[row].to_i32())
+    }
+    tag.put_int("Age", age)
+    tag.put_int("InLove", if age == 0 { v.love_ticks[row].to_i32() } else { 0 })
+}
+
+priv fn animal_dirty(mut srv: ServerState, id: u32) {
+    let .Some((x, _, z)) = srv.stage8.mobs.pos_of(id) else { return }
+    let chunk = xb_math.ChunkPos.new(floor_to_i32(x) >> 4, floor_to_i32(z) >> 4)
+    mark_entity_chunk_dirty(mut srv, s8_entity_dim_u8(srv, id.cast_signed()), chunk.pack_long())
+}
+
+// An announcement can pair every visible mob. Finish every newborn in
+// this tick first, including those outside the Overworld.
+priv fn animal_prepare_births(
+    mut srv: ServerState, events: [xb_mobs.MobTickEvent],
+) needs { xb_net.NetTransport } {
+    for i in 0..events.len() {
+        if events[i] is .MobBred { baby_id, kind, pos, parent_a, parent_b } {
+            let dim = s8_entity_dim_u8(srv, parent_a.cast_signed())
+            s8_set_entity_dim_u8(mut srv, baby_id.cast_signed(), dim)
+            s8_finalize_bred_child(mut srv, baby_id, kind, parent_a, parent_b)
+            s8_apply_bred_genetics(mut srv, baby_id, kind, parent_a, parent_b)
+            srv.stage8.last_sent_pos.insert(baby_id, pos)
+            animal_dirty(mut srv, parent_a)
+            animal_dirty(mut srv, parent_b)
+            animal_dirty(mut srv, baby_id)
+        }
+    }
+}
+
+priv fn animal_birth_feedback(
+    mut srv: ServerState, parent: u32, child: u32, x: f64, y: f64, z: f64,
+) needs { xb_net.NetTransport } {
+    // Villagers use a separate food and bed routine.
+    if srv.stage8.mobs.kind_of(parent) is .Some(.Villager) { return }
+    srv.writer.clear()
+    xb_proto.EntityEvent { entity_id: parent.cast_signed(), event_id: 18i8 }.encode(mut srv.writer)
+    tr_broadcast_to_trackers(mut srv, parent.cast_signed(), xb_proto.PLAY_CB_ENTITY_EVENT)
+    if !srv.stage7.gamerules.do_entity_drops { return }
+    let previous = s8_use_entity_dim(mut srv, child.cast_signed())
+    let amount = 1 + srv.stage8.rng.next_int_bounded(7)
+    let _ = s8_spawn_one_orb(mut srv, x, y, z, amount)
+    srv.stage8.pending_dim = previous
+}

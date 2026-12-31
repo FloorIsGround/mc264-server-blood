@@ -1,0 +1,204 @@
+// Only completed moves change the inventory. Picking up an item reserves
+// its source in one viewer's display until that viewer commits a placement.
+priv const NO_PICK: u64 = 90
+priv const MENU_BUDGET: u32 = 12
+
+pub struct ContainerMenu {
+    pub active: bool = false
+    priv id: u32 = 0
+    priv revision: u32 = 0
+    priv anchor: Block = Block { x: 0, y: 0, z: 0 }
+    priv block: u16 = 0
+    priv second: Option<Block> = .None
+    priv other: u16 = 0
+    priv extra: [BlockStack; 27] = [BlockStack {}; 27]
+    priv contents: [BlockStack; 27] = [BlockStack {}; 27]
+    priv previous: [u16; 9] = [0; 9]
+    priv previous_pack: [u16; 27] = [0; 27]
+    priv previous_counts: [u8; 36] = [0; 36]
+    priv picked: u64 = NO_PICK
+    priv held: u8 = 0
+    priv actions: u32 = 0
+}
+
+priv fn shulker(id: u16) -> bool {
+    BLOCK_NAMES[state_block(id).to_u64()].ends_with("shulker_box")
+}
+
+pub fn container_kind(id: u16) -> bool {
+    if id.to_u64() >= STATE_COUNT || state_traits(id) & 32768 == 0 { return false }
+    let name: view str = BLOCK_NAMES[state_block(id).to_u64()]
+    name == "chest" || name == "trapped_chest" || name.ends_with("copper_chest") ||
+        name == "barrel" || name.ends_with("shulker_box")
+}
+
+// Version 1 implies one item per occupied slot. Version 2 appends an
+// unsigned quantity to each entry, retaining sorted, unique slot IDs.
+priv fn decode_container(data: [u8]) -> Option<[BlockStack; 27]> {
+    if data.len() < 4 || data.len() > 109 || data[0] != 1 && data[0] != 2 { return .None }
+    let r = std.bytes.Reader.new(data[1..])
+    let slots: [BlockStack; 27] = [BlockStack {}; 27]
+    let next: u64 = 0
+    while !r.is_empty() {
+        let .Some(slot) = r.u8() else { return .None }
+        let i = slot.to_u64()
+        if i < next || i >= 27 { return .None }
+        let .Some(raw) = r.u16_be() else { return .None }
+        let .Some(value) = local_state(raw.to_u32()) else { return .None }
+        let count: u8 = if data[0] == 1 { 1 } else { r.u8() ?? 0 }
+        if count == 0 || count > stack_limit(value) { return .None }
+        slots[i] = BlockStack { value, count }
+        next = i + 1
+    }
+    .Some(slots)
+}
+
+pub fn valid_container(data: [u8]) -> bool { decode_container(data).is_some() }
+
+priv fn load_container(w: World, at: Block) -> Option<[BlockStack; 27]> {
+    let bytes = tile_data(w, at, TILE_CONTAINER)
+    if bytes.is_empty() { return .Some([BlockStack {}; 27]) }
+    decode_container(bytes)
+}
+
+priv fn encode_container(slots: [BlockStack; 27]) -> std.bytes.Bytes {
+    let wide = for s in slots { if s.count > 1 { break true } } else { false }
+    let data = std.bytes.Bytes.with_capacity(109)
+    for i in 0..27 {
+        let s = slots[i]
+        if s.count == 0 { continue }
+        if data.is_empty() { data.push_byte(if wide { 2 } else { 1 }) }
+        data.push_byte(i.to_u8())
+        data.push_u16_be(raw_state(s.value).to_u16())
+        if wide { data.push_byte(s.count) }
+    }
+    data
+}
+
+priv fn store_container(mut w: World, at: Block, slots: [BlockStack; 27]) -> bool {
+    set_tile_data(mut w, at, TILE_CONTAINER, encode_container(slots))
+}
+
+priv fn inventory_changed(p: Peer) -> bool {
+    p.menu.previous != p.slots || p.menu.previous_pack != p.pack || p.menu.previous_counts != p.counts
+}
+
+priv fn release_pick(mut p: Peer) {
+    p.menu.picked = NO_PICK
+    p.menu.held = 0
+}
+
+priv fn menu_reachable(p: Peer, w: World, at: Block) -> bool {
+    if p.phase != .Play || p.waiting || p.travel.is_some() || w.age < p.load_until ||
+        !p.view.seen.contains(block_chunk(at)) { return false }
+    let eye = p.pose.y + if p.crouch { 1.27 } else { 1.62 }
+    let dx = at.x.to_f64() + 0.5 - p.pose.x
+    let dy = at.y.to_f64() + 0.5 - eye
+    let dz = at.z.to_f64() + 0.5 - p.pose.z
+    let x = std.num.max(0.0, dx.abs() - 0.5)
+    let y = std.num.max(0.0, dy.abs() - 0.5)
+    let z = std.num.max(0.0, dz.abs() - 0.5)
+    if x * x + y * y + z * z > 25.0 { return false }
+    let cell = Block { x: p.pose.x.floor().to_i32(), y: eye.floor().to_i32(), z: p.pose.z.floor().to_i32() }
+    for _ in 0..16 {
+        if cell == at { return true }
+        if !p.view.seen.contains(block_chunk(cell)) || (state_traits(block_at(cell, w)) & 512) != 0 { return false }
+        let tx = next_face(p.pose.x, cell.x, dx)
+        let ty = next_face(eye, cell.y, dy)
+        let tz = next_face(p.pose.z, cell.z, dz)
+        let t = std.num.min(tx, std.num.min(ty, tz))
+        if t == tx { cell.x += if dx < 0.0 { -1 } else { 1 } }
+        if t == ty { cell.y += if dy < 0.0 { -1 } else { 1 } }
+        if t == tz { cell.z += if dz < 0.0 { -1 } else { 1 } }
+    }
+    false
+}
+
+priv fn viewing(p: Peer, at: Block) -> bool {
+    p.menu.active && (p.menu.anchor == at || p.menu.second == .Some(at))
+}
+
+priv fn check_menu(mut peers: Vec<Peer>, i: u64, w: World) -> bool {
+    if !peers[i].menu.active { return false }
+    let at = peers[i].menu.anchor
+    if block_at(at, w) != peers[i].menu.block {
+        close_block_containers(mut peers, at)
+        return false
+    }
+    let visible = peers[i].view.seen.contains(block_chunk(at))
+    let reachable = menu_reachable(peers[i], w, at)
+    if peers[i].menu.second is .Some(other) {
+        if block_at(other, w) != peers[i].menu.other {
+            close_block_containers(mut peers, other)
+            return false
+        }
+        visible = visible && peers[i].view.seen.contains(block_chunk(other))
+        reachable = reachable || menu_reachable(peers[i], w, other)
+    }
+    if !visible || !reachable {
+        menu_close(mut peers[i], true)
+        leave_container(mut peers, i)
+        return false
+    }
+    true
+}
+
+pub fn open_container(mut peers: Vec<Peer>, i: u64, w: World, at: Block, hand: u32) -> bool {
+    let id = block_at(at, w)
+    if !container_kind(id) || peers[i].crouch && peers[i].slots[peers[i].selected] != 0 { return false }
+    if hand != 0 || peers[i].menu.active || !menu_reachable(peers[i], w, at) || peers[i].menu.actions >= MENU_BUDGET {
+        return true
+    }
+    if !open_chest_parts(mut peers[i], w, at, id) { return true }
+    let first = for p in peers {
+        if viewing(p, at) { break false }
+    } else { true }
+    peers[i].menu.actions += 1
+    peers[i].menu.id = peers[i].menu.id % 100 + 1
+    peers[i].menu.active = true
+    release_pick(mut peers[i])
+    menu_open(mut peers[i])
+    menu_sync(mut peers[i])
+    if first { menu_lids(mut peers, i, true) }
+    true
+}
+
+// A departing viewer never owns an uncommitted item. The last viewer
+// closes the shared lid, including on network disconnect.
+pub fn leave_container(mut peers: Vec<Peer>, i: u64) {
+    if !peers[i].menu.active { return }
+    let at = peers[i].menu.anchor
+    peers[i].menu.active = false
+    release_pick(mut peers[i])
+    for p in peers { if viewing(p, at) { return } }
+    menu_lids(mut peers, i, false)
+}
+
+pub fn close_block_containers(mut peers: Vec<Peer>, at: Block) {
+    // A surviving chest can retain its renderer across a type change.
+    // Close both old lids once before publishing the replacement.
+    for i in 0..peers.len() {
+        if viewing(peers[i], at) && chest_kind(peers[i].menu.block) {
+            menu_lids(mut peers, i, false)
+            break
+        }
+    }
+    for p in mut peers {
+        if viewing(p, at) {
+            menu_close(mut p, true)
+            p.menu.active = false
+            release_pick(mut p)
+        }
+    }
+}
+
+pub fn tick_containers(mut peers: Vec<Peer>, w: World) {
+    for i in 0..peers.len() {
+        peers[i].menu.actions = 0
+        if !check_menu(mut peers, i, w) { continue }
+        if inventory_changed(peers[i]) {
+            release_pick(mut peers[i])
+            menu_sync(mut peers[i])
+        }
+    }
+}

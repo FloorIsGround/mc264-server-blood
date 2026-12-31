@@ -1,0 +1,304 @@
+priv fn load_edits(path: str, cx: i32, cz: i32) -> Option<Vec<Edit>> needs { std.sys.Fs } {
+    let .Some(saved) = load_record(path, cx, cz) else { return .None }
+    let SavedColumn { edits, .. } = move saved
+    .Some(move edits)
+}
+
+priv fn store_edits(path: str, cx: i32, cz: i32, edits: [Edit]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    store_record(path, cx, cz, edits, [])?
+}
+
+test "world manifest keeps its seed and generated chunks create no files" {
+    provide { std.sys.MemFs } {
+        let .Some(meta) = open_world("m.bcw", std.u64.MAX) else { assert false; return }
+        assert meta.seed == std.u64.MAX && !meta.legacy
+        let .Some(same) = open_world("m.bcw", 42) else { assert false; return }
+        assert same.seed == meta.seed
+        let .Some(missing) = load_edits("m.bcw", -10, 9932) else { assert false; return }
+        assert missing.is_empty()
+        store_edits("m.bcw", -10, 9932, [])?
+        assert std.sys.Fs.list("m.bcw.d")?.is_empty()
+        let header = std.sys.Fs.read("m.bcw")?
+        header[6] ^= 1
+        std.sys.Fs.write("m.bcw", header)?
+        assert open_world("m.bcw", 42).is_none()
+        std.sys.Fs.remove("m.bcw")?
+        assert open_world("m.bcw", 42).is_none()
+        assert open_world("second", 2).is_some()
+        std.sys.Fs.remove("second.d")?
+        assert open_world("second", 2).is_none()
+        assert load_edits("second", 1, 2).is_none()
+    }
+}
+
+test "ephemeral storage never accesses the filesystem" {
+    provide { std.sys.MemFs } {
+        let .Some(meta) = open_world("", 191) else { assert false; return }
+        assert meta.seed == 191 && !meta.legacy
+        store_edits("", 0, 0, [Edit { index: 1, value: 1 }])?
+        let .Some(empty) = load_edits("", 0, 0) else { assert false; return }
+        assert empty.is_empty()
+        assert std.sys.Fs.list("/")?.is_empty()
+    }
+}
+
+test "edits keep negative chunk coordinates, section bounds and explicit air" {
+    provide { std.sys.MemFs } {
+        assert open_world("w", 1).is_some()
+        let edits = [
+            Edit { index: 98303, value: (BLOCK_COUNT - 1).to_u16() },
+            Edit { index: 0, value: 1 },
+            Edit { index: 32768, value: 0 },
+        ]
+        store_edits("w", -171, 42, edits)?
+        let .Some(copy) = load_edits("w", -171, 42) else { assert false; return }
+        assert copy.len() == edits.len()
+        for i in 0..copy.len() {
+            assert copy[i].index == edits[i].index && copy[i].value == edits[i].value
+        }
+        let file = "w.d/c.-171.42.bce"
+        let raw = std.sys.Fs.read(file)?
+        let duplicate = [Edit { index: 1, value: 1 }, Edit { index: 1, value: 0 }]
+        assert (try store_edits("w", -171, 42, duplicate)).is_err()
+        assert (try store_edits("w", -171, 42, [Edit { index: 98304, value: 0 }])).is_err()
+        assert std.bytes.eq(raw, std.sys.Fs.read(file)?)
+        assert decode_edits(raw, 171, 42).is_none()
+        store_edits("w", -171, 42, [])?
+        assert !std.sys.Fs.exists(file)?
+        raw[raw.len() - 1] ^= 1
+        std.sys.Fs.write(file, raw)?
+        assert load_edits("w", -171, 42).is_none()
+    }
+}
+
+test "corrupt and oversized chunk data are rejected" {
+    provide { std.sys.MemFs } {
+        assert open_world("world", 5).is_some()
+        let file = "world.d/c.0.0.bce"
+        std.sys.Fs.write(file, Vec.filled<u8>(FILE_LIMIT + 1, 3))?
+        assert load_edits("world", 0, 0).is_none()
+        for word in [1u32, 0, 98304u32 << 8] {
+            let payload = std.bytes.Bytes.new()
+            payload.push_u64_be(0)
+            payload.push_u16_be(1)
+            payload.push_u32_be(0)
+            payload.push_u32_be(0)
+            payload.push_u32_be(word)
+            let raw = std.bytes.of_str("BCE1")
+            let _ = std.compress.deflate.deflate_zlib_level_into(payload, 1, mut raw)
+            assert decode_edits(raw, 0, 0).is_none()
+        }
+    }
+}
+
+test "sidecars, manifests and edit paths reject symbolic links" {
+    provide { std.sys.MemFs } {
+        assert open_world("original", 0).is_some()
+        std.sys.Fs.symlink("original", "link")?
+        assert open_world("link", 50).is_none()
+        std.sys.Fs.symlink("../original", "original.d/c.4.5.bce")?
+        assert load_edits("original", 4, 5).is_none()
+        assert (try store_edits("original", 4, 5, [])).is_err()
+        std.sys.Fs.rename("original.d", "other")?
+        std.sys.Fs.symlink("other", "original.d")?
+        assert open_world("original", 66).is_none()
+        assert load_edits("original", 0, 0).is_none()
+        assert (try store_edits("original", 0, 0, [Edit { index: 0, value: 1 }])).is_err()
+    }
+}
+
+priv fn old_deck() -> Vec<u8> {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("BCW1")
+    raw.resize(12804, 0)
+    for chunk in 0..25 {
+        for i in 0..4 { raw.put_u64_be(4 + 512 * chunk + 8 * i, std.u64.MAX) }
+    }
+    std.bytes.Bytes.into_vec(move raw)
+}
+
+test "legacy bit deck migrates deletions and additions at opposite corners" {
+    provide { std.sys.MemFs } {
+        let old = old_deck()
+        old[4] &= 254
+        old[12803] = 128
+        std.sys.Fs.write("deck", old)?
+        let .Some(meta) = open_world("deck", 77) else { assert false; return }
+        assert meta.legacy && meta.seed == 77
+        assert std.bytes.eq(old, std.sys.Fs.read("deck.legacy.bak")?)
+        assert std.sys.Fs.list("deck.d")?.len() == 2
+        let .Some(a) = load_edits("deck", -2, -2) else { assert false; return }
+        let .Some(b) = load_edits("deck", 2, 2) else { assert false; return }
+        assert a.len() == 1 && a[0].index == 32768 && a[0].value == 0
+        assert b.len() == 1 && b[0].index == 36863 && b[0].value == 1
+        store_edits("deck", 2, 2, [])?
+        let .Some(again) = open_world("deck", 123) else { assert false; return }
+        assert again.legacy && again.seed == 77
+        assert std.sys.Fs.list("deck.d")?.len() == 1
+    }
+}
+
+test "legacy item palette order and every workshop chunk survive migration" {
+    provide { std.sys.MemFs } {
+        let body = std.bytes.Bytes.new()
+        body.push_u16_be(3)
+        body.push_u32_be(1)
+        body.push_u32_be(0)
+        let (item, _, _) = MATERIALS[177]
+        body.push_u32_be(item)
+        for n in 0..25 {
+            body.resize(body.len() + 256, 0)
+            body.resize(body.len() + n, 1)
+            body.push_byte(2)
+            body.resize(body.len() + 3839 - n, 1)
+        }
+        let old = std.bytes.of_str("BCW2")
+        let _ = std.compress.deflate.deflate_zlib_level_into(body, 1, mut old)
+        std.sys.Fs.write("palette", old)?
+        let .Some(meta) = open_world("palette", 4) else { assert false; return }
+        assert meta.legacy
+        assert std.bytes.eq(old, std.sys.Fs.read("palette.legacy.bak")?)
+        for n in 0..25 {
+            let x = (n % 5).to_i32() - 2
+            let z = (n / 5).to_i32() - 2
+            let .Some(edits) = load_edits("palette", x, z) else { assert false; return }
+            assert edits.len() == 1 && edits[0].index == 33024 + n.to_u32()
+            assert edits[0].value == 177
+        }
+        old[old.len() - 1] ^= 1
+        std.sys.Fs.write("bad", old)?
+        assert open_world("bad", 1).is_none()
+        assert !std.sys.Fs.exists("bad.d")? && !std.sys.Fs.exists("bad.legacy.bak")?
+    }
+}
+
+test "interrupted migration verifies existing files and resumes without replacing conflicts" {
+    provide { std.sys.MemFs } {
+        let old = old_deck()
+        old[4] &= 254
+        old[12803] = 128
+        std.sys.Fs.write("old", old)?
+        std.sys.write_text("old.legacy.bak", "prior backup")?
+        assert open_world("old", 7).is_none()
+        assert std.sys.Fs.read_text("old.legacy.bak")? == "prior backup"
+        std.sys.Fs.write("old.legacy.bak", old)?
+        std.sys.Fs.create_dir_mode("old.d", 448)?
+        std.sys.write_text("old.d/c.2.2.bce", "conflict")?
+        assert open_world("old", 7).is_none()
+        assert std.sys.Fs.read_text("old.d/c.2.2.bce")? == "conflict"
+        assert std.bytes.eq(old, std.sys.Fs.read("old")?)
+        assert std.sys.Fs.exists("old.d/c.-2.-2.bce")?
+        std.sys.Fs.remove("old.d/c.2.2.bce")?
+        assert open_world("old", 7).is_some()
+        assert std.sys.Fs.list("old.d")?.len() == 2
+    }
+}
+
+test "a full edited chunk roundtrips every terrain state" {
+    let edits = Vec.with_capacity<Edit>(EDIT_LIMIT)
+    for i in 0..EDIT_LIMIT {
+        edits.push(Edit { index: i.to_u32(), value: (i % BLOCK_COUNT).to_u16() })
+    }
+    let .Some(raw) = encode_edits(0, -77, edits) else { assert false; return }
+    assert raw.len() <= FILE_LIMIT
+    let .Some(copy) = decode_edits(raw, 0, -77) else { assert false; return }
+    assert copy.len() == EDIT_LIMIT
+    for i in 0..copy.len() {
+        assert copy[i].value == (i % BLOCK_COUNT).to_u16()
+        assert copy[i].index == i.to_u32()
+    }
+}
+
+test "unsupported generator and palette identifiers fail closed" {
+    let header = std.bytes.Bytes.new()
+    header.push_str("BCW3")
+    header.push_u16_be(GENERATOR_VERSION + 1)
+    header.push_u64_be(27)
+    header.push_byte(0)
+    let sum = std.hash.crc32(header)
+    header.push_u32_be(sum)
+    assert read_meta(header).is_none()
+    let payload = std.bytes.Bytes.new()
+    payload.push_u64_be(0)
+    payload.push_u16_be(1)
+    payload.push_u32_be(std.u32.MAX)
+    payload.push_u32_be(0)
+    let raw = std.bytes.of_str("BCE1")
+    let _ = std.compress.deflate.deflate_zlib_level_into(payload, 1, mut raw)
+    assert decode_edits(raw, 0, 0).is_none()
+}
+
+test "the original BCE1 and BCW3 bytes survive a BCE2 round trip" {
+    provide { std.sys.MemFs } {
+        // Captured from the original byte-palette writer before widening Edit.
+        let old = b"BCE1\x78\x01\xfb\xff\xff\xff\x5f\x06\x06\x06\x71\x06\x66\x06\x86\x74\x3b\x06\x08\x88\x64\xac\xff\x0f\xa2\x19\x19\x36\x47\x30\x01\x00\xa8\xd6\x07\xa0"
+        let manifest = b"BCW3\x00\x01\x00\x00\x00\x00\x07\x5b\xcd\x15\x00\x70\x14\x12\x76"
+        let file = "world.d/c.-3.23.bce"
+        assert open_world("world", 123456789).is_some()
+        assert std.bytes.eq(std.sys.Fs.read("world")?, manifest)
+        std.sys.Fs.write_durable(file, old, .Stable)?
+        let .Some(edits) = load_edits("world", -3, 23) else { assert false; return }
+        assert edits.len() == 3
+        assert edits[0].index == 98303 && edits[0].value == 177
+        assert edits[1].index == 0 && edits[1].value == 0
+        assert edits[2].index == 45912 && edits[2].value == 180
+
+        edits.push(Edit { index: 1023, value: BLOCK_COUNT.to_u16() })
+        store_edits("world", -3, 23, edits)?
+        let raw = std.sys.Fs.read(file)?
+        assert std.bytes.eq(raw[..4], "BCE2")
+        let payload = std.compress.deflate.inflate_into_exact(raw[4..], 28, 4096)?
+        assert std.bytes.load_u32_be(payload, 0).to_i32() == -3
+        assert std.bytes.load_u32_be(payload, 4) == 23
+        for i in 0..edits.len() {
+            assert std.bytes.load_u24_be(payload, 8 + i * 5) == edits[i].index
+            assert std.bytes.load_u16_be(payload, 11 + i * 5).to_u32() == raw_state(edits[i].value)
+        }
+        let .Some(copy) = load_edits("world", -3, 23) else { assert false; return }
+        assert copy.len() == 4 && copy[3].value.to_u64() == BLOCK_COUNT
+        store_edits("world", -3, 23, copy.view_of()[..3])?
+        assert std.bytes.eq(std.sys.Fs.read(file)?, old)
+        assert std.bytes.eq(std.sys.Fs.read("world")?, manifest)
+    }
+}
+
+test "BCE2 fills a whole column and roundtrips all protocol states" {
+    assert STATE_COUNT == 37840
+    let edits = Vec.with_capacity<Edit>(EDIT_LIMIT)
+    for i in 0..EDIT_LIMIT {
+        edits.push(Edit { index: i.to_u32(), value: (i % STATE_COUNT).to_u16() })
+    }
+    let .Some(raw) = encode_edits(-1, -30, edits) else { assert false; return }
+    assert raw.len() <= FILE_LIMIT && std.bytes.eq(raw[..4], "BCE2")
+    let .Some(copy) = decode_edits(raw, -1, -30) else { assert false; return }
+    assert copy.len() == EDIT_LIMIT
+    for i in 0..copy.len() {
+        assert copy[i].value == edits[i].value && copy[i].index == edits[i].index
+    }
+    edits.push(Edit { index: 0, value: 0 })
+    assert encode_edits(-1, -30, edits).is_none()
+}
+
+test "BCE2 rejects duplicate cells, bad IDs, truncated entries and extra records" {
+    let valid = Edit { index: 8, value: 257 }
+    assert encode_edits(0, 0, [valid, valid]).is_none()
+    assert encode_edits(0, 0, [Edit { index: 98304, value: 257 }]).is_none()
+    assert encode_edits(0, 0, [Edit { index: 0, value: STATE_COUNT.to_u16() }]).is_none()
+    for kind in 0..6 {
+        let body = std.bytes.Bytes.new()
+        body.push_u64_be(0)
+        if kind > 0 {
+            body.push_u24_be(if kind == 1 { 98304 } else { 8 })
+            body.push_u16_be(if kind == 2 { STATE_COUNT.to_u16() } else { 0 })
+            if kind == 3 {
+                body.push_u24_be(8)
+                body.push_u16_be(1)
+            }
+            if kind == 4 { body.push_byte(0) }
+            if kind == 5 { body.resize(8 + 5 * (EDIT_LIMIT + 1), 0) }
+        }
+        let raw = std.bytes.of_str("BCE2")
+        let _ = std.compress.deflate.deflate_zlib_level_into(body, 1, mut raw)
+        assert decode_edits(raw, 0, 0).is_none()
+    }
+}

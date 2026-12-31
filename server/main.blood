@@ -1,0 +1,353 @@
+// The listener, shutdown signal and up to 14 peers fit one poll batch.
+// Walk backwards so a removed socket can be replaced with the last socket.
+priv fn receive(fd: std.os.Fd, mut input: std.bytes.Bytes, mut peers: Vec<Peer>,
+                i: u64, mut w: World, config: std.bytes.Bytes, now: u64) -> bool
+    needs { std.sys.Net, std.sys.Random, std.sys.Stdio } {
+    let n = std.sys.Net.recv_upto(fd, mut input, 8192) catch {
+        std.sys.IoError { kind, .. } => return kind is .WouldBlock
+    }
+    if n == 0 { return false }
+    let scratch: Vec<u8> = []
+    let start: u64 = 0
+    while start < input.len() {
+        let prefix: u64 = 0
+        let size = next_frame(input.view_of()[start..], mut prefix)
+        if size < 0 { return false }
+        if size == 0 { break }
+        start += prefix
+        let end = start + size.to_u64()
+        peers[i].packets += 1
+        if peers[i].packets > 256 { return false }
+        let before = peers[i].phase
+        let raw = input.view_range(start, end)
+        let body = if before is .Packs | .Ready | .Play {
+            let .Some(data) = read_session_packet(raw, mut scratch) else { return false }
+            data
+        } else { raw }
+        peers[i].decoded += body.len()
+        if peers[i].decoded > 131072 { return false }
+        if !dispatch(mut peers, i, mut w, config, body, now) {
+            std.sys.Stdio.eprintln("Rejected packet on connection ${peers[i].id}, first byte ${body[0]}")
+            return false
+        }
+        if peers[i].phase != before && peers[i].phase == .Play {
+            std.sys.Stdio.eprintln("Connection ${peers[i].id} entered play")
+        }
+        if before == .Play && body[0] == 44 && body.len() == 1 {
+            std.sys.Stdio.eprintln("Connection ${peers[i].id} loaded world")
+        }
+        if peers[i].out.len() > MAX_QUEUE { return false }
+        start = end
+        if peers[i].phase == .Closing { break }
+    }
+    input.consume(start)
+    true
+}
+
+priv fn flush(fd: std.os.Fd, mut p: Peer) -> bool needs { std.sys.Net } {
+    if p.out.len() > MAX_QUEUE { return false }
+    if !p.out.is_empty() {
+        let n = std.sys.Net.send_from(fd, p.out, 0) catch {
+            std.sys.IoError { kind, .. } => return kind is .WouldBlock
+        }
+        if n == 0 { return false }
+        p.out.consume(n)
+    }
+    p.phase != .Closing || !p.out.is_empty()
+}
+
+priv fn tick(mut peers: Vec<Peer>, now: u64, age: u64, daytime: u64) {
+    for p in mut peers {
+        p.packets = 0
+        p.decoded = 0
+        p.edits = 0
+        if p.phase == .Play && age % 20 == 0 { send_time(mut p.out, age, daytime) }
+        if p.phase == .Play && p.ping == 0 && now >= p.next_ping {
+            let b = packet(46)
+            p.ping = now
+            b.push_u64_be(now)
+            session_frame(mut p.out, b)
+        }
+    }
+}
+
+priv fn millis() -> u64 { std.perf.now_ns() / 1000000 }
+
+priv fn serve(listener: std.os.Fd, mut w: World, count: u64)
+    needs { std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Stdio, std.sys.Signals, std.os.Libc, std.sys.Threads }
+    fails { std.sys.IoError, std.os.Errno } {
+    let stop = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term])?
+    defer { std.sys.Signals.close(move stop) ?? () }
+    let .Some(stop_fd) = std.sys.Signals.poll_fd(stop) else {
+        fail std.os.Errno { code: std.os.ENOSYS }
+    }
+    std.sys.Stdio.eprintln("Seed ${w.meta.seed}, radius ${w.radius}, $count terrain workers")
+    run_workers(listener, stop_fd, mut w, count)?
+    std.sys.Stdio.eprintln("Clean shutdown")
+}
+
+pub fn run_network(listener: std.os.Fd, stop_fd: std.os.BorrowedFd, mut w: World,
+                   jobs: std.sync.Channel<Work>, results: std.sync.Channel<Completion>)
+    needs { std.sys.Net, std.sys.Random, std.sys.Stdio, std.os.Libc }
+    fails { std.os.Errno, std.NotFound } {
+    let sockets = Vec.new_linear<std.os.Fd>()
+    defer Vec.drain_with<std.os.Fd>(move sockets) { move fd => std.sys.Net.close_quiet(move fd) }
+    let peers: Vec<Peer> = []
+    let inputs: Vec<std.bytes.Bytes> = []
+    let config = std.bytes.Bytes.new()
+    let registries = std.bytes.Bytes.new()
+    configure(mut registries)
+    compress_batch(mut config, registries)
+    let next = millis() + 50
+    let refill: u64 = 0
+    let serial: u32 = 0
+    std.sys.Stdio.eprintln("Ready")
+    loop {
+        let batch = std.os.poll_batch_fd(listener.borrow(), std.os.POLLIN)
+        batch.items[1] = std.os.PollFd.new(stop_fd, std.os.POLLIN)
+        let count = peers.len()
+        for i in 0..count {
+            let events = if peers[i].out.is_empty() { std.os.POLLIN } else { std.os.POLLIN | std.os.POLLOUT }
+            batch.items[i + 2] = std.os.PollFd.new(sockets.view_linear()[i].borrow(), events)
+        }
+        let start = millis()
+        let idle = count == 0 && w.dirty == 0 && !w.profiles.dirty && w.pending == 0 && w.retired.is_empty() &&
+            w.chunks.len() <= 1 && !blocks_pending(w)
+        let due = if w.pending > 0 { std.num.min(refill, next) } else { next }
+        let timeout = if idle { -1i32 } else if due <= start { 0 } else { (due - start).to_i32() }
+        let _ = std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(count + 2), timeout) catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR { continue }
+                fail std.os.Errno { code }
+            }
+        }
+        if batch.items[1].revents != 0 {
+            remember_all(mut w, peers)
+            return
+        }
+        let now = millis()
+        let trace = w.trace
+        let begin = if trace { std.perf.now_ns() } else { 0 }
+        let event = begin
+        let freed = begin
+        let edges = begin
+        let published = begin
+        let queued = begin
+        let prior_evictions = w.evicted
+        let late = if now > due && !idle { now - due } else { 0 }
+        // Refill the CPU queue between simulation ticks during exploration.
+        // When there is no player or pending work, poll sleeps indefinitely.
+        if now >= next || w.pending > 0 && now >= refill {
+            let step = now >= next
+            if w.pending > 0 { drain_completions(mut w, results, now) }
+            if trace { event = std.perf.now_ns() }
+            if step {
+                let active = count_online(peers) > 0
+                if active { advance_time(mut w) }
+                tick(mut peers, now, w.age, w.daytime)
+                sample_ticks(mut w.timing, now, active)
+                search_tick(mut w, mut peers, jobs)
+                if active && w.age % 600 == 0 { remember_all(mut w, peers) }
+                queue_profiles(mut w, jobs, now)
+                prepare_views(mut w, mut peers)
+                if active { tick_controls(mut w, mut peers) }
+                if blocks_pending(w) { tick_blocks(mut w, mut peers) }
+                if active { tick_farms(mut w, mut peers) }
+                if w.sweep || !w.unavailable.is_empty() { evict(mut w, peers, now) }
+                if trace { freed = std.perf.now_ns() }
+                check_edges(mut w)
+                if trace { edges = std.perf.now_ns() }
+                queue_saves(mut w, jobs, now)
+                queue_rebuilds(mut w, jobs)
+                deliver_chunks(mut w, mut peers, now)
+                deliver_lights(mut w, mut peers)
+                sync_movement(mut peers)
+                tick_entities(mut w, mut peers)
+                tick_containers(mut peers, w)
+                if trace { published = std.perf.now_ns() }
+                next = if now >= next + 50 { now + 50 } else { next + 50 }
+            }
+            if !step {
+                freed = event
+                edges = event
+                published = event
+                queue_saves(mut w, jobs, now)
+            }
+            queue_releases(mut w, jobs)
+            queue_views(mut w, peers, jobs)
+            queue_lights(mut w, jobs, w.work_limit)
+            if trace { queued = std.perf.now_ns() }
+            refill = now + 12
+        }
+        let changed_views = false
+        let i = count
+        while i > 0 {
+            i -= 1
+            let events = batch.items[i + 2].revents
+            let errors = std.os.POLLERR | std.os.POLLHUP | 32i16 // POLLNVAL
+            let alive = now < peers[i].deadline && (events & errors) == 0
+            if alive && (events & std.os.POLLIN) != 0 && peers[i].phase != .Closing {
+                alive = receive(sockets.view_linear()[i], mut inputs[i], mut peers, i, mut w, config, now)
+                // Start the leading strip immediately on a boundary crossing.
+                // The next tick can deliver it without a full tick of queue delay.
+                if alive && prepare_view(mut w, mut peers[i]) { changed_views = true }
+            }
+            if alive { alive = flush(sockets.view_linear()[i], mut peers[i]) }
+            if !alive {
+                if peers[i].phase == .Play { std.sys.Stdio.eprintln("Connection ${peers[i].id} left play") }
+                if peers[i].phase == .Play { w.sweep = true }
+                remember_player(mut w, peers[i])
+                leave_world(mut peers, i)
+                let fd = sockets.swap_remove(i)?
+                std.sys.Net.close_quiet(move fd)
+                let _ = peers.swap_remove(i)?
+                let _ = inputs.swap_remove(i)?
+            }
+        }
+        if changed_views {
+            queue_views(mut w, peers, jobs)
+        }
+        if peers.is_empty() {
+            sample_ticks(mut w.timing, now, false)
+        }
+        if trace {
+            let end = std.perf.now_ns()
+            let elapsed = (end - begin) / 1000
+            let removed = w.evicted - prior_evictions
+            if elapsed >= 8000 || late >= 8 || removed >= 100 {
+                std.sys.Stdio.eprintln("stream_us tick=${w.age} late_ms=$late total=$elapsed completed=${(event - begin) / 1000} evict=${(freed - event) / 1000} edges=${(edges - freed) / 1000} publish=${(published - edges) / 1000} queue=${(queued - published) / 1000} net=${(end - queued) / 1000} removed=$removed resident=${w.chunks.len()}")
+            }
+        }
+        if (batch.items[0].revents & std.os.POLLIN) != 0 {
+            let fd = std.sys.Net.accept_nonblocking(listener) catch {
+                std.sys.IoError { .. } => continue
+            }
+            if peers.len() >= 14 {
+                std.sys.Net.close_quiet(move fd)
+            } else {
+                serial = if serial >= 1073741823 { 1 } else { serial + 1 }
+                sockets.push_linear(move fd)
+                peers.push(new_peer(serial, now))
+                inputs.push(std.bytes.Bytes.new())
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+    provide { std.sys.Host, std.os.Libc, std.sys.Threads.Live } {
+        let args = std.os.args()
+        let importing = !args.is_empty() && args[0] == "--import-overworld"
+        let help = !args.is_empty() && args[0] == "--help"
+        if help || importing && args.len() != 3 || !importing && args.len() > 2 {
+            std.sys.Stdio.eprintln("Usage: bam [127.0.0.1:25565] [world-file]")
+            std.sys.Stdio.eprintln("       bam --import-overworld REGION-DIR NEW-WORLD")
+            return if help { 0 } else { 2 }
+        }
+        let addr = if args.is_empty() { "127.0.0.1:25565" } else { args[0].clone() }
+        let path = if args.len() < 2 { "" } else { args[1].clone() }
+        let source = std.sys.Env.var("BLOOD_ANVIL_REGION") ?? ""
+        if !importing && source != "" && path != "" {
+            std.sys.Stdio.eprintln("Anvil preview requires an in-memory session. Omit the world file.")
+            return 2
+        }
+        let seed_arg = std.sys.Env.var("BLOOD_SEED") ?? "$DEFAULT_SEED"
+        let .Some(seed) = read_seed(seed_arg) else {
+            std.sys.Stdio.eprintln("BLOOD_SEED must be a 64-bit integer")
+            return 2
+        }
+        let count = std.num.parse_u64(std.sys.Env.var("BLOOD_THREADS") ?? "4") ?? 0
+        let radius = std.num.parse_u64(std.sys.Env.var("BLOOD_VIEW_DISTANCE") ?? "$DEFAULT_RADIUS") ?? 0
+        if count < 1 || count > 4 || radius < 2 || radius > MAX_RADIUS.to_u64() {
+            std.sys.Stdio.eprintln("BLOOD_THREADS must be 1..4 and BLOOD_VIEW_DISTANCE must be 2..$MAX_RADIUS")
+            return 2
+        }
+        if importing {
+            import_overworld(args[1], args[2], seed, count) catch {
+                std.sys.IoError { path: problem, .. } => {
+                    std.sys.Stdio.eprintln("Cannot import $problem. Use an offline 26.4.1 world and a new output path.")
+                    return 1
+                }
+            }
+            return 0
+        }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.parse(addr)?, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let .Some(meta) = open_world(path, seed) else {
+            std.sys.Stdio.eprintln("Cannot open world. Check the manifest, sidecar and permissions.")
+            return 1
+        }
+        let w = new_world(meta, path, radius.to_i32())
+        open_base(mut w) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("Cannot read imported terrain index. Keeping the save intact.")
+                return 1
+            }
+        }
+        if !load_clock(mut w) {
+            std.sys.Stdio.eprintln("Cannot read world clock. Keeping the save intact.")
+            return 1
+        }
+        if !load_profiles(mut w) {
+            std.sys.Stdio.eprintln("Cannot read player records. Keeping the save intact.")
+            return 1
+        }
+        if !load_animals(mut w) {
+            std.sys.Stdio.eprintln("Cannot read summoned animals. Keeping the save intact.")
+            return 1
+        }
+        w.trace = std.sys.Env.var("BLOOD_TRACE_STREAM") == .Some("1")
+        let .Some(changes) = load_record(path, 0, 0) else {
+            std.sys.Stdio.eprintln("Cannot read spawn edits. Refusing to replace them.")
+            return 1
+        }
+        if source != "" {
+            let .Ok(.Some(base)) = try read_anvil(source, 0, 0) else {
+                std.sys.Stdio.eprintln("Cannot open a complete 26.4.1 Overworld chunk at 0,0 in BLOOD_ANVIL_REGION.")
+                return 1
+            }
+            let AnvilColumn { cells, biomes } = move base
+            let encoder = new_compressor()
+            w.region_path = move source
+            w.chunks.insert(ORIGIN, region_column(ORIGIN, move cells, move biomes, [], mut encoder))
+        } else {
+            let SavedColumn { edits, tiles } = move changes
+            let column = if w.base.lookup(ORIGIN) is .Some(record) {
+                let .Ok(data) = try read_base(path, record) else {
+                    std.sys.Stdio.eprintln("Cannot read imported spawn terrain. Keeping the save intact.")
+                    return 1
+                }
+                let AnvilColumn { cells, biomes } = move data
+                let encoder = new_compressor()
+                region_column(ORIGIN, move cells, move biomes, edits, mut encoder)
+            } else { create_column(meta, ORIGIN, edits) }
+            let .Some(origin) = attach_tiles(move column, move tiles) else {
+                std.sys.Stdio.eprintln("Invalid block entity data at spawn. Keeping the source intact.")
+                return 1
+            }
+            w.chunks.insert(ORIGIN, move origin)
+        }
+        register_farm(mut w, ORIGIN)
+        w.generated = 1
+        let port = std.sys.Net.local_port(listener)?
+        std.sys.Stdio.eprintln("$BRAND $VERSION protocol $PROTOCOL listening on $addr (port $port), offline LAN mode")
+        serve(listener, mut w, count)?
+        0
+    }
+}
+
+priv fn read_seed(text: str) -> Option<u64> {
+    if text.starts_with("-") {
+        let n = std.num.parse_i64(text) catch {
+            std.Malformed { .. } => return .None
+            std.Overflow => return .None
+        }
+        return .Some(n.cast_unsigned())
+    }
+    let n = std.num.parse_u64(text) catch {
+        std.Malformed { .. } => return .None
+        std.Overflow => return .None
+    }
+    .Some(n)
+}

@@ -1,0 +1,295 @@
+// Per-player delivery state is separate from the shared world cache.
+// A chunk remains resident while any player needs it, or a save is pending.
+pub struct View {
+    pub center: ChunkPos = ORIGIN
+    pub radius: i32 = -1
+    pub requested: i32 = MAX_RADIUS
+    pub skin: u8 = 127
+    pub arm: u8 = 1
+    pub seen: Set<ChunkPos>
+    pub lights: Set<ChunkPos>
+    pub signs: Set<u64> = Set.new()
+    pub missing: Vec<ChunkPos> = []
+    pub rate: f32 = 9.0
+    pub credit: f32 = 0.0
+    pub unacked: u32 = 0
+    pub acked: bool = false
+    pub last_batch: u64 = 0
+    pub unloaded: u64 = 0
+}
+
+pub fn new_view() -> View { View { seen: Set.new(), lights: Set.new() } }
+
+pub fn client_settings(mut v: View, mut r: std.bytes.Reader) -> bool {
+    if get_text(mut r, 48).is_none() { return false }
+    let .Some(distance) = r.i8() else { return false }
+    if get_var(mut r).is_none() || r.bool().is_none() { return false }
+    let .Some(skin) = r.u8() else { return false }
+    let .Some(hand) = get_var(mut r) else { return false }
+    if hand > 1 || r.bool().is_none() || r.bool().is_none() || get_var(mut r).is_none() || !r.is_empty() { return false }
+    v.skin = skin
+    v.arm = hand.to_u8()
+    v.requested = std.num.clamp(distance.to_i32(), 2, MAX_RADIUS)
+    true
+}
+
+pub fn batch_feedback(mut v: View, mut r: std.bytes.Reader) -> bool {
+    let .Some(bits) = r.u32_be() else { return false }
+    if !r.is_empty() { return false }
+    if v.unacked > 0 {
+        v.unacked -= 1
+        v.acked = true
+        let rate = std.f32.from_bits(bits)
+        if rate.is_finite() {
+            v.rate = std.num.clamp(rate, 0.01, 32.0)
+            v.credit = std.num.min(v.credit, v.rate)
+        }
+    }
+    true
+}
+
+// A slow renderer may request less than one column per tick. Do not
+// accumulate a large burst while the next columns are still being built.
+pub fn batch_budget(mut v: View) -> u64 {
+    v.credit = std.num.min(std.num.max(1.0, v.rate), v.credit + v.rate)
+    v.credit.to_u64()
+}
+
+pub fn pose_chunk(p: Pose) -> ChunkPos { chunk_of(p.x.floor().to_i32(), p.z.floor().to_i32()) }
+
+// The 779 client keeps a margin around its requested render distance.
+// Measure the open disk from the edge of the central five-by-five area.
+// Reject distant points before squaring so far teleports cannot overflow.
+pub fn tracked(center: ChunkPos, radius: i32, pos: ChunkPos) -> bool {
+    let dx = (center.x - pos.x).abs()
+    let dz = (center.z - pos.z).abs()
+    if dx > radius + 1 || dz > radius + 1 || radius < 2 { return false }
+    let x = std.num.max(0, dx - 2)
+    let z = std.num.max(0, dz - 2)
+    x * x + z * z < radius * radius
+}
+
+pub fn includes(v: View, pos: ChunkPos) -> bool {
+    tracked(v.center, v.radius, pos)
+}
+
+priv fn forget(mut out: std.bytes.Bytes, pos: ChunkPos) {
+    let b = packet(39)
+    b.push_u32_be(pos.z.cast_unsigned())
+    b.push_u32_be(pos.x.cast_unsigned())
+    session_frame(mut out, b)
+}
+
+priv fn distance_sq(center: ChunkPos, pos: ChunkPos) -> i32 {
+    let x = pos.x - center.x
+    let z = pos.z - center.z
+    x * x + z * z
+}
+
+priv fn order_window(mut v: View) {
+    let center = v.center
+    let extent = v.radius + 1
+    v.missing.clear()
+    for iz in 0..=(2 * extent).to_u64() {
+        let z = center.z + iz.to_i32() - extent
+        for ix in 0..=(2 * extent).to_u64() {
+            let pos = ChunkPos { x: center.x + ix.to_i32() - extent, z }
+            if includes(v, pos) && !v.seen.contains(pos) { v.missing.push(pos) }
+        }
+    }
+    v.missing.sort_by { a, b => distance_sq(center, a).cmp(distance_sq(center, b)) }
+}
+
+pub fn shift_window(mut v: View, mut out: std.bytes.Bytes, center: ChunkPos, limit: i32) -> u64 {
+    let radius = std.num.min(v.requested, limit)
+    if center == v.center && radius == v.radius { return 0 }
+    let old = v.radius
+    let dropped: Vec<ChunkPos> = []
+    for pos in v.seen.items_view() {
+        if !tracked(center, radius, pos) { dropped.push(pos) }
+    }
+    // The client checks the old bounds when processing a forget packet.
+    // Forget first, especially when teleporting to a disjoint window.
+    for pos in dropped {
+        forget(mut out, pos)
+        let _ = v.seen.remove(pos)
+        let _ = v.lights.remove(pos)
+    }
+    if !v.signs.is_empty() {
+        v.signs.retain { key => tracked(center, radius, block_chunk(unpack(key))) }
+    }
+    v.unloaded += dropped.len()
+    if center != v.center || old < 0 {
+        let b = packet(97)
+        put_var(mut b, center.x.cast_unsigned())
+        put_var(mut b, center.z.cast_unsigned())
+        session_frame(mut out, b)
+    }
+    v.radius = radius
+    v.center = center
+    order_window(mut v)
+    dropped.len()
+}
+
+pub fn prepare_view(mut w: World, mut p: Peer) -> bool {
+    if p.phase != .Play { return false }
+    let target = if p.travel is .Some(dest) { block_chunk(dest) } else { pose_chunk(p.pose) }
+    if p.view.center == target && p.view.radius == std.num.min(p.view.requested, w.radius) { return false }
+    w.sweep = true
+    let changes = std.bytes.Bytes.new()
+    w.forgotten += shift_window(mut p.view, mut changes, target, w.radius)
+    p.out.push_bytes(changes)
+    true
+}
+
+pub fn prepare_views(mut w: World, mut peers: Vec<Peer>) {
+    for p in mut peers { let _ = prepare_view(mut w, mut p) }
+}
+
+priv fn wanted(peers: Vec<Peer>, pos: ChunkPos) -> bool {
+    if pos == ORIGIN { return true }
+    for p in peers {
+        if p.phase == .Play && includes(p.view, pos) { return true }
+    }
+    false
+}
+
+pub fn evict(mut w: World, peers: Vec<Peer>, now: u64) {
+    w.sweep = false
+    let remove: Vec<ChunkPos> = []
+    for c in w.chunks.values_view() {
+        if c.version == c.saved && !c.writing && !c.encoding && !wanted(peers, c.pos) &&
+            !blocks_in_chunk(w, c.pos) { remove.push(c.pos) }
+    }
+    // Unpublish every old column immediately. Releasing thousands of
+    // allocations on this thread can otherwise block a full server tick.
+    let defer_release = remove.len() > 16
+    for pos in remove {
+        let .Some(old) = w.chunks.remove(pos) else { continue }
+        remove_farm(mut w, pos)
+        if defer_release { w.retired.push(move old) }
+        let _ = w.relights.remove(pos)
+        let _ = w.rebuilds.remove(pos)
+        let _ = w.borders.insert(pos)
+    }
+    w.evicted += remove.len()
+    w.unavailable.retain { _, until => now < until }
+}
+
+// Give each waiting player a share of this round, rotating who goes first.
+// A shared view never submits a second job for the same coordinates.
+pub fn queue_views(mut w: World, peers: Vec<Peer>, jobs: std.sync.Channel<Work>) {
+    if peers.is_empty() { return }
+    for p in peers {
+        if p.phase == .Play && !p.view.seen.contains(p.view.center) && p.view.radius >= 0 {
+            let _ = request_column(mut w, jobs, p.view.center)
+        }
+    }
+    // Reserve opportunities for edge lighting even while new views are
+    // continuously arriving. Queueing every visible chunk would starve edits.
+    let allowance = std.num.min(w.work_limit, w.pending + std.num.max(1, w.work_limit / 5))
+    queue_lights(mut w, jobs, allowance)
+    if w.pending >= w.work_limit { return }
+    let left: u64 = 0
+    for p in peers {
+        if p.phase == .Play && !p.view.missing.is_empty() { left += 1 }
+    }
+    if left == 0 { return }
+    for n in 0..peers.len() {
+        let i = (n + w.first_peer) % peers.len()
+        if peers[i].phase != .Play || peers[i].view.missing.is_empty() { continue }
+        let quota = (w.work_limit - w.pending + left - 1) / left
+        left -= 1
+        if peers[i].out.len() > MAX_QUEUE / 2 { continue }
+        let submitted: u64 = 0
+        for pos in peers[i].view.missing {
+            if request_column(mut w, jobs, pos) { submitted += 1 }
+            if submitted >= quota || w.pending >= w.work_limit { break }
+        }
+        if w.pending >= w.work_limit { break }
+    }
+    w.first_peer = (w.first_peer + 1) % peers.len()
+}
+
+priv fn center_ready(w: World, pos: ChunkPos) -> bool {
+    let .Some(c) = w.chunks.get_view(pos) else { return false }
+    !c.frame_bytes.is_empty()
+}
+
+priv fn send_batch(mut p: Peer, w: World, now: u64) -> u64 {
+    if p.view.missing.is_empty() || p.out.len() > MAX_QUEUE / 4 { return 0 }
+    if p.view.unacked >= (if p.view.acked { 3 } else { 1 }) {
+        // A client may have discarded a batch during a loading screen.
+        if now < p.view.last_batch + 2500 { return 0 }
+        p.view.unacked = 0
+    }
+    if !p.view.seen.contains(p.view.center) && !center_ready(w, p.view.center) { return 0 }
+    let budget = batch_budget(mut p.view)
+    if budget == 0 { return 0 }
+    let start = p.out.len()
+    let sent: u64 = 0
+    for pos in p.view.missing {
+        // Permit a full 32-column tick on a responsive LAN connection,
+        // still bounded by client feedback, pending batches and MAX_QUEUE.
+        if sent >= budget || p.out.len() - start >= 224 * 1024 { break }
+        let .Some(c) = w.chunks.get_view(pos) else { continue }
+        if c.frame_bytes.is_empty() { continue }
+        if p.out.len() + c.frame_bytes.len() + 32 > MAX_QUEUE { break }
+        if sent == 0 {
+            let begin = packet(13)
+            session_frame(mut p.out, begin)
+        }
+        p.out.push_bytes(c.frame_bytes)
+        let _ = p.view.seen.insert(pos)
+        if !c.correction.is_empty() { let _ = p.view.lights.insert(pos) }
+        for tile in c.tiles {
+            if tile.kind == TILE_SIGN {
+                let target = tile_position(pos, tile.index)
+                let _ = p.view.signs.insert(pack(target))
+            }
+        }
+        sent += 1
+    }
+    if sent != 0 {
+        let end = packet(12)
+        put_var(mut end, sent.to_u32())
+        session_frame(mut p.out, end)
+        p.view.unacked += 1
+        p.view.last_batch = now
+        p.view.credit -= sent.to_f32()
+        remove_sent(mut p.view.missing, p.view.seen)
+    }
+    sent
+}
+
+priv fn remove_sent(mut missing: Vec<ChunkPos>, seen: Set<ChunkPos>) {
+    missing.retain { pos => !seen.contains(pos) }
+}
+
+pub fn deliver_chunks(mut w: World, mut peers: Vec<Peer>, now: u64) {
+    let sent: u64 = 0
+    for p in mut peers {
+        if p.phase != .Play { continue }
+        if w.unavailable.contains(p.view.center) {
+            if !p.waiting {
+                message(mut p.out, "Could not read the destination. Returning to spawn.")
+                spawn(mut p, w)
+                w.sweep = true
+                let changes = std.bytes.Bytes.new()
+                w.forgotten += shift_window(mut p.view, mut changes, ORIGIN, w.radius)
+                p.out.push_bytes(changes)
+            }
+            continue
+        }
+        if p.travel is .Some(dest) {
+            if !center_ready(w, p.view.center) { continue }
+            let y = if dest.y > MAX_Y { landing_height(w, dest.x, dest.z) } else { dest.y }
+            if p.scenic {
+                teleport_exact(mut p, arrival_view(w, dest, y))
+            } else { teleport(mut p, dest.x, y, dest.z) }
+        }
+        sent += send_batch(mut p, w, now)
+        send_visible_signs(mut p, w)
+    }
+    w.sent += sent
+}

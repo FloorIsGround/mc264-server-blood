@@ -1,0 +1,60 @@
+namespace xb_server
+
+priv fn mock_prepared(x: i32, value: u8) -> SaveJobResultItem {
+    let pos = xb_math.ChunkPos.new(x, -3)
+    SaveJobResultItem {
+        pos,
+        result: .Ok(xb_anvil.PrecompressedRegionEntry {
+            pos, payload: [value], timestamp: 12u32, codec: xb_anvil.CODEC_NONE,
+        }),
+    }
+}
+
+test "a single save task prepares two signed regions, preserves redirty and accepts only its own sequence" {
+    provide { std.sys.MemFs() } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let store = xb_anvil.AnvilWorldStore.open("/save_images")?
+        let dir = store.region_dir.clone()
+        let opts = store.options
+        srv.anvil = .Some(move store)
+        let a = xb_math.ChunkPos.new(-1, -3)
+        let b = xb_math.ChunkPos.new(0, -3)
+        let c = xb_math.ChunkPos.new(-2, -3)
+        for pos in [a, b, c] {
+            srv.tickets.mark_loaded(pos, true)
+            assert srv.tickets.begin_flush(pos)
+            srv.save_work.inflight_positions.push(pos)
+        }
+        srv.tickets.mark_dirty(b)
+        srv.save_work.outstanding_seq = .Some(9)
+        srv.save_work.active_seq = 9
+        let items: Vec<SaveJobResultItem> = [mock_prepared(-1, 33), mock_prepared(0, 77), mock_prepared(-2, 44)]
+        let staged: Vec<xb_anvil.PendingRegion> = []
+        let ready = stage_job_regions(dir, items.view_of(), opts, 32i64, 9, mut staged)?
+        assert ready && staged.len() == 2
+        assert xb_anvil.read_region_payload(dir, a)?.is_none()
+        handle_save_result(mut srv, SaveJobResult { seq: 9, items: move items, staged: move staged })
+        assert srv.tickets.phase_of(a) == .LoadedClean
+        assert srv.tickets.phase_of(b) == .LoadedDirty
+        assert srv.tickets.phase_of(c) == .LoadedClean
+        assert srv.save_work.images == 2 && srv.save_work.staged_chunks == 3
+        assert srv.save_work.failed == 0 && srv.save_work.direct_chunks == 0
+        let .Some(saved) = xb_anvil.read_region_payload(dir, b)? else { assert false; return }
+        assert saved.payload[0] == 77
+        assert srv.tickets.begin_flush(b)
+        srv.save_work.inflight_positions.push(b)
+        srv.save_work.outstanding_seq = .Some(10)
+        srv.save_work.active_seq = 10
+        let next: Vec<SaveJobResultItem> = [mock_prepared(0, 11)]
+        let tmp: Vec<xb_anvil.PendingRegion> = []
+        assert stage_job_regions(dir, next.view_of(), opts, 32, 10, mut tmp)?
+        cancel_save_work(mut srv)
+        handle_save_result(mut srv, SaveJobResult { seq: 10, items: move next, staged: move tmp })
+        let .Some(after) = xb_anvil.read_region_payload(dir, b)? else { assert false; return }
+        assert after.payload[0] == 77 && srv.tickets.phase_of(b) == .LoadedDirty
+        let again: Vec<SaveJobResultItem> = [mock_prepared(0, 88)]
+        let scratch: Vec<xb_anvil.PendingRegion> = []
+        assert stage_job_regions(dir, again.view_of(), opts, 32, 10, mut scratch)?
+        xb_anvil.discard_pending_regions(scratch.view_of())
+    }
+}

@@ -1,0 +1,91 @@
+/// Ordinary melee from a living mob. The source stays attached to the hit
+/// through mitigation, durability, death credit and the client damage event.
+namespace xb_server
+
+priv fn mob_strike_player(
+    mut srv: ServerState, attacker: u32, target: i32, base: f32,
+) -> bool needs { xb_net.NetTransport } {
+    if !std.f32.is_finite(base) || base <= 0.0f32 { return false }
+    let eid = attacker.cast_signed()
+    if s8_entity_dim_u8(srv, eid) != s8_entity_dim_u8(srv, target) { return false }
+    let .Some((x, y, z)) = srv.stage8.mobs.pos_of(attacker) else { return false }
+    let damage = mob_damage_by_difficulty(base, srv.stage8.difficulty)
+    if damage <= 0.0f32 { return false }
+    s8_apply_mob_damage_to_player_ex(
+        mut srv, target, damage, .MobAttack, eid, .Some(xb_proto.WireVec3 { x, y, z }),
+        false, false, "was slain by a mob",
+    )
+}
+
+priv fn mob_damage_by_difficulty(base: f32, difficulty: u8) -> f32 {
+    match difficulty {
+        0u8 => 0.0f32,
+        1u8 => std.f32.min(base, 1.0f32 + base * 0.5f32),
+        3u8 => base * 1.5f32,
+        _ => base,
+    }
+}
+
+priv fn mob_disables_shield(srv: ServerState, attacker: i32) -> bool {
+    let .Some(extra) = srv.stage8.mob_nbt_extra.get_view(attacker.cast_unsigned()) else { return false }
+    let .Some(eq) = extra.get_compound("equipment") else { return false }
+    let .Some(hand) = eq.get_compound("mainhand") else { return false }
+    if hand.get_compound("components") is .Some(patch) {
+        if patch.get_compound("minecraft:weapon") is .Some(weapon) {
+            return component_f64(weapon, "disable_blocking_for_seconds", 0.0) > 0.0
+        }
+    }
+    xb_combat.weapon_stats_by_name(hand.get_str("id") ?? "").disables_shield
+}
+
+// Resolve the source bearing against the wrapped player rotation. The
+// hurt packet is in degrees and its result need not be a signed yaw.
+priv fn mob_hurt_yaw(s: Session, source: Option<xb_proto.WireVec3>) -> f32 {
+    let .Some(origin) = source else { return 0.0f32 }
+    let dx = origin.x - s.x
+    let dz = origin.z - s.z
+    if dx * dx + dz * dz < 1.0e-12 { return 0.0f32 }
+    let bearing = (xb_ai.atan2(dz, dx) * xb_ai.RAD_TO_DEG_F64).to_f32()
+    bearing - xb_math.wrap_degrees_f32(s.yaw)
+}
+
+priv fn mob_hit_wear(
+    mut srv: ServerState, mut s: Session, raw: f32, before: xb_combat.HurtState,
+    blocks: xb_combat.BlocksAttacks, shield: xb_combat.ShieldContext, res: xb_combat.DamageResolution,
+) -> u16 needs { xb_net.NetTransport } {
+    let stopped = if shield == .None { 0.0f32 } else { blocks.damage_blocked(raw) }
+    if stopped > 0.0f32 {
+        let tenths = (stopped * 10.0f32 + 0.5f32).floor().to_i32()
+        if tenths > 0 { award_custom_holder_amount(mut srv, s.name, "minecraft:damage_blocked_by_shield", tenths) }
+    }
+    // The shared damage resolver handles shield wear. A completely blocked
+    // hit cannot damage armour or apply a melee effect such as hunger.
+    if !res.applied { return 0 }
+    if res.new_health < before.health { xb_player.add_exhaustion(mut s.vitals.food, 0.1f32) }
+    let incoming = if before.invuln_ticks > xb_combat.INVULN_THRESHOLD_TICKS {
+        raw - before.last_hurt_raw
+    } else { raw - stopped }
+    if incoming <= 0.0f32 { return 0 }
+    xb_math.clamp_finite_f32(incoming * 0.25f32, 1.0f32, 65535.0f32).floor().to_u16()
+}
+
+// The client receives the hit and hurt direction before slot changes.
+priv fn mob_wear_armor(mut srv: ServerState, mut s: Session, wear: u16) needs { xb_net.NetTransport } {
+    let changed = false
+    let broken = false
+    for slot in xb_menu.SLOT_ARMOR_START..=xb_menu.SLOT_ARMOR_END {
+        let piece = s.inventory.slots[slot]
+        if xb_menu.is_empty(piece) || piece.max_damage == 0u16 { continue }
+        if item_component_tag(srv, piece, "minecraft:equippable") is .Some(.Compound(eq))
+            && !component_bool(eq, "damage_on_hurt", true) { continue }
+        let prior = piece.damage
+        let broke = cf_damage_item_slot_session(mut srv, mut s, slot, wear)
+        if broke || s.inventory.slots[slot].damage != prior {
+            if !changed { let _ = xb_menu.bump_state(mut s.inventory) }
+            changed = true
+            if broke { broken = true }
+            sync_inventory_slot(mut srv, s, slot)
+        }
+    }
+    if broken { sync_player_attributes_if_changed(mut srv, mut s) }
+}

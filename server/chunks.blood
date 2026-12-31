@@ -1,0 +1,277 @@
+// Protocol 779 sends overworld sections bottom first. All input indices are
+// local, with layer 0 at Y = -64 and layer 383 at Y = 319.
+priv const BIOME_COUNT: u64 = 68
+
+priv fn write_height(mut out: std.bytes.Bytes, kind: u8, heights: [u16]) {
+    // Nine bits per height, seven columns per long, no split entries.
+    let words: [u64; 37] = [0; 37]
+    for i in 0..256 {
+        words[i / 7] |= heights[i].to_u64() << (9 * (i % 7))
+    }
+    out.push_byte(kind)
+    out.push_byte(37)
+    for word in words { out.push_u64_be(word) }
+}
+
+priv fn chunk_heights(mut b: std.bytes.Bytes, cells: [u8], wide: Wide) -> bool {
+    let surface: [u16; 256] = [0; 256]
+    let motion: [u16; 256] = [0; 256]
+    let bare: [u16; 256] = [0; 256]
+    for col in 0..256 {
+        let y = cells.len() / 256
+        while y != 0 {
+            let id = cells[(y - 1) * 256 + col]
+            if id == SPECIAL_CELL && !wide.values.is_empty() {
+                let traits = state_traits(wide.values[(y - 1) * 256 + col])
+                if (traits & 16384) == 0 && surface[col] == 0 { surface[col] = y.to_u16() }
+                if (traits & 4096) != 0 && motion[col] == 0 { motion[col] = y.to_u16() }
+                if (traits & 8192) != 0 {
+                    bare[col] = y.to_u16()
+                    break
+                }
+            } else if id != 0 {
+                if id.to_u64() >= BLOCK_COUNT { return false }
+                if surface[col] == 0 { surface[col] = y.to_u16() }
+                if motion[col] == 0 && height_motion(id) { motion[col] = y.to_u16() }
+                if height_motion_no_leaves(id) {
+                    bare[col] = y.to_u16()
+                    break
+                }
+            }
+            y -= 1
+        }
+    }
+    b.push_byte(3)
+    write_height(mut b, 1, surface)
+    write_height(mut b, 4, motion)
+    write_height(mut b, 5, bare)
+    true
+}
+
+// Both the full frame and its section stream are 128..2^21-1 bytes.
+// Reserve three prefix bytes and close the gap for smaller chunks.
+priv fn chunk_length(mut b: std.bytes.Bytes, prefix: u64) {
+    let size = b.len() - prefix - 3
+    let dst = b.slice_mut(prefix, prefix + 3)
+    let written = bind.put_u64_varint(mut dst, 0, size)
+    if written < 3 {
+        b.copy_within(prefix + written, prefix + 3, size)
+        b.truncate(prefix + written + size)
+    }
+}
+
+priv fn packed_indices(mut b: std.bytes.Bytes, cells: [u8], slots: [u8], bits: u64) {
+    // A final partial word is padded. Entries never straddle two longs.
+    if bits == 4 && cells.len() == 4096 {
+        // Two slots per byte, little-endian slots within each big-endian
+        // 64-bit word. Reversing the low three byte-address bits suffices.
+        let start = b.len()
+        b.resize(start + 2048, 0)
+        let dst = b.slice_mut(start, start + 2048)
+        for i in 0..2048 {
+            let low = slots[cells[2 * i].to_u64()]
+            let high = slots[cells[2 * i + 1].to_u64()]
+            dst[i ^ 7] = low | (high << 4)
+        }
+        return
+    }
+    let per_word = 64 / bits
+    if cells.len() == 64 && per_word % 4 == 0 {
+        // A quart contributes four consecutive X values. For word widths
+        // divisible by four, one packed run replaces four independent reads.
+        let runs: [u64; 64] = [0; 64]
+        let copies = 1u64 | (1 << bits) | (1 << (2 * bits)) | (1 << (3 * bits))
+        for i in 0..64 { runs[i] = slots[cells[i].to_u64()].to_u64() * copies }
+        let i = 0u64
+        while i < 1024 {
+            let count = std.num.min(per_word / 4, 1024 - i)
+            let word = 0u64
+            for j in 0..count {
+                let q = i + j
+                let index = q / 256 * 16 + q / 16 % 4 * 4 + q % 4
+                word |= runs[index] << (4 * bits * j)
+            }
+            b.push_u64_be(word)
+            i += count
+        }
+        return
+    }
+    let i: u64 = 0
+    while i < 4096 {
+        let used = std.num.min(per_word, 4096 - i)
+        let word: u64 = 0
+        for j in 0..used {
+            // 779 stores 4096 biomes on the wire. Expand the generator's
+            // 4x4x4 noise samples directly into palette slots in y,z,x order.
+            let p = i + j
+            let index = if cells.len() == 64 {
+                (p / 1024) * 16 + (p / 64 % 4) * 4 + p / 4 % 4
+            } else { p }
+            let slot = slots[cells[index].to_u64()]
+            word |= slot.to_u64() << (bits * j)
+        }
+        b.push_u64_be(word)
+        i += used
+    }
+}
+
+priv fn write_palette(mut b: std.bytes.Bytes, cells: [u8], counts: [u16], biome: bool) {
+    let slots: [u8; 256] = [0; 256]
+    let size: u64 = 0
+    for i in 0..counts.len() {
+        if counts[i] != 0 {
+            slots[i] = size.to_u8()
+            size += 1
+        }
+    }
+    let bits = std.num.max(if biome { 1 } else { 4 }, 64 - (size - 1).leading_zeros())
+    b.push_byte(bits.to_u8())
+    put_var(mut b, size.to_u32())
+    for i in 0..counts.len() {
+        if counts[i] == 0 { continue }
+        put_var(mut b, if biome { i.to_u32() } else { state_id(i.to_u8()) })
+    }
+    packed_indices(mut b, cells, slots, bits)
+}
+
+priv fn write_biomes(mut b: std.bytes.Bytes, values: [u8]) -> bool {
+    let counts: [u16; 68] = [0; 68]
+    for id in values {
+        if id.to_u64() >= BIOME_COUNT { return false }
+        counts[id.to_u64()] += 1
+    }
+    if counts[values[0].to_u64()].to_u64() == values.len() {
+        b.push_byte(0)
+        b.push_byte(values[0])
+    } else {
+        write_palette(mut b, values, counts, true)
+    }
+    true
+}
+
+// Return the mask of sections containing light sources, or reject invalid IDs.
+priv fn chunk_sections(mut b: std.bytes.Bytes, cells: [u8], biomes: [u8], wide: Wide, top: u64) -> Option<u32> {
+    let emit: u32 = 0
+    let previous: u64 = 0
+    let length: u64 = 0
+    let prefix = b.len()
+    let stride: u64 = if biomes.len() == BIOME_CELLS { 64 } else { 4096 }
+    b.push_u24_be(0)
+    for section in 0..24 {
+        let blocks = cells[section * 4096..(section + 1) * 4096]
+        if section >= top {
+            // Already verified by populated_sections. Empty section,
+            // zero liquid count and a single-valued air palette.
+            b.push_u32_be(0)
+            b.push_u16_be(0)
+        } else if (wide.sections & (1 << section.to_u32())) != 0 {
+            if extended_section(mut b, wide.values[section * 4096..(section + 1) * 4096]) {
+                emit |= 1 << section.to_u32()
+            }
+        } else if std.bytes.eq(blocks[..4095], blocks[1..]) {
+            let id = blocks[0]
+            if id.to_u64() >= BLOCK_COUNT { return .None }
+            b.push_u16_be(if id == 0 { 0 } else { 4096 })
+            b.push_u16_be(if is_fluid(id) { 4096 } else { 0 })
+            b.push_byte(0)
+            put_var(mut b, state_id(id))
+            if emission(id) != 0 { emit |= 1 << section.to_u32() }
+        } else {
+            let counts: [u16; 256] = [0; 256]
+            for id in blocks { counts[id.to_u64()] += 1 }
+            for i in BLOCK_COUNT..256 { if counts[i] != 0 { return .None } }
+            let fluid: u16 = 0
+            for i in 0..BLOCK_COUNT {
+                if counts[i] == 0 { continue }
+                if is_fluid(i.to_u8()) { fluid += counts[i] }
+                if emission(i.to_u8()) != 0 { emit |= 1 << section.to_u32() }
+            }
+            b.push_u16_be(4096 - counts[0])
+            b.push_u16_be(fluid)
+            write_palette(mut b, blocks, counts[..BLOCK_COUNT], false)
+        }
+        // Noise columns often repeat vertically, particularly above ground.
+        // Reuse the encoded palette rather than expanding 4096 samples again.
+        let base = section * stride
+        let grid = biomes[base..base + stride]
+        let start = b.len()
+        if section != 0 && std.bytes.eq(grid, biomes[base - stride..base]) {
+            b.resize(start + length, 0)
+            b.copy_within(start, previous, length)
+        } else if !write_biomes(mut b, grid) {
+            return .None
+        }
+        previous = start
+        length = b.len() - start
+    }
+    chunk_length(mut b, prefix)
+    .Some(emit)
+}
+
+// Block-entity renderers need a registration for every relevant cell,
+// even when there is no public NBT. All such states are in the extended
+// palette. Private inventory data travels only to an open menu.
+priv fn chunk_entities(mut b: std.bytes.Bytes, extra: [Edit]) {
+    let records: Vec<Edit> = []
+    for e in extra {
+        if state_traits(e.value) & 32768 != 0 { records.push(e) }
+    }
+    put_var(mut b, records.len().to_u32())
+    if records.is_empty() { return }
+    records.sort_by { a, other => a.index.cmp(other.index) }
+    for e in records {
+        let kind = BLOCK_ENTITY_TYPES[state_block(e.value).to_u64()]
+        assert kind != 0
+        b.push_byte((((e.index & 15) << 4) | ((e.index >> 4) & 15)).to_u8())
+        b.push_u16_be((((e.index >> 8).to_i32() + MIN_Y) & 65535).to_u16())
+        put_var(mut b, kind.to_u32() - 1)
+        b.push_byte(0)
+    }
+}
+
+priv fn populated_sections(cells: [u8]) -> u64 {
+    let air: [u8; 4096] = [0; 4096]
+    let top = cells.len() / 4096
+    while top != 0 && std.bytes.eq(cells[(top - 1) * 4096..top * 4096], air) {
+        top -= 1
+    }
+    top
+}
+
+priv fn encode_chunk(mut out: std.bytes.Bytes, cx: i32, cz: i32, cells: [u8], biomes: [u8],
+                     extra: [Edit], mut fields: Vec<u8>)
+    -> Option<LightVolume> {
+    if cells.len() != CHUNK_CELLS || (biomes.len() != BIOME_CELLS && biomes.len() != CHUNK_CELLS) { return .None }
+    let wide = widen(cells, extra)
+    let top = populated_sections(cells)
+    out.reserve(32768)
+    let prefix = out.len()
+    out.push_u24_be(0)
+    out.push_byte(47)
+    out.push_u32_be(cx.cast_unsigned())
+    out.push_u32_be(cz.cast_unsigned())
+    if !chunk_heights(mut out, cells[..top * 4096], wide) {
+        out.truncate(prefix)
+        return .None
+    }
+    let .Some(emit) = chunk_sections(mut out, cells, biomes, wide, top) else {
+        out.truncate(prefix)
+        return .None
+    }
+    chunk_entities(mut out, extra)
+    fields = light_fields(cells, extra, top)
+    let data = local_light(fields, top, emit)
+    write_light(mut out, data, false)
+    chunk_length(mut out, prefix)
+    .Some(move data)
+}
+
+pub fn send_block(mut out: std.bytes.Bytes, pos: u64, value: u16) {
+    if value.to_u64() >= STATE_COUNT { return }
+    let state = raw_state(value)
+    put_var(mut out, 10 + bind.varint_len(state.to_u64()).to_u32())
+    out.push_byte(0) // below compression threshold
+    out.push_byte(9)
+    out.push_u64_be(pos)
+    put_var(mut out, state)
+}

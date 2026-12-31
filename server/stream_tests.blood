@@ -1,0 +1,121 @@
+priv fn mark_sent(mut v: View) {
+    for pos in v.missing { assert v.seen.insert(pos) }
+    v.missing.clear()
+}
+
+test "near-first rounded window, overlapping strips, resize and signed unload order" {
+    let v = new_view()
+    let b = std.bytes.Bytes.new()
+    assert shift_window(mut v, mut b, ORIGIN, 8) == 0
+    assert v.missing.len() == 329 && v.missing[0] == ORIGIN
+    let previous: i32 = 0
+    for pos in v.missing {
+        let d = pos.x * pos.x + pos.z * pos.z
+        assert d >= previous && includes(v, pos)
+        previous = d
+    }
+    mark_sent(mut v)
+    b.clear()
+    let center = ChunkPos { x: 1, z: 0 }
+    assert shift_window(mut v, mut b, center, 8) == 19
+    assert v.seen.len() == 310 && v.missing.len() == 19
+    for pos in v.missing {
+        assert tracked(center, 8, pos) && !tracked(ORIGIN, 8, pos)
+    }
+    let r = std.bytes.Reader.new(b)
+    let zs = Set.new<i32>()
+    for _ in 0..19 {
+        assert get_var(mut r) == .Some(10)
+        assert r.u8() == .Some(0) && r.u8() == .Some(39)
+        let .Some(z) = r.i32_be() else { assert false; return }
+        assert z >= -9 && z <= 9 && zs.insert(z)
+        let .Some(x) = r.i32_be() else { assert false; return }
+        let pos = ChunkPos { x, z }
+        assert tracked(ORIGIN, 8, pos) && !tracked(center, 8, pos)
+    }
+    assert get_var(mut r) == .Some(4)
+    assert r.u8() == .Some(0) && r.u8() == .Some(97)
+    assert get_var(mut r) == .Some(1) && get_var(mut r) == .Some(0)
+    assert r.is_empty()
+    mark_sent(mut v)
+    v.requested = 2
+    assert shift_window(mut v, mut b, center, 8) == 280
+    assert v.seen.len() == 49 && v.missing.is_empty()
+    let far = ChunkPos { x: -378, z: -1000 }
+    assert shift_window(mut v, mut b, far, 8) == 49
+    assert v.seen.is_empty() && v.missing[0] == far
+    mark_sent(mut v)
+    b.clear()
+    assert shift_window(mut v, mut b, far, 8) == 0 && b.is_empty()
+}
+
+test "a shared column survives until both players leave" {
+    let meta = WorldMeta { seed: 34, legacy: false }
+    let w = new_world(meta, "", 3)
+    let key = ChunkPos { x: -3, z: 1 }
+    w.chunks.insert(key, create_column(meta, key, []))
+    let viewers: Vec<Peer> = [new_peer(1, 0), new_peer(2, 0)]
+    for p in mut viewers { p.phase = .Play }
+    prepare_views(mut w, mut viewers)
+    viewers[0].pose.x = 160.0
+    prepare_views(mut w, mut viewers)
+    evict(mut w, viewers, 10)
+    assert w.chunks.contains(key)
+    viewers[1].phase = .Closing
+    evict(mut w, viewers, 20)
+    assert !w.chunks.contains(key) && w.evicted == 1
+}
+
+test "teleport fallback does not strand a regular movement into a missing center" {
+    let meta = WorldMeta { seed: 34, legacy: false }
+    let w = new_world(meta, "", 3)
+    w.chunks.insert(ORIGIN, create_column(meta, ORIGIN, []))
+    let viewers: Vec<Peer> = [new_peer(1, 0)]
+    viewers[0].phase = .Play
+    viewers[0].pose.x = 512.0
+    let pos = pose_chunk(viewers[0].pose)
+    w.unavailable.insert(pos, 999)
+    prepare_views(mut w, mut viewers)
+    deliver_chunks(mut w, mut viewers, 100)
+    assert viewers[0].waiting && viewers[0].view.center == ORIGIN
+    assert pose_chunk(viewers[0].pose) == ORIGIN
+}
+
+test "movement floors negative positions, feedback cannot poison the budget" {
+    assert pose_chunk(Pose { x: -0.001, z: -16.00001 }) == ChunkPos { x: -1, z: -2 }
+    let v = new_view()
+    v.unacked = 1
+    let nan = std.bytes.Reader.new(b"\x7f\xc0\0\0")
+    assert batch_feedback(mut v, mut nan)
+    assert v.rate == 9.0 && v.unacked == 0
+    v.unacked = 1
+    let large = std.bytes.Reader.new(b"\x47\x80\0\0")
+    assert batch_feedback(mut v, mut large)
+    assert v.rate == 32.0
+}
+
+test "fractional feedback and slow generation cannot cause a later burst" {
+    let v = new_view()
+    for _ in 0..6 { assert batch_budget(mut v) == 9 }
+    v.unacked = 1
+    let quarter = std.bytes.Reader.new(b"\x3e\x80\0\0")
+    assert batch_feedback(mut v, mut quarter)
+    assert v.rate == 0.25 && v.credit <= 0.25
+    v.credit = 0.0
+    for _ in 0..3 { assert batch_budget(mut v) == 0 }
+    assert batch_budget(mut v) == 1
+    assert batch_budget(mut v) == 1
+}
+
+test "rounded view sizes and far coordinate bounds" {
+    let sizes: [u64; 9] = [49, 81, 117, 157, 213, 265, 329, 401, 473]
+    let view = new_view()
+    let out = std.bytes.Bytes.new()
+    let edge = chunk_of(-BORDER, BORDER - 1)
+    for n in 0..sizes.len() {
+        let radius = 2 + n.to_i32()
+        assert shift_window(mut view, mut out, edge, radius) == 0
+        assert view.missing.len() == sizes[n]
+        assert !includes(view, chunk_of(BORDER - 1, -BORDER))
+    }
+}

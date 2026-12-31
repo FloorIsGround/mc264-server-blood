@@ -1,0 +1,74 @@
+namespace xb_server
+
+test "BAM swarm use remainder accepts vanilla shorthand and validates the patched count" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let drink = xb_menu.ItemStack.new(xb_menu.FALLBACK_APPLE, 1u8, 64u8)
+    let .Ok(plain) = try xb_nbt.parse_snbt_compound(
+        r#"{"minecraft:use_remainder":"minecraft:glass_bottle"}"#,
+    ) else { assert false; return }
+    drink.components = move plain
+    let .Some(single) = use_remainder_of(srv, drink) else { assert false; return }
+    assert single.item_id == xb_menu.FALLBACK_GLASS_BOTTLE && single.count == 1
+
+    let .Ok(patched) = try xb_nbt.parse_snbt_compound(
+        r#"{"minecraft:use_remainder":{id:"minecraft:glass_bottle",count:65,components:{"minecraft:max_stack_size":70}}}"#,
+    ) else { assert false; return }
+    drink.components = move patched
+    let .Some(larger) = use_remainder_of(srv, drink) else { assert false; return }
+    assert larger.item_id == single.item_id && larger.count == 65 && larger.max_stack == 70
+
+    let .Ok(oversize) = try xb_nbt.parse_snbt_compound(
+        r#"{"minecraft:use_remainder":{id:"minecraft:glass_bottle",count:65}}"#,
+    ) else { assert false; return }
+    drink.components = move oversize
+    assert use_remainder_of(srv, drink).is_none()
+}
+
+test "BAM swarm consuming a stack preserves remainder count and custom data" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { xb_net.NetTransport.Loopback(layer) } {
+        let cid = xb_net.client_connect(hub, "loopback")
+        let player = Session.new(cid, "loopback")
+        player.phase = .Play
+        player.name = "Remainder"
+        let main = xb_menu.selected_slot_index(player.inventory)
+        let off = xb_menu.SLOT_OFFHAND
+        let drink = xb_menu.ItemStack.new(xb_menu.FALLBACK_APPLE, 1u8, 64u8)
+        let .Ok(components) = try xb_nbt.parse_snbt_compound(
+            r#"{"minecraft:consumable":{animation:"drink",has_consume_particles:0b},"minecraft:use_remainder":{id:"minecraft:glass_bottle",count:3,components:{"minecraft:custom_data":{trial:1}}}}"#,
+        ) else { assert false; return }
+        drink.components = move components
+        player.use_item_hand = 1
+        player.inventory.slots[off] = xb_menu.clone_stack(drink)
+        let _ = complete_consumable_use(mut srv, mut player, false)
+        let bottle = xb_menu.clone_stack(player.inventory.slots[off])
+        let .Some(data) = bottle.components.get_compound("minecraft:custom_data") else { assert false; return }
+        assert bottle.item_id == xb_menu.FALLBACK_GLASS_BOTTLE && bottle.count == 3
+        assert data.get_int("trial") == .Some(1i32)
+
+        drink.count = 2
+        player.use_item_hand = 0
+        player.inventory.slots[main] = xb_menu.clone_stack(drink)
+        let _ = complete_consumable_use(mut srv, mut player, false)
+        assert player.inventory.slots[main].count == 1
+        assert player.inventory.slots[off].count == 6
+        assert srv.ground_stacks.is_empty()
+
+        for slot in xb_menu.SLOT_MAIN_START..=xb_menu.SLOT_HOTBAR_END {
+            player.inventory.slots[slot] = xb_menu.ItemStack.new(xb_menu.FALLBACK_OAK_LOG, 64u8, 64u8)
+        }
+        player.inventory.slots[off] = xb_menu.ItemStack.empty()
+        player.inventory.slots[main] = move drink
+        let _ = complete_consumable_use(mut srv, mut player, false)
+        assert player.inventory.slots[main].count == 1 && srv.ground_stacks.len() == 1
+        let drop_id = srv.ground_stacks.keys_view()[0]
+        let .Some(drop) = srv.ground_stacks.get_view(drop_id) else { assert false; return }
+        let .Some(dropped_data) = drop.components.get_compound("minecraft:custom_data") else { assert false; return }
+        assert drop.item_id == bottle.item_id && drop.count == 3
+        assert dropped_data.get_int("trial") == .Some(1i32)
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}

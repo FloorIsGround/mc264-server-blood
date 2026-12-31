@@ -1,0 +1,193 @@
+namespace xb_light
+
+priv fn worker_trial_optics() -> LightOpacityTable {
+    let table = LightOpacityTable.default_flat()
+    table.set_state_props(1, 0, 15, false)
+    table.set_state_props(2, 15, 15, false)
+    table.set_state_props(3, 7, 0, true)
+    table.set_state_props(4, 0, 3, true)
+    table.set_state_props(5, 13, 0, true)
+    set_state_full(mut table, 6, 0, 0, true, true, false, true, true)
+    table
+}
+
+// A pool crosses both a section boundary and a chunk boundary. A disconnected
+// pair of sources lights the vertical padding above and below the build limit.
+priv fn worker_trial_column(cp: xb_math.ChunkPos) -> xb_world_core.ChunkColumn {
+    let col = xb_world_core.ChunkColumn.empty(cp, -16, 4, 0)
+    for x in 0..16u64 {
+        for z in 0..16u64 {
+            let dx = cp.x*16 + x.to_i32()
+            let dz = cp.z*16 + z.to_i32()
+            if dx >= -7 && dx <= 4 && dz >= -1 && dz <= 10 {
+                let _ = col.set_block(x, 15, z, 2)
+                if dx <= -3 { let _ = col.set_block(x, 16, z, 2) }
+            }
+            if dx == -3 && dz != 0 {
+                for y in 12i32..=22i32 { let _ = col.set_block(x, y, z, 1) }
+            }
+            if dx == 4 && dz <= 2 { let _ = col.set_block(x, 17, z, 6) }
+            if (dx * 7 + dz * 5) % 11 == 0 { let _ = col.set_block(x, 14, z, 4) }
+        }
+    }
+    if cp.x == -1 && cp.z == -1 {
+        let _ = col.set_block(15, -16, 15, 3)
+        let _ = col.set_block(13, 10, 12, 3)
+    }
+    if cp.x == 0 && cp.z == 0 {
+        let _ = col.set_block(0, 47, 1, 5)
+        let _ = col.set_block(3, 16, 1, 3)
+    }
+    col
+}
+
+priv fn assert_worker_cells(a: LightEngine, b: LightEngine, cp: xb_math.ChunkPos) {
+    let .Some(old) = a.get_chunk_light(cp) else { assert false; return }
+    let .Some(new) = b.get_chunk_light(cp) else { assert false; return }
+    assert old.block.len() == new.block.len()
+    for i in 0..old.block.len() {
+        if old.block[i] is .Some(left) {
+            if new.block[i] is .Some(right) {
+                assert left.len() == 2048 && right.len() == 2048
+                for k in 0..2048u64 { assert left[k] == right[k] }
+            } else {
+                assert xb_world_core.is_all_zero_light(left.view_of())
+            }
+        } else if new.block[i] is .Some(right) {
+            assert xb_world_core.is_all_zero_light(right.view_of())
+        }
+    }
+}
+
+priv fn assert_worker_sky(a: LightEngine, b: LightEngine, cp: xb_math.ChunkPos) {
+    for y in -32i32..64i32 {
+        for z in 0i32..16i32 {
+            for x in 0i32..16i32 {
+                let pos = xb_math.BlockPos.new(cp.x * 16 + x, y, cp.z * 16 + z)
+                assert a.sky_light_at(pos) == b.sky_light_at(pos)
+            }
+        }
+    }
+}
+
+priv fn worker_test_run(reverse: bool, sky: bool) {
+    let world = xb_world_core.WorldMap.new()
+    let serial = LightEngine.new(-16, 4, sky, move worker_trial_optics())
+    let parallel = LightEngine.new(-16, 4, sky, move worker_trial_optics())
+    parallel.prepare_blocks = true
+    parallel.prepare_sky = sky
+    let order = [xb_math.ChunkPos.new(-1, -1), xb_math.ChunkPos.new(-1, 0),
+                 xb_math.ChunkPos.new(0, -1), xb_math.ChunkPos.new(0, 0)]
+    for i in 0..4u64 {
+        let cp = order[if reverse { 3u64-i } else { i }]
+        let col = worker_trial_column(cp)
+        if sky {
+            for z in 0..16u64 {
+                for x in 0..16u64 {
+                    let _ = col.set_block(x, 0, z, 1)
+                    if cp.x == 0 && z >= 6 && z < 10 {
+                        let _ = col.set_block(x, 10, z, 1)
+                    }
+                }
+            }
+        }
+        let prepared = parallel.seed_chunk(col)
+        assert prepared.prepared_blocks.is_some()
+        assert prepared.prepared_sky == sky
+        world.insert_chunk(move col)
+        serial.init_chunk(world, cp)
+        parallel.commit_seed(world, cp, move prepared)
+        for j in 0..=i {
+            let loaded = order[if reverse { 3u64-j } else { j }]
+            assert_worker_cells(serial, parallel, loaded)
+            if sky { assert_worker_sky(serial, parallel, loaded) }
+        }
+    }
+    // Removal and reinsertion must reach all four quadrants.
+    let corner = xb_math.BlockPos.new(-1, 25, -1)
+    for id in [5u32, 0u32] {
+        let before = world.set_block(corner, id)
+        serial.on_block_changed(world, corner, before, id)
+        parallel.on_block_changed(world, corner, before, id)
+        let _ = serial.run_updates(world)
+        let _ = parallel.run_updates(world)
+        for cp in order {
+            assert_worker_cells(serial, parallel, cp)
+            if sky { assert_worker_sky(serial, parallel, cp) }
+        }
+        if id != 0 { assert parallel.block_light_at(xb_math.BlockPos.new(0, 25, 0)) == 11 }
+    }
+}
+
+test "worker light equals incremental light through four signed columns and later edits" {
+    worker_test_run(false, false)
+    worker_test_run(true, false)
+}
+
+test "worker light preserves daylight and shadow while joining opposite corners" {
+    worker_test_run(false, true)
+    worker_test_run(true, true)
+}
+
+test "only matching columns with explicit preparation run isolated propagation" {
+    let col = worker_trial_column(xb_math.ChunkPos.new(0, 0))
+    let sky = LightEngine.new(-16, 4, true, move worker_trial_optics())
+    assert sky.seed_chunk(col).prepared_blocks.is_none()
+    sky.prepare_blocks = true
+    sky.prepare_sky = true
+    assert sky.seed_chunk(col).prepared_blocks.is_some()
+    assert !sky.seed_chunk(col).prepared_sky
+    let shifted = LightEngine.new(0, 4, false, move worker_trial_optics())
+    shifted.prepare_blocks = true
+    assert shifted.seed_chunk(col).prepared_blocks.is_none()
+}
+
+test "worker slices an isolated middle source without shifting the light sections" {
+    let cp = xb_math.ChunkPos.new(1, -2)
+    let col = xb_world_core.ChunkColumn.empty(cp, -64, 24, 0)
+    let serial = LightEngine.new(-64, 24, true, move worker_trial_optics())
+    let worker = LightEngine.new(-64, 24, true, move worker_trial_optics())
+    worker.prepare_blocks = true
+    let .Some(dark) = worker.seed_chunk(col).prepared_blocks else { assert false; return }
+    assert dark.is_empty()
+    let _ = col.set_block(3, 80, 0, 5)
+    let seed = worker.seed_chunk(col)
+    let world = xb_world_core.WorldMap.new()
+    world.insert_chunk(move col)
+    serial.init_chunk(world, cp)
+    worker.commit_seed(world, cp, move seed)
+    assert_worker_cells(serial, worker, cp)
+    assert worker.block_light_at(xb_math.BlockPos.new(19, 79, -32)) == 12
+    assert worker.block_light_at(xb_math.BlockPos.new(19, 91, -32)) == 2
+}
+
+test "a deep light shaft can cross two empty sections but never assumes absent storage" {
+    let cp = xb_math.ChunkPos.new(60, -34)
+    for roof in [17i32, 33i32] {
+        let col = xb_world_core.ChunkColumn.empty(cp, -64, 24, 0)
+        for z in 0..16u64 {
+            for x in 0..16u64 {
+                let _ = col.set_block(x, -21, z, 1)
+                if x >= 2 { let _ = col.set_block(x, roof, z, 1) }
+            }
+        }
+        let serial = LightEngine.new(-64, 24, true, move worker_trial_optics())
+        let worker = LightEngine.new(-64, 24, true, move worker_trial_optics())
+        worker.prepare_blocks = true
+        worker.prepare_sky = true
+        let seed = worker.seed_chunk(col)
+        assert seed.prepared_sky == (roof == 17)
+        let world = xb_world_core.WorldMap.new()
+        world.insert_chunk(move col)
+        serial.init_chunk(world, cp)
+        worker.commit_seed(world, cp, move seed)
+        for y in -48i32..64i32 {
+            for z in 0i32..16i32 {
+                for x in 0i32..16i32 {
+                    let p = xb_math.BlockPos.new(cp.x*16+x, y, cp.z*16+z)
+                    assert worker.sky_light_at(p) == serial.sky_light_at(p)
+                }
+            }
+        }
+    }
+}

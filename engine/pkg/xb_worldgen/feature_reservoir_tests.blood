@@ -1,0 +1,96 @@
+namespace xb_worldgen
+
+// Record only aggregate geometry. State IDs are local to this test.
+test "lake joins basins and validates its rim before writing" {
+    let rs = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let r = Region3x3.empty(0, 0, .Overworld, BIOME_PLAINS, move rs.without_registry())
+    for ch in mut r.chunks {
+        ch.sections[4] = xb_world_core.ChunkSection.uniform(rs.blocks.deepslate, BIOME_PLAINS)
+        ch.sections[5] = xb_world_core.ChunkSection.uniform(rs.blocks.deepslate, BIOME_PLAINS)
+    }
+    let config = LakeConfigDef { fluid_state: rs.blocks.lava, barrier_state: rs.blocks.stone }
+    let pos = xb_math.BlockPos.new(0, 16, 0)
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(34))
+    assert place_lake_feature(mut r, pos, config, mut rng)
+    assert rng.count == 279 && r.modified_blocks == 546
+    let lava = 0u64
+    let air = 0u64
+    let checksum = 0i64
+    for x in (-8i32)..8i32 {
+        for z in (-8i32)..8i32 {
+            for y in 12i32..20i32 {
+                let state = r.get_block(x, y, z)
+                if state == rs.blocks.deepslate { continue }
+                if state == config.fluid_state { lava += 1; assert y < 16 }
+                if state == rs.cave_air { air += 1; assert y >= 16 }
+                let cell = ((x + 8) * 128 + (z + 8) * 8 + y - 12).to_i64()
+                checksum += cell * cell
+            }
+        }
+    }
+    assert lava == 102 && air == 224 && checksum == 618995756
+    // Reuse the seed with a fixed floor. The first rejected rim cell
+    // must abort the entire reservoir before any excavation.
+    let solid = Region3x3.empty(0, 0, .Overworld, BIOME_PLAINS, move rs.without_registry())
+    for ch in mut solid.chunks {
+        ch.sections[4] = xb_world_core.ChunkSection.uniform(rs.blocks.deepslate, BIOME_PLAINS)
+        ch.sections[5] = xb_world_core.ChunkSection.uniform(rs.blocks.deepslate, BIOME_PLAINS)
+    }
+    let pack = FeatureDataPack.empty(rs)
+    let yes = pack.pred_arena.push_node(.AlwaysTrue)
+    let no = pack.pred_arena.push_node(.Not(yes))
+    let next = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(34))
+    config.rim_predicate = no
+    assert !lake_with_rules(mut solid,pos,config,pack,mut next)
+    assert solid.modified_blocks == 0
+    config.rim_predicate = yes
+    config.barrier_predicate = no
+    let same = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(34))
+    assert lake_with_rules(mut solid,pos,config,pack,mut same)
+    assert same.count == rng.count && solid.modified_blocks == lava + air
+    let blank = Region3x3.empty(0, 0, .Overworld, BIOME_PLAINS, move rs.without_registry())
+    assert !place_lake_feature(mut blank, pos, config, mut rng)
+    assert blank.modified_blocks == 0
+}
+
+test "submerged magma samples all three axes around the first floor" {
+    let rs = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let r = Region3x3.empty(0, 0, .Overworld, BIOME_PLAINS, move rs.without_registry())
+    for ch in mut r.chunks {
+        ch.sections[4] = xb_world_core.ChunkSection.uniform(rs.blocks.stone, BIOME_PLAINS)
+        ch.sections[5] = xb_world_core.ChunkSection.uniform(rs.blocks.water, BIOME_PLAINS)
+        for i in 0..256 {
+            let _ = ch.sections[4].set_block(i & 15, 15, i >> 4, rs.blocks.water)
+        }
+    }
+    let pos = xb_math.BlockPos.new(0, 16, 0)
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(34))
+    assert place_underwater_magma_feature(mut r, pos, 5, 1, 0.5f32, mut rng)
+    assert r.modified_blocks == 8 && rng.count == 27
+    let checksum = 0i64
+    for x in (-1i32)..=1i32 {
+        for z in (-1i32)..=1i32 {
+            for y in 13i32..=14i32 {
+                if r.get_block(x, y, z) == rs.magma_block {
+                    let cell = ((x + 8) * 128 + (z + 8) * 8 + y - 12).to_i64()
+                    checksum += cell * cell
+                }
+            }
+        }
+    }
+    assert checksum == 9590401
+
+    // At y=14 all five neighbors are present. The lower neighbor
+    // needs its upper face only, and the upper neighbor is irrelevant.
+    let mask = Vec.filled<u8>(rs.blocks.stone.to_u64()+1, 63)
+    let center = xb_math.BlockPos.new(0, 14, 0)
+    for k in [0u8, 2u8, 3u8, 4u8, 5u8] {
+        let q = sc_side(center, k)
+        let _ = r.set_block(q.x, q.y, q.z, rs.blocks.stone)
+    }
+    assert magma_enclosed(r, center, mask.view_of())
+    mask[rs.blocks.stone.to_u64()] = 61
+    assert !magma_enclosed(r, center, mask.view_of())
+    mask[rs.blocks.stone.to_u64()] = 62
+    assert magma_enclosed(r, center, mask.view_of())
+}

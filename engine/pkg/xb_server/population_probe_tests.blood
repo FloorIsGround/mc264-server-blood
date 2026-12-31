@@ -1,0 +1,75 @@
+/// Optional offline census for tests/beichen_population.py. The stored pass
+/// reads a disposable copy of the terrain only. It must be empty of mobs
+/// before we deliberately replay the initial population on those surfaces.
+namespace xb_server
+
+priv fn population_export(srv: ServerState) -> str {
+    let rows = srv.stage8.mobs.hot.view_of()
+    let text = ""
+    for i in 0..srv.stage8.mobs.hot.len() {
+        let id = rows.entity_id[i]
+        let .Some(kind) = srv.stage8.mobs.kind_of(id) else { continue }
+        if kind != .Cow && kind != .Pig && kind != .Chicken && kind != .Sheep { continue }
+        let .Some(tag) = srv.stage8.mob_nbt_extra.get_view(id) else { assert false; continue }
+        let .Some(attrs) = tag.get_list("attributes") else { assert false; continue }
+        let .Some(follow) = attrs.get_compound(0) else { assert false; continue }
+        let .Some(mods) = follow.get_list("modifiers") else { assert false; continue }
+        let .Some(modifier) = mods.get_compound(0) else { assert false; continue }
+        assert follow.get_str("id") == .Some("minecraft:follow_range")
+        assert modifier.get_str("id") == .Some("minecraft:random_spawn_bonus")
+        let .Some(bonus) = modifier.get_double("amount") else { assert false; continue }
+        let left = mob_extra_bool(srv, id, "LeftHanded")
+        let color = sheep_color(srv, id)
+        let visual = tag.get_str("variant") ?? "-"
+        let sound = tag.get_str("sound_variant") ?? "-"
+        let name = xb_mobs.mob_spec(kind).registry_name
+        text.push("$name ${rows.x[i]} ${rows.y[i]} ${rows.z[i]} ${rows.yaw[i]} ${rows.age_ticks[i]} ")
+        text.push("$color $visual $sound $left $bonus\n")
+    }
+    text
+}
+
+test "779 compare fresh animal packs with a saved-surface replay" {
+    provide { std.sys.Host } {
+        let .Some(dir) = std.sys.Env.var("XBEICHEN_POPULATION_DIR") else { return }
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { assert false; return }
+        for stored in [false, true] {
+            let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+            let .Ok(synced) = try xb_synced_reg.SyncedRegistries.load(root) else { assert false; return }
+            let config = ServerConfig.default()
+            config.vanilla_data_dir = .Some(root.clone())
+            config.world_seed = 34
+            let srv = ServerState.new_live(move config, move synced, .Some(move data))
+            srv.stage9.enabled = true
+            srv.stage9.seed = 34
+            srv.difficulty = 0
+            srv.stage8.difficulty = 0
+            s9_load_vanilla_generator(mut srv)
+            ns_ensure_spawn_data(mut srv)
+            assert srv.stage9.vanilla_gen.is_some()
+            if stored {
+                let .Ok(store) = try xb_anvil.AnvilWorldStore.open("$dir/stored") else { assert false; return }
+                srv.anvil = .Some(move store)
+            }
+            let sampled = 0i32
+            for cx in -10i32..=10i32 {
+                for cz in -10i32..=10i32 {
+                    let cp = xb_math.ChunkPos.new(cx, cz)
+                    // The bundled 779 biomes have an upper bound of 0.1.
+                    let random = xb_rng.LegacyRandom.new(herd_seed(34, cp))
+                    if random.next_float() >= 0.1f32 { continue }
+                    let _ = ensure_chunk_loaded_internal(mut srv, cp)
+                    assert srv.world.contains_chunk(cp)
+                    if stored {
+                        assert !entity_chunk_is_dirty(srv, 0, cp.pack_long())
+                        populate_initial_animals(mut srv, cp)
+                    }
+                    sampled += 1
+                }
+            }
+            assert sampled == 33
+            let name = if stored { "saved-surface" } else { "fresh" }
+            std.sys.write_text("$dir/$name.txt", population_export(srv))?
+        }
+    }
+}

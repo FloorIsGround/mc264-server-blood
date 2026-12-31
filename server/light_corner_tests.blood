@@ -1,0 +1,177 @@
+// Exercise the owner/worker exchange synchronously using tiny synthetic
+// columns. No generation, files, network or background threads are needed.
+priv fn add_corner_column(mut w: World, pos: ChunkPos, move cells: Vec<u8>) {
+    let data = Landscape { cells: move cells, biomes: Vec.filled<u8>(1536, 0) }
+    let encoder = new_compressor()
+    let (frame_bytes, faces, correction) = encode_column(pos, data, [], LightFaces {}, false, mut encoder)
+    let c = Column { pos, data: move data, frame_bytes: move frame_bytes, faces: move faces,
+        correction: move correction, changes: Map.new() }
+    w.chunks.insert(pos, move c)
+    let _ = w.borders.insert(pos)
+}
+
+priv fn settle_corner(mut w: World) needs { std.sys.Fs, std.sys.Stdio } {
+    let jobs = std.sync.Channel.new<Work>(8)
+    let results = std.sync.Channel.new<Completion>(8)
+    defer std.sync.Channel.release(move jobs)
+    defer std.sync.Channel.release(move results)
+    let encoder = new_compressor()
+    for _ in 0..8 {
+        check_edges(mut w)
+        queue_rebuilds(mut w, jobs)
+        queue_lights(mut w, jobs, 8)
+        if w.pending == 0 { return }
+        let tasks: Vec<Work> = []
+        let _ = jobs.drain(mut tasks)
+        for job in move tasks {
+            let done = execute_job(move job, w.meta, "", mut encoder)
+            assert results.try_send(move done).is_ok()
+        }
+        drain_completions(mut w, results, 0)
+    }
+    assert false
+}
+
+priv fn test_light_mask(mut r: std.bytes.Reader) -> u32 {
+    let n = r.u8() ?? 255
+    assert n <= 4
+    let mask: u32 = 0
+    for i in 0..n {
+        let byte = r.u8() ?? 0
+        mask |= byte.to_u32() << (i.to_u32() * 8)
+    }
+    mask
+}
+
+// Read a corrected sky or block light value from the packet actually cached
+// for a viewer. All probes are at the northwest corner of chunk (1, 1).
+priv fn corner_level(w: World, y: u64, sky: bool) -> u8 {
+    let .Some(c) = w.chunks.get_view(ChunkPos { x: 1, z: 1 }) else { return 255 }
+    let body = unpack_light_test(c.correction)
+    let r = std.bytes.Reader.new(body)
+    assert get_var(mut r) == .Some(50)
+    assert get_var(mut r) == .Some(1)
+    assert get_var(mut r) == .Some(1)
+    let sky_bits = test_light_mask(mut r)
+    let block_bits = test_light_mask(mut r)
+    let _ = test_light_mask(mut r)
+    let _ = test_light_mask(mut r)
+    if !sky {
+        let n = get_var(mut r) ?? 0
+        for _ in 0..n {
+            assert get_var(mut r) == .Some(2048)
+            assert r.skip(2048) is .Some(_)
+        }
+    }
+    let bits = if sky { sky_bits } else { block_bits }
+    let selected: u32 = 2 << (y / 16).to_u32()
+    if bits & selected == 0 { return 0 }
+    let _ = get_var(mut r)
+    for _ in 0..(bits & (selected - 1)).popcount() {
+        assert get_var(mut r) == .Some(2048)
+        assert r.skip(2048) is .Some(_)
+    }
+    assert get_var(mut r) == .Some(2048)
+    assert r.skip((y % 16) * 128) is .Some(_)
+    (r.u8() ?? 0) & 15
+}
+
+test "corner light traverses both routes, respects blockers and clears after an edit" {
+    provide { std.sys.MemFs, std.sys.SystemStdio } {
+        let w = new_world(WorldMeta { seed: 34, legacy: false }, "", 2)
+        let east = ChunkPos { x: 1, z: 0 }
+        let south = ChunkPos { x: 0, z: 1 }
+        let diagonal = ChunkPos { x: 1, z: 1 }
+        let source = Vec.filled<u8>(98304, AIR)
+        source[256 + 255] = LAVA
+        let wall = Vec.filled<u8>(98304, AIR)
+        wall[256 + 240] = STONE
+        add_corner_column(mut w, ORIGIN, move source)
+        add_corner_column(mut w, east, move wall)
+        add_corner_column(mut w, diagonal, Vec.filled<u8>(98304, AIR))
+        settle_corner(mut w)
+        // Two extra steps are needed around the rock at the bend.
+        assert corner_level(w, 1, false) == 11
+        add_corner_column(mut w, south, Vec.filled<u8>(98304, AIR))
+        settle_corner(mut w)
+        assert corner_level(w, 1, false) == 13
+        assert corner_level(w, 13, false) == 1
+        assert corner_level(w, 14, false) == 0
+        let _ = w.chunks.remove(south)
+        let _ = w.borders.insert(south)
+        settle_corner(mut w)
+        assert corner_level(w, 1, false) == 11
+        assert set_block(mut w, Block { x: 15, y: -63, z: 15 }, AIR.to_u16())
+        settle_corner(mut w)
+        assert corner_level(w, 1, false) == 0
+        let .Some(target) = w.chunks.get_view(diagonal) else { assert false; return }
+        assert target.sides == 0
+        assert !has_relay(target.faces)
+    }
+}
+
+test "corner skylight casts under two roofs and clears when the source unloads" {
+    provide { std.sys.MemFs, std.sys.SystemStdio } {
+        let w = new_world(WorldMeta { seed: 34, legacy: false }, "", 2)
+        let roof = Vec.filled<u8>(98304, AIR)
+        for i in 0..256 { roof[18 * 256 + i] = STONE }
+        add_corner_column(mut w, ORIGIN, Vec.filled<u8>(98304, AIR))
+        add_corner_column(mut w, ChunkPos { x: 1, z: 0 }, roof.clone())
+        add_corner_column(mut w, ChunkPos { x: 1, z: 1 }, move roof)
+        settle_corner(mut w)
+        assert corner_level(w, 17, true) == 13
+        assert corner_level(w, 18, true) == 0
+        assert corner_level(w, 19, true) == 15
+        let _ = w.chunks.remove(ORIGIN)
+        let _ = w.borders.insert(ORIGIN)
+        settle_corner(mut w)
+        assert corner_level(w, 17, true) == 0
+        assert corner_level(w, 19, true) == 15
+    }
+}
+
+test "a stale light revision cannot resurrect a cleared corner relay" {
+    provide { std.sys.SystemStdio } {
+        let w = new_world(WorldMeta { seed: 34, legacy: false }, "", 2)
+        let target = ChunkPos { x: 0, z: 1 }
+        add_corner_column(mut w, ORIGIN, Vec.filled<u8>(98304, AIR))
+        add_corner_column(mut w, target, Vec.filled<u8>(98304, AIR))
+        w.chunks.with_value_mut(0) { mut c =>
+            c.encoding = true
+            c.light_revision = 3
+        }
+        let late = Completion { kind: .Light, pos: ORIGIN, version: 0, worker: 1,
+            light_revision: 2, frame_bytes: std.bytes.Bytes.new(), correction: std.bytes.Bytes.new() }
+        late.faces.relay[3] = LightBand { start: 0, levels: [14] }
+        let results = std.sync.Channel.new<Completion>(2)
+        defer std.sync.Channel.release(move results)
+        w.pending = 1
+        assert results.try_send(move late).is_ok()
+        drain_completions(mut w, results, 0)
+        assert w.discarded == 1
+        assert !has_relay(w.chunks.values_view()[0].faces)
+        assert !w.relights.contains(target)
+    }
+}
+
+test "two crossings can return around a wall but cannot feed a third crossing" {
+    let cells = Vec.filled<u8>(98304, AIR)
+    for y in 0..32 {
+        for x in 0..16 { cells[y * 256 + 7 * 16 + x] = STONE }
+    }
+    cells[256 + 6 * 16 + 15] = LAVA
+    cells = light_fields(cells, [], populated_sections(cells))
+    let source = local_light(cells, 2, 1)
+    let faces = outgoing_light(source, cells)
+    let target = 256 + 8 * 16 + 15
+    assert source.block[target] == 0
+    let air = Vec.filled<u8>(98304, AIR)
+    let east = local_light(air, 0, 0)
+    let outgoing = outgoing_light(east, air)
+    apply_edges(mut east, air, LightFaces { west: faces.east.clone() }, mut outgoing)
+    let back = LightFaces {}
+    back.relay[1] = outgoing.relay[0].clone()
+    apply_edges(mut source, cells, back, mut faces)
+    assert source.block[target] == 11
+    assert !has_relay(faces)
+}

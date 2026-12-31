@@ -1,0 +1,64 @@
+namespace xb_server
+
+test "BAM rules save all active keys and restore typed values with correct bounds" {
+    let source = xb_rules.GameRules.default()
+    let keys = xb_rules.GameRules.all_names()
+    for i in 0..keys.len() {
+        let name = keys[i]
+        if source.get_bool(name) is .Some(x) {
+            assert source.set_bool(name,!x)
+        } else {
+            assert source.set_int(name,2)
+        }
+    }
+    let saved = pb_gamerules_overlay(source)
+    let srv = ServerState.minimal(ServerConfig.default())
+    pb_load_gamerules(mut srv,saved)
+    assert srv.stage7.gamerules == source
+    assert saved.get_view("minecraft:max_minecart_speed").is_none()
+    assert saved.get_view("minecraft:do_fire_tick").is_none()
+    let legacy = xb_nbt.NbtCompound.new()
+    legacy.put_int("maxSnowAccumulationHeight",9)
+    legacy.put_bool("doMobLoot",true)
+    legacy.put_bool("minecraft:doFireTick",false)
+    legacy.put_bool("minecraft:universal_anger",false)
+    legacy.put_bool("universalAnger",true)
+    pb_load_gamerules(mut srv,legacy)
+    assert srv.stage7.gamerules.max_snow_accumulation_height == 2
+    assert srv.stage7.gamerules.mob_drops
+    assert !srv.stage7.gamerules.universal_anger
+    assert !srv.stage7.gamerules.do_entity_drops
+}
+
+test "BAM rules notify both viewers once and keep them after a handoff" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let shared = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(shared), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let a = join_offline_player(mut srv,hub,"Alice")
+        let b = join_offline_player(mut srv,hub,"Bob")
+        let _ = drain_s2c(hub,a)
+        let _ = drain_s2c(hub,b)
+        let _ = handle_rcon_command(mut srv,"gamerule reduced_debug_info true")
+        let _ = handle_rcon_command(mut srv,"gamerule reduced_debug_info true")
+        let _ = handle_rcon_command(mut srv,"gamerule minecraft:immediate_respawn true")
+        let _ = handle_rcon_command(mut srv,"gamerule limited_crafting true")
+        let _ = handle_rcon_command(mut srv,"gamerule tnt_explodes false")
+        let _ = handle_rcon_command(mut srv,"gamerule max_command_forks 17")
+        for id in [a,b] {
+            let frames = drain_s2c(hub,id)
+            assert s5_count_pkt(frames.view_of(),xb_proto.PLAY_CB_ENTITY_EVENT) == 1u64
+            assert s5_count_pkt(frames.view_of(),xb_proto.PLAY_CB_GAME_EVENT) == 2u64
+        }
+        let data = std.bytes.Bytes.with_capacity(4096)
+        put_stage7(mut data,srv) catch { _ => { assert false; return } }
+        let reader = hr_new(data.view_of())
+        let other = ServerState.minimal(ServerConfig.default())
+        read_stage7(mut reader,mut other,HOT_SNAPSHOT_SCHEMA) catch { _ => { assert false; return } }
+        assert other.stage7.gamerules == srv.stage7.gamerules
+        assert other.stage7.gamerules.max_command_forks == 17
+        assert !other.stage7.gamerules.tnt_explodes
+    }
+    std.sync.Shared.release_mutex(move shared)
+    std.sync.Shared.release_mutex(move hub)
+}

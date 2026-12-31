@@ -1,0 +1,187 @@
+/// End-city sections are speculative. A rejected subtree consumes
+/// random draws and its ship reservation, but contributes no pieces.
+namespace xb_worldgen
+
+priv const SITE_END_CITY:u64 = 10
+
+priv enum CitySection {
+    House(i32)
+    Tower
+    Bridge
+    Wide
+}
+
+priv struct CityStart {
+    rng: xb_rng.WorldgenRandom,
+    ship: bool = false,
+}
+
+priv fn city_extend(
+    lib:ScatterPack,mut out:Vec<ScatterPart>,parent:ScatterPart,key:str,x:i32,y:i32,z:i32,r:i32,carve:bool,
+) -> ScatterPart {
+    let .Some(id)=lib.by_name.get_cloned("end_city/$key") else { return parent }
+    let (dx,_,dz)=parent.turn.rotate_pos(x,0,z)
+    let p=parent.pos.offset(dx,y,dz)
+    let turn=parent.turn.combine(Rotation.from_index(r))
+    let part=scatter_part(lib,id,p,turn,0,0,0)
+    part.city_air=carve
+    out.push(part)
+    part
+}
+
+priv fn city_join(
+    lib:ScatterPack,mut start:CityStart,mut existing:Vec<ScatterPart>,
+    section:CitySection,depth:i32,parent:ScatterPart,
+) -> bool {
+    if depth>8 { return false }
+    let branch:Vec<ScatterPart> = []
+    let success=match section {
+        .House(rise) => {
+            city_house(lib,mut start,mut branch,depth,parent,rise)
+            true
+        },
+        .Tower => city_tower(lib,mut start,mut branch,depth,parent),
+        .Bridge => city_bridge(lib,mut start,mut branch,depth,parent),
+        .Wide => {
+            city_wide(lib,mut start,mut branch,depth,parent)
+            true
+        },
+    }
+    if !success { return false }
+    let group=start.rng.next_int()
+    // Check the first existing piece intersected by each new box.
+    // Pieces accepted in the same subtree share one collision group.
+    for next in branch {
+        for old in existing {
+            if !old.box.intersects(next.box) { continue }
+            if old.city_group!=parent.city_group { return false }
+            break
+        }
+    }
+    for next in branch {
+        let child=next
+        child.city_group=group
+        existing.push(child)
+    }
+    true
+}
+
+priv fn city_house(
+    lib:ScatterPack,mut start:CityStart,mut out:Vec<ScatterPart>,depth:i32,parent:ScatterPart,rise:i32,
+) {
+    let base=city_extend(lib,mut out,parent,"base_floor",-3,rise+1,-11,0,true)
+    let extra=start.rng.next_int_bounded(3)
+    if extra==0 {
+        let _=city_extend(lib,mut out,base,"base_roof",-1,4,-1,0,true)
+        return
+    }
+    let mid=city_extend(lib,mut out,base,"second_floor_2",-1,0,-1,0,false)
+    let roof=if extra==1 { city_extend(lib,mut out,mid,"second_roof",-1,8,-1,0,false) }
+        else {
+            let top=city_extend(lib,mut out,mid,"third_floor_2",-1,4,-1,0,false)
+            city_extend(lib,mut out,top,"third_roof",-1,8,-1,0,true)
+        }
+    let _=city_join(lib,mut start,mut out,.Tower,depth+1,roof)
+}
+
+priv fn city_balconies(
+    lib:ScatterPack,mut start:CityStart,mut out:Vec<ScatterPart>,depth:i32,part:ScatterPart,wide:bool,
+) {
+    let normal:[(i32,i32);4]=[(1,0),(6,1),(0,5),(5,6)]
+    let large:[(i32,i32);4]=[(4,0),(12,4),(0,8),(8,12)]
+    let turns:[i32;4]=[0,1,3,2]
+    for i in 0..4u64 {
+        if !start.rng.next_bool() { continue }
+        let (x,z)=if wide { large[i] } else { normal[i] }
+        let edge=city_extend(lib,mut out,part,"bridge_end",x,-1,z,turns[i],true)
+        let _=city_join(lib,mut start,mut out,.Bridge,depth+1,edge)
+    }
+}
+
+priv fn city_tower(
+    lib:ScatterPack,mut start:CityStart,mut out:Vec<ScatterPart>,depth:i32,parent:ScatterPart,
+) -> bool {
+    let x=3+start.rng.next_int_bounded(2)
+    let z=3+start.rng.next_int_bounded(2)
+    let base=city_extend(lib,mut out,parent,"tower_base",x,-3,z,0,true)
+    let top=city_extend(lib,mut out,base,"tower_piece",0,7,0,0,true)
+    let balcony:Option<ScatterPart> =if start.rng.next_int_bounded(3)==0 { .Some(top) } else { .None }
+    let levels=1+start.rng.next_int_bounded(3)
+    for i in 0i32..levels {
+        top=city_extend(lib,mut out,top,"tower_piece",0,4,0,0,true)
+        if i+1<levels && start.rng.next_bool() { balcony=.Some(top) }
+    }
+    if balcony is .Some(deck) {
+        city_balconies(lib,mut start,mut out,depth,deck,false)
+    } else if depth!=7 {
+        return city_join(lib,mut start,mut out,.Wide,depth+1,top)
+    }
+    let _=city_extend(lib,mut out,top,"tower_top",-1,4,-1,0,true)
+    true
+}
+
+priv fn city_bridge(
+    lib:ScatterPack,mut start:CityStart,mut out:Vec<ScatterPart>,depth:i32,parent:ScatterPart,
+) -> bool {
+    let length=1+start.rng.next_int_bounded(4)
+    let part=city_extend(lib,mut out,parent,"bridge_piece",0,0,-4,0,true)
+    out[0].city_group= -1
+    let rise=0i32
+    for _ in 0i32..length {
+        if start.rng.next_bool() {
+            part=city_extend(lib,mut out,part,"bridge_piece",0,rise,-4,0,true)
+            rise=0
+        } else {
+            let steep=start.rng.next_bool()
+            let label=if steep { "bridge_steep_stairs" } else { "bridge_gentle_stairs" }
+            part=city_extend(lib,mut out,part,label,0,rise,if steep { -4 } else { -8 },0,true)
+            rise=4
+        }
+    }
+    if !start.ship && start.rng.next_int_bounded(10-depth)==0 {
+        let x=start.rng.next_int_bounded(8)-8
+        let z=start.rng.next_int_bounded(10)-70
+        let _=city_extend(lib,mut out,part,"ship",x,rise,z,0,true)
+        start.ship=true
+    } else if !city_join(lib,mut start,mut out,.House(rise),depth+1,part) { return false }
+    let _=city_extend(lib,mut out,part,"bridge_end",4,rise,0,2,true)
+    let last=out.len()-1
+    out[last].city_group= -1
+    true
+}
+
+priv fn city_wide(
+    lib:ScatterPack,mut start:CityStart,mut out:Vec<ScatterPart>,depth:i32,parent:ScatterPart,
+) {
+    let base=city_extend(lib,mut out,parent,"fat_tower_base",-3,4,-3,0,true)
+    let top=city_extend(lib,mut out,base,"fat_tower_middle",0,4,0,0,true)
+    for _ in 0..2 {
+        if start.rng.next_int_bounded(3)==0 { break }
+        top=city_extend(lib,mut out,top,"fat_tower_middle",0,8,0,0,true)
+        city_balconies(lib,mut start,mut out,depth,top,true)
+    }
+    let _=city_extend(lib,mut out,top,"fat_tower_top",-2,8,-2,0,true)
+}
+
+priv fn end_city_plan(
+    data:VanillaPipelineData,mut scratch:VanillaChunkScratch,at:xb_math.ChunkPos,k:u64,
+) -> Option<ScatterLayout> {
+    let lib=data.feature_pack.scattered
+    let .Some(id)=lib.by_name.get_cloned("end_city/base_floor") else { return .None }
+    let rng=xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
+    rng.set_large_feature_seed(data.structure_state.level_seed,at.x,at.z)
+    let turn=Rotation.random(mut rng)
+    let p=landmark_corner(data,mut scratch,at,turn)
+    if p.y<60 { return .None }
+    let biome=scratch.biome_source.get_noise_biome_name(p.x>>2,p.y>>2,p.z>>2,data.rs)
+    if !lib.variants[k].biomes.contains(biome) { return .None }
+    let first=scatter_part(lib,id,p,turn,0,0,0)
+    first.city_air=true
+    let start=CityStart { rng }
+    let layout=ScatterLayout { kind:k,center:p,pieces:[first] }
+    let second=city_extend(lib,mut layout.pieces,first,"second_floor_1",-1,0,-1,0,false)
+    let third=city_extend(lib,mut layout.pieces,second,"third_floor_1",-1,4,-1,0,false)
+    let roof=city_extend(lib,mut layout.pieces,third,"third_roof",-1,8,-1,0,true)
+    let _=city_join(lib,mut start,mut layout.pieces,.Tower,1,roof)
+    .Some(move layout)
+}

@@ -1,0 +1,229 @@
+/// Above and below sea level are sampled in separate passes. Per-cell
+/// radius draws include sites later rejected by the distance check.
+namespace xb_worldgen
+
+@derive(Copy)
+priv struct IceMass {
+    center: xb_math.BlockPos,
+    ice: u32,
+    ellipse: bool,
+    snowy: bool,
+    axis: i32,
+    width: i32,
+    lift: i32,
+    scale: i32,
+    angle: f64,
+    cos: f64,
+    sin: f64,
+}
+
+// A one-bit error at the edge of an ice ellipse can consume another
+// random draw and change every subsequent underwater voxel. Keep the low
+// parts of the reduced angle and Taylor terms until the final rounding.
+// The generator supplies angles in [0, 5*pi/2].
+priv fn ice_series(square: f64, low: f64, degree: i32) -> (f64, f64) {
+    let term = 1.0
+    let correction = 0.0
+    let k = degree
+    while k >= 2 {
+        let divisor = (k*(k-1)).to_f64()
+        let product = square * term
+        let rest = std.f64.fma(square, term, -product) + square*correction + low*term
+        let quotient = product / divisor
+        let error = (std.f64.fma(-quotient, divisor, product) + rest) / divisor
+        term = 1.0 - quotient
+        correction = ((1.0 - term) - quotient) - error
+        k -= 2
+    }
+    (term, correction)
+}
+
+priv fn ice_sine_cosine(angle: f64) -> (f64, f64) {
+    let quadrant = (angle * 0.6366197723675814 + 0.5).floor()
+    let head = angle - quadrant * 1.5707963267948966
+    let tail = quadrant * -6.123233995736766e-17
+    let x = head + tail
+    let y = (head - x) + tail
+    let square = x*x
+    let low = std.f64.fma(x, x, -square) + 2.0*x*y
+    let (s, se) = ice_series(square, low, 19)
+    let (c, ce) = ice_series(square, low, 18)
+    let p = s*x
+    let sn = p + (std.f64.fma(s, x, -p) + x*se + y*s)
+    let co = c + ce
+    match (quadrant.to_i32() & 3) {
+        0 => (sn, co),
+        1 => (co, -sn),
+        2 => (-sn, -co),
+        _ => (-co, sn),
+    }
+}
+
+priv fn pack_shape(
+    x: i32, z: i32, major: i32, minor: i32, cosine: f64, sine: f64,
+) -> f64 {
+    if major == 0 || minor == 0 { return 1.0 }
+    let dx = (x.to_f64()*cosine-z.to_f64()*sine)/major.to_f64()
+    let dz = (x.to_f64()*sine+z.to_f64()*cosine)/minor.to_f64()
+    dx*dx + dz*dz - 1.0
+}
+
+priv fn pack_radius(mut rng: xb_rng.WorldgenRandom, y: i32, height: i32, scale: i32, deep: bool) -> i32 {
+    let factor = rng.next_float()
+    let h = height.to_f32()
+    let t = if deep {
+        1.0f32 - y.to_f32() / (h * (1.0f32 + factor*0.5f32))
+    } else {
+        let stretch = h*(3.5f32-factor)
+        if height > 15 + rng.next_int_bounded(5) {
+            let k = if y < 3 + rng.next_int_bounded(6) { y/2 } else { y }
+            1.0f32 - k.to_f32()/(stretch*0.4f32)
+        } else { 1.0f32 - (y*y).to_f32()/stretch }
+    }
+    xb_math.ceil_f64((t*scale.to_f32()*0.5f32).to_f64())
+}
+
+priv fn pack_voxel(
+    mut r: Region3x3, b: IceMass, mut rng: xb_rng.WorldgenRandom,
+    x: i32, y: i32, z: i32, height: i32, radius: i32, extent: i32,
+) {
+    let distance = if b.ellipse {
+        let narrow = if y > 0 && height-y <= 3 { b.width - (4-height+y) } else { b.width }
+        pack_shape(x,z,extent,narrow,b.cos,b.sin)
+    } else {
+        let bias = 10.0f32*std.num.clamp(rng.next_float(),0.2f32,0.8f32)
+        if radius == 0 { return }
+        (bias/radius.to_f32()).to_f64() + (x*x+z*z-radius*radius).to_f64()
+    }
+    if distance >= 0.0 { return }
+    let edge = if b.ellipse { -0.5 } else { (-6-rng.next_int_bounded(3)).to_f64() }
+    if distance > edge && rng.next_double() > 0.9 { return }
+    let p = b.center.offset(x,y,z)
+    let st = r.get_block(p.x,p.y,p.z)
+    let water = st == r.resolver.blocks.water
+    if !water && st != r.resolver.blocks.snow_block && st != r.resolver.blocks.ice && !r.resolver.is_air(st) { return }
+    let cap = !b.ellipse || rng.next_double() > 0.05
+    let div = if b.ellipse { 3i32 } else { 2i32 }
+    let snow = b.snowy && !water &&
+        (height-y).to_f64() <= rng.next_int_bounded(std.num.max(1,height/div)).to_f64() + height.to_f64()*0.6 && cap
+    let _ = r.set_block(p.x,p.y,p.z,if snow { r.resolver.blocks.snow_block } else { b.ice })
+}
+
+@inline(always)
+priv fn pack_ice(r: Region3x3, state: u32) -> bool {
+    state == r.resolver.blocks.packed_ice || state == r.resolver.blocks.snow_block || state == r.resolver.blue_ice
+}
+
+priv fn pack_smooth(mut r: Region3x3, b: IceMass) {
+    let range = if b.ellipse { b.axis } else { b.scale/2 }
+    for x in (-range)..=range {
+        for z in (-range)..=range {
+            for y in 0i32..=b.lift {
+                let p = b.center.offset(x,y,z)
+                let st = r.get_block(p.x,p.y,p.z)
+                let solid = pack_ice(r,st)
+                if !solid && st != r.resolver.snow { continue }
+                if r.is_air(p.x,p.y-1,p.z) {
+                    let _ = r.set_block(p.x,p.y,p.z,r.resolver.blocks.air)
+                    let _ = r.set_block(p.x,p.y+1,p.z,r.resolver.blocks.air)
+                } else if solid {
+                    let adjacent = 0i32
+                    for (dx,dz) in [(-1i32,0i32),(1,0),(0,-1),(0,1)] {
+                        if pack_ice(r,r.get_block(p.x+dx,p.y,p.z+dz)) { adjacent += 1 }
+                    }
+                    if adjacent < 2 { let _ = r.set_block(p.x,p.y,p.z,r.resolver.blocks.air) }
+                }
+            }
+        }
+    }
+}
+
+priv fn pack_notch(
+    mut r: Region3x3, b: IceMass, y: i32, radius: i32, ox: i32, oz: i32, co: f64, sn: f64,
+) {
+    let major = radius+1+b.axis/3
+    let minor = std.num.min(radius-3,3)+b.width/2-1
+    if major <= 0 || minor == 0 { return }
+    for x in (-major)..major {
+        for z in (-major)..major {
+            if pack_shape(x-ox,z-oz,major,minor,co,sn) >= 0.0 { continue }
+            let p = b.center.offset(x,y,z)
+            if !pack_ice(r,r.get_block(p.x,p.y,p.z)) { continue }
+            let _ = r.set_block(p.x,p.y,p.z,if y < 0 { r.resolver.blocks.water } else { r.resolver.blocks.air })
+            if y >= 0 && r.get_block(p.x,p.y+1,p.z) == r.resolver.snow {
+                let _ = r.set_block(p.x,p.y+1,p.z,r.resolver.blocks.air)
+            }
+        }
+    }
+}
+
+priv fn pack_offset(mut rng: xb_rng.WorldgenRandom, scale: i32) -> i32 {
+    let base = rng.next_int_bounded(std.num.max(1,scale/2-2))
+    if rng.next_bool() { scale/2+1-rng.next_int_bounded(std.num.max(1,scale-scale/2-1)) } else { base }
+}
+
+priv fn pack_window(mut r: Region3x3, b: IceMass, mut rng: xb_rng.WorldgenRandom) {
+    let sx = if rng.next_bool() { -1i32 } else { 1i32 }
+    let sz = if rng.next_bool() { -1i32 } else { 1i32 }
+    let dx = pack_offset(mut rng,b.scale)
+    let dz = pack_offset(mut rng,b.scale)
+    if b.ellipse {
+        dx = rng.next_int_bounded(std.num.max(1,b.axis-5))
+        dz = dx
+    }
+    let angle = if b.ellipse { b.angle+1.5707963267948966 } else { rng.next_double()*6.283185307179586 }
+    let (sn, co) = ice_sine_cosine(angle)
+    for y in 0i32..(b.lift-3) {
+        let radius = pack_radius(mut rng,y,b.lift,b.scale,false)
+        pack_notch(mut r,b,y,radius,sx*dx,sz*dz,co,sn)
+    }
+    let y = -1i32
+    while y > -b.lift + rng.next_int_bounded(5) {
+        let radius = pack_radius(mut rng,-y,b.lift,b.scale,true)
+        pack_notch(mut r,b,y,radius,sx*dx,sz*dz,co,sn)
+        y -= 1
+    }
+}
+
+pub fn place_iceberg_feature(
+    mut r: Region3x3, origin: xb_math.BlockPos, state_id: u32, mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let center = xb_math.BlockPos.new(origin.x,r.dim.sea_level(),origin.z)
+    let snowy = rng.next_double() > 0.7
+    let angle = rng.next_double()*6.283185307179586
+    let axis = 11-rng.next_int_bounded(5)
+    let width = 3+rng.next_int_bounded(3)
+    let ellipse = rng.next_double() > 0.7
+    let lift = if ellipse { 6+rng.next_int_bounded(6) } else { 3+rng.next_int_bounded(15) }
+    if !ellipse && rng.next_double() > 0.9 { lift += 7+rng.next_int_bounded(19) }
+    let draft = std.num.min(18,lift+rng.next_int_bounded(11))
+    let scale = std.num.min(11,lift+rng.next_int_bounded(7)-rng.next_int_bounded(5))
+    let span = if ellipse { axis } else { 11i32 }
+    let (sn, co) = ice_sine_cosine(angle)
+    let b = IceMass { center, ice: state_id, ellipse, snowy, axis, width, lift, scale, angle,
+        cos: co, sin: sn }
+    for x in (-span)..span {
+        for z in (-span)..span {
+            for y in 0i32..lift {
+                let rad = if ellipse { 0i32 } else { pack_radius(mut rng,y,lift,scale,false) }
+                if !ellipse && x >= rad { continue }
+                pack_voxel(mut r,b,mut rng,x,y,z,lift,rad,span)
+            }
+        }
+    }
+    pack_smooth(mut r,b)
+    for x in (-span)..span {
+        for z in (-span)..span {
+            for depth in 1i32..draft {
+                let radius = pack_radius(mut rng,depth,draft,scale,true)
+                if x >= radius { continue }
+                let extent = if ellipse {
+                    xb_math.ceil_f64((span.to_f32() * (1.0f32 - (depth*depth).to_f32()/(draft.to_f32()*8.0f32))).to_f64())
+                } else { span }
+                pack_voxel(mut r,b,mut rng,x,-depth,z,draft,radius,extent)
+            }
+        }
+    }
+    if rng.next_double() > (if ellipse { 0.1 } else { 0.7 }) { pack_window(mut r,b,mut rng) }
+    true
+}

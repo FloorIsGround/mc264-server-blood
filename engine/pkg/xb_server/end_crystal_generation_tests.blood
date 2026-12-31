@@ -1,0 +1,65 @@
+namespace xb_server
+
+priv fn pillar_saved_uuid(srv:ServerState) -> xb_proto.Uuid {
+    let result= -1i32
+    for e in srv.stage8.extras {
+        if !e.alive || e.kind!=S8_EXTRA_END_CRYSTAL { continue }
+        assert result<0 && e.dim==2
+        assert e.x==33.5 && e.y==80.0 && e.z== -24.5
+        assert e.yaw==346.680847f32
+        result=e.entity_id
+    }
+    assert result>=0
+    entity_uuid(srv,result.cast_unsigned())
+}
+
+priv fn pillar_roundtrip(mut srv:ServerState,move gc:xb_worldgen.GeneratedChunk)
+    needs { std.sys.Fs,xb_net.NetTransport } {
+    let .Ok(store)=try xb_anvil.AnvilWorldStore.open("/crystal") else { assert false; return }
+    srv.anvil=.Some(move store)
+    srv.stage9.seed=34
+    let owner=xb_math.ChunkPos.new(2,-2)
+    assert dim_enter(mut srv,.TheEnd)
+    let terrain=move gc.chunk
+    terrain.dirty=false
+    use_registry_biomes(mut terrain,srv.gen_biome_ids.view_of())
+    srv.world.insert_chunk(move terrain)
+    assert s6_state_name_is(srv,srv.world.get_block(xb_math.BlockPos.new(33,79,-25)),"minecraft:bedrock")
+    assert s6_state_name_is(srv,srv.world.get_block(xb_math.BlockPos.new(33,80,-25)),"minecraft:fire")
+    s9_attach_city(mut srv,owner,gc.village_mobs.view_of())
+    s9_attach_city(mut srv,owner,gc.village_mobs.view_of())
+    dim_leave(mut srv)
+    persistence_on_chunk_loaded(mut srv,.TheEnd,owner)
+    let uuid=pillar_saved_uuid(srv)
+    assert s10_count_end_crystals(srv)==0
+    let .Ok(saved)=persistence_save_dimension_chunks(mut srv) else { assert false; return }
+    assert saved==1
+    persistence_suspend_chunk_entities(mut srv,2,[owner.pack_long()])
+    assert persistence_save_entities(mut srv).is_ok()
+    assert dim_enter(mut srv,.TheEnd)
+    let _=srv.world.unload_chunk(owner)
+    stage6_unload_chunk(mut srv,owner)
+    dim_leave(mut srv)
+    assert persistence_load_dim_chunk(mut srv,.TheEnd,owner)
+    let restored=pillar_saved_uuid(srv)
+    assert uuid.hi==restored.hi && uuid.lo==restored.lo
+}
+
+test "779 End pillar keeps its crystal and fire across an unload and saved reload" {
+    provide { std.sys.Host } {
+        let .Some(root)=std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(vd)=try xb_data.VanillaData.load(root) else { assert false; return }
+        let .Ok(reg)=try xb_data.BlockRegistry.load(root) else { assert false; return }
+        let .Some(source)=dim_load_data(root,34,2,reg) else { assert false; return }
+        let gc=source.model.generate_chunk(2,-2)
+        assert gc.village_mobs.len()==1
+        let srv=ServerState.new_live(ServerConfig.default(),xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(),.Some(move vd))
+        let hub=std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay=hub.share()
+        provide { std.sys.MemFs,xb_net.NetTransport.Loopback(lay) } {
+            pillar_roundtrip(mut srv,move gc)
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}

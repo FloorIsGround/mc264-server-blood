@@ -1,0 +1,73 @@
+/// Independent pursuit and fuse decisions. Losing the fuse does not imply
+/// losing the player. A creeper can keep following a retreating target.
+namespace xb_mobs
+
+priv fn mob_tick_creeper(
+    mut mobs: MobWorld, world: xb_world_core.WorldMap, node_table: xb_ai.PathNodeTable,
+    players: [PlayerSnapshot], row: u64, eid: u32, kind: MobKind, spec: MobSpec,
+    mx: f64, my: f64, mz: f64, fuse_ticks: u8, fuse_active: bool, eff_speed: f64,
+    current_tick: u64, mut to_explode: Vec<(u32, f64, f64, f64, f32, bool)>, mut out: MobTickEvents,
+) {
+    let range = mob_follow_range(mobs, eid, kind)
+    let previous = mobs.hot.view_of().target_entity_id[row]
+    let target = retained_player(players, previous, mx, my, mz, range)
+    let seen = false
+    if target is .Some((id, x, y, z, _)) {
+        let eye = match lookup_player(players, id) { .Some(p) => p.eye, .None => 1.62 }
+        seen = xb_ai.has_line_of_sight(world, node_table, mx, my + mob_eye_height(kind), mz, x, y + eye, z)
+        if !seen {
+            let lost = mobs.lost_sight.lookup(eid) ?? 0u8
+            if lost >= 60 { target = .None }
+            else { mobs.lost_sight.insert(eid, lost + 1u8) }
+        }
+    } else if mob_roll(eid, current_tick, 10) == 0 {
+        target = visible_player(world, node_table, players, kind, mx, my, mz, range)
+        seen = target.is_some()
+    }
+    if seen || target is .None { let _ = mobs.lost_sight.remove(eid) }
+
+    let id = 0u32
+    let swelling = false
+    if target is .Some((victim, _, _, _, d2)) {
+        id = victim
+        swelling = seen && (d2 < CREEPER_IGNITE_DIST*CREEPER_IGNITE_DIST
+            || (fuse_active && d2 <= CREEPER_CANCEL_DIST*CREEPER_CANCEL_DIST))
+    }
+    if id != previous || swelling != fuse_active {
+        let _ = mobs.paths.remove(eid)
+        let _ = mobs.move_intents.remove(eid)
+    }
+    if swelling != fuse_active {
+        out.events.push(.CreeperSwell {
+            entity_id: eid, pos: (mx, my, mz), primed: swelling && fuse_ticks == 0,
+        })
+    }
+    {
+        let v = mobs.hot.view_of_mut()
+        v.target_entity_id[row] = id
+        v.fuse_active[row] = swelling
+    }
+    if swelling {
+        let cs = mobs.creeper_state_of(eid)
+        let next = if fuse_ticks < cs.fuse_length { fuse_ticks + 1u8 } else { cs.fuse_length }
+        let v = mobs.hot.view_of_mut()
+        v.fuse_ticks[row] = next
+        if next == cs.fuse_length {
+            v.alive[row] = false
+            let power = cs.explosion_radius.to_f32() * (if cs.powered { 2.0f32 } else { 1.0f32 })
+            to_explode.push((eid, mx, my, mz, power, cs.powered))
+        }
+        return
+    }
+
+    if fuse_ticks > 0 {
+        let v = mobs.hot.view_of_mut()
+        v.fuse_ticks[row] = fuse_ticks - 1u8
+    }
+    let .Some((_, x, y, z, _)) = target else { return }
+    if !mobs.paths.contains(eid) || (current_tick + eid.to_u64()) % PATH_RECOMPUTE_INTERVAL == 0 {
+        compute_and_store_path(mut mobs, world, node_table, eid, mx, my, mz, x, y, z, kind)
+    }
+    mob_follow_or_direct(mut mobs, world, node_table, eid, kind, spec.width, mx, my, mz,
+        x, y, z, seen, true, mob_move_speed(mobs, eid, kind) * eff_speed)
+}

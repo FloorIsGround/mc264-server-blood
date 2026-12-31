@@ -1,0 +1,148 @@
+/// The operator's template catalogue supplies the states, original
+/// palette order and all oriented variants. Workers share immutable
+/// rows and choose a palette at the final placement position.
+namespace xb_worldgen
+
+priv struct ScatterType {
+    group: u64,
+    id: str,
+    biomes: Vec<str>,
+    step: i32,
+    index: i32,
+}
+
+priv struct ScatterShape {
+    name: str,
+    extent: xb_math.BlockPos,
+    palettes: Vec<Vec<i32>>,
+    mobs: Vec<i32>,
+    runs: Vec<i32>,
+}
+
+priv struct ScatterPack {
+    monument: SeaMasonry = SeaMasonry {},
+    temples: TemplePlans = TemplePlans {},
+    portal: Option<PortalBlocks> = .None,
+    wet: Vec<u32> = [],
+    black: Vec<u32> = [],
+    chest_min: u32 = 0,
+    chest_max: u32 = 0,
+    sand: u32 = 0,
+    gravel: u32 = 0,
+    wet_chest: u32 = 0,
+    joins: Vec<JoinShape> = [],
+    groups: Vec<str> = [],
+    variants: Vec<ScatterType> = [],
+    choices: Vec<Vec<i32>> = [],
+    states: Vec<Vec<i32>> = [],
+    labels: Vec<str> = [],
+    shapes: Vec<ScatterShape> = [],
+    by_name: Map<str,u64> = Map.new(),
+    residents: Map<u64,VillageResident> = Map.new(),
+}
+
+priv fn scatter_error(part: str) -> xb_worldgen_noise.WorldgenDataError {
+    xb_worldgen_noise.WorldgenDataError.Parse("invalid scattered index: $part")
+}
+
+priv fn scatter_load(root: str, dim: DimensionKind, spec: StructureDataPack, reg: xb_data.BlockRegistry) -> ScatterPack
+    needs { std.sys.Fs } fails { xb_worldgen_noise.WorldgenDataError } {
+    let path = std.path.join(root, "worldgen/scattered-index.json")
+    let found = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => fail xb_worldgen_noise.WorldgenDataError.Io("cannot read $path"),
+    }
+    if !found { return ScatterPack {} }
+    let blob = st_read_file_bytes(path,16*1024*1024)?
+    let c = std.json.Cursor.new(blob.view_of())
+    let props: Map<str,str> = Map.new()
+    props.insert("waterlogged","true")
+    let .Some(wet_chest) = reg.state_from_name_and_props("minecraft:chest",props) else { fail scatter_error("chest") }
+    let .Some(sand) = reg.default_state_id("minecraft:suspicious_sand") else { fail scatter_error("sand") }
+    let .Some(gravel) = reg.default_state_id("minecraft:suspicious_gravel") else { fail scatter_error("gravel") }
+    let .Some(chest) = reg.block_by_name("minecraft:chest") else { fail scatter_error("chest range") }
+    let lib = ScatterPack {
+        temples: if dim==.Overworld { temple_plans(root,reg)? } else { TemplePlans {} },
+        monument: if dim==.Overworld { sea_load(root,reg)? } else { SeaMasonry {} },
+        portal: if dim==.TheEnd { .None } else { .Some(portal_blocks(reg)) },
+        wet: if dim==.TheEnd { [] } else { portal_wet_states(reg) },
+        black: if dim==.Nether { portal_black_states(reg) } else { [] },
+        chest_min:chest.min_state_id, chest_max:chest.max_state_id,
+        wet_chest,sand,gravel,joins:join_shapes(reg),
+        choices: bast_matrix(c,"choices")?,
+        states: bast_matrix(c,"palette")?,
+        labels: st_parse_str_array(bast_field(c,"markers")?),
+    }
+    if lib.choices.len()!=12 || lib.labels.is_empty() || lib.labels.len()>1024 { fail scatter_error("tables") }
+    for row in lib.states {
+        if row.len()!=24 { fail scatter_error("state orientations") }
+        for id in row { if id<0 || id.to_u64()>=reg.state_count() { fail scatter_error("block") } }
+    }
+    let starts = bast_field(c,"variants")?
+    loop () {
+        let .Some(d) = village_next(mut starts)? else { break }
+        let .Some(group) = st_opt_str_field(d,"group") else { fail scatter_error("structure set") }
+        let .Some(name) = st_opt_str_field(d,"id") else { fail scatter_error("structure") }
+        let .Some(entry) = spec.get_structure(name) else { fail scatter_error("structure id") }
+        let biomes = st_parse_str_array(bast_field(d,"biomes")?)
+        if biomes.is_empty() || lib.variants.len()>=32 { fail scatter_error("biomes") }
+        if !lib.groups.contains(group) { lib.groups.push(group.clone()) }
+        if lib.groups[lib.groups.len()-1]!=group { fail scatter_error("structure order") }
+        let index = 0i32
+        for s in spec.structures { if s.step == entry.step && s.id < name { index+=1 } }
+        let step = if entry.step == "underground_structures" { 3i32 } else { 4i32 }
+        lib.variants.push(ScatterType { group: lib.groups.len()-1, id:name, biomes, step, index })
+        continue()
+    }
+    if lib.groups.len()!=11 || lib.variants.len()!=19 { fail scatter_error("group count") }
+    let actors = VillageLibrary { labels:lib.labels.clone() }
+    let templates = bast_field(c,"templates")?
+    loop () {
+        let .Some(t) = village_next(mut templates)? else { break }
+        let .Some(name) = st_opt_str_field(t,"name") else { fail scatter_error("template name") }
+        let size = st_parse_i32_array(bast_field(t,"size")?)
+        let runs = st_parse_i32_array(bast_field(t,"runs")?)
+        let palettes = bast_matrix(t,"palettes")?
+        if size.len()!=3 || runs.len()%2!=0 || runs.len()>8192 || lib.shapes.len()>=205 ||
+           lib.by_name.contains(name) || palettes.is_empty() || palettes.len()>8 { fail scatter_error("template") }
+        for dim_size in size { if dim_size<1 || dim_size>64 { fail scatter_error("size") } }
+        for tab in palettes {
+            if tab.len()!=palettes[0].len() { fail scatter_error("palettes") }
+            for id in tab { if id<0 || id.to_u64()>=lib.states.len() { fail scatter_error("state") } }
+        }
+        for j in 0..runs.len()/2 {
+            let at = runs[2*j]
+            let token = runs[2*j+1]
+            if at<0 || (at&63)+(at>>18)>=size[2] || ((at>>6)&63)>=size[0] || ((at>>12)&63)>=size[1] ||
+               token<0 || (token&65535).to_u64()>=palettes[0].len() ||
+               (token>>16).to_u64()>=lib.labels.len() { fail scatter_error("span") }
+        }
+        let extent = xb_math.BlockPos.new(size[0]-1,size[1]-1,size[2]-1)
+        lib.by_name.insert(name.clone(),lib.shapes.len())
+        let mobs = st_parse_i32_array(bast_field(t,"mobs")?)
+        if mobs.len()%4!=0 || mobs.len()>64 { fail scatter_error("residents") }
+        for i in 0..mobs.len()/4 {
+            for axis in 0..3u64 {
+                if mobs[4*i+axis]<0 || mobs[4*i+axis]>=size[axis] { fail scatter_error("position") }
+            }
+            if mobs[4*i+3]<0 || mobs[4*i+3].to_u64()>=lib.labels.len() { fail scatter_error("type") }
+        }
+        actors.shapes.push(VillageShape { name:"",extent,runs:[],mobs:mobs.clone() })
+        lib.shapes.push(ScatterShape { name, extent, palettes, runs, mobs })
+        continue()
+    }
+    village_residents(c,mut actors)?
+    lib.residents = move actors.residents
+    if lib.shapes.len()!=195 && lib.shapes.len()!=205 { fail scatter_error("template count") }
+    if dim==.TheEnd {
+        for key in ["base_floor","base_roof","bridge_end","bridge_gentle_stairs","bridge_piece","bridge_steep_stairs",
+                    "fat_tower_base","fat_tower_middle","fat_tower_top","second_floor_1","second_floor_2","second_roof",
+                    "ship","third_floor_1","third_floor_2","third_roof","tower_base","tower_piece","tower_top"] {
+            if !lib.by_name.contains("end_city/$key") { fail scatter_error("End city component") }
+        }
+    }
+    for row in lib.choices {
+        if row.is_empty() { fail scatter_error("choices") }
+        for id in row { if id<0 || id.to_u64()>=lib.shapes.len() { fail scatter_error("index") } }
+    }
+    lib
+}

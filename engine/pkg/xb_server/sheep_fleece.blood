@@ -1,0 +1,130 @@
+/// A clipped sheep stays bare until it finishes a graze on a live pasture.
+/// The wait and eating animation use simulation ticks, never wall time.
+namespace xb_server
+
+priv const FLEECE_DELAY: i32 = 600
+priv const FLEECE_WAIT: str = "bam:graze_delay"
+priv const FLEECE_CHEW: str = "bam:graze_ticks"
+priv const FLEECE_READY: str = "bam:graze_ready"
+
+priv fn sheep_color(srv: ServerState, id: u32) -> u8 {
+    (mob_extra_i32(srv, id, "Color", 0) & 15).to_u8()
+}
+
+priv fn sheep_restore(mut srv: ServerState, id: u32) {
+    let state = xb_mobs.SheepState.new(sheep_color(srv, id))
+    state.sheared = mob_extra_bool(srv, id, "Sheared")
+    if state.sheared {
+        let delay = std.num.clamp(mob_extra_i32(srv, id, FLEECE_WAIT, 0), 0, FLEECE_DELAY)
+        let eating = std.num.clamp(mob_extra_i32(srv, id, FLEECE_CHEW, 0), 0, xb_mobs.SHEEP_EAT_GRASS_TICKS.to_i32())
+        if delay == 0 { state.eat_grass_ticks = eating.to_u8() }
+        if srv.stage8.mob_nbt_extra.remove(id) is .Some(tag) {
+            let _ = tag.remove(FLEECE_WAIT)
+            let _ = tag.remove(FLEECE_CHEW)
+            tag.put_long(FLEECE_READY.clone(), srv.tick.to_i64() + delay.to_i64())
+            srv.stage8.mob_nbt_extra.insert(id, move tag)
+        }
+    }
+    srv.stage8.passive_store.sheep.insert(id, state)
+}
+
+priv fn sheep_save(mut tag: xb_nbt.NbtCompound, srv: ServerState, id: u32) {
+    let deadline = tag.get_long(FLEECE_READY) ?? 0i64
+    let _ = tag.remove(FLEECE_READY)
+    let _ = tag.remove(FLEECE_WAIT)
+    let _ = tag.remove(FLEECE_CHEW)
+    if !(tag.get_bool("Sheared") ?? false) { return }
+    let now = srv.tick.to_i64()
+    if deadline > now {
+        tag.put_int(FLEECE_WAIT.clone(), std.num.min(deadline - now, FLEECE_DELAY.to_i64()).to_i32())
+    } else if srv.stage8.passive_store.sheep.lookup(id) is .Some(sh) && sh.eat_grass_ticks > 0 {
+        tag.put_byte(FLEECE_CHEW.clone(), sh.eat_grass_ticks.to_i8())
+    }
+}
+
+priv fn sheep_write(
+    mut srv: ServerState, id: u32, color: u8, sheared: bool,
+) needs { xb_net.NetTransport } {
+    let state = xb_mobs.SheepState.new(color)
+    state.sheared = sheared
+    srv.stage8.passive_store.sheep.insert(id, state)
+    let tag = srv.stage8.mob_nbt_extra.remove(id) ?? xb_nbt.NbtCompound.new()
+    tag.put_byte("Color", color.to_i8())
+    tag.put_bool("Sheared", sheared)
+    if sheared {
+        tag.put_long(FLEECE_READY.clone(), srv.tick.to_i64() + FLEECE_DELAY.to_i64())
+    } else {
+        let _ = tag.remove(FLEECE_READY)
+    }
+    srv.stage8.mob_nbt_extra.insert(id, move tag)
+    // A transition to white wool has byte value zero. Explicitly send it
+    // even though a newly paired sheep may omit this default.
+    let packed = if sheared { color | 16u8 } else { color }
+    send_mob_byte_metadata(mut srv, id, 18, packed)
+    if srv.stage8.mobs.pos_of(id) is .Some((x, _, z)) {
+        let cp = xb_math.ChunkPos.new(floor_to_i32(x) >> 4, floor_to_i32(z) >> 4)
+        mark_entity_chunk_dirty(mut srv, s8_entity_dim_u8(srv, id.cast_signed()), cp.pack_long())
+    }
+}
+
+priv fn sheep_food(srv: ServerState, dim: u8, id: u32) -> Option<(xb_math.BlockPos, u32)> {
+    if srv.stage7.entity_no_ai.contains(id.cast_signed()) { return .None }
+    let .Some((x, y, z)) = srv.stage8.mobs.pos_of(id) else { return .None }
+    let pos = xb_math.BlockPos.new(floor_to_i32(x), floor_to_i32(y), floor_to_i32(z))
+    if !ns_chunk_loaded(srv, dim, pos.chunk_pos()) { return .None }
+    if s6_state_name_is(srv, ns_block(srv, dim, pos), "minecraft:short_grass") {
+        return .Some((pos, srv.stage6.blocks.ids.air))
+    }
+    let ground = pos.offset(0, -1, 0)
+    if ns_block(srv, dim, pos) == srv.stage6.blocks.ids.air
+        && s6_state_name_is(srv, ns_block(srv, dim, ground), "minecraft:grass_block") {
+        let dirt = resolve_block_state_arg(srv, "minecraft:dirt") ?? DEFAULT_DIRT_STATE_ID
+        return .Some((ground, dirt))
+    }
+    .None
+}
+
+// Probe at most once per second per sheared animal, staggered by ID.
+// Only the small set of active eaters runs the existing 40-tick countdown.
+priv fn sheep_start_grazing(mut srv: ServerState) needs { xb_net.NetTransport } {
+    let now = srv.tick
+    let due: Vec<u32> = []
+    {
+        let ids = srv.stage8.passive_store.sheep.keys_view()
+        let states = srv.stage8.passive_store.sheep.values_view()
+        for i in 0..ids.len() {
+            let id = ids[i]
+            if !states[i].sheared || states[i].eat_grass_ticks != 0 || now % 20 != id.to_u64() % 20 { continue }
+            if srv.stage8.mob_nbt_extra.get_view(id) is .Some(tag) {
+                if (tag.get_long(FLEECE_READY) ?? 0i64) > now.to_i64() { continue }
+            }
+            let dim = s8_entity_dim_u8(srv, id.cast_signed())
+            if sheep_food(srv, dim, id).is_some() { due.push(id) }
+        }
+    }
+    for id in due {
+        let .Some(state) = srv.stage8.passive_store.sheep.lookup(id) else { continue }
+        if xb_mobs.sheep_start_eat_grass(mut state) {
+            srv.stage8.passive_store.sheep.insert(id, state)
+            srv.writer.clear()
+            xb_proto.EntityEvent { entity_id: id.cast_signed(), event_id: 10i8 }.encode(mut srv.writer)
+            tr_broadcast_to_trackers(mut srv, id.cast_signed(), xb_proto.PLAY_CB_ENTITY_EVENT)
+        }
+    }
+}
+
+priv fn sheep_finish_grazing(mut srv: ServerState, id: u32) needs { xb_net.NetTransport } {
+    let dim = s8_entity_dim_u8(srv, id.cast_signed())
+    let color = sheep_color(srv, id)
+    let food = sheep_food(srv, dim, id)
+    if food is .Some((pos, replacement)) {
+        if !srv.stage7.gamerules.mob_griefing || smp_set_block_dim(mut srv, dim, pos, replacement) {
+            sheep_write(mut srv, id, color, false)
+            return
+        }
+    }
+    // A moving mob or a player's edit can invalidate the bite mid-animation.
+    let state = xb_mobs.SheepState.new(color)
+    state.sheared = true
+    srv.stage8.passive_store.sheep.insert(id, state)
+}

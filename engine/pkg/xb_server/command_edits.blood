@@ -1,0 +1,132 @@
+/// Shared command edit operations. All positions are in the active dimension.
+namespace xb_server
+
+priv fn command_notice(
+    mut srv: ServerState, ctx: CmdExecCtx, key: str, move numbers: Vec<i32>,
+) {
+    if ctx.is_rcon || !srv.stage7.fb_capture { return }
+    let notice = xb_proto.TextComponent.translatable(key, [])
+    notice.translate_numbers = move numbers
+    srv.stage7.fb_packets.push(move notice)
+    srv.stage7.fb_errs.push(false)
+    srv.stage7.fb_fallbacks.push("")
+}
+
+/// Record each source change immediately, including the first and last solid
+/// block in a section. Propagate both light queues once before returning.
+@derive(Copy)
+priv struct EditLight {
+    pending: u64 = 0,
+}
+
+priv fn record_edit_light(
+    mut group: EditLight, mut srv: ServerState,
+    pos: xb_math.BlockPos, old: u32, state: u32,
+) needs { xb_net.NetTransport } {
+    if old == state { return }
+    if srv.config.batch_light {
+        srv.light.on_block_changed(srv.world, pos, old, state)
+        group.pending += 1
+        // Keep custom high modification limits from retaining unbounded queues.
+        if group.pending >= 32768 { flush_edit_light(mut group, mut srv) }
+    } else {
+        stage6_update_light_for_change(mut srv, pos, old, state)
+    }
+}
+
+priv fn flush_edit_light(mut group: EditLight, mut srv: ServerState) needs { xb_net.NetTransport } {
+    if group.pending == 0 { return }
+    flush_change_light(mut srv)
+    srv.light_edits += group.pending
+    srv.light_groups += 1
+    srv.light_largest = std.num.max(srv.light_largest, group.pending)
+    group.pending = 0
+}
+
+priv fn edit_replace(
+    mut srv: ServerState, mut light: EditLight, pos: xb_math.BlockPos,
+    old: u32, state: u32, silent: bool,
+) needs { xb_net.NetTransport } {
+    if old == state || !srv.world.set_block_checked(pos, state) { return }
+    record_edit_light(mut light, mut srv, pos, old, state)
+    srv.block_mutation_epoch += 1
+    stage6_broadcast_block_update(mut srv, pos, state)
+    let previous = srv.stage6.silent_replace
+    srv.stage6.silent_replace = silent
+    stage6_on_block_mutated(mut srv, pos, old, state)
+    srv.stage6.silent_replace = previous
+}
+
+@derive(Copy)
+priv struct CopyCell {
+    source: xb_math.BlockPos,
+    target: xb_math.BlockPos,
+    state: u32,
+}
+
+/// Freeze the selection before any writes. A forced copy may overlap and a
+/// filtered move must leave the other source cells alone.
+priv fn clone_selection(
+    mut srv: ServerState, source: xb_math.BlockPos, dest: xb_math.BlockPos,
+    sx: i32, sy: i32, sz: i32, masked: bool, mode: str,
+    filter: Option<str>, ctx: CmdExecCtx,
+) -> u64 needs { std.sys.Fs, xb_net.NetTransport } {
+    let chosen: Vec<CopyCell> = []
+    let objects: Map<i64, xb_nbt.NbtCompound> = Map.new()
+    for origin in [source, dest] {
+        let cx = (origin.x + sx - 1) >> 4
+        let cz = (origin.z + sz - 1) >> 4
+        for z in (origin.z >> 4)..=cz {
+            for x in (origin.x >> 4)..=cx {
+                ensure_chunk_loaded(mut srv, xb_math.ChunkPos.new(x, z))
+            }
+        }
+    }
+    for dz in 0..sz {
+        for dy in 0..sy {
+            for dx in 0..sx {
+                let pos = source.offset(dx, dy, dz)
+                let state = srv.world.get_block(pos)
+                if masked && (state == 0 || s6_state_name_is(srv, state, "minecraft:cave_air")
+                    || s6_state_name_is(srv, state, "minecraft:void_air")) { continue }
+                if filter is .Some(spec) {
+                    if !s7_block_predicate_matches(srv, ctx.dim, pos, spec) { continue }
+                }
+                let target = dest.offset(dx, dy, dz)
+                chosen.push(CopyCell { source: pos, target, state })
+                if srv.stage6.block_entities.get_view(pos) is .Some(entity) {
+                    let data = xb_block_entities.encode_block_entity_nbt(pos, entity, items_reg_view(srv))
+                    objects.insert(target.pack_long(), move data)
+                }
+            }
+        }
+    }
+    let light = EditLight {}
+    if mode == "move" {
+        for cell in chosen {
+            let old = srv.world.get_block(cell.source)
+            edit_replace(mut srv, mut light, cell.source, old, 0, true)
+        }
+    }
+    for cell in chosen {
+        let old = srv.world.get_block(cell.target)
+        edit_replace(mut srv, mut light, cell.target, old, cell.state, true)
+    }
+    flush_edit_light(mut light, mut srv)
+    if !objects.is_empty() {
+        for cell in chosen {
+            if objects.remove(cell.target.pack_long()) is .Some(tag) {
+                if command_apply_data_edit(mut srv, cell.target, move tag) {
+                    s6_live_sync_container(mut srv, cell.target)
+                    stage6_broadcast_be_at(mut srv, cell.target)
+                }
+            }
+        }
+    }
+    for i in 0..chosen.len() {
+        let cell = chosen[chosen.len() - 1 - i]
+        if mode == "move" { wi_apply_neighbor_shape_updates(mut srv, cell.source) }
+        wi_apply_neighbor_shape_updates(mut srv, cell.target)
+    }
+    chosen.len()
+}

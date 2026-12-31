@@ -1,0 +1,77 @@
+namespace xb_server
+
+priv fn farm_drop_counts(srv: ServerState, wool: u32, mutton: u32) -> (u64, u64) {
+    let fabric = 0u64
+    let meat = 0u64
+    for s in srv.ground_stacks.values_view() {
+        if s.item_id == wool { fabric += s.count.to_u64() }
+        else if s.item_id == mutton { meat += s.count.to_u64() }
+        else { assert false }
+    }
+    (fabric, meat)
+}
+
+priv fn farm_kill(
+    mut srv: ServerState, color: u8, clipped: bool, baby: bool,
+) needs { xb_net.NetTransport } {
+    let .Ok((_, id)) = summon_mob_raw(mut srv, "minecraft:sheep", 3.5, 64.0, 4.5) else { assert false; return }
+    sheep_write(mut srv, id, color, clipped)
+    if baby {
+        let .Some(row) = srv.stage8.mobs.row_of(id) else { assert false; return }
+        let rows = srv.stage8.mobs.hot.view_of_mut()
+        rows.age_ticks[row] = -200
+    }
+    let result = hurt_mob(mut srv, id, MobHit { amount: 60.0f32, kind: .PlayerAttack, from_x: 2.5, from_z: 4.5 })
+    assert result.died
+}
+
+test "779 sheep death loot follows the fleece and skips young animals" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        for i in 0i32..17i32 {
+            let path = if i == 16 { "entities/sheep" } else { "entities/sheep/${dye_name_for_color(i)}" }
+            let .Ok(bytes) = try std.sys.Fs.read("$root/loot/$path.json") else { assert false; continue }
+            let .Some(loot) = xb_loot.parse_loot_table_json("minecraft:$path", bytes.view_of()) else { assert false; continue }
+            srv.stage7.loot_reg.insert(move loot)
+        }
+        for i in 0i32..16i32 {
+            assert farm_fleece_table(srv.stage7.loot_reg, "minecraft:entities/sheep/${dye_name_for_color(i)}")
+        }
+        let .Some(green) = new_item_stack_by_name(srv, "minecraft:green_wool", 1) else { assert false; return }
+        let .Some(mutton) = new_item_stack_by_name(srv, "minecraft:mutton", 1) else { assert false; return }
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(lay) } {
+            farm_kill(mut srv, 13, false, false)
+            let first = farm_drop_counts(srv, green.item_id, mutton.item_id)
+            farm_kill(mut srv, 13, true, false)
+            let second = farm_drop_counts(srv, green.item_id, mutton.item_id)
+            farm_kill(mut srv, 13, false, true)
+            let third = farm_drop_counts(srv, green.item_id, mutton.item_id)
+            assert first.0 == 1 && first.1 >= 1 && first.1 <= 2
+            assert second.0 == first.0 && second.1 > first.1
+            assert third == second
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "young farm animals yield neither meat nor experience until grown" {
+    let mobs = xb_mobs.MobWorld.new()
+    let tables = xb_loot.LootTableRegistry.default_builtin()
+    let rng = xb_loot.LootRandom.new(42, 0)
+    for kind in [xb_mobs.MobKind.Cow, .Pig, .Sheep, .Chicken] {
+        let young = mobs.spawn_baby(kind, 2.0, 0.0, 1.0)
+        let a = xb_mobs.damage_mob(mut mobs, young, 80.0f32, .PlayerAttack, 9, 0.0, 0.0, tables, mut rng)
+        assert a.died && a.xp == 0 && a.drops.is_empty()
+        let adult = mobs.spawn_mob(kind, 2.0, 0.0, 1.0)
+        let .Some(row) = mobs.row_of(adult) else { assert false; return }
+        let rows = mobs.hot.view_of_mut()
+        rows.age_ticks[row] = 100
+        let b = xb_mobs.damage_mob(mut mobs, adult, 80.0f32, .PlayerAttack, 9, 0.0, 0.0, tables, mut rng)
+        assert b.died && b.xp == xb_mobs.mob_spec(kind).xp_reward && b.xp > 0
+    }
+}

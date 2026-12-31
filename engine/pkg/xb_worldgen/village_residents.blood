@@ -1,0 +1,119 @@
+/// Local profile for a single member of a village piece. The index contains
+/// no live UUIDs, coordinates outside its template, or executable NBT.
+namespace xb_worldgen
+
+pub struct VillageResident {
+    pub kind: str,
+    pub variant: str,
+    pub job: str,
+    pub slot: str,
+    pub item: str,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub age: i32,
+    pub coat: i32,
+    pub persistent: bool,
+    pub pickup: bool,
+    pub bonus: Option<f64>,
+}
+
+priv fn village_pair(template: u32, entity: u32) -> u64 {
+    (template.to_u64() << 32) | entity.to_u64()
+}
+
+priv const RESIDENT_DROWNED: u32 = 1
+priv const RESIDENT_WITCH: u32 = 2
+priv const RESIDENT_CAT: u32 = 3
+priv const RESIDENT_EVOKER: u32 = 4
+priv const RESIDENT_VINDICATOR: u32 = 5
+// A party can share one marker. Keep stable IDs for all three slots.
+priv const RESIDENT_ALLAY: u32 = 6
+priv const RESIDENT_ELDER: u32 = 9
+
+priv fn scatter_resident(p:xb_math.BlockPos, entity:u32) -> VillageMob {
+    VillageMob { pos:p, origin:p, rotation:0, template:std.u32.MAX, entity }
+}
+
+pub fn village_resident(data: VanillaPipelineData, template: u32, entity: u32) -> Option<VillageResident> {
+    if template==std.u32.MAX {
+        let kind = match entity {
+            RESIDENT_DROWNED => "minecraft:drowned",
+            RESIDENT_WITCH => "minecraft:witch",
+            RESIDENT_CAT => "minecraft:cat",
+            RESIDENT_ELDER => "minecraft:elder_guardian",
+            RESIDENT_EVOKER => "minecraft:evoker",
+            RESIDENT_VINDICATOR => "minecraft:vindicator",
+            RESIDENT_ALLAY | 7 | 8 => "minecraft:allay",
+            _ => { return .None },
+        }
+        return .Some(VillageResident {
+            kind:kind.clone(), variant:"",job:"",slot:"",item:"",
+            x:0.5,y:0.0,z:0.5,yaw:0.0f32,pitch:0.0f32,
+            age:0,coat:0,persistent:true,pickup:false,bonus:.None,
+        })
+    }
+    if (template&SCATTER_RESIDENT)!=0 {
+        return data.feature_pack.scattered.residents.get_cloned(village_pair(template^SCATTER_RESIDENT,entity))
+    }
+    data.villages.residents.get_cloned(village_pair(template, entity))
+}
+
+priv fn village_local_coordinate(hi: i32, lo: i32) -> f64 {
+    std.f64.from_bits((hi.cast_unsigned().to_u64() << 32) | lo.cast_unsigned().to_u64())
+}
+
+priv fn village_residents(c: std.json.Cursor, mut lib: VillageLibrary)
+    fails { xb_worldgen_noise.WorldgenDataError } {
+    let .Some(rows) = st_opt_cursor_field(c, "residents") else { return }
+    let total = 0u64
+    for shape in lib.shapes { total += shape.mobs.len() / 4 }
+    if total > 384 { fail village_invalid("resident count") }
+    loop () {
+        let .Some(row) = village_next(mut rows)? else { break }
+        let t = st_opt_i64_field(row, "template") ?? -1
+        let e = st_opt_i64_field(row, "entity") ?? -1
+        if t < 0 || t.to_u64() >= lib.shapes.len() || e < 0 || e.to_u64() >= lib.shapes[t.to_u64()].mobs.len() / 4 {
+            fail village_invalid("resident index")
+        }
+        let key = village_pair(t.to_u32(), e.to_u32())
+        let kind = st_opt_str_field(row, "kind") ?? ""
+        let variant = st_opt_str_field(row, "variant") ?? ""
+        let job = st_opt_str_field(row, "job") ?? ""
+        let slot = st_opt_str_field(row, "slot") ?? ""
+        let item = st_opt_str_field(row, "item") ?? ""
+        let fields = st_parse_i32_array(bast_field(row, "fields")?)
+        let marker = lib.shapes[t.to_u64()].mobs[e.to_u64() * 4 + 3]
+        if (fields.len() != 10 && fields.len() != 12 && fields.len() != 14) || lib.residents.contains(key) || lib.labels[marker.to_u64()] != kind ||
+            kind.len() > 80 || variant.len() > 80 || job.len() > 80 || item.len() > 80 ||
+            (!slot.is_empty() && (kind != "minecraft:armor_stand" || (slot != "head" && slot != "chest"))) {
+            fail village_invalid("resident profile")
+        }
+        let x = village_local_coordinate(fields[0], fields[1])
+        let z = village_local_coordinate(fields[3], fields[4])
+        let y = if fields.len() == 14 { village_local_coordinate(fields[12], fields[13]) } else { fields[2].to_f64() }
+        if !(y >= -1.0 && y <= 65.0) { fail village_invalid("resident elevation") }
+        let yaw = std.f32.from_bits(fields[5].cast_unsigned())
+        let pitch = std.f32.from_bits(fields[6].cast_unsigned())
+        let bonus: Option<f64> = .None
+        if (fields[9] & 4) != 0 {
+            if fields.len() < 12 { fail village_invalid("resident modifier") }
+            let amount = village_local_coordinate(fields[10], fields[11])
+            if !(amount.abs() < 1.0) { fail village_invalid("resident follow range") }
+            bonus = .Some(amount)
+        }
+        if !(x >= -1.0 && x <= 65.0 && z >= -1.0 && z <= 65.0 && yaw.abs() <= 360.0f32 && pitch.abs() <= 360.0f32)
+            || fields[2] < -1 || fields[2] > 65 || fields[7] < -24000 || fields[7] > 0 ||
+            fields[8] < 0 || fields[8] > 65535 || fields[9] < 0 || fields[9] > 7 {
+            fail village_invalid("resident pose")
+        }
+        lib.residents.insert(key, VillageResident {
+            kind, variant, job, slot, item, x, y, z, yaw, pitch, age: fields[7], coat: fields[8],
+            bonus, persistent: (fields[9] & 1) != 0, pickup: (fields[9] & 2) != 0,
+        })
+        continue()
+    }
+    if lib.residents.len() != total { fail village_invalid("missing residents") }
+}

@@ -1,0 +1,72 @@
+/// Private, version-pinned Java samples. The Java probe emits item,
+/// component and size before each value, including zero-byte unit values.
+namespace xb_server
+
+priv fn component_sample(
+    key: i32, bytes: [u8], data: xb_data.VanillaData, synced: xb_synced_reg.SyncedRegistries,
+) -> str {
+    let input = xb_proto.PacketReader.new(bytes)
+    let tag = try xb_proto.decode_component_value(key, mut input, .Some(data.items), .Some(data.blocks), .Some(synced))
+    let .Ok(value) = tag else { return "decode" }
+    if !input.is_empty() { return "trailing" }
+    let result = xb_proto.encode_component_value(key, value, .Some(data.items), .Some(data.blocks), .Some(synced))
+    let .Some(buf) = result else { return "encode" }
+    if buf.len() != bytes.len() { return "size" }
+    for i in 0..bytes.len() {
+        if buf[i] != bytes[i] { return "bytes" }
+    }
+    ""
+}
+
+test "779 component corpus compares every default item field with the supplied Java codecs" {
+    // Even without the private corpus, check the registry bijection and
+    // a multi-byte sample that does not depend on world registries.
+    for key in 0i32..123i32 {
+        let name = xb_proto.component_name_by_id(key)
+        assert !name.is_empty() && xb_proto.component_id_by_name(name) == key
+    }
+    let sample: [u8; 2] = [0xacu8, 2u8]
+    let reader = xb_proto.PacketReader.new(sample)
+    let key = xb_proto.component_id_by_name("minecraft:damage")
+    let v = xb_proto.decode_component_value(key, mut reader, .None, .None, .None)?
+    assert reader.is_empty() && v is .Int(300)
+    let .Some(wire) = xb_proto.encode_component_value(key, v, .None, .None, .None) else { assert false; return }
+    assert wire.len() == 2 && wire[0] == sample[0] && wire[1] == sample[1]
+    provide { std.sys.Host } {
+        let .Some(path) = std.sys.Env.var("BAM_COMPONENT_REFERENCE") else { return }
+        let .Some(root) = std.sys.Env.var("BAM_VANILLA_DATA") else { assert false; return }
+        let data = xb_data.VanillaData.load(root)?
+        let synced = xb_synced_reg.SyncedRegistries.load(root)?
+        let records = std.sys.Fs.read(path)?
+        let r = xb_proto.PacketReader.new(records.view_of())
+        assert r.read_i32_be()? == 779
+        let items: Set<i32> = Set.new()
+        let keys: Set<i32> = Set.new()
+        let rows = 0u64
+        let wrong = 0u64
+        let notes = std.bytes.Bytes.new()
+        while !r.is_empty() {
+            let item = r.read_i32_be()?
+            let key = r.read_i32_be()?
+            let length = r.read_i32_be()?
+            assert item >= -1 && item < 1686 && key >= 0 && key < 123 && length >= 0 && length <= 1048576
+            let payload = r.read_bytes(length.to_u64())?
+            let problem = component_sample(key, payload, data, synced)
+            if !problem.is_empty() {
+                let name = xb_proto.component_name_by_id(key)
+                notes.push_str("$item $key $name $problem\n")
+                wrong += 1
+            }
+            if item >= 0 { let _ = items.insert(item) }
+            let _ = keys.insert(key)
+            rows += 1
+        }
+        notes.push_str("rows $rows mismatches $wrong items ${items.len()} types ${keys.len()}\n")
+        if std.sys.Env.var("BAM_COMPONENT_REPORT") is .Some(report) {
+            assert !std.sys.Fs.exists(report)?
+            std.sys.Fs.write(report, std.bytes.Bytes.into_vec(move notes))?
+        }
+        assert items.len() == 1686 && keys.len() == 123 && rows >= 25206
+        assert wrong == 0
+    }
+}

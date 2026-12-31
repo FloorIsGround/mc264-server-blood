@@ -1,0 +1,169 @@
+/// Client block entities follow the physical block palette, even for
+/// generated structures without a live simulation or Anvil record.
+namespace xb_server
+
+priv fn s6_be_type_for_block(name: str) -> i32 {
+    let direct = s6_be_type_id_for_registry(name)
+    if direct >= 0 { return direct }
+    if name == "minecraft:moving_piston" { return 11 }
+    if name == "minecraft:suspicious_sand" || name == "minecraft:suspicious_gravel" { return 40 }
+    if name == "minecraft:copper_chest" || name.ends_with("_copper_chest") { return 1 }
+    if name.ends_with("_command_block") { return 23 }
+    s6_be_type_id_for_name(name)
+}
+
+// One byte per state at startup. Zero marks ordinary blocks and a
+// one-based index keeps the furnace (wire ID 0) distinct from them.
+priv fn s6_build_be_types(registry: Option<view xb_data.BlockRegistry>) -> Vec<u8> {
+    let .Some(reg) = registry else { return [] }
+    let index = Vec.filled<u8>(reg.states.len(), 0u8)
+    for block in reg.blocks {
+        if !block.has_block_entity { continue }
+        let kind = s6_be_type_for_block(block.name)
+        if kind < 0 || block.max_state_id.to_u64() >= index.len() { continue }
+        for state in block.min_state_id.to_u64()..=block.max_state_id.to_u64() {
+            index[state] = (kind + 1).to_u8()
+        }
+    }
+    index
+}
+
+@inline
+priv fn s6_wire_kind(index: [u8], state: u32) -> u8 {
+    if state.to_u64() < index.len() { index[state.to_u64()] } else { 0u8 }
+}
+
+priv fn s6_may_have_be(palette: xb_world_core.BlockPalette, index: [u8]) -> bool {
+    let len = palette.palette_len()
+    if len == 0 { return true } // direct global state IDs
+    for i in 0..len {
+        if s6_wire_kind(index, palette.palette_entry(i) ?? 0u32) != 0 { return true }
+    }
+    false
+}
+
+priv fn s6_retained_meta(srv: ServerState, key: i64) -> Option<view PersistedChunkMeta> {
+    if srv.active_dim == 0u8 { return srv.chunk_meta.get_view(key) }
+    srv.secondary_meta.get_view(S10DimKey { dim: srv.active_dim, pos: key })
+}
+
+priv fn s6_retained_index(
+    srv: ServerState,
+    cpos: xb_math.ChunkPos,
+    col: xb_world_core.ChunkColumn,
+) -> Map<i64, u64> {
+    let out: Map<i64, u64> = Map.new()
+    let .Some(meta) = s6_retained_meta(srv, cpos.pack_long()) else { return out }
+    for i in 0..meta.block_entities.len() {
+        let tag: view xb_nbt.NbtCompound = meta.block_entities[i]
+        let .Some(x) = tag.get_int("x") else { continue }
+        let .Some(y) = tag.get_int("y") else { continue }
+        let .Some(z) = tag.get_int("z") else { continue }
+        let pos = xb_math.BlockPos.new(x, y, z)
+        if pos.chunk_pos() != cpos || y < col.min_y || y >= col.min_y + col.sections.len().to_i32() * 16 {
+            continue
+        }
+        let .Some(id) = tag.get_str("id") else { continue }
+        let name = if id.contains(":") { id.clone() } else { "minecraft:$id" }
+        let kind = s6_be_type_id_for_registry(name)
+        let state = col.get_block((x & 15).to_u64(), y, (z & 15).to_u64())
+        if kind >= 0 && kind + 1 == s6_wire_kind(srv.block_entity_types.view_of(), state).to_i32() {
+            out.insert(pos.pack_long(), i)
+        }
+    }
+    out
+}
+
+priv fn s6_wire_compound(
+    srv: ServerState,
+    pos: xb_math.BlockPos,
+    kind: i32,
+    retained: Map<i64, u64>,
+) -> Option<xb_nbt.NbtCompound> {
+    if kind == 11 {
+        if xb_redstone.moving_piston_at(srv.stage6.redstone, pos) is .Some(m) {
+            return .Some(s6_moving_piston_to_nbt(srv, m))
+        }
+    } else if kind == 37 {
+        return shrieker_tag(srv.stage6, pos)
+    } else if kind == 43 || kind == 44 {
+        return s10_block_entity_nbt(srv, pos)
+    } else if srv.stage6.block_entities.get_view(pos) is .Some(be) {
+        let actual = s6_be_type_id_for_registry(be.registry_name())
+        // Ordinary and hanging signs share the same simulation record.
+        if actual == kind || actual == 7 && kind == 8 {
+            let items: Option<view xb_data.ItemRegistry> = match srv.item_registry {
+                .Some(r) => .Some(r),
+                .None => .None,
+            }
+            return .Some(xb_block_entities.encode_block_entity_nbt(pos, be, items))
+        }
+    }
+    let .Some(i) = retained.lookup(pos.pack_long()) else { return .None }
+    let .Some(meta) = s6_retained_meta(srv, pos.chunk_pos().pack_long()) else { return .None }
+    .Some(xb_nbt.clone_compound(meta.block_entities[i]))
+}
+
+// Only client-facing fields cross the wire. The server keeps inventory,
+// command, loot and other private storage separate from the update tag.
+priv fn s6_chunk_update(
+    srv: ServerState,
+    pos: xb_math.BlockPos,
+    state: u32,
+    kind: i32,
+    retained: Map<i64, u64>,
+) -> Vec<u8> {
+    if kind == 1 || kind == 2 {
+        if s6_chest_double_pair(srv, pos, state) is .Some((px, pz, lead)) {
+            let pair = xb_nbt.NbtCompound.new()
+            pair.put_int("pairx", px)
+            pair.put_int("pairz", pz)
+            pair.put_byte("pairlead", if lead { 1i8 } else { 0i8 })
+            return s6_encode_network_compound(pair) ?? [0u8]
+        }
+        return [0u8]
+    }
+    if !s6_be_has_update_packet(kind) && kind != 4 && kind != 11 && kind != 29 { return [0u8] }
+    let .Some(src) = s6_wire_compound(srv, pos, kind, retained) else { return [0u8] }
+    let trial = kind == 43 && (s6_prop_value(srv, state, "trial_spawner_state") ?? "") == "active"
+    let tag = match kind {
+        4 => s6_be_keep(src, ["RecordItem", "ticks_since_song_started"]),
+        11 => s6_be_keep(src, ["blockState", "facing", "progress", "extending", "source"]),
+        29 => s6_be_keep(src, ["Book", "Page"]),
+        _ => s6_be_update_tag(src, kind, trial) ?? xb_nbt.NbtCompound.new(),
+    }
+    if tag.is_empty() { return [0u8] }
+    s6_encode_network_compound(tag) ?? [0u8]
+}
+
+/// Emit exactly one entry per physical state, in section and YZX order.
+/// Most sections can be rejected by inspecting their short palette only.
+pub fn s6_chunk_block_entity_wires(
+    srv: ServerState,
+    cpos: xb_math.ChunkPos,
+) -> Vec<xb_world_core.ChunkBlockEntityWire> {
+    if srv.block_entity_types.is_empty() { return s6_symbolic_entity_wires(srv, cpos) }
+    let .Some(col) = srv.world.get_chunk_view(cpos) else { return [] }
+    let index = srv.block_entity_types.view_of()
+    let retained = s6_retained_index(srv, cpos, col)
+    let out: Vec<xb_world_core.ChunkBlockEntityWire> = []
+    for sec in 0..col.sections.len() {
+        let palette: view xb_world_core.BlockPalette = col.sections[sec].blocks
+        if !s6_may_have_be(palette, index) { continue }
+        for i in 0..4096u64 {
+            let state = palette.get_at(i)
+            let encoded = s6_wire_kind(index, state)
+            if encoded == 0 { continue }
+            let x = (i & 15).to_i32()
+            let z = ((i >> 4) & 15).to_i32()
+            let y = col.min_y + sec.to_i32() * 16 + (i >> 8).to_i32()
+            let pos = xb_math.BlockPos.new(cpos.x * 16 + x, y, cpos.z * 16 + z)
+            let kind = encoded.to_i32() - 1
+            out.push(xb_world_core.ChunkBlockEntityWire {
+                packed_xz: ((x << 4) | z).to_u8(), y: y.to_i16(), type_id: kind,
+                nbt_bytes: s6_chunk_update(srv, pos, state, kind, retained),
+            })
+        }
+    }
+    out
+}

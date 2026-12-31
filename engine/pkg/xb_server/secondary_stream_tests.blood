@@ -1,0 +1,84 @@
+namespace xb_server
+
+test "pending views retain shared terrain and release it in its original dimension" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let center = xb_math.ChunkPos.new(-5, 3)
+        let filled = xb_math.ChunkPos.new(-5, 2)
+        let entered: Vec<xb_math.ChunkPos> = []
+        for cid in 1u64..=2u64 {
+            let _ = srv.play_conns.insert(cid)
+            srv.stage10.player_dims.insert(cid, .Nether)
+            srv.stage9.secondary.viewer_world.insert(cid, 1u8)
+            entered.clear()
+            srv.stage10.dim_streamer.add_player(cid, center, 2u8, mut entered)
+        }
+        assert dim_wanted(srv, 1u8, center) && !dim_wanted(srv, 2u8, center)
+        s10_ensure_nether_chunk(mut srv.stage10, filled)
+        s10_ensure_end_chunk(mut srv.stage10, filled)
+        let batch = dim_pending_batch(srv, 1u64, 1u8)
+        assert batch.len() == SECONDARY_BATCH && batch[0] == center && !batch.contains(filled)
+        assert !dim_retained(srv, 1u8, xb_math.ChunkPos.new(100, 100))
+
+        // No viewer has received the cached column yet. The second one
+        // still needs it when the first player changes dimension.
+        srv.stage10.player_dims.insert(1u64, .TheEnd)
+        dim_stop_streams(mut srv, 1u64)
+        assert srv.stage9.secondary.released.len() == 1
+        dim_finish_departures(mut srv)
+        assert dim_has_chunk(srv, 1u8, filled)
+        assert dim_retained(srv, 1u8, filled)
+        let _ = srv.stage10.player_dims.remove(2u64)
+        dim_stop_streams(mut srv, 2u64)
+        assert !dim_retained(srv, 1u8, filled)
+        dim_finish_departures(mut srv)
+        assert !dim_has_chunk(srv, 1u8, filled) && dim_has_chunk(srv, 2u8, filled)
+        assert srv.stage9.secondary.released.is_empty() && srv.active_dim == 0u8
+        assert persistence_load_dim_chunk(mut srv, .Nether, filled)
+        assert dim_has_chunk(srv, 1u8, filled)
+        let ticket = S10DimKey { dim: 1, pos: filled.pack_long() }
+        srv.stage10.portal_tickets.insert(ticket, srv.tick + 4)
+        let _ = srv.stage9.secondary.released.insert(ticket)
+        dim_finish_departures(mut srv)
+        assert dim_has_chunk(srv, 1u8, filled)
+        srv.tick += 4
+        s10_tick_dim_tickets(mut srv)
+        assert !dim_has_chunk(srv, 1u8, filled)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "secondary delivery observes the initial one-batch acknowledgement window" {
+    let cfg = ServerConfig.default()
+    cfg.view_distance = 2u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let id = chunk_pacing_join(mut srv, hub, "EndViewer")
+        let _ = chunk_pacing_drain(hub, id)
+        srv.stage9.async_gen_active = true
+        srv.stage10.player_dims.insert(id.raw, .TheEnd)
+        let center = xb_math.ChunkPos.new(10, -1)
+        s10_ensure_end_chunk(mut srv.stage10, center)
+        s10_send_dim_chunks(mut srv, id, .TheEnd, 160.5, -0.5)
+        srv.tick += 1
+        assert dim_stream_player(mut srv, id.raw, 2u8, 0u64) == 0
+        let batch = chunk_pacing_drain(hub, id)
+        assert chunk_pacing_count_pkt(batch.view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT) == 1
+        assert srv.stage10.dim_streamer.has_chunk_loaded(id.raw, center)
+        let north = xb_math.ChunkPos.new(10, -2)
+        s10_ensure_end_chunk(mut srv.stage10, north)
+        srv.tick += 1
+        let _ = dim_stream_player(mut srv, id.raw, 2u8, 0u64)
+        assert !srv.stage10.dim_streamer.has_chunk_loaded(id.raw, north)
+        chunk_batch_on_received(mut srv, id.raw)
+        let _ = dim_stream_player(mut srv, id.raw, 2u8, 0u64)
+        assert srv.stage10.dim_streamer.has_chunk_loaded(id.raw, north)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

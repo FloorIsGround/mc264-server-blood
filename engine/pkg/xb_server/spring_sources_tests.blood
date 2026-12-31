@@ -1,0 +1,124 @@
+namespace xb_server
+
+// Positions observed in a seed 34 Nether view. The first two outlets are
+// below a spring. The others are at its side.
+priv fn spring_outlets() -> [xb_math.BlockPos; 5] {
+    [
+        xb_math.BlockPos.new(-37, 66, 36),
+        xb_math.BlockPos.new(28, 58, -29),
+        xb_math.BlockPos.new(32, 89, -28),
+        xb_math.BlockPos.new(34, 43, 4),
+        xb_math.BlockPos.new(46, 104, 47),
+    ]
+}
+
+priv fn spring_columns(srv: ServerState, root: str) -> Vec<S9PreparedChunk> needs { std.sys.Fs } {
+    let .Some(blocks) = srv.block_registry else { assert false; return [] }
+    let .Some(source) = dim_load_data(root, 34, 1, blocks) else { assert false; return [] }
+    let scratch = xb_worldgen.VanillaChunkScratch.new(source.model.data)
+    let memo = std.sync.Mutex.new(move source.memo)
+    let generated: Vec<S9PreparedChunk> = []
+    let light = dim_new_light(srv, 1)
+    for p in spring_outlets() {
+        let owner = p.chunk_pos()
+        let gc = xb_worldgen.generate_with_neighbors(source.model.data, 34, .Nether, source.model.config,
+            mut scratch, memo, owner.x, owner.z)
+        assert !gc.open_springs.is_empty()
+        for spring in gc.open_springs { assert spring.chunk_pos() == owner }
+        generated.push(s9_prepare_generated_item(move gc, light, owner))
+    }
+    let _ = std.sync.Mutex.into_inner(move memo)
+    generated
+}
+
+priv fn spring_reload(mut srv: ServerState, pos: xb_math.ChunkPos) needs { std.sys.Fs, xb_net.NetTransport } {
+    let key = pos.pack_long()
+    assert dim_enter(mut srv, .Nether)
+    assert srv.stage6.deferred_ticks.contains(key)
+    dim_leave(mut srv)
+    dim_unload_chunks(mut srv, .Nether, [key])
+    assert !dim_has_chunk(srv, 1, pos)
+    assert dim_enter(mut srv, .Nether)
+    assert !srv.stage6.deferred_ticks.contains(key)
+    dim_leave(mut srv)
+    assert persistence_load_dim_chunk(mut srv, .Nether, pos)
+    assert dim_enter(mut srv, .Nether)
+    assert srv.stage6.deferred_ticks.contains(key)
+    dim_leave(mut srv)
+}
+
+priv fn spring_delivery(mut srv: ServerState, move columns: Vec<S9PreparedChunk>)
+    needs { std.sys.Fs, std.sys.Clock, xb_net.NetTransport } {
+    for item in columns { door_pin(mut srv, 1, item.pos, 400) }
+    let owner = columns[0].pos
+    dim_commit_columns(mut srv, 1, move columns, std.time.Timer.start(), false)
+    assert srv.stage9.secondary.generated[0] == 5
+    // A view can be dropped before delivery completes, including after an edit
+    // elsewhere in the same column forces an Anvil save.
+    spring_reload(mut srv, owner)
+    let .Ok(store) = try xb_anvil.AnvilWorldStore.open("/springs") else { assert false; return }
+    srv.anvil = .Some(move store)
+    assert dim_enter(mut srv, .Nether)
+    stage6_mark_chunk_dirty(mut srv, owner)
+    dim_leave(mut srv)
+    spring_reload(mut srv, owner)
+    assert dim_enter(mut srv, .Nether)
+    assert s6_live_ensure(mut srv)
+    let cid = 1u64
+    let entered: Vec<xb_math.ChunkPos> = []
+    let batch: Vec<xb_math.ChunkPos> = []
+    srv.stage10.dim_streamer.add_player(cid, xb_math.ChunkPos.new(-1, -1), 4, mut entered)
+    for pos in entered {
+        if !srv.world.contains_chunk(pos) {
+            srv.world.insert_chunk(xb_world_core.ChunkColumn.empty(pos, 0, 16, 0))
+        }
+    }
+    srv.stage10.dim_streamer.pop_send_batch(cid, 1, mut batch)
+    s9_wake_visible_timers(mut srv, cid)
+    assert srv.stage6.obu_level is .Some(inactive) && !xb_blocks.obu_live_has_pending_work(inactive)
+    while srv.stage10.dim_streamer.pending_send_len(cid) > 0 {
+        srv.stage10.dim_streamer.pop_send_batch(cid, 64, mut batch)
+    }
+    // Start well after a previous tick to catch stale scheduler clocks.
+    srv.tick = 400
+    s9_wake_visible_timers(mut srv, cid)
+    assert srv.stage6.obu_level is .Some(active) && xb_blocks.obu_live_has_pending_work(active)
+    assert s9_ready_timers(srv, cid).is_empty()
+    let outlets = spring_outlets()
+    for t in 0..11 {
+        if t > 0 {
+            srv.tick += 1
+            step_stage6_tick(mut srv)
+        }
+        for i in 0..outlets.len() {
+            let state = srv.world.get_block(outlets[i])
+            if t < 10 {
+                assert state == 0
+            } else {
+                assert s6_state_name_is(srv, state, "minecraft:lava")
+                assert s6_prop_i32(srv, state, "level") == (if i < 2 { 8 } else { 1 })
+            }
+        }
+    }
+    dim_leave(mut srv)
+}
+
+test "open Nether springs wait for first view, survive eviction, then flow at tick ten" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let cfg = ServerConfig.default()
+        cfg.world_dir = .None
+        cfg.view_distance = 4
+        cfg.simulation_distance = .Some(4)
+        let srv = ServerState.new_live(move cfg, xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let columns = spring_columns(srv, root)
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { std.sys.Clock.Test, std.sys.MemFs, xb_net.NetTransport.Loopback(lay) } {
+            spring_delivery(mut srv, move columns)
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}

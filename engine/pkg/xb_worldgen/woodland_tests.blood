@@ -1,0 +1,160 @@
+namespace xb_worldgen
+
+test "tree size profiles separate bushes, layered crowns and vine clearance" {
+    let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let r = Region3x3.empty(-1, -1, .Overworld, BIOME_FOREST, move resolver)
+    let bush = TreeClearance { limit: 0, upper: 0 }
+    let layered = TreeClearance { upper_limit: 1, upper: 2 }
+    let origin = xb_math.BlockPos.new(-1, 65, -1)
+    let _ = r.set_block(0, 66, -1, r.resolver.blocks.stone)
+    assert tree_free_height(r, origin, bush, 1, false, false) == 1
+    assert tree_free_height(r, origin, layered, 8, false, true) == -1
+    let _ = r.set_block(0, 66, -1, r.resolver.blocks.air)
+    let _ = r.set_block(-3, 71, -1, r.resolver.blocks.stone)
+    assert tree_free_height(r, origin, layered, 8, false, true) == 8
+    let _ = r.set_block(-3, 72, -1, r.resolver.blocks.stone)
+    assert tree_free_height(r, origin, layered, 8, false, true) == 5
+    let _ = r.set_block(-1, 66, -1, r.resolver.vine)
+    assert tree_free_height(r, origin, bush, 1, false, false) == -1
+    assert tree_free_height(r, origin, bush, 1, false, true) == 1
+}
+
+test "generation heights retain terrain while the live tree canopy rises" {
+    let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let r = Region3x3.empty(-1, -1, .Overworld, BIOME_FOREST, move resolver)
+    let block = r.resolver.blocks.grass_block
+    assert r.set_block(-1, 64, -1, block)
+    assert r.set_block(-16, 56, -16, block)
+    assert r.set_block(-16, 62, -16, r.resolver.blocks.water)
+    capture_terrain_heights(mut r)
+    assert r.set_block(-1, 70, -1, r.resolver.blocks.oak_leaves)
+    assert r.set_block(-16, 64, -16, block)
+    assert r.get_heightmap(HeightmapKind.from_name("WORLD_SURFACE_WG"), -1, -1) == 65
+    assert r.get_heightmap(HeightmapKind.from_name("OCEAN_FLOOR_WG"), -1, -1) == 65
+    assert r.get_heightmap(HeightmapKind.from_name("WORLD_SURFACE"), -1, -1) == 71
+    assert r.get_heightmap(HeightmapKind.from_name("OCEAN_FLOOR"), -1, -1) == 71
+    assert r.get_heightmap(.WorldSurfaceWg, -16, -16) == 63
+    assert r.get_heightmap(.OceanFloorWg, -16, -16) == 57
+    assert r.get_heightmap(.OceanFloor, -16, -16) == 65
+    assert fallen_support(r, -1, 64, -1)
+    assert !fallen_support(r, -1, 70, -1)
+}
+
+priv fn woodland_cell(
+    r: BlockStateResolver, u: i32, y: i32, v: i32, profile: i32, flower: u32,
+) -> u32 {
+    let surface = if profile == 1 || profile == 2 { 63 + (u >> 2) + (v >> 2) } else { 63 }
+    let spot = (u * 5 + v * 3) & 7
+    if y < surface { return r.blocks.dirt }
+    if y == surface { return r.blocks.grass_block }
+    let h = y - surface
+    if h == 1 {
+        if profile == 2 && spot == 1 { return flower }
+        if profile == 3 && spot < 3 { return r.litter }
+        if profile == 4 && spot <= 5 { return r.short_grass }
+        if profile == 8 && (spot == 1 || spot == 4) { return r.poppy }
+        if profile == 9 && spot < 3 { return r.bush }
+    }
+    if profile == 5 && h >= 3 && h <= 5 && u >= 7 && u <= 13 && v >= 4 && v <= 10 {
+        return r.blocks.oak_leaves
+    }
+    if profile == 6 && h <= 9 && u == 9 && v == 9 { return r.blocks.oak_log }
+    if profile == 7 && h == 7 && u >= 6 && u <= 10 && v >= 6 && v <= 10 { return r.blocks.stone }
+    r.blocks.air
+}
+
+@overflow(wrap)
+priv fn woodland_digest(r: Region3x3, profile: i32, flower: u32) -> u64 {
+    let hash = 14695981039346656037u64
+    for u in (-10i32)..26i32 {
+        for v in (-10i32)..26i32 {
+            for y in 46..96i32 {
+                let state = r.get_block(r.center_cx * 16 + u, y, r.center_cz * 16 + v)
+                if state == woodland_cell(r.resolver, u, y, v, profile, flower) { continue }
+                let index = u + 10 + 36 * (v + 10) + 1296 * y
+                hash = (hash ^ index.to_u64()) * 1099511628211u64
+                hash = (hash ^ state.to_u64()) * 1099511628211u64
+            }
+        }
+    }
+    hash
+}
+
+test "forest crowns, litter and fallen logs agree on clear, covered and stepped floors" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = std.sys.Env.var("XBEICHEN_VANILLA_DATA") ?? "vanilla-data"
+        if !std.sys.Fs.exists(std.path.join(root, "worldgen/worldgen/biome"))? { return }
+        let .Ok(reg) = try xb_data.BlockRegistry.load(root) else { assert false; return }
+        let resolver = BlockStateResolver.from_registry(move reg)
+        let names = xb_worldgen_noise.BiomeSource264.overworld().climate_biomes()
+        let .Ok(pack) = try FeatureDataPack.load_for_biomes(root, resolver, names.view_of()) else { assert false; return }
+        let flower = resolver.resolve("minecraft:lily_of_the_valley")
+        let placed = ["oak_bees_0002_leaf_litter", "birch_bees_0002_leaf_litter", "fancy_oak_bees_0002_leaf_litter",
+            "fallen_oak_tree", "fallen_birch_tree", "trees_birch_and_oak_leaf_litter"]
+        let cases: [(i64, i32, i32, i32, u64, i32, u64); 22] = [
+            (34, -9, 6, 5, 0, 791, 9929356525049672686u64),
+            (34, -9, 6, 6, 1, 791, 13469113179052983520u64),
+            (34, -9, 6, 5, 2, 770, 2931511142692211585u64),
+            (34, -9, 6, 0, 5, 5519, 9610637787541186838u64),
+            (34, -5, -1, 0, 4, 23, 16453605775732307582u64),
+            (34, -8, 0, 4, 0, 770, 16971181268114589855u64),
+            (34, -8, 0, 2, 5, 5484, 410197205104477204u64),
+            (34, -4, 8, 5, 0, 793, 17420008560684960564u64),
+            (34, -4, 8, 5, 2, 781, 9873638032517269708u64),
+            (1, 10, 10, 0, 5, 4742, 1746315599208944000u64),
+            (481516234200017, -2, 1, 6, 2, 781, 1897132870268888368u64),
+            (481516234200017, -2, 1, 7, 2, 758, 3460578385214837725u64),
+            (481516234200017, 6250, -6144, 2, 5, 2408, 17820330465190494571u64),
+            (481516234200017, 6250, -6144, 8, 5, 3956, 11136882054355309895u64),
+            (-178, -730, 98, 6, 2, 775, 9001894946577622920u64),
+            (66, 87, 41, 0, 3, 24, 18097921410902701391u64),
+            (66, 87, 41, 1, 5, 3987, 15644410748346882597u64),
+            (-32, 123, 77, 5, 3, 19, 10728187767741980058u64),
+            (8122, -90, -98, 4, 0, 768, 11785210187982205709u64),
+            (8122, -90, -98, 6, 5, 4768, 13424482404336088926u64),
+            (-9999987, 117, 217, 7, 5, 4787, 17352818204370496817u64),
+            (451252555, 35, -43, 6, 2, 781, 18128293144360382578u64),
+        ]
+        for (seed, cx, cz, profile, index, draws, expected) in cases {
+            let key = "minecraft:${placed[index]}"
+            let .Some(idx) = pack.placed_id_to_idx.lookup(key) else { assert false; return }
+            let r = Region3x3.empty(cx, cz, .Overworld, BIOME_FOREST, move resolver.without_registry())
+            for u in (-10i32)..26i32 {
+                for v in (-10i32)..26i32 {
+                    for y in 46..78i32 {
+                        let cell = woodland_cell(r.resolver, u, y, v, profile, flower)
+                        if cell != 0 { let _ = r.set_block(cx * 16 + u, y, cz * 16 + v, cell) }
+                    }
+                }
+            }
+            let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(0))
+            let decoration = rng.set_decoration_seed(seed, cx * 16, cz * 16)
+            rng.set_feature_seed(decoration, 28, 9)
+            let floor = if profile == 1 || profile == 2 { 68i32 } else { 64i32 }
+            let origin = if index == 5 { xb_math.BlockPos.new(cx * 16, -64, cz * 16) }
+                else { xb_math.BlockPos.new(cx * 16 + 8, floor, cz * 16 + 8) }
+            let _ = execute_placed_feature(pack, idx, mut r, origin, mut rng, seed, false, 0)
+            assert rng.count == draws
+            assert woodland_digest(r, profile, flower) == expected
+        }
+    }
+}
+
+test "incoming plants and terrain heights preserve the initial forest corners" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = std.sys.Env.var("XBEICHEN_VANILLA_DATA") ?? "vanilla-data"
+        if !std.sys.Fs.exists(std.path.join(root, "worldgen/worldgen/biome"))? { return }
+        let cfg = WorldgenConfig.vanilla()
+        let cases: [(i64, i32, i32, i32); 3] = [(-903298721, -1, 1, 70), (1, 10, 10, 78), (481516234200017, -1, 1, 69)]
+        for (seed, cx, cz, y) in cases {
+            let .Ok(reg) = try xb_data.BlockRegistry.load(root) else { assert false; return }
+            let resolver = BlockStateResolver.from_registry(move reg)
+            let .Ok(data) = try VanillaPipelineData.load(root, seed, .Overworld, cfg, move resolver) else { assert false; return }
+            let scratch = VanillaChunkScratch.new(data)
+            let cache = std.sync.Mutex.new(TerrainMemo.new())
+            let col = generate_with_neighbors(data, seed, .Overworld, cfg, mut scratch, cache, cx, cz)
+            assert col.chunk.world_surface.first_available(0, 0) == y
+            let _ = std.sync.Mutex.into_inner(move cache)
+        }
+    }
+}

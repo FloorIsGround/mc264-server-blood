@@ -1,0 +1,81 @@
+namespace xb_server
+
+test "BAM batch2 aquatic Air is live through summon, data get and entity reload" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(lay) } {
+        let cases: Vec<(str, xb_nbt.NbtTag, i32, i16, str)> = [
+            ("minecraft:axolotl", .Short(-12i16), -12, -12i16, "-12s"),
+            ("minecraft:turtle", .Double(-4.5), -5, -5i16, "-5s"),
+            ("minecraft:dolphin", .Int(65535), 65535, -1i16, "-1s"),
+        ]
+        for i in 0..cases.len() {
+            let (species, tag, live_air, saved_air, shown_air) = cases[i]
+            let nbt = xb_nbt.NbtCompound.new()
+            nbt.insert("Air", xb_nbt.clone_tag(tag))
+            let (_, failed, eid) = s7_summon_tree_at(mut srv, .Overworld, species,
+                2.5, 64.0, 4.5, .Some(nbt), 0u32)
+            assert !failed
+            assert srv.stage8.mobs.air_supply.lookup(eid.cast_unsigned()) == .Some(live_air)
+
+            let .Ok(selector) = try xb_commands.parse_selector_str("@e[type=$species,limit=1]")
+                else { assert false; return }
+            let ctx = make_rcon_ctx(srv)
+            let reply = exec_s7_data_get_entity(mut srv, selector, .Some("Air"), .None, ctx)
+            assert reply.ends_with(": $shown_air")
+            let .Some(saved) = persistence_entity_tree_nbt(srv, eid, 0u32) else { assert false; return }
+            assert saved.get_short("Air") == .Some(saved_air)
+
+            let loaded_srv = ServerState.minimal(ServerConfig.default())
+            let .Some(loaded) = pb_load_entity_compound(mut loaded_srv, species, saved, 0u8)
+                else { assert false; return }
+            assert loaded_srv.stage8.mobs.air_supply.lookup(loaded.cast_unsigned()) == .Some(saved_air.to_i32())
+
+            // The raw record from disk contains the old Air. Live state wins on the next save.
+            loaded_srv.stage8.mobs.air_supply.insert(loaded.cast_unsigned(), -19i32)
+            let .Some(resaved) = persistence_entity_tree_nbt(loaded_srv, loaded, 0u32)
+                else { assert false; return }
+            assert resaved.get_short("Air") == .Some(-19i16)
+        }
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "BAM batch2 aquatic Air uses species defaults and leaves other mobs alone" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(lay) } {
+        let cases: Vec<(str, i16)> = [
+            ("minecraft:axolotl", 6000i16),
+            ("minecraft:turtle", 300i16),
+            ("minecraft:dolphin", 4800i16),
+        ]
+        for i in 0..cases.len() {
+            let (species, expected) = cases[i]
+            let (_, failed, eid) = s7_summon_tree_at(mut srv, .Overworld, species,
+                2.5, 64.0, 4.5, .None, 0u32)
+            assert !failed
+            assert s7_data_entity_compound(srv, eid).get_short("Air") == .Some(expected)
+            let malformed = xb_nbt.NbtCompound.new()
+            malformed.put_str("Air", "-12")
+            let (_, malformed_failed, with_malformed) = s7_summon_tree_at(mut srv, .Overworld, species,
+                4.5, 64.0, 4.5, .Some(malformed), 0u32)
+            assert !malformed_failed
+            assert srv.stage8.mobs.air_supply.lookup(with_malformed.cast_unsigned()) == .Some(expected.to_i32())
+            assert s7_data_entity_compound(srv, with_malformed).get_short("Air") == .Some(expected)
+        }
+
+        let nbt = xb_nbt.NbtCompound.new()
+        nbt.put_short("Air", -12i16)
+        let (_, failed, cow) = s7_summon_tree_at(mut srv, .Overworld, "minecraft:cow",
+            6.5, 64.0, 4.5, .Some(nbt), 0u32)
+        assert !failed
+        assert srv.stage8.mobs.air_supply.lookup(cow.cast_unsigned()) == .None
+        assert s7_data_entity_compound(srv, cow).get_short("Air") == .Some(300i16)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

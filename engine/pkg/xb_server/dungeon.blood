@@ -1,0 +1,117 @@
+/// Attach authoritative block entity state after a generation job wins
+/// its ticket. Saved columns and stale generation results skip this path.
+namespace xb_server
+
+priv struct S9Markers {
+    residents: Vec<xb_worldgen.VillageMob> = [],
+    mines: Vec<xb_worldgen.MineMarker>,
+    rooms: Vec<xb_worldgen.DungeonMarker>,
+}
+
+priv fn s9_apply_markers(mut srv: ServerState, owner: xb_math.ChunkPos, markers: S9Markers) {
+    populate_village_column(mut srv, owner, markers.residents.view_of())
+    s9_apply_mine_markers(mut srv, owner, markers.mines.view_of())
+    if srv.active_dim == 0 { s9_attach_rooms(mut srv, owner, markers.rooms.view_of()) }
+}
+
+// A template can be overwritten by a later piece or a cave feature.
+// Install its payload only for the surviving block of a fresh ticket.
+priv fn s9_template_marker(
+    mut srv: ServerState, p: xb_math.BlockPos, state: u32, seed: i64, text: str,
+) -> bool {
+    if srv.world.get_block(p) != state { return false }
+    let comp = try { xb_nbt.parse_snbt_compound(text)? } catch { err => { let _ = err; return false } }
+    let .Some(id) = comp.get_str("id") else { return false }
+    if !s6_state_name_is(srv, state, id) && s6_be_registry_name(s6_block_name_for_state(srv,state))!=id { return false }
+    comp.put_int("x", p.x)
+    comp.put_int("y", p.y)
+    comp.put_int("z", p.z)
+    if id == "minecraft:trial_spawner" { return s10_trial_apply_nbt_ex(mut srv, p, comp, false) }
+    if id == "minecraft:vault" { return s10_vault_apply_nbt(mut srv, p, comp, false) }
+    if comp.get_str("LootTable").is_some() { comp.put_long("LootTableSeed", seed) }
+    let .Some((_, be)) = xb_block_entities.decode_block_entity_nbt(comp, items_reg_view(srv)) else { return false }
+    srv.stage6.block_entities.insert(p, move be)
+    true
+}
+
+// Install only after winning a live ticket. A saved column already owns
+// its container contents and spawner state, including empty chests.
+priv fn s9_attach_rooms(mut srv: ServerState, owner: xb_math.ChunkPos, entries: [xb_worldgen.DungeonMarker]) {
+    if entries.is_empty() || srv.active_dim > 2 || !srv.world.contains_chunk(owner)
+        || persistence_is_unreadable(srv, dim_of_code(srv.active_dim), owner) { return }
+    let changed = false
+    for entry in entries {
+        match entry {
+            .Spawner(pos, mob) => {
+                if pos.chunk_pos() != owner || !s6_state_name_is(srv, srv.world.get_block(pos), "minecraft:spawner") { continue }
+                let spawner = xb_block_entities.SpawnerBe.new(mob.clone())
+                srv.stage6.block_entities.insert(pos, .Spawner(move spawner))
+                changed = true
+            },
+            .Template(p, state, seed, raw) => {
+                if p.chunk_pos() == owner && s9_template_marker(mut srv, p, state, seed, raw) { changed = true }
+            },
+            .Nest(pos, state, ages) => {
+                if pos.chunk_pos() != owner || srv.world.get_block(pos) != state ||
+                    !s6_state_name_is(srv, state, "minecraft:bee_nest") { continue }
+                let hive = xb_block_entities.BeehiveBe.new()
+                for elapsed in ages {
+                    let bee = xb_nbt.NbtCompound.new()
+                    bee.put_str("id", "minecraft:bee")
+                    hive.bees.push(xb_block_entities.BeeOccupant {
+                        entity_nbt: move bee, ticks_in_hive: elapsed, min_ticks_in_hive: 600,
+                    })
+                }
+                srv.stage6.block_entities.insert(pos, .Beehive(move hive))
+                changed = true
+            },
+            .Loot(pos, state, seed, table) => {
+                if pos.chunk_pos() != owner || srv.world.get_block(pos) != state { continue }
+                if s6_state_name_is(srv,state,"minecraft:suspicious_sand") ||
+                    s6_state_name_is(srv,state,"minecraft:suspicious_gravel") {
+                    let comp = xb_nbt.NbtCompound.new()
+                    comp.put_str("id","minecraft:brushable_block")
+                    comp.put_int("x",pos.x)
+                    comp.put_int("y",pos.y)
+                    comp.put_int("z",pos.z)
+                    comp.put_str("LootTable",table.clone())
+                    comp.put_long("LootTableSeed",seed)
+                    let key = s10_dim_key(srv,pos)
+                    srv.stage10.brush_sources.insert(key,move comp)
+                    changed = true
+                    continue
+                }
+                if s6_state_name_is(srv,state,"minecraft:dispenser") {
+                    let trap = xb_block_entities.DispenserBe.new()
+                    trap.extra.put_str("LootTable",table.clone())
+                    trap.extra.put_long("LootTableSeed",seed)
+                    srv.stage6.block_entities.insert(pos,.Dispenser(move trap))
+                    changed = true
+                    continue
+                }
+                let box = xb_block_entities.ContainerBe.new()
+                box.extra.put_str("LootTable", table.clone())
+                box.extra.put_long("LootTableSeed", seed)
+                if s6_state_name_is(srv, state, "minecraft:barrel") {
+                    srv.stage6.block_entities.insert(pos, .Barrel(move box))
+                } else if s6_state_name_is(srv, state, "minecraft:chest") ||
+                    s6_state_name_ends_with(srv, state, "copper_chest") {
+                    srv.stage6.block_entities.insert(pos, .Chest(move box))
+                } else { continue }
+                changed = true
+            },
+            .Chest(pos, seed) => {
+                if pos.chunk_pos() != owner || !s6_state_name_is(srv, srv.world.get_block(pos), "minecraft:chest") { continue }
+                // Materialize loot on first access. The stored seed survives
+                // a save or an unload even if no player opens the chest.
+                let chest = xb_block_entities.ContainerBe.new()
+                let table = if srv.active_dim == 1 { "minecraft:chests/nether_bridge" } else { "minecraft:chests/simple_dungeon" }
+                chest.extra.put_str("LootTable", table)
+                chest.extra.put_long("LootTableSeed", seed)
+                srv.stage6.block_entities.insert(pos, .Chest(move chest))
+                changed = true
+            },
+        }
+    }
+    if changed { stage6_mark_chunk_dirty(mut srv, owner) }
+}

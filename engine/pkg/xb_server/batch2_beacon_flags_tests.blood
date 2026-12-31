@@ -1,0 +1,101 @@
+namespace xb_server
+
+priv fn batch2_beacon_effect_packets(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    conn: xb_net.ConnId,
+) -> Vec<xb_proto.UpdateMobEffect> {
+    let out: Vec<xb_proto.UpdateMobEffect> = []
+    for frame in drain_s2c(hub, conn) {
+        let .Ok((id, r)) = try read_pkt_id(frame.view_of()) else { assert false; continue }
+        if id != xb_proto.PLAY_CB_UPDATE_MOB_EFFECT { continue }
+        let .Ok(packet) = try xb_proto.UpdateMobEffect.decode(mut r) else { assert false; continue }
+        out.push(packet)
+    }
+    out
+}
+
+test "BAM batch2 beacon marks both effects ambient and preserves a stronger command effect" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(layer) } {
+        let cfg = ServerConfig.default()
+        cfg.compression_threshold = -1
+        cfg.view_distance = 1u8
+        let srv = ServerState.minimal(move cfg)
+        let conn = join_offline_player(mut srv, hub, "BeaconTester")
+        let .Some(s) = srv.sessions.get_view(conn.raw) else { assert false; return }
+        let eid = s.entity_id
+        let pos = xb_math.BlockPos.new(s.x.floor().to_i32(), s.y.floor().to_i32(), s.z.floor().to_i32())
+        let pulse = xb_block_entities.BeaconEffectPulse {
+            pos,
+            levels: 4u8,
+            primary: .Some(1u8),
+            secondary: .Some(10u8),
+            range_blocks: 50u32,
+        }
+        let _ = drain_s2c(hub, conn)
+
+        menu_beacon_pulse(mut srv, pulse)
+        let initial = batch2_beacon_effect_packets(hub, conn)
+        assert initial.len() == 2
+        assert initial[0].effect_id == 0 && initial[1].effect_id == 9
+        for packet in initial {
+            assert packet.entity_id == eid && packet.amplifier == 0 && packet.duration_ticks == 340
+            assert (packet.flags & 7u8) == 7u8
+        }
+
+        let _ = handle_rcon_command(mut srv, "effect clear BeaconTester")
+        let _ = handle_rcon_command(mut srv, "effect give BeaconTester speed infinite 1")
+        let command = batch2_beacon_effect_packets(hub, conn)
+        assert command.len() == 1
+        assert command[0].effect_id == 0 && command[0].amplifier == 1 && command[0].duration_ticks == -1
+        assert (command[0].flags & 7u8) == 6u8
+
+        menu_beacon_pulse(mut srv, pulse)
+        let merged = batch2_beacon_effect_packets(hub, conn)
+        assert merged.len() == 1 && merged[0].effect_id == 9
+        assert (merged[0].flags & 7u8) == 7u8
+        let .Some(after) = srv.sessions.get_view(conn.raw) else { assert false; return }
+        let .Some(speed) = xb_player.get_effect(after.vitals.effects, .Speed) else { assert false; return }
+        assert speed.amplifier == 1u8 && speed.duration_ticks == -1 && !speed.ambient
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "BAM batch2 custom consumable and potion effects forward ambient and visibility flags" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { xb_net.NetTransport.Loopback(layer) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let conn = xb_net.client_connect(hub, "loopback")
+        let s = Session.new(conn, "loopback")
+        s.phase = .Play
+        s.loaded = true
+        s.entity_id = conn.raw.to_i32()
+
+        let food = xb_menu.ItemStack.new(1u32, 1u8, 64u8)
+        let .Ok(on_consume) = try xb_nbt.parse_snbt_compound(
+            "{on_consume_effects:[{type:'minecraft:apply_effects',effects:[{id:'minecraft:speed',duration:80,ambient:1b,show_particles:0b}]}]}",
+        ) else { assert false; return }
+        food.components.put_compound("minecraft:consumable", move on_consume)
+        let def = ConsumableDef { consume_ticks: 32, animation: ITEM_USE_ANIM_EAT, sound: "", has_particles: false }
+        apply_on_consume_effects(mut srv, mut s, food, def)
+
+        let potion = xb_menu.ItemStack.new(1u32, 1u8, 1u8)
+        let .Ok(contents) = try xb_nbt.parse_snbt_compound(
+            "{custom_effects:[{id:'minecraft:regeneration',duration:120,ambient:1b,show_icon:0b}]}",
+        ) else { assert false; return }
+        potion.components.put_compound("minecraft:potion_contents", move contents)
+        apply_potion_contents_to_session_from(mut srv, mut s, potion, 0.5f32, true, -1i32)
+
+        let packets = batch2_beacon_effect_packets(hub, conn)
+        assert packets.len() == 2
+        assert packets[0].effect_id == 0 && packets[0].duration_ticks == 80
+        assert (packets[0].flags & 7u8) == 5u8
+        assert packets[1].effect_id == 9 && packets[1].duration_ticks == 60
+        assert (packets[1].flags & 7u8) == 3u8
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}

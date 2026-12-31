@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Source checks require no game bundle or running server.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+mode=${1:-source}
+case "$mode" in
+    source|worldgen|effects|gameplay|local) ;;
+    *) echo "Usage: scripts/check [source|worldgen|effects|gameplay|local]" >&2; exit 2 ;;
+esac
+cmp LICENSE engine/LICENSE
+cmp THIRD_PARTY_NOTICES engine/THIRD_PARTY_NOTICES
+scripts/server-icon --check
+for file in scripts/{setup,blood,blood-toolchain,build,build-beichen,beichen-sysroot,arm64-sysroot,data,install-arm64}; do bash -n "$file"; done
+python3 -B - <<'PY'
+import ast, subprocess
+from pathlib import Path
+for p in [Path('scripts/box'),Path('scripts/server-icon'),*sorted(Path('tests').glob('*.py'))]:
+    tree=ast.parse(p.read_bytes(),filename=str(p))
+    if p==Path('scripts/box'):
+        script=next(n.value.value for n in tree.body if isinstance(n,ast.Assign)
+                    and isinstance(n.targets[0],ast.Name) and n.targets[0].id=='REMOTE')
+        subprocess.run(['sh','-n'],input=script,text=True,check=True)
+PY
+if [[ $mode == local ]]; then
+    exec python3 -B tests/bam_smoke.py --runtime "${BAM_VANILLA_DATA:-.tools/reference/beichen-full-779}"
+fi
+mkdir -p .tools
+exec 8>.tools/work-check.lock
+flock 8
+scripts/blood --frozen pkg fetch
+if [[ $mode == effects || $mode == gameplay ]]; then
+    mkdir -p build
+    BAM_EFFECT_REFERENCE=$(mktemp "$PWD/build/registry.XXXXXXXX")
+    export BAM_EFFECT_REFERENCE BLOOD_NO_VERDICT_CACHE=1
+    trap 'rm -f -- "$BAM_EFFECT_REFERENCE"' EXIT
+    tests/compat/check.sh --effects > "$BAM_EFFECT_REFERENCE"
+    [[ $(grep -c 'effect [0-9].*minecraft:' "$BAM_EFFECT_REFERENCE") == 41 ]]
+    [[ $(grep -c 'potion [0-9].*minecraft:' "$BAM_EFFECT_REFERENCE") == 48 ]]
+    if [[ $mode == effects ]]; then
+        scripts/blood --frozen test xb_server -k "779 registry checks" --timeout 400
+        exit 0
+    fi
+fi
+if [[ $mode == worldgen || $mode == gameplay ]]; then
+    export BAM_VANILLA_DATA="${BAM_VANILLA_DATA:-$PWD/.tools/reference/beichen-full-779}"
+    BAM_VANILLA_DATA=$(realpath -e "$BAM_VANILLA_DATA")
+    for index in village jigsaw temple bastion monument stronghold scattered; do
+        test -s "$BAM_VANILLA_DATA/worldgen/$index-index.json" || {
+            echo "Missing $index index. Prepare the runtime with scripts/data." >&2
+            exit 1
+        }
+    done
+    export BLOOD_NO_VERDICT_CACHE=1
+    if [[ $mode == gameplay ]]; then
+        if [[ -z ${XBEICHEN_POPULATION_DIR:-} ]]; then
+            echo 'Optional saved-surface census has no input and will return early. See tests/beichen_population.py.'
+        fi
+        scripts/blood --frozen test xb_server -k '779 ' --timeout 600
+        exit 0
+    fi
+    exec scripts/blood --frozen test xb_worldgen --timeout 600
+fi
+scripts/blood --frozen --all-errors check bam.main
+scripts/blood --frozen --all-errors check bam_columns.main
+echo 'Blood & Metal source checks passed'

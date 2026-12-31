@@ -1,0 +1,99 @@
+namespace xb_server
+
+test "779 idle pause configuration accepts both files with TOML priority" {
+    provide { std.sys.MemFs } {
+        let root = "/idle"
+        std.sys.Fs.make_dir_all(root)?
+        let .Ok(base) = load_server_config(root, .None, false) else { assert false; return }
+        assert base.pause_when_empty_seconds == 60
+        std.sys.write_text("$root/server.properties", "pause-when-empty-seconds=-1\n")?
+        let .Ok(props) = load_server_config(root, .None, false) else { assert false; return }
+        assert props.pause_when_empty_seconds == -1
+        std.sys.write_text("$root/server.toml", "pause_when_empty_seconds = 3\n")?
+        let .Ok(toml) = load_server_config(root, .None, false) else { assert false; return }
+        assert toml.pause_when_empty_seconds == 3
+        std.sys.write_text("$root/server.properties", "pause-when-empty-seconds=2147483648\n")?
+        assert load_server_config(root, .None, false).is_err()
+    }
+}
+
+test "779 idle frames keep connection time and preserve freeze, steps, sprint and active players" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1
+    cfg.pause_when_empty_seconds = 1
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        for _ in 0..19 { step_tick(mut srv, .Some(0u64)) }
+        let before = srv.logs.total_pushed()
+        for _ in 0..30 { step_tick(mut srv, .Some(0u64)) }
+        assert srv.tick == 19 && srv.stage7.world_time.world_age == 19
+        assert chunk_batch_clock(srv) == 49 && srv.logs.total_pushed() == before + 1
+        let first = chunk_pacing_join(mut srv, hub, "First")
+        let second = chunk_pacing_join(mut srv, hub, "Second")
+        assert srv.empty_ticks == 0 && srv.tick == 21
+        xb_net.client_close(hub, first)
+        for _ in 0..26 { step_tick(mut srv, .Some(0u64)) }
+        assert srv.tick == 47 && srv.empty_ticks == 0
+        xb_net.client_close(hub, second)
+        for _ in 0..21 { step_tick(mut srv, .Some(0u64)) }
+        assert srv.tick == 66
+        srv.stage7.tick_ctrl.apply(.Freeze)
+        srv.stage7.tick_ctrl.apply(.Step(1))
+        step_tick(mut srv, .Some(0u64))
+        assert srv.tick == 66 && srv.stage7.tick_ctrl.step_ticks_remaining == 1
+        srv.stage7.tick_ctrl.apply(.Sprint(3))
+        for _ in 0..3 { step_tick(mut srv, .Some(0u64)) }
+        assert srv.tick == 69 && srv.empty_ticks == 0 && srv.stage7.tick_ctrl.frozen
+        for _ in 0..23 { step_tick(mut srv, .Some(0u64)) }
+        assert srv.tick == 70 && srv.empty_ticks == 20
+        srv.stage7.tick_ctrl.apply(.Unfreeze)
+        for value in [0i32, -1] {
+            srv.config.pause_when_empty_seconds = value
+            let start = srv.tick
+            for _ in 0..25 { step_tick(mut srv, .Some(0u64)) }
+            assert srv.empty_ticks == 0 && srv.tick == start + 25
+        }
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "779 idle and active clients never share or overtake queued dig acknowledgments" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let a = chunk_pacing_join(mut srv, hub, "First")
+        let b = chunk_pacing_join(mut srv, hub, "Second")
+        let _ = drain_s2c(hub, a)
+        let _ = drain_s2c(hub, b)
+        defer_dig_ack(mut srv, a.raw, 12)
+        defer_dig_ack(mut srv, a.raw, 11)
+        defer_dig_ack(mut srv, b.raw, 3)
+        let _ = send_block_changed_ack(mut srv, a, 13)
+        assert srv.pending_dig_acks.lookup(a.raw) == .Some(13)
+        assert srv.pending_dig_acks.lookup(b.raw) == .Some(3)
+        assert drain_s2c(hub, a).is_empty()
+        xb_net.client_close(hub, b)
+        step_tick(mut srv, .Some(0u64))
+        assert srv.pending_dig_acks.is_empty()
+        let count = 0i32
+        for frame in drain_s2c(hub, a) {
+            let .Ok((id, r)) = try read_pkt_id(frame.view_of()) else { assert false; return }
+            if id == xb_proto.PLAY_CB_BLOCK_CHANGED_ACK {
+                let .Ok(packet) = try xb_proto.BlockChangedAck.decode(mut r) else { assert false; return }
+                assert packet.sequence == 13
+                count += 1
+            }
+        }
+        assert count == 1
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

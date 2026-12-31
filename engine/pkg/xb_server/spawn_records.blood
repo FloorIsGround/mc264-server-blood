@@ -1,0 +1,67 @@
+/// A region location records a slot, not a finished column. Java writes
+/// neighboring stages out to disk well beyond its generated play area.
+namespace xb_server
+
+priv fn decode_spawn_record(
+    job: S9Job, blocks: Option<view xb_data.BlockRegistry>, biomes: [str],
+) -> Option<xb_anvil.LoadedChunkRecord> {
+    let .Some(payload) = job.disk else { return .None }
+    let .Ok(saved) = try xb_anvil.decode_stored_chunk(job.pos, payload, blocks, biomes) else {
+        // The load path retries and marks an unreadable region as protected.
+        return .None
+    }
+    .Some(move saved)
+}
+
+/// Decoders only read immutable snapshots. Install their results on the
+/// main thread before ordering and starting the terrain workers.
+priv fn decode_spawn_group(
+    jobs: [S9Job], blocks: Option<view xb_data.BlockRegistry>, biomes: [str],
+) -> Vec<Option<xb_anvil.LoadedChunkRecord>> needs { std.tasks.Tasks } {
+    std.tasks.par_map_dynamic(jobs, 1u64) { job =>
+        decode_spawn_record(job, blocks, biomes)
+    }
+}
+
+priv fn inspect_spawn_records(
+    mut srv: ServerState, positions: [xb_math.ChunkPos], mut generate: Vec<xb_math.ChunkPos>,
+) needs { std.tasks.Tasks, std.sys.Fs } {
+    // Keep the temporary group small even for large views. The cache is
+    // consumed in row order during preload. Oversized records may be read
+    // again, but the decision to schedule terrain is independent of capacity.
+    let jobs: Vec<S9Job> = Vec.with_capacity(24)
+    let offset = 0u64
+    let retained = 0u64
+    while offset < positions.len() {
+        jobs.clear()
+        let bytes = 0u64
+        while offset < positions.len() && jobs.len() < 24 && bytes < 2097152 {
+            let job = s9_job(mut srv, positions[offset])
+            offset += 1
+            if job.disk.is_none() { continue }
+            bytes += s9_pending_bytes(job)
+            jobs.push(move job)
+        }
+        if jobs.is_empty() { continue }
+        let blocks: Option<view xb_data.BlockRegistry> = match srv.block_registry {
+            .Some(registry) => .Some(registry),
+            .None => .None,
+        }
+        let rows = decode_spawn_group(jobs.view_of(), blocks, srv.biome_names.view_of())
+        let cursor = 0u64
+        for row in move rows {
+            let i = cursor
+            cursor += 1
+            let .Some(saved) = move row else { continue }
+            let pos = jobs[i].pos
+            if !xb_anvil.status_has_blocks(saved.status) {
+                generate.push(pos)
+            }
+            let size = s9_pending_bytes(jobs[i])
+            if srv.stage9.prepared_disk.len() < 384 && size <= 262144 && retained + size <= 16777216 {
+                retained += size
+                srv.stage9.prepared_disk.insert(pos.pack_long(), move saved)
+            }
+        }
+    }
+}

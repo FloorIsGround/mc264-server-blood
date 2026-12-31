@@ -1,0 +1,114 @@
+namespace xb_server
+
+priv fn be_wire_test_tag(pos: xb_math.BlockPos, id: str) -> xb_nbt.NbtCompound {
+    let tag = xb_nbt.NbtCompound.new()
+    tag.put_str("id", id.clone())
+    tag.put_int("x", pos.x)
+    tag.put_int("y", pos.y)
+    tag.put_int("z", pos.z)
+    tag
+}
+
+test "physical chest and spawner states need entries without runtime records" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    // Synthetic state IDs 1, 2, 3 stand for chest, spawner and furnace.
+    srv.block_entity_types = [0u8, 2, 10, 1]
+    let key = xb_math.ChunkPos.new(4, 2)
+    let col = xb_world_core.ChunkColumn.empty(key, -64, 24, 0)
+    let _ = col.set_block(1, -10, 5, 1)
+    let _ = col.set_block(4, -10, 6, 2)
+    let _ = col.set_block(6, -10, 8, 1)
+    let _ = col.set_block(15, 319, 0, 3)
+    srv.world.insert_chunk(move col)
+    let before = s6_chunk_block_entity_wires(srv, key)
+    assert before.len() == 4
+    assert before[0].packed_xz == 0x15 && before[0].type_id == 1 && before[0].y == -10
+    assert before[1].packed_xz == 0x46 && before[1].type_id == 9
+    assert before[2].packed_xz == 0x68 && before[2].type_id == 1
+    assert before[3].packed_xz == 0xf0 && before[3].type_id == 0 && before[3].y == 319
+    for entry in before { assert entry.nbt_bytes.len() == 1 && entry.nbt_bytes[0] == 0 }
+    let p = xb_math.BlockPos.new(65, -10, 37)
+    srv.stage6.block_entities.insert(p, .Chest(xb_block_entities.ContainerBe.new()))
+    assert s6_chunk_block_entity_wires(srv, key).len() == 4
+    let _ = srv.world.set_block(p, 0)
+    let after = s6_chunk_block_entity_wires(srv, key)
+    assert after.len() == 3 && after[0].type_id == 9
+}
+
+test "retained Anvil tags are scoped to matching physical states and dimensions" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    srv.block_entity_types = [0u8, 17, 9, 24]
+    let p = xb_math.BlockPos.new(-1, -64, -17)
+    let key = p.chunk_pos()
+    let col = xb_world_core.ChunkColumn.empty(key, -64, 24, 0)
+    let _ = col.set_block(15, -64, 15, 1)
+    let _ = col.set_block(15, -63, 15, 2)
+    let _ = col.set_block(15, -62, 15, 3)
+    srv.world.insert_chunk(move col)
+    let skull = be_wire_test_tag(p, "skull")
+    skull.put_str("note_block_sound", "minecraft:block.note_block.harp")
+    skull.put_str("unrelated", "server-only")
+    let misplaced = be_wire_test_tag(xb_math.BlockPos.new(15, -64, -17), "minecraft:skull")
+    let command = be_wire_test_tag(xb_math.BlockPos.new(-1, -62, -17), "minecraft:command_block")
+    command.put_str("Command", "server-only")
+    let compounds: Vec<xb_nbt.NbtCompound> = [move skull, move misplaced, be_wire_test_tag(p, "minecraft:banner"), move command]
+    srv.chunk_meta.insert(key.pack_long(), PersistedChunkMeta {
+        block_entities: move compounds, extra_root: xb_nbt.NbtCompound.new(), inhabited_time: 0,
+    })
+    let sign = xb_block_entities.SignBe.new()
+    sign.front_lines[0] = "Visible"
+    srv.stage6.block_entities.insert(xb_math.BlockPos.new(-1, -63, -17), .Sign(move sign))
+    let wires = s6_chunk_block_entity_wires(srv, key)
+    assert wires.len() == 3
+    assert wires[0].type_id == 16 && wires[0].packed_xz == 255 && wires[0].y == -64
+    let .Ok(tag) = try xb_nbt.decode_network(wires[0].nbt_bytes.view_of()) else { assert false; return }
+    assert tag.get_str("note_block_sound") == .Some("minecraft:block.note_block.harp")
+    assert !tag.contains("x") && !tag.contains("id") && !tag.contains("unrelated")
+    assert wires[1].type_id == 8
+    let .Ok(hanging) = try xb_nbt.decode_network(wires[1].nbt_bytes.view_of()) else { assert false; return }
+    assert hanging.contains("front_text") && hanging.contains("back_text")
+    assert wires[2].type_id == 23 && wires[2].nbt_bytes.len() == 1 && wires[2].nbt_bytes[0] == 0
+    srv.active_dim = 1
+    let isolated = s6_chunk_block_entity_wires(srv, key)
+    assert isolated.len() == 3 && isolated[0].nbt_bytes.len() == 1
+}
+
+test "direct and uniform palettes preserve physical entity positions" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    srv.block_entity_types = [0u8, 17]
+    let key = xb_math.ChunkPos.new(-8, 5)
+    let col = xb_world_core.ChunkColumn.empty(key, -64, 24, 0)
+    for i in 0..300u64 {
+        let _ = col.sections[0].set_block(i & 15, i >> 8, (i >> 4) & 15, i.to_u32() + 1)
+    }
+    assert col.sections[0].blocks.palette_len() == 0
+    col.sections[1] = xb_world_core.ChunkSection.uniform(1, 0)
+    srv.world.insert_chunk(move col)
+    let wires = s6_chunk_block_entity_wires(srv, key)
+    assert wires.len() == 4097 && wires[0].y == -64 && wires[1].y == -48
+    assert wires[4096].packed_xz == 255 && wires[4096].y == -33
+}
+
+test "optional 779 registry maps all physical block entity states" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(reg) = try xb_data.BlockRegistry.load(root) else { assert false; return }
+        let index = s6_build_be_types(.Some(reg))
+        let kinds: [bool; 49] = [false; 49]
+        let names: u64 = 0
+        let count: u64 = 0
+        for block in reg.blocks {
+            if block.has_block_entity { names += 1 }
+            for state in block.min_state_id.to_u64()..=block.max_state_id.to_u64() {
+                let code = index[state]
+                assert (code != 0) == block.has_block_entity
+                if code != 0 {
+                    kinds[code.to_u64() - 1] = true
+                    count += 1
+                }
+            }
+        }
+        for present in kinds { assert present }
+        assert names == 191 && count == 4745
+    }
+}

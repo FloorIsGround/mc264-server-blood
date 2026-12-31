@@ -1,0 +1,131 @@
+namespace xb_server
+
+priv fn station_put(mut srv: ServerState, p: xb_math.BlockPos, spec: str)
+    needs { std.sys.Fs, xb_net.NetTransport } {
+    let state = channel_state(srv, spec)
+    s6_place_and_broadcast(mut srv, p, state)
+    wi_apply_neighbor_shape_updates(mut srv, p)
+}
+
+priv fn station_check_timers(srv: ServerState, origin: xb_math.BlockPos, extra: xb_nbt.NbtCompound) {
+    let .Some(.List(rows)) = extra.get_view("block_ticks") else { assert false; return }
+    assert rows.len() == 5
+    let seen = Set.new<i64>()
+    for i in 0..rows.len() {
+        let .Some(item) = rows.get_view(i) else { assert false; return }
+        let .Some(t) = timed_block_decode(srv.stage6.blocks, item, origin.chunk_pos(), false) else { assert false; return }
+        assert seen.insert(t.pos.pack_long())
+        if t.name == "minecraft:repeater" {
+            assert t.pos == origin.offset(-1, 0, -2) && t.delay == 7 && t.priority == -1
+        } else {
+            assert t.priority == 0
+            if t.name == "minecraft:sand" { assert t.pos == origin.offset(-4, 4, 0) && t.delay == 1 }
+            else if t.name == "minecraft:gravel" { assert t.pos == origin.offset(4, 4, 0) && t.delay == 1 }
+            else if t.name == "minecraft:stone_button" { assert t.pos == origin.offset(-2, 0, 2) && t.delay == 19 }
+            else { assert t.name == "minecraft:oak_button" && t.pos == origin.offset(2, 0, 2) && t.delay == 29 }
+        }
+    }
+}
+
+priv fn station_lifecycle(mut srv: ServerState, cid: xb_net.ConnId)
+    needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let .Ok(store) = try xb_anvil.AnvilWorldStore.open("/timers") else { assert false; return }
+    srv.anvil = .Some(move store)
+    let p = xb_math.BlockPos.new(-248, 208, -248)
+    let owner = p.chunk_pos()
+    let key = owner.pack_long()
+    let player = Session.new(cid, "loopback")
+    player.phase = .Play
+    player.loaded = true
+    player.name = "Builder"
+    player.x = -247.5
+    player.y = 208.0
+    player.z = -247.5
+    player.vitals.gamemode = .Creative
+    srv.sessions.insert(cid.raw, move player)
+    let _ = srv.play_conns.insert(cid.raw)
+    for slot in 0..9i32 {
+        let pos = xb_math.ChunkPos.new(owner.x + slot % 3 - 1, owner.z + slot / 3 - 1)
+        srv.world.insert_chunk(xb_world_core.ChunkColumn.empty(pos, -64, 24, 0))
+        srv.tickets.mark_loaded(pos, false)
+    }
+    let _ = srv.tickets.add_ticket(owner, .PlayerView, .None)
+    let floor = channel_state(srv, "stone")
+    for x in 0..13i32 {
+        for z in 0..13i32 {
+            let _ = srv.world.set_block(p.offset(x - 6, -1, z - 6), floor)
+        }
+    }
+    fluid_test_window(mut srv.streamer, owner)
+    assert s6_live_ensure(mut srv)
+    let lever = p.offset(-2, 0, -2)
+    let relay = p.offset(-1, 0, -2)
+    let lamp = p.offset(0, 0, -2)
+    let stone = p.offset(-2, 0, 2)
+    let wood = p.offset(2, 0, 2)
+    station_put(mut srv, lever, "lever[face=floor,facing=north]")
+    station_put(mut srv, relay, "repeater[delay=4,facing=west]")
+    station_put(mut srv, lamp, "redstone_lamp")
+    station_put(mut srv, stone, "stone_button[face=floor,facing=north]")
+    station_put(mut srv, wood, "oak_button[face=floor,facing=north]")
+    fluid_test_tick(mut srv, 30)
+    for pos in [lever, stone, wood] { pulse_hit(mut srv, cid, pos.x, pos.y, pos.z) }
+    station_put(mut srv, p.offset(-4, 4, 0), "sand")
+    station_put(mut srv, p.offset(4, 4, 0), "gravel")
+    fluid_test_tick(mut srv, 1)
+    assert srv.stage6.arrow_buttons.len() == 2
+    let .Some(snapshot) = snapshot_save_chunk_input(srv, owner) else { assert false; return }
+    station_check_timers(srv, p, snapshot.extra_root)
+    assert flush_chunk_list_sync(mut srv, [owner]).is_ok()
+    mine_reload(mut srv, owner)
+    assert srv.stage6.arrow_buttons.is_empty()
+    assert srv.stage6.deferred_ticks.get_view(key) is .Some(deferred) && deferred.blocks.len() == 5
+    srv.tick += 1000
+    s9_wake_visible_timers(mut srv, 1)
+    s9_wake_visible_timers(mut srv, 1)
+    assert srv.stage6.arrow_buttons.len() == 2
+    let sand = channel_state(srv, "sand")
+    let gravel = channel_state(srv, "gravel")
+    for t in 0..36 {
+        if t > 0 { fluid_test_tick(mut srv, 1) }
+        assert s6_prop_bool(srv, srv.world.get_block(lever), "powered")
+        assert s6_prop_bool(srv, srv.world.get_block(wood), "powered") == (t < 29)
+        assert s6_prop_bool(srv, srv.world.get_block(stone), "powered") == (t < 19)
+        assert s6_prop_bool(srv, srv.world.get_block(relay), "powered") == (t >= 7)
+        assert s6_prop_bool(srv, srv.world.get_block(lamp), "lit") == (t >= 7)
+        for dx in [-4i32, 4] {
+            let state = if dx < 0 { sand } else { gravel }
+            assert srv.world.get_block(p.offset(dx, 4, 0)) == (if t == 0 { state } else { 0 })
+            assert srv.world.get_block(p.offset(dx, 0, 0)) == (if t >= 15 { state } else { 0 })
+        }
+    }
+    assert srv.stage6.arrow_buttons.is_empty() && srv.stage6.falling_blocks.is_empty()
+    let .Some(after) = snapshot_save_chunk_input(srv, owner) else { assert false; return }
+    assert !after.extra_root.contains("block_ticks")
+    station_resume_devices(mut srv, p)
+}
+
+test "779 repeater button and falling block schedules resume after a cold column reload" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else {
+            let srv = ServerState.minimal(ServerConfig.default())
+            let col = xb_math.ChunkPos.new(-16, -16)
+            assert timed_block_decode(srv.stage6.blocks, .Int(0), col, false).is_none()
+            return
+        }
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let cfg = ServerConfig.default()
+        cfg.world_dir = .None
+        cfg.spawn_protection = 0
+        let srv = ServerState.new_live(move cfg, xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+            let cid = xb_net.client_connect(hub, "127.0.0.1:45000")
+            station_lifecycle(mut srv, cid)
+            assert srv.stage6.composter_ready.is_empty() && srv.stage6.target_reset.is_empty()
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}

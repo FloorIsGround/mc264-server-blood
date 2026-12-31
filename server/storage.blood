@@ -1,0 +1,311 @@
+// Save only deviations from the generator. A manifest is published last,
+// after the sidecar directory and any imported workshop edits are durable.
+@derive(Copy)
+pub struct WorldMeta {
+    pub seed: u64
+    pub legacy: bool
+    pub base_crc: Option<u32> = .None
+}
+
+@derive(Copy)
+pub struct Edit {
+    pub index: u32
+    pub value: u16
+}
+
+priv const GENERATOR_VERSION: u16 = 1
+priv const EDIT_LIMIT: u64 = 384 * 16 * 16
+priv const FILE_LIMIT: u64 = 512 * 1024
+priv const LEGACY_SIZE: u64 = 25 * 4096
+
+priv fn invalid_file(file: str) -> std.sys.IoError {
+    std.sys.IoError { kind: .Invalid, path: file.clone() }
+}
+
+priv fn require_directory(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.lstat(dir)?.kind != .Dir { fail invalid_file(dir) }
+}
+
+priv fn regular_exists(file: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(file)? { return false }
+    if std.sys.Fs.lstat(file)?.kind != .File { fail invalid_file(file) }
+    true
+}
+
+priv fn edit_path(path: str, cx: i32, cz: i32) -> str { "$path.d/c.$cx.$cz.bce" }
+
+priv fn first_edit(mut bits: [u64], index: u32) -> bool {
+    if index.to_u64() >= EDIT_LIMIT { return false }
+    let word = index.to_u64() >> 6
+    let mask = 1u64 << (index.to_u64() & 63)
+    if (bits[word] & mask) != 0 { return false }
+    bits[word] |= mask
+    true
+}
+
+// Keep the original BCE1 bytes for columns using only the old palette.
+// Full registry edits use direct state IDs so a chunk may contain more
+// than 256 different states. Both formats preserve input order.
+priv fn encode_edits(cx: i32, cz: i32, edits: [Edit]) -> Option<Vec<u8>> {
+    if edits.is_empty() || edits.len() > EDIT_LIMIT { return .None }
+    let seen: [u64; 1536] = [0; 1536]
+    let wide = false
+    for e in edits {
+        if e.value.to_u64() >= STATE_COUNT || !first_edit(mut seen, e.index) { return .None }
+        if e.value.to_u64() >= BLOCK_COUNT { wide = true }
+    }
+    if wide {
+        let payload = std.bytes.Bytes.with_capacity(8 + edits.len() * 5)
+        payload.push_u32_be(cx.to_u32())
+        payload.push_u32_be(cz.to_u32())
+        for e in edits {
+            let state = raw_state(e.value)
+            if state.to_u64() >= STATE_COUNT { return .None }
+            payload.push_u24_be(e.index)
+            payload.push_u16_be(state.to_u16())
+        }
+        let raw = std.bytes.of_str("BCE2")
+        let _ = std.compress.deflate.deflate_zlib_level_into(payload, 1, mut raw)
+        return .Some(move raw)
+    }
+    let palette: [u16; 256] = [0; 256]
+    let max_palette = std.num.min(edits.len(), BLOCK_COUNT)
+    let payload = std.bytes.Bytes.with_capacity(10 + 4 * (edits.len() + max_palette))
+    payload.push_u32_be(cx.to_u32())
+    payload.push_u32_be(cz.to_u32())
+    payload.push_u16_be(0)
+    let count: u16 = 0
+    for e in edits {
+        if palette[e.value.to_u64()] == 0 {
+            count += 1
+            palette[e.value.to_u64()] = count
+            payload.push_u32_be(state_id(e.value.to_u8()))
+        }
+    }
+    payload.put_u16_be(8, count)
+    for e in edits {
+        payload.push_u32_be((e.index << 8) | (palette[e.value.to_u64()] - 1).to_u32())
+    }
+    let raw = std.bytes.of_str("BCE1")
+    let _ = std.compress.deflate.deflate_zlib_level_into(payload, 1, mut raw)
+    .Some(move raw)
+}
+
+priv fn palette_id(code: u32, legacy: bool) -> Option<u8> {
+    if legacy {
+        for i in 0..MATERIALS.len() {
+            let (item, _, _) = MATERIALS[i]
+            if code == item { return .Some(i.to_u8()) }
+        }
+    } else {
+        for i in 0..BLOCK_COUNT {
+            if code == state_id(i.to_u8()) { return .Some(i.to_u8()) }
+        }
+    }
+    .None
+}
+
+// BCW2 identified materials by item, BCE1 by block state. Reject unknown
+// entries even if no cell happens to use the invalid palette slot.
+priv fn read_palette(mut r: std.bytes.Reader, mut ids: [u8], legacy: bool) -> u16 {
+    let .Some(count) = r.u16_be() else { return 0 }
+    if count > 256 { return 0 }
+    let used: [bool; 256] = [false; 256]
+    for i in 0..count.to_u64() {
+        let .Some(code) = r.u32_be() else { return 0 }
+        let .Some(id) = palette_id(code, legacy) else { return 0 }
+        if used[id.to_u64()] { return 0 }
+        used[id.to_u64()] = true
+        ids[i] = id
+    }
+    count
+}
+
+priv fn decode_edits(raw: [u8], cx: i32, cz: i32) -> Option<Vec<Edit>> {
+    if raw.len() < 8 || raw.len() > FILE_LIMIT { return .None }
+    let wide = std.bytes.eq(raw[..4], "BCE2")
+    if !wide && !std.bytes.eq(raw[..4], "BCE1") { return .None }
+    let max_out = if wide { 8 + 5 * EDIT_LIMIT } else { 1034 + 4 * EDIT_LIMIT }
+    let opts = std.compress.deflate.Options { max_out, max_blocks: 4096 }
+    let .Ok(payload) = try std.compress.deflate.inflate_zlib(raw[4..], opts) else { return .None }
+    let r = std.bytes.Reader.new(payload)
+    if r.i32_be() != .Some(cx) || r.i32_be() != .Some(cz) { return .None }
+    let ids: [u8; 256] = [0; 256]
+    let count = if wide { 0 } else { read_palette(mut r, mut ids, false) }
+    if !wide && count == 0 { return .None }
+    let width: u64 = if wide { 5 } else { 4 }
+    let n = r.remaining() / width
+    if n == 0 || n > EDIT_LIMIT || r.remaining() % width != 0 { return .None }
+    let seen: [u64; 1536] = [0; 1536]
+    let edits = Vec.with_capacity<Edit>(n)
+    for _ in 0..n {
+        let .Some(record) = r.take(width) else { return .None }
+        let index = std.bytes.load_u24_be(record, 0)
+        if !first_edit(mut seen, index) { return .None }
+        let value = if wide {
+            let state = std.bytes.load_u16_be(record, 3)
+            let .Some(id) = local_state(state.to_u32()) else { return .None }
+            id
+        } else {
+            if record[3].to_u16() >= count { return .None }
+            ids[record[3].to_u64()].to_u16()
+        }
+        edits.push(Edit { index, value })
+    }
+    .Some(move edits)
+}
+
+priv fn load_record(path: str, cx: i32, cz: i32) -> Option<SavedColumn> needs { std.sys.Fs } {
+    if path == "" { return .Some(SavedColumn {}) }
+    require_directory("$path.d") catch { std.sys.IoError { .. } => return .None }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(edit_path(path, cx, cz), COLUMN_LIMIT) catch {
+        std.sys.IoError { kind, .. } => return if kind is .NotFound { .Some(SavedColumn {}) } else { .None }
+    }
+    decode_record(raw, cx, cz)
+}
+
+priv fn store_record(path: str, cx: i32, cz: i32, edits: [Edit], tiles: [Tile])
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path == "" { return }
+    let dir = "$path.d"
+    require_directory(dir)?
+    let file = edit_path(path, cx, cz)
+    let exists = regular_exists(file)?
+    if edits.is_empty() && tiles.is_empty() {
+        if exists { std.sys.Fs.remove(file)? }
+        // A retry after a failed directory sync must flush even if the
+        // earlier unlink already succeeded.
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+        return
+    }
+    let .Some(bytes) = encode_record(cx, cz, edits, tiles) else { fail invalid_file(file) }
+    std.sys.Fs.write_durable(file, bytes, .Stable)?
+}
+
+priv fn decode_workshop(raw: [u8]) -> Option<Vec<u8>> {
+    if raw.len() == 4 + LEGACY_SIZE / 8 && std.bytes.eq(raw[..4], "BCW1") {
+        let cells = Vec.with_capacity<u8>(LEGACY_SIZE)
+        for row in raw[4..] {
+            for bit in 0..8 { cells.push((row >> bit.to_u8()) & 1) }
+        }
+        return .Some(move cells)
+    }
+    if raw.len() < 8 || !std.bytes.eq(raw[..4], "BCW2") { return .None }
+    let opts = std.compress.deflate.Options { max_out: LEGACY_SIZE + 1026, max_blocks: 4096 }
+    let .Ok(payload) = try std.compress.deflate.inflate_zlib(raw[4..], opts) else { return .None }
+    let r = std.bytes.Reader.new(payload)
+    let ids: [u8; 256] = [0; 256]
+    let count = read_palette(mut r, mut ids, true)
+    if count == 0 || r.remaining() != LEGACY_SIZE { return .None }
+    let cells = Vec.with_capacity<u8>(LEGACY_SIZE)
+    let pos = r.pos()
+    for id in payload.view_of()[pos..] {
+        if id.to_u16() >= count { return .None }
+        cells.push(ids[id.to_u64()])
+    }
+    .Some(move cells)
+}
+
+priv fn read_meta(raw: [u8]) -> Option<WorldMeta> {
+    let imported = raw.len() == 23 && std.bytes.eq(raw[..4], "BCW4")
+    if !imported && (raw.len() != 19 || !std.bytes.eq(raw[..4], "BCW3")) { return .None }
+    let r = std.bytes.Reader.new(raw[4..])
+    if r.u16_be() != .Some(GENERATOR_VERSION) { return .None }
+    let .Some(seed) = r.u64_be() else { return .None }
+    let .Some(legacy) = r.bool() else { return .None }
+    if imported && legacy { return .None }
+    let base_crc: Option<u32> = if imported { r.u32_be() } else { .None }
+    if r.u32_be() != .Some(std.hash.crc32(raw[..raw.len() - 4])) { return .None }
+    .Some(WorldMeta { seed, legacy, base_crc })
+}
+
+priv fn publish_meta(path: str, meta: WorldMeta) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(if meta.base_crc.is_some() { "BCW4" } else { "BCW3" })
+    b.push_u16_be(GENERATOR_VERSION)
+    b.push_u64_be(meta.seed)
+    b.push_byte(if meta.legacy { 1 } else { 0 })
+    if meta.base_crc is .Some(index_crc) { b.push_u32_be(index_crc) }
+    let crc = std.hash.crc32(b)
+    b.push_u32_be(crc)
+    // Publish the sidecar and any resumed migration files before
+    // replacing the original manifest, even on a retry after sync failure.
+    let parent = std.path.parent(path) ?? ""
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("$path.d"))?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(if parent.is_empty() { "." } else { parent }))?
+    if meta.base_crc.is_some() {
+        // Hard-link publication cannot replace an existing destination.
+        let pending = "$path.d/manifest.pending"
+        std.sys.Fs.write_durable(pending, b, .Stable)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(pending), std.path.OsPath.from_str(path))?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(if parent.is_empty() { "." } else { parent }))?
+        std.sys.Fs.remove(pending)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("$path.d"))?
+    } else { std.sys.Fs.write_durable(path, b, .Stable)? }
+}
+
+// A retry can only reuse byte-identical files. Never overwrite a previous
+// backup or a conflicting chunk, even if the original manifest is legacy.
+priv fn stage_file(file: str, expected: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !regular_exists(file)? { std.sys.Fs.write_durable(file, expected, .Stable)? }
+    let actual = std.sys.Fs.read_regular_bounded_nofollow(file, expected.len())?
+    if !std.bytes.eq(actual, expected) { fail invalid_file(file) }
+}
+
+priv fn stage_workshop(path: str, cells: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let edits: Vec<Edit> = []
+    for n in 0..25 {
+        let cx = (n % 5).to_i32() - 2
+        let cz = (n / 5).to_i32() - 2
+        edits.clear()
+        for i in 0..4096 {
+            let value = cells[n * 4096 + i]
+            let deck: u8 = if i < 256 { 1 } else { 0 }
+            if value != deck {
+                edits.push(Edit { index: 128 * 256 + i.to_u32(), value: value.to_u16() })
+            }
+        }
+        let file = edit_path(path, cx, cz)
+        if edits.is_empty() {
+            if std.sys.Fs.exists(file)? { fail invalid_file(file) }
+        } else {
+            let .Some(bytes) = encode_edits(cx, cz, edits) else { fail invalid_file(file) }
+            stage_file(file, bytes)?
+        }
+    }
+}
+
+priv fn open_disk_world(path: str, seed: u64) -> WorldMeta needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "$path.d"
+    let backup = "$path.legacy.bak"
+    if !regular_exists(path)? {
+        if std.sys.Fs.exists(dir)? || std.sys.Fs.exists(backup)? { fail invalid_file(path) }
+        let meta = WorldMeta { seed, legacy: false }
+        std.sys.Fs.create_dir_mode(dir, 448)?
+        publish_meta(path, meta)?
+        return meta
+    }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, 256 * 1024)?
+    if read_meta(raw) is .Some(meta) {
+        require_directory(dir)?
+        return meta
+    }
+    let .Some(cells) = decode_workshop(raw) else { fail invalid_file(path) }
+    let resuming = std.sys.Fs.exists(dir)?
+    if resuming {
+        if !regular_exists(backup)? { fail invalid_file(dir) }
+        require_directory(dir)?
+    }
+    stage_file(backup, raw)?
+    if !resuming { std.sys.Fs.create_dir_mode(dir, 448)? }
+    stage_workshop(path, cells)?
+    let meta = WorldMeta { seed, legacy: true }
+    publish_meta(path, meta)?
+    meta
+}
+
+pub fn open_world(path: str, seed: u64) -> Option<WorldMeta> needs { std.sys.Fs } {
+    if path == "" { return .Some(WorldMeta { seed, legacy: false }) }
+    let result = try open_disk_world(path, seed)
+    result.ok()
+}

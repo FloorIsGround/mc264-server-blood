@@ -1,0 +1,331 @@
+namespace xb_server
+
+priv fn melee_fixture_player(
+    mut srv: ServerState, cid: xb_net.ConnId, yaw: f32, elapsed: i32, plate: str,
+) {
+    let p = Session.new(cid, "loopback")
+    p.phase = .Play
+    p.loaded = true
+    p.name = "Defender"
+    p.entity_id = 1
+    p.x = 3.5
+    p.y = -60.0
+    p.z = 3.5
+    p.yaw = yaw
+    p.on_ground = true
+    p.vitals.gamemode = .Survival
+    if elapsed >= 0 {
+        let .Some(shield) = new_item_stack_by_name(srv, "minecraft:shield", 1) else { assert false; return }
+        p.inventory.slots[xb_menu.SLOT_OFFHAND] = move shield
+        p.is_using_item = true
+        p.shield_blocking = true
+        p.use_item_hand = 1
+        p.use_item_slot = xb_menu.SLOT_OFFHAND.to_u8()
+        p.use_item_elapsed = elapsed
+        p.use_item_ticks_remaining = 72000 - elapsed
+    }
+    if !plate.is_empty() {
+        let .Some(item) = new_item_stack_by_name(srv, plate, 1) else { assert false; return }
+        p.inventory.slots[6] = move item
+    }
+    srv.sessions.insert(cid.raw, move p)
+    srv.entity_to_conn.insert(1, cid.raw)
+    let _ = srv.play_conns.insert(cid.raw)
+}
+
+priv fn melee_fixture_health(srv: ServerState, cid: xb_net.ConnId, hp: f32, armor: u16, shield: u16) {
+    let .Some(s) = srv.sessions.get_view(cid.raw) else { assert false; return }
+    assert std.f32.abs(s.vitals.health - hp) < 0.0001f32
+    assert s.inventory.slots[6].damage == armor
+    assert s.inventory.slots[xb_menu.SLOT_OFFHAND].damage == shield
+}
+
+priv fn melee_fixture_checks(
+    mut srv: ServerState, hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>, cid: xb_net.ConnId,
+) needs { std.sys.Fs, xb_net.NetTransport } {
+    let plate = "minecraft:iron_chestplate"
+    srv.next_entity_id = 2
+    srv.difficulty = 2
+    srv.stage8.difficulty = 2
+    melee_fixture_player(mut srv, cid, 0.0f32, 4, plate)
+    let .Ok((_, zombie)) = summon_mob_raw(mut srv, "minecraft:zombie", 3.5, -60.0, 4.5) else { assert false; return }
+    assert mob_strike_player(mut srv, zombie, 1, 3.0f32)
+    melee_fixture_health(srv, cid, 17.54f32, 1, 0)
+    let sent = false
+    for frame in drain_s2c(hub, cid) {
+        let .Ok((pid, r)) = try read_pkt_id(frame.view_of()) else { assert false; continue }
+        if pid != xb_proto.PLAY_CB_DAMAGE_EVENT { continue }
+        let .Ok(hit) = try xb_proto.DamageEvent.decode(mut r) else { assert false; continue }
+        assert !sent && hit.entity_id == 1 && hit.source_type == 28
+        assert hit.source_cause_id == zombie.cast_signed() && hit.source_direct_id == zombie.cast_signed()
+        assert hit.source_position.is_none()
+        sent = true
+    }
+    assert sent
+    assert !mob_strike_player(mut srv, zombie, 1, 3.0f32)
+    melee_fixture_health(srv, cid, 17.54f32, 1, 0)
+    // Only the larger hit's five-point delta wears armour during immunity.
+    assert mob_strike_player(mut srv, zombie, 1, 8.0f32)
+    melee_fixture_health(srv, cid, 13.24f32, 2, 0)
+    let _ = chunk_pacing_drain(hub, cid)
+    melee_fixture_player(mut srv, cid, 0.0f32, 5, plate)
+    assert !mob_strike_player(mut srv, zombie, 1, 3.0f32)
+    melee_fixture_health(srv, cid, 20.0f32, 0, 4)
+    let blocked = chunk_pacing_drain(hub, cid)
+    assert chunk_pacing_count_pkt(blocked.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT) == 0
+    assert chunk_pacing_count_pkt(blocked.view_of(), xb_proto.PLAY_CB_ENTITY_EVENT) == 0
+    assert chunk_pacing_count_pkt(blocked.view_of(), xb_proto.PLAY_CB_SOUND) == 1
+    assert blocked[0] == xb_proto.PLAY_CB_SOUND
+    melee_fixture_player(mut srv, cid, 180.0f32, 20, plate)
+    assert mob_strike_player(mut srv, zombie, 1, 8.0f32)
+    melee_fixture_health(srv, cid, 12.64f32, 2, 0)
+    let order: Vec<i32> = []
+    for frame in drain_s2c(hub, cid) {
+        let .Ok((pid, r)) = try read_pkt_id(frame.view_of()) else { assert false; continue }
+        if pid == xb_proto.PLAY_CB_HURT_ANIMATION {
+            let .Ok(hit) = try xb_proto.HurtAnimation.decode(mut r) else { assert false; continue }
+            assert hit.entity_id == 1 && std.f32.abs(hit.yaw - 270.0f32) < 0.001f32
+        }
+        if pid == xb_proto.PLAY_CB_DAMAGE_EVENT || pid == xb_proto.PLAY_CB_HURT_ANIMATION
+            || pid == xb_proto.PLAY_CB_CONTAINER_SET_SLOT || pid == xb_proto.PLAY_CB_SET_HEALTH {
+            order.push(pid)
+        }
+    }
+    assert order.len() == 4 && order[0] == 26 && order[1] == 44 && order[2] == 21 && order[3] == 107
+    melee_fixture_player(mut srv, cid, 0.0f32, -1, "minecraft:elytra")
+    assert mob_strike_player(mut srv, zombie, 1, 3.0f32)
+    melee_fixture_health(srv, cid, 17.0f32, 0, 0)
+    melee_fixture_player(mut srv, cid, 0.0f32, 6, plate)
+    s8_set_mob_equipment_slot(mut srv, zombie, "mainhand", "minecraft:iron_axe", 0.0f32)
+    assert !mob_strike_player(mut srv, zombie, 1, 8.0f32)
+    melee_fixture_health(srv, cid, 20.0f32, 0, 9)
+    assert srv.sessions.get_view(cid.raw) is .Some(p) && p.shield_cooldown_ticks == 100
+    assert mob_strike_player(mut srv, zombie, 1, 3.0f32)
+    melee_fixture_health(srv, cid, 17.54f32, 1, 9)
+}
+
+priv fn bow_fixture_checks(
+    mut srv:ServerState, hub:std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>, cid:xb_net.ConnId,
+) needs { std.sys.Fs, xb_net.NetTransport } {
+    srv.next_entity_id = 2
+    srv.difficulty = 2
+    srv.stage8.difficulty = 2
+    srv.world.insert_chunk(xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0,0),-64,24,0))
+    melee_fixture_player(mut srv,cid,0.0f32,20,"")
+    let .Ok((_,id)) = summon_mob_raw(mut srv,"minecraft:stray",3.5,-60.0,7.5) else { assert false; return }
+    s8_set_mob_equipment_slot(mut srv,id,"mainhand","minecraft:bow",0.0f32)
+    let pos = xb_math.BlockPos.new(3,-59,5)
+    let .Some(stone) = srv.stage6.blocks.default_state_of("minecraft:stone") else { assert false; return }
+    for i in 0u64..3u64 {
+        let n = srv.stage8.extras.len()
+        let pos0:(f64,f64,f64) = (3.5,-59.0,7.5)
+        let dest:(f64,f64,f64) = (3.5,-59.0,3.5)
+        assert et_fire_mob_projectile(mut srv,id,1,.Stray,pos0,dest)
+        assert srv.stage8.extras.len()==n+1
+        let arrow = srv.stage8.extras[n].entity_id
+        let info = s8_extra_meta_of(srv,arrow,S8_EXTRA_ARROW)
+        assert info.owner_eid==id.cast_signed() && info.pickup==0
+        assert info.damage>1.64 && info.damage<2.8
+        assert archer_payload(srv,arrow) is .Some(tag) && tag.get_int("duration")==.Some(600)
+        // Keep the segment deterministic. The obstacle is inserted after release.
+        srv.stage8.extras[n].vx=0.0
+        srv.stage8.extras[n].vy=0.0
+        srv.stage8.extras[n].vz= -1.55
+        if i==0 {
+            let _ = srv.world.set_block(pos,stone)
+            assert s8_block_at_solid(srv,3,-59,5)
+        }
+        if i==2 { melee_fixture_player(mut srv,cid,180.0f32,20,"minecraft:iron_chestplate") }
+        let _ = drain_s2c(hub,cid)
+        s8_tick_extras(mut srv)
+        assert srv.sessions.get_view(cid.raw) is .Some(p) && p.vitals.health==20.0f32
+        for step in 0..3u64 { s8_tick_extras(mut srv) }
+        let .Some(victim) = srv.sessions.get_view(cid.raw) else { assert false; return }
+        if i==0 {
+            assert !srv.stage8.extras.is_empty() && srv.stage8.extras[0].in_ground && victim.vitals.health==20.0f32
+            assert !xb_player.has(victim.vitals.effects,.Slowness)
+            assert victim.inventory.slots[xb_menu.SLOT_OFFHAND].damage==0
+            let _ = srv.world.set_block(pos,0)
+        } else if i==1 {
+            assert victim.vitals.health==20.0f32 && !xb_player.has(victim.vitals.effects,.Slowness)
+            assert victim.inventory.slots[xb_menu.SLOT_OFFHAND].damage>0
+        } else {
+            assert victim.vitals.health<20.0f32 && victim.inventory.slots[6].damage>0
+            let .Some(slow) = xb_player.get_effect(victim.vitals.effects,.Slowness) else { assert false; return }
+            assert slow.duration_ticks==600
+            let sent = false
+            for frame in drain_s2c(hub,cid) {
+                let .Ok((pid,r)) = try read_pkt_id(frame.view_of()) else { assert false; continue }
+                if pid != xb_proto.PLAY_CB_DAMAGE_EVENT { continue }
+                let .Ok(hit) = try xb_proto.DamageEvent.decode(mut r) else { assert false; continue }
+                assert hit.source_cause_id==id.cast_signed() && hit.source_direct_id==arrow
+                sent=true
+            }
+            assert sent
+        }
+    }
+}
+
+test "779 archer releases a tracked arrow before wall, shield, armor and effect resolution" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let .Ok(synced) = try xb_synced_reg.SyncedRegistries.load(root) else { assert false; return }
+        let srv = ServerState.new_live(ServerConfig.default(),move synced,.Some(move data))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay) } {
+            let cid = xb_net.client_connect(hub,"127.0.0.1:46334")
+            bow_fixture_checks(mut srv,hub,cid)
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "melee respects armour shield delay and direction and sends mob damage on 779" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let .Ok(synced) = try xb_synced_reg.SyncedRegistries.load(root) else { assert false; return }
+        let srv = ServerState.new_live(ServerConfig.default(), move synced, .Some(move data))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay) } {
+            let cid = xb_net.client_connect(hub, "127.0.0.1:46320")
+            melee_fixture_checks(mut srv, hub, cid)
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "mob damage scales by difficulty and rejects cross world hits" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(lay) } {
+        let cid = xb_net.client_connect(hub, "127.0.0.1:46321")
+        srv.next_entity_id = 2
+        let zombie = match summon_mob_raw(mut srv, "minecraft:zombie", 3.5, -60.0, 4.5) {
+            .Ok((_, id)) => id,
+            .Err(_) => 0u32,
+        }
+        assert zombie != 0
+        let expected: [f32; 4] = [20.0f32, 17.5f32, 17.0f32, 15.5f32]
+        for i in 0..4u64 {
+            srv.difficulty = i.to_u8()
+            srv.stage8.difficulty = i.to_u8()
+            melee_fixture_player(mut srv, cid, 0.0f32, -1, "")
+            assert mob_strike_player(mut srv, zombie, 1, 3.0f32) == (i > 0)
+            melee_fixture_health(srv, cid, expected[i], 0, 0)
+        }
+        melee_fixture_player(mut srv, cid, 0.0f32, -1, "")
+        srv.stage10.player_dims.insert(cid.raw, .Nether)
+        assert !mob_strike_player(mut srv, zombie, 1, 3.0f32)
+        melee_fixture_health(srv, cid, 20.0f32, 0, 0)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "a guaranteed mob equipment stack retains count while zero chance equipment stays excluded" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let tag = xb_nbt.NbtCompound.new()
+        let slots = xb_nbt.NbtCompound.new()
+        let chances = xb_nbt.NbtCompound.new()
+        for slot in ["mainhand", "offhand", "head"] {
+            let item = xb_nbt.NbtCompound.new()
+            item.put_str("id", "minecraft:torch")
+            item.put_int("count", if slot == "head" { 0 } else { 13 })
+            slots.put_compound(slot.clone(), move item)
+            chances.put_float(slot.clone(), if slot == "offhand" { 0.0f32 } else { 2.0f32 })
+        }
+        tag.put_compound("equipment", move slots)
+        tag.put_compound("drop_chances", move chances)
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(lay) } {
+            let id = srv.stage8.mobs.spawn_mob(.Zombie, 1.5, 64.0, 1.5)
+            s8_sync_next_id_out(mut srv)
+            srv.stage8.mob_nbt_extra.insert(id, move tag)
+            let result = hurt_mob(mut srv, id, MobHit { amount: 100.0f32, kind: .PlayerAttack, from_x: 0.5, from_z: 0.5 })
+            assert result.died
+            let torch = resolve_item_id(srv, "minecraft:torch") ?? 0u32
+            assert torch != 0
+            let total = 0u32
+            for stack in srv.ground_stacks.values_view() {
+                if stack.item_id == torch { total += stack.count.to_u32() }
+            }
+            assert total == 13
+            let fallback = xb_loot.fallback_item_id("minecraft:torch")
+            let batch: Vec<xb_menu.ItemStack> = [xb_menu.ItemStack.new(fallback, 2, 64)]
+            assert s8_spawn_mob_drops(mut srv, 4.5, 64.0, 2.5, batch.view_of()) == 1
+            let both = 0u32
+            for stack in srv.ground_stacks.values_view() {
+                assert stack.item_id != fallback
+                if stack.item_id == torch { both += stack.count.to_u32() }
+            }
+            assert both == 15
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "hostile AI routes a real melee swing through difficulty and respects its attack timer" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    srv.stage7.gamerules.do_mob_spawning = false
+    srv.difficulty = 3
+    srv.stage8.difficulty = 3
+    srv.next_entity_id = 2
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay) } {
+        let cid = xb_net.client_connect(hub, "127.0.0.1:46322")
+        melee_fixture_player(mut srv, cid, 0.0f32, -1, "")
+        let pos = xb_math.ChunkPos.new(0, 0)
+        let _ = srv.world.get_or_generate_flat(pos, srv.flat_spec)
+        let entered: Vec<xb_math.ChunkPos> = []
+        srv.streamer.add_player(cid.raw, pos, 2, mut entered)
+        srv.streamer.restore_loaded_keys(cid.raw, [pos.pack_long()])
+        let attacker = match summon_mob_raw(mut srv, "minecraft:husk", 3.5, -60.0, 4.5) {
+            .Ok((_, id)) => id,
+            .Err(_) => 0u32,
+        }
+        assert attacker != 0
+        if srv.stage8.mobs.row_of(attacker) is .Some(row) {
+            let v = srv.stage8.mobs.hot.view_of_mut()
+            v.target_entity_id[row] = 1
+        }
+        for t in 40u64..45u64 {
+            srv.tick = t
+            step_stage8_tick(mut srv)
+        }
+        melee_fixture_health(srv, cid, 15.5f32, 0, 0)
+        assert chunk_pacing_count_pkt(chunk_pacing_drain(hub, cid).view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT) == 1
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "minimal mob drops retain fallback IDs without an item registry" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(lay) } {
+        assert srv.item_registry.is_none()
+        let fallback = xb_loot.fallback_item_id("minecraft:torch")
+        let batch: Vec<xb_menu.ItemStack> = [xb_menu.ItemStack.new(fallback, 3, 64)]
+        assert s8_spawn_mob_drops(mut srv, 2.5, 64.0, 4.5, batch.view_of()) == 1
+        assert srv.ground_stacks.len() == 1
+        for stack in srv.ground_stacks.values_view() {
+            assert stack.item_id == fallback && stack.count == 3
+        }
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

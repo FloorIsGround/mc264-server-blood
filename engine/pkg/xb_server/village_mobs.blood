@@ -1,0 +1,129 @@
+/// Structure residents are created from an accepted Overworld marker once.
+/// Saved columns and suspended entities take precedence over generation.
+namespace xb_server
+
+priv fn village_profile(srv: ServerState, marker: xb_worldgen.VillageMob) -> Option<xb_worldgen.VillageResident> {
+    let .Some(gen) = srv.stage9.vanilla_gen else { return .None }
+    xb_worldgen.village_resident(gen.data, marker.template, marker.entity)
+}
+
+priv fn village_extra(
+    mut srv: ServerState, uuid: xb_proto.Uuid, r: xb_worldgen.VillageResident, x: f64, y: f64, z: f64, yaw: f32,
+) -> bool {
+    for other in srv.stage8.extras {
+        if other.kind != S8_EXTRA_ARMOR_STAND && other.kind != S8_EXTRA_CUSHION { continue }
+        let stored = entity_uuid(srv, other.entity_id.cast_unsigned())
+        if stored.hi == uuid.hi && stored.lo == uuid.lo { return false }
+    }
+    let nbt = xb_nbt.NbtCompound.new()
+    pb_put_uuid(mut nbt, uuid)
+    pb_put_rotation(mut nbt, yaw, r.pitch)
+    if r.kind == "minecraft:cushion" { nbt.put_str("color", r.variant.clone()) }
+    if !r.slot.is_empty() && new_item_stack_by_name(srv, r.item, 1) is .Some(stack) {
+        let gear = xb_nbt.NbtCompound.new()
+        gear.put_compound(r.slot.clone(), s7_item_stack_compound(srv, stack))
+        nbt.put_compound("equipment", move gear)
+    }
+    s8_sync_next_id_out(mut srv)
+    let before = srv.stage8.pending_dim
+    srv.stage8.pending_dim = 0
+    let made = s8_load_extra_nbt(mut srv, r.kind, x, y, z, .Some(move nbt)).is_ok()
+    srv.stage8.pending_dim = before
+    s8_sync_next_id_in(mut srv)
+    made
+}
+
+priv fn village_add_mob(
+    mut srv: ServerState, uuid: xb_proto.Uuid, r: xb_worldgen.VillageResident, kind: xb_mobs.MobKind,
+    x: f64, y: f64, z: f64, yaw: f32,
+) {
+    let eid = if kind == .Villager {
+        srv.stage8.mobs.spawn_villager(s7_villager_profession_from_name(r.job), x, y, z)
+    } else {
+        srv.stage8.mobs.spawn_mob(kind, x, y, z)
+    }
+    let group = SfGroup.new()
+    group.template_bonus = r.bonus
+    let _ = s8_finalize_spawn_group(mut srv, eid, kind, 0, x, y, z, .Structure, group)
+    s8_register_species_state(mut srv, eid, kind, 0, x, y, z)
+    if srv.stage8.mobs.row_of(eid) is .Some(row) {
+        let hot = srv.stage8.mobs.hot.view_of_mut()
+        hot.persistent[row] = r.persistent
+        hot.age_ticks[row] = r.age
+        hot.yaw[row] = yaw
+        hot.pitch[row] = r.pitch
+        hot.on_ground[row] = true
+        hot.vy[row] = -0.0784000015258789
+    }
+    let tag = srv.stage8.mob_nbt_extra.remove(eid) ?? xb_nbt.NbtCompound.new()
+    pb_put_uuid(mut tag, uuid)
+    tag.put_bool("PersistenceRequired", r.persistent)
+    tag.put_bool("CanPickUpLoot", r.pickup)
+    if kind == .IronGolem { tag.put_bool("PlayerCreated", false) }
+    if kind == .Villager || kind == .ZombieVillager {
+        let data = xb_nbt.NbtCompound.new()
+        data.put_str("type", r.variant.clone())
+        data.put_str("profession", r.job.clone())
+        data.put_int("level", 1)
+        tag.put_compound("VillagerData", move data)
+        tag.put_bool("VillagerDataFinalized", true)
+        if kind == .ZombieVillager { tag.put_bool("IsBaby", false) }
+    }
+    srv.stage8.mob_nbt_extra.insert(eid, move tag)
+    if kind == .Sheep { sheep_restore(mut srv, eid) }
+    srv.stage8.last_sent_pos.insert(eid, (x, y, z))
+    srv.stage8.pending_mob_first_tick.push((eid, srv.tick))
+}
+
+pub fn populate_village_column(mut srv: ServerState, owner: xb_math.ChunkPos, markers: [xb_worldgen.VillageMob]) {
+    // Check once before either source marks the column. A natural pack can
+    // occupy the same owner as a building and must never suppress its people.
+    if markers.is_empty() {
+        populate_initial_animals(mut srv, owner)
+        return
+    }
+    let key = owner.pack_long()
+    if srv.active_dim != 0 || !srv.world.contains_chunk(owner) || persistence_is_unreadable(srv, .Overworld, owner)
+        || entity_chunk_is_dirty(srv, 0, key) || srv.stage8.suspended_entities[0].contains(key) { return }
+    populate_initial_animals(mut srv, owner)
+    let saved = srv.stage8.rng
+    let natural = srv.stage8.nat_rng
+    let seed = herd_seed(srv.stage9.seed, owner)
+    srv.stage8.rng = herd_traits_rng(srv, owner, seed)
+    srv.stage8.nat_rng = xb_rng.LegacyRandom.new(seed)
+    let peaceful = srv.difficulty == 0 || srv.stage8.difficulty == 0
+    let consumed = false
+    let spawned = false
+    s8_sync_next_id_in(mut srv)
+    for marker in markers {
+        let p = marker.pos
+        if p.chunk_pos() != owner || marker.rotation > 3 || p.y < -64 || p.y >= 320 { continue }
+        let .Some(r) = village_profile(srv, marker) else { continue }
+        // blockPos assigns ownership. The saved floating position is local
+        // to the piece and can be in a different cell (desert camels).
+        let (dx, dz, turn) = bastion_turn(marker.rotation, r.x, r.z)
+        let x = marker.origin.x.to_f64() + dx
+        let y = marker.origin.y.to_f64() + r.y
+        let z = marker.origin.z.to_f64() + dz
+        if (x - p.x.to_f64()).abs() > 2.0 || (z - p.z.to_f64()).abs() > 2.0 || (y - p.y.to_f64()).abs() > 2.0 { continue }
+        let yaw = r.yaw + turn
+        let uuid = xb_proto.Uuid.offline_player("village:${srv.stage9.seed}:${marker.origin.pack_long()}:${marker.template}:${marker.entity}")
+        consumed = true
+        if r.kind == "minecraft:armor_stand" || r.kind == "minecraft:cushion" {
+            if !village_extra(mut srv, uuid, r, x, y, z, yaw) { continue }
+        } else {
+            let .Some(kind) = xb_mobs.mob_kind_from_name(r.kind) else { continue }
+            if peaceful && !xb_mobs.spawn_kind_allowed_peaceful(kind) { continue }
+            if srv.stage8.mobs.len() >= MAX_S8_MOBS || pb_find_mob_by_uuid(srv, uuid).is_some() { continue }
+            village_add_mob(mut srv, uuid, r, kind, x, y, z, yaw)
+        }
+        let actual = xb_math.ChunkPos.new(floor_to_i32(x) >> 4, floor_to_i32(z) >> 4)
+        mark_entity_chunk_dirty(mut srv, 0, actual.pack_long())
+        spawned = true
+    }
+    s8_sync_next_id_out(mut srv)
+    srv.stage8.rng = saved
+    srv.stage8.nat_rng = natural
+    if consumed { stage6_mark_chunk_dirty(mut srv, owner) }
+    if spawned { tr_mark_all_scan_now(mut srv) }
+}

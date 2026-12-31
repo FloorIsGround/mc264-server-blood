@@ -1,0 +1,145 @@
+/// Vanilla Anvil fluid_ticks are relative to the column's simulation
+/// clock. A deferred timer must not age during unloading or streaming.
+namespace xb_server
+
+priv const COLUMN_TICK_LIMIT: u64 = 65536
+
+priv fn tick_location(
+    row: xb_nbt.NbtCompound, owner: xb_math.ChunkPos, secondary: bool,
+) -> Option<(xb_math.BlockPos, i32, i32)> {
+    // Keep nonstandard extensions intact instead of rewriting them as
+    // bare vanilla records and losing their extra fields.
+    if row.len() != 6 { return .None }
+    let .Some(x) = row.get_int("x") else { return .None }
+    let .Some(y) = row.get_int("y") else { return .None }
+    let .Some(z) = row.get_int("z") else { return .None }
+    let .Some(delay) = row.get_int("t") else { return .None }
+    let .Some(priority) = row.get_int("p") else { return .None }
+    let pos = xb_math.BlockPos.new(x, y, z)
+    if pos.chunk_pos() != owner || priority < -3 || priority > 3 { return .None }
+    if y < -64 || y >= 320 || (secondary && (y < 0 || y >= 256)) { return .None }
+    .Some((pos, delay, priority))
+}
+
+priv fn fluid_tick_decode(
+    tag: xb_nbt.NbtTag, owner: xb_math.ChunkPos, secondary: bool,
+) -> Option<xb_blocks.LiveFluidTick> {
+    let .Compound(row) = tag else { return .None }
+    let .Some(.String(id)) = row.get_view("i") else { return .None }
+    let kind = xb_fluids.fluid_kind_from_name(id)
+    if kind == .Empty { return .None }
+    let .Some((pos, delay, priority)) = tick_location(row, owner, secondary) else { return .None }
+    .Some(xb_blocks.LiveFluidTick { pos, kind, delay, priority })
+}
+
+priv fn timer_entry(name: str, pos: xb_math.BlockPos, delay: i32, priority: i32) -> xb_nbt.NbtTag {
+    let row = xb_nbt.NbtCompound.with_capacity(6)
+    row.put_str("i", name.clone())
+    row.put_int("x", pos.x)
+    row.put_int("y", pos.y)
+    row.put_int("z", pos.z)
+    row.put_int("t", delay)
+    row.put_int("p", priority)
+    .Compound(move row)
+}
+
+priv fn fluid_tick_encode(tick: xb_blocks.LiveFluidTick) -> xb_nbt.NbtTag {
+    let name = if tick.kind == .Water { "minecraft:water" } else { "minecraft:lava" }
+    timer_entry(name, tick.pos, tick.delay, tick.priority)
+}
+
+priv fn s9_restore_timers(
+    mut state: Stage6State, pos: xb_math.ChunkPos, extra: xb_nbt.NbtCompound, secondary: bool,
+) {
+    if !state.use_real_registry_ids { return }
+    let positions = s9_spring_positions(pos, extra)
+    let ticks: Vec<xb_blocks.LiveFluidTick> = []
+    if extra.get_view("fluid_ticks") is .Some(.List(entries)) && entries.len() <= COLUMN_TICK_LIMIT {
+        for i in 0..entries.len() {
+            let .Some(tag) = entries.get_view(i) else { continue }
+            if fluid_tick_decode(tag, pos, secondary) is .Some(tick) { ticks.push(tick) }
+        }
+    }
+    let blocks = restored_block_ticks(state.blocks, pos, extra, secondary)
+    if !positions.is_empty() || !ticks.is_empty() || !blocks.is_empty() {
+        state.deferred_ticks.insert(pos.pack_long(), S9DeferredTicks { positions, ticks, blocks })
+    }
+}
+
+priv fn s9_save_fluids(srv: ServerState, key: i64, mut extra: xb_nbt.NbtCompound) {
+    if !srv.stage6.use_real_registry_ids { return }
+    let pos = xb_math.ChunkPos.unpack_long(key)
+    let list = xb_nbt.NbtList.new()
+    if srv.stage6.deferred_ticks.get_view(key) is .Some(record) {
+        if !record.positions.is_empty() {
+            let cells: Vec<i64> = Vec.with_capacity(record.positions.len())
+            for p in record.positions { cells.push(p.pack_long()) }
+            extra.put_long_array(S9_OPEN_SPRINGS.clone(), move cells)
+        }
+        for tick in record.ticks { list.push(fluid_tick_encode(tick)) }
+    } else if extra.contains(S9_OPEN_SPRINGS) && !s9_spring_positions(pos, extra).is_empty() {
+        // The initial wakeup has run. Resume the actual frontier, including
+        // falling cells below the spring, instead of restarting the source.
+        let _ = extra.remove(S9_OPEN_SPRINGS)
+    }
+    if srv.stage6.obu_level is .Some(level) {
+        let active = xb_blocks.live_fluid_snapshot(level, key, srv.tick.to_i64())
+        for tick in active { list.push(fluid_tick_encode(tick)) }
+    }
+    if extra.get_view("fluid_ticks") is .Some(old) {
+        let .List(entries) = old else { return }
+        if entries.len() > COLUMN_TICK_LIMIT { return }
+        for i in 0..entries.len() {
+            let .Some(tag) = entries.get_view(i) else { continue }
+            if !(tag is .Compound(_)) { return }
+            if fluid_tick_decode(tag, pos, srv.active_dim != 0).is_none() {
+                list.push(xb_nbt.clone_tag(tag))
+            }
+        }
+        let _ = extra.remove("fluid_ticks")
+    }
+    if !list.is_empty() { extra.put_list("fluid_ticks", move list) }
+}
+
+// Time advances even on ticks with no visible block change. Capture a
+// newly shortened delay and the removal of the last due tick on save.
+// The owner index is empty for idle worlds. Never invalidate packet data
+// or generate a column just because a timer changed.
+priv fn mark_timer_clocks(
+    mut world: xb_world_core.WorldMap, mut tickets: xb_world_sim.ChunkTicketManager,
+    dim: u8, level: xb_blocks.ObuLevel, buttons: Map<i64, u64>, targets: Map<i64, u64>,
+    composters: Map<i64, u64>, warnings: Map<S10DimKey, (u32, u8)>, explicit: bool,
+) {
+    for key in xb_blocks.live_fluid_owners(level) {
+        mark_timer_owner(mut world, mut tickets, dim, key, explicit)
+    }
+    for key in xb_blocks.live_block_owners(level) {
+        mark_timer_owner(mut world, mut tickets, dim, key, explicit)
+    }
+    mark_control_clocks(mut world, mut tickets, dim, buttons, explicit)
+    mark_control_clocks(mut world, mut tickets, dim, targets, explicit)
+    mark_control_clocks(mut world, mut tickets, dim, composters, explicit)
+    for key in warnings.keys_view() {
+        if key.dim == dim {
+            let owner = xb_math.BlockPos.unpack_long(key.pos).chunk_pos()
+            mark_timer_owner(mut world, mut tickets, dim, owner.pack_long(), explicit)
+        }
+    }
+}
+
+priv fn mark_timer_owner(
+    mut world: xb_world_core.WorldMap, mut tickets: xb_world_sim.ChunkTicketManager,
+    dim: u8, key: i64, explicit: bool,
+) {
+    let pos = xb_math.ChunkPos.unpack_long(key)
+    // An expired Overworld ticket already caused a final snapshot.
+    // The clock alone must never dirty that write again on every
+    // frame while the worker finishes and eviction grace elapses.
+    if dim == 0 && !explicit && tickets.ticket_count(pos) == 0 { return }
+    let .Some(column) = world.chunks.get_view(key) else { return }
+    if !column.dirty { set_world_chunk_dirty(mut world, pos, true) }
+    if dim == 0 {
+        let phase = tickets.phase_of(pos)
+        if phase == .LoadedClean || phase == .FlushingClean { tickets.mark_dirty(pos) }
+    }
+}

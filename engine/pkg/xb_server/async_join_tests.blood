@@ -1,0 +1,75 @@
+namespace xb_server
+
+test "a cold async join defers the entire ring until the center arrives" {
+    let cfg = ServerConfig.default()
+    cfg.view_distance = 2u8
+    cfg.compression_threshold = -1
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        srv.stage9.enabled = true
+        srv.stage9.async_gen_active = true
+        srv.stage7.gamerules.spawn_radius = 0
+        let center = xb_math.ChunkPos.new(311, -127)
+        let north = xb_math.ChunkPos.new(311, -128)
+        srv.spawn_x = 4976.5
+        srv.spawn_z = -2031.5
+        let _ = srv.world.get_or_generate_flat(north, srv.flat_spec)
+        let id = chunk_pacing_join(mut srv, hub, "ColdArrival")
+        let first = chunk_pacing_drain(hub, id)
+        assert chunk_pacing_count_pkt(first.view_of(), xb_proto.PLAY_CB_CHUNK_BATCH_START) == 0
+        assert !srv.world.contains_chunk(center)
+        assert srv.tickets.ticket_count(center) == 1
+        assert srv.streamer.pending_send_len(id.raw) == 49
+        assert !srv.streamer.has_chunk_loaded(id.raw, north)
+        let _ = srv.world.get_or_generate_flat(center, srv.flat_spec)
+        step_tick(mut srv, .Some(0u64))
+        let batch = chunk_pacing_drain(hub, id)
+        assert chunk_pacing_count_pkt(batch.view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT) == 2
+        assert srv.streamer.has_chunk_loaded(id.raw, center)
+        assert srv.streamer.has_chunk_loaded(id.raw, north)
+        assert srv.streamer.pending_send_len(id.raw) == 47
+        let east = xb_math.ChunkPos.new(312, -127)
+        let _ = srv.world.get_or_generate_flat(east, srv.flat_spec)
+        step_tick(mut srv, .Some(0u64))
+        assert !srv.streamer.has_chunk_loaded(id.raw, east)
+        chunk_pacing_send_ack(hub, id, 16.0f32)
+        step_tick(mut srv, .Some(0u64))
+        assert srv.streamer.has_chunk_loaded(id.raw, east)
+        assert srv.streamer.pending_send_len(id.raw) == 46
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "a warm async join sends only the ready prefix and keeps all tickets" {
+    let cfg = ServerConfig.default()
+    cfg.view_distance = 2u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        srv.stage9.enabled = true
+        srv.stage9.async_gen_active = true
+        srv.stage7.gamerules.spawn_radius = 0
+        let center = xb_math.ChunkPos.new(-201, 180)
+        let north = xb_math.ChunkPos.new(-201, 179)
+        let east = xb_math.ChunkPos.new(-200, 180)
+        srv.spawn_x = -3215.5
+        srv.spawn_z = 2880.5
+        let _ = srv.world.get_or_generate_flat(center, srv.flat_spec)
+        let _ = srv.world.get_or_generate_flat(east, srv.flat_spec)
+        let id = chunk_pacing_join(mut srv, hub, "WarmArrival")
+        let first = chunk_pacing_drain(hub, id)
+        assert chunk_pacing_count_pkt(first.view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT) == 1
+        assert srv.streamer.has_chunk_loaded(id.raw, center)
+        assert !srv.world.contains_chunk(north)
+        assert !srv.streamer.has_chunk_loaded(id.raw, east)
+        assert srv.tickets.ticket_count(north) == 1
+        assert srv.tickets.ticket_count(east) == 1
+        assert srv.streamer.pending_send_len(id.raw) == 48
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

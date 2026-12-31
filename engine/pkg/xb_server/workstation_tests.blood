@@ -1,0 +1,260 @@
+namespace xb_server
+
+priv fn ws_stack(srv: ServerState, stack: xb_menu.ItemStack, name: str, count: u8) -> bool {
+    if count == 0 { return xb_menu.is_empty(stack) }
+    item_name_by_id(srv, stack.item_id) == "minecraft:$name" && stack.count == count
+}
+
+priv fn ws_bag(srv: ServerState, cid: xb_net.ConnId, slot: u64, name: str, count: u8) -> bool {
+    let .Some(s) = srv.sessions.get_view(cid.raw) else { return false }
+    ws_stack(srv, s.inventory.slots[slot], name, count)
+}
+
+priv fn ws_result(srv: ServerState, cid: xb_net.ConnId, name: str, count: u8) -> bool {
+    let .Some(ct) = srv.craft_tables.get_view(cid.raw) else { return false }
+    ws_stack(srv, ct.result, name, count)
+}
+
+priv fn ws_reload(mut srv: ServerState, owner: xb_math.ChunkPos) needs { std.sys.Fs } {
+    let .Ok(count) = flush_chunk_list_sync(mut srv, [owner]) else { assert false; return }
+    assert count == 1
+    let _ = srv.world.unload_chunk(owner)
+    stage6_unload_chunk(mut srv, owner)
+    srv.light.unload_chunk(owner)
+    let _ = ensure_chunk_loaded_internal(mut srv, owner)
+}
+
+priv fn ws_set(mut srv: ServerState, cid: xb_net.ConnId, slot: i16, name: str, count: i32)
+    needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let .Some(items) = srv.item_registry else { assert false; return }
+    let .Some(id) = items.id_by_name(name) else { assert false; return }
+    let w = xb_proto.PacketWriter.new()
+    w.write_varint(xb_proto.PLAY_SB_SET_CREATIVE_MODE_SLOT)
+    xb_proto.SetCreativeModeSlot {
+        slot, stack: xb_proto.WireItemStack.plain(count, id.to_i32()),
+    }.encode(mut w)
+    handle_frame(mut srv, cid, w.view_of())
+}
+
+priv fn ws_close(mut srv: ServerState, cid: xb_net.ConnId)
+    needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let .Some(s) = srv.sessions.get_view(cid.raw) else { assert false; return }
+    let w = xb_proto.PacketWriter.new()
+    w.write_varint(xb_proto.PLAY_SB_CONTAINER_CLOSE)
+    w.write_varint(s.open_container_id)
+    handle_frame(mut srv, cid, w.view_of())
+}
+
+priv fn ws_shift(slot: i32) -> i32 { 100 + slot }
+priv fn ws_right(slot: i32) -> i32 { 200 + slot }
+
+priv fn ws_click(mut srv: ServerState, cid: xb_net.ConnId, slots: [i32])
+    needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let .Some(p) = srv.sessions.get_view(cid.raw) else { assert false; return }
+    let menu = p.open_container_id
+    let version = p.inventory.state_id
+    assert menu > 0
+    for i in 0..slots.len() {
+        let w = xb_proto.PacketWriter.new()
+        let key = slots[i]
+        let mode = key / 100
+        w.write_varint(xb_proto.PLAY_SB_CONTAINER_CLICK)
+        xb_proto.ContainerClick {
+            container_id: menu, state_id: if i + 1 == slots.len() { version ^ 0x4000 } else { version },
+            slot_num: (key % 100).to_i16(), button_num: if mode == 2 { 1i8 } else { 0i8 },
+            container_input: if mode == 1 { 1 } else { 0 },
+            changed_slots: [], carried_item: .Empty,
+        }.encode(mut w)
+        handle_frame(mut srv, cid, w.view_of())
+    }
+}
+
+priv fn ws_survival(mut srv: ServerState, cid: xb_net.ConnId) {
+    let .Some(s) = srv.sessions.remove(cid.raw) else { assert false; return }
+    s.vitals.gamemode = .Survival
+    s.op_level = 0
+    srv.sessions.insert(cid.raw, move s)
+}
+
+priv fn ws_perform(
+    mut srv: ServerState, cid: xb_net.ConnId, hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let player = Session.new(cid, "loopback")
+    player.phase = .Play
+    player.loaded = true
+    player.name = "Builder"
+    player.x = 8.5
+    player.y = 65.0
+    player.z = 10.5
+    player.vitals.gamemode = .Creative
+    srv.sessions.insert(cid.raw, move player)
+    let _ = srv.play_conns.insert(cid.raw)
+    let .Ok(store) = try xb_anvil.AnvilWorldStore.open("/workstations") else { assert false; return }
+    srv.anvil = .Some(move store)
+    let owner = xb_math.ChunkPos.new(0, 0)
+    let col = xb_world_core.ChunkColumn.empty(owner, -64, 24, 0)
+    let sites: [str; 4] = ["crafting_table", "furnace", "blast_furnace", "smoker"]
+    for i in 0..4u64 {
+        let .Some((_, state)) = s7_resolve_block_spec(srv, sites[i]) else { assert false; return }
+        let _ = col.set_block(7 + i, 65, 8, state)
+    }
+    srv.world.insert_chunk(move col)
+    srv.tickets.mark_loaded(owner, false)
+    let names: [str; 9] = ["oak_log", "cobblestone", "stick", "raw_iron", "coal", "raw_gold", "charcoal", "potato", "lava_bucket"]
+    let count: [i32; 9] = [2, 4, 2, 2, 2, 1, 1, 1, 1]
+    for i in 0..9u64 { ws_set(mut srv, cid, (36 + i).to_i16(), names[i], count[i]) }
+    ws_survival(mut srv, cid)
+    dust_click(mut srv, cid, 7, 65, 8)
+    assert ws_bag(srv, cid, 36, "oak_log", 2)
+    ws_click(mut srv, cid, [37, 5])
+    assert ws_result(srv, cid, "oak_planks", 4)
+    ws_click(mut srv, cid, [ws_shift(0)])
+    assert ws_bag(srv, cid, 36, "oak_planks", 8) && ws_result(srv, cid, "", 0)
+    ws_click(mut srv, cid, [38, ws_right(1), ws_right(2), ws_right(3), 38, 39, ws_right(5), 8])
+    assert ws_result(srv, cid, "stone_pickaxe", 1)
+    ws_click(mut srv, cid, [0])
+    assert srv.sessions.get_view(cid.raw) is .Some(pick) && ws_stack(srv, pick.inventory.cursor, "stone_pickaxe", 1)
+    ws_click(mut srv, cid, [39, 37, ws_right(1), ws_right(2), ws_right(4), ws_right(5), 37])
+    assert ws_result(srv, cid, "crafting_table", 1)
+    ws_click(mut srv, cid, [ws_shift(0)])
+    assert ws_bag(srv, cid, 35, "crafting_table", 1)
+    ws_click(mut srv, cid, [37, ws_right(5)])
+    assert ws_result(srv, cid, "oak_button", 1)
+    assert srv.sessions.get_view(cid.raw) is .Some(wood) && ws_stack(srv, wood.inventory.cursor, "oak_planks", 3)
+    ws_close(mut srv, cid)
+    assert ws_bag(srv, cid, 36, "oak_planks", 4)
+    assert ws_bag(srv, cid, 37, "cobblestone", 1) && ws_bag(srv, cid, 38, "stone_pickaxe", 1)
+    assert !srv.craft_tables.contains(cid.raw)
+    let viewer = xb_net.client_connect(hub, "127.0.0.1:45001")
+    let other = Session.new(viewer, "loopback")
+    other.phase = .Play
+    other.loaded = true
+    other.name = "Viewer"
+    other.vitals.gamemode = .Survival
+    other.x = 8.5
+    other.y = 65.0
+    other.z = 10.5
+    srv.sessions.insert(viewer.raw, move other)
+    let _ = srv.play_conns.insert(viewer.raw)
+    dust_click(mut srv, viewer, 8, 65, 8)
+    let _ = drain_s2c(hub, viewer)
+    let burn: [u32; 3] = [1600, 800, 10000]
+    let duration: [u32; 3] = [200, 100, 100]
+    for i in 0..3i32 {
+        dust_click(mut srv, cid, 8 + i, 65, 8)
+        let pos = xb_math.BlockPos.new(8 + i, 65, 8)
+        if i == 0 {
+            ws_click(mut srv, cid, [33, 2])
+            assert srv.sessions.get_view(cid.raw) is .Some(raw) && ws_stack(srv, raw.inventory.cursor, "raw_iron", 2)
+            assert srv.tickets.phase_of(owner) == .LoadedClean
+            ws_click(mut srv, cid, [0])
+            assert srv.tickets.phase_of(owner) == .LoadedDirty
+            tick_open_containers(mut srv)
+            let updates = drain_s2c(hub, viewer)
+            assert has_packet_id(updates.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_SLOT)
+            let .Some(remote) = srv.menu_remote.get_view(viewer.raw) else { assert false; return }
+            assert remote.slots[0].count == 2 && remote.slots[2].count == 0
+            ws_close(mut srv, viewer)
+        } else {
+            ws_click(mut srv, cid, [ws_shift(33 + i * 2)])
+        }
+        let .Some(.Furnace(before)) = srv.stage6.block_entities.get_view(pos) else { assert false; return }
+        let j = (3 + i * 2).to_u64()
+        assert ws_stack(srv, before.input, names[j], count[j].to_u8()) && xb_menu.is_empty(before.output)
+        ws_click(mut srv, cid, [ws_shift(34 + i * 2)])
+        srv.tick += 1
+        step_stage6_tick(mut srv)
+        let .Some(.Furnace(f)) = srv.stage6.block_entities.get_view(pos) else { assert false; return }
+        assert f.lit && f.burn_time == burn[i.to_u64()] && f.burn_duration == f.burn_time
+        assert f.cook_time == 1 && f.cook_total == duration[i.to_u64()]
+        assert s6_prop_bool(srv, srv.world.get_block(pos), "lit")
+        if i == 2 { assert ws_stack(srv, f.fuel, "bucket", 1) }
+        ws_close(mut srv, cid)
+    }
+    // Save and evict while burning, after cooking and after withdrawal.
+    let regular = xb_math.BlockPos.new(8, 65, 8)
+    let .Some(.Furnace(active)) = srv.stage6.block_entities.get_view(regular) else { assert false; return }
+    let progress = active.cook_time
+    let fuel = active.burn_time
+    assert progress > 0 && progress < 200
+    ws_reload(mut srv, owner)
+    let .Some(.Furnace(resumed)) = srv.stage6.block_entities.get_view(regular) else { assert false; return }
+    assert resumed.cook_time == progress && resumed.burn_time == fuel
+    assert ws_stack(srv, resumed.input, "raw_iron", 2) && ws_stack(srv, resumed.fuel, "coal", 1)
+    for _ in progress..399u32 {
+        srv.tick += 1
+        step_stage6_tick(mut srv)
+    }
+    let .Some(.Furnace(last)) = srv.stage6.block_entities.get_view(regular) else { assert false; return }
+    assert last.cook_time == 199 && ws_stack(srv, last.output, "iron_ingot", 1)
+    srv.tick += 1
+    step_stage6_tick(mut srv)
+    ws_reload(mut srv, owner)
+    let products: [str; 3] = ["iron_ingot", "gold_ingot", "baked_potato"]
+    for i in 0..3i32 {
+        dust_click(mut srv, cid, 8 + i, 65, 8)
+        let pos = xb_math.BlockPos.new(8 + i, 65, 8)
+        let .Some(.Furnace(cooked)) = srv.stage6.block_entities.get_view(pos) else { assert false; return }
+        assert xb_menu.is_empty(cooked.input)
+        let qty: u8 = if i == 0 { 2 } else { 1 }
+        assert ws_stack(srv, cooked.output, products[i.to_u64()], qty)
+        if i == 0 { assert ws_stack(srv, cooked.fuel, "coal", 1) }
+        if i == 2 { assert ws_stack(srv, cooked.fuel, "bucket", 1) }
+        ws_click(mut srv, cid, [ws_shift(2), ws_shift(1)])
+        assert srv.tickets.phase_of(owner) == .LoadedDirty
+        assert ws_bag(srv, cid, (44 - i).to_u64(), products[i.to_u64()], qty)
+        ws_close(mut srv, cid)
+    }
+    assert ws_bag(srv, cid, 9, "coal", 1) && ws_bag(srv, cid, 10, "bucket", 1)
+    ws_reload(mut srv, owner)
+    for i in 0..3i32 {
+        let pos = xb_math.BlockPos.new(8 + i, 65, 8)
+        let .Some(.Furnace(taken)) = srv.stage6.block_entities.get_view(pos) else { assert false; return }
+        assert taken.total_items() == 0
+    }
+    // A result must stay in the grid when no item can move to inventory.
+    let .Some(s) = srv.sessions.remove(cid.raw) else { assert false; return }
+    s.vitals.gamemode = .Creative
+    srv.sessions.insert(cid.raw, move s)
+    for i in 9..45i32 { ws_set(mut srv, cid, i.to_i16(), if i == 36 { "oak_log" } else { "stone" }, if i == 36 { 2 } else { 64 }) }
+    ws_survival(mut srv, cid)
+    dust_click(mut srv, cid, 7, 65, 8)
+    ws_click(mut srv, cid, [37, ws_right(5), 37])
+    assert ws_result(srv, cid, "oak_planks", 4)
+    ws_click(mut srv, cid, [ws_shift(0)])
+    assert ws_result(srv, cid, "oak_planks", 4) && srv.ground_stacks.is_empty()
+    ws_close(mut srv, cid)
+    assert ws_bag(srv, cid, 36, "oak_log", 2) && srv.ground_stacks.is_empty()
+
+    // A shift-click can exhaust the available capacity partway through a batch.
+    let .Some(again) = srv.sessions.remove(cid.raw) else { assert false; return }
+    again.vitals.gamemode = .Creative
+    srv.sessions.insert(cid.raw, move again)
+    ws_set(mut srv, cid, 36, "oak_log", 18)
+    ws_survival(mut srv, cid)
+    dust_click(mut srv, cid, 7, 65, 8)
+    ws_click(mut srv, cid, [37, 5, ws_shift(0)])
+    assert ws_bag(srv, cid, 36, "oak_planks", 64) && srv.ground_stacks.is_empty()
+    let .Some(grid) = srv.craft_tables.get_view(cid.raw) else { assert false; return }
+    assert ws_stack(srv, grid.grid[4], "oak_log", 2)
+}
+
+test "779 crafting and cooking survive closed menus without losing ingredients" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let recipes = xb_menu.RecipeBook.load_from_vanilla_data(root, data.items)
+        let cfg = ServerConfig.default()
+        cfg.spawn_protection = 0
+        let srv = ServerState.new_live(move cfg, xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        srv.recipes = move recipes
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+            let cid = xb_net.client_connect(hub, "127.0.0.1:45000")
+            ws_perform(mut srv, cid, hub)
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}

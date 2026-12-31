@@ -1,0 +1,47 @@
+namespace xb_server
+
+test "legacy plant repair invalidates stale light and dirty tickets only once" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = std.sys.Env.var("XBEICHEN_VANILLA_DATA") ?? "vanilla-data"
+        if !std.sys.Fs.exists(std.path.join(root, "worldgen/worldgen/biome"))? { return }
+        let .Ok(blocks) = try xb_data.BlockRegistry.load(root) else { assert false; return }
+        let resolver = xb_worldgen.BlockStateResolver.from_registry(move blocks)
+        let fly = resolver.resolve("minecraft:firefly_bush")
+        let .Ok(gen) = try xb_worldgen.VanillaWorldGenerator.load(root, 34, .Overworld,
+            xb_worldgen.WorldgenConfig.vanilla(), move resolver) else { assert false; return }
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage9.vanilla_gen = .Some(move gen)
+        provide { std.sys.MemFs } {
+            let store = xb_anvil.AnvilWorldStore.open("/plant-support")?
+            srv.anvil = .Some(move store)
+            for x in [32i32, 34i32] {
+                let pos = xb_math.ChunkPos.new(x, 0)
+                let clean = x == 34
+                let col = xb_world_core.ChunkColumn.empty(pos, -64, 24, 0)
+                if !clean { let _ = col.set_block(12, 64, 4, fly) }
+                col.dirty = false
+                let light = xb_world_core.ChunkLightData.full_bright_sky(26)
+                light.block[9] = .Some(move Vec.filled<u8>(2048, 0xFFu8))
+                let rec = xb_anvil.LoadedChunkRecord {
+                    chunk: move col, light: .Some(move light), inhabited_time: 123, last_update: 10,
+                    status: "minecraft:full", block_entities: [], extra_root: xb_nbt.NbtCompound.new(),
+                }
+                srv.stage9.prepared_disk.insert(pos.pack_long(), move rec)
+                let _ = ensure_chunk_loaded_internal(mut srv, pos)
+                let .Some(result) = srv.world.get_chunk_view(pos) else { assert false; return }
+                assert result.get_block(12, 64, 4) == 0 && result.dirty == !clean
+                let .Some(meta) = srv.chunk_meta.get_view(pos.pack_long()) else { assert false; return }
+                assert meta.inhabited_time == 123
+                let p = xb_math.BlockPos.new(x * 16 + 12, 64, 4)
+                if clean {
+                    assert srv.tickets.phase_of(pos) == .LoadedClean
+                    assert srv.light.block_light_at(p) == 15
+                } else {
+                    assert srv.tickets.phase_of(pos) == .LoadedDirty
+                    assert srv.light.block_light_at(p) == 0
+                    assert srv.light.sky_light_at(p) == 15
+                }
+            }
+        }
+    }
+}

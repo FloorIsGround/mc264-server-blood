@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# Run the installed build without requiring root, a compiler or a JVM.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+usage() {
+  echo "Usage: scripts/workshop-box user@host live|test status|stop|pause-current|start|restart [bind-ip]" >&2
+  exit 2
+}
+[[ $# -ge 3 && $# -le 4 && $1 != -* ]] || usage
+case "$2" in
+  live) port=25565; world=workshop.bcw ;;
+  test) port=25571; world=smoke.bcw ;;
+  *) usage ;;
+esac
+if [[ $# == 4 ]] && [[ ! $4 =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then usage; fi
+workers=${BLOOD_THREADS:-4}
+radius=${BLOOD_VIEW_DISTANCE:-8}
+seed=${BLOOD_SEED:-34}
+trace=${BLOOD_TRACE_STREAM:-0}
+[[ $trace == 0 || $trace == 1 ]] || usage
+[[ $workers =~ ^[1-4]$ && $radius =~ ^([2-9]|10)$ && $seed =~ ^-?[0-9]{1,20}$ ]] || usage
+hash=none
+digest=none
+case "$3" in
+  status|stop) ;;
+  start|restart|pause-current)
+    [[ ${4:-} =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || usage
+    digest=$(sha256sum build/workshop-arm64 | cut -d ' ' -f1)
+    hash=${digest:0:12}
+    ;;
+  *) usage ;;
+esac
+ssh -o BatchMode=yes -o ConnectTimeout=8 "$1" sh -s -- "$2" "$3" "$port" "$world" "$hash" "${4:-127.0.0.1}" "$workers" "$radius" "$seed" "$trace" "$digest" <<'REMOTE'
+set -eu
+umask 077
+cd "$HOME/bloodcraft"
+mkdir -p "$1"
+cd "$1"
+action=$2
+exec 9>.control.lock
+flock -w 10 9
+port=$3
+world=$4
+exe="$HOME/bloodcraft/bin/server-$5"
+ip=$6
+export BLOOD_THREADS=$7 BLOOD_VIEW_DISTANCE=$8 BLOOD_SEED=$9 BLOOD_TRACE_STREAM=${10}
+expected=${11}
+if [ "$expected" != none ]; then
+    test -x "$exe" || { echo "Install this binary first" >&2; exit 1; }
+    echo "$expected  $exe" | sha256sum --check --quiet
+    "$exe" --help >/dev/null 2>&1
+fi
+running() {
+    [ -f pid ] || return 1
+    pid=$(cat pid)
+    case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+    [ -d "/proc/$pid" ] || return 1
+    [ "$(readlink "/proc/$pid/cwd")" = "$PWD" ] || return 1
+    case "$(readlink "/proc/$pid/exe")" in
+        "$HOME"/bloodcraft/bin/server-*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+report() {
+    if running; then
+        basename "$(readlink "/proc/$pid/exe")"
+        grep -E '^(Threads|VmRSS|VmHWM):' "/proc/$pid/status"
+        ss -H -lnt "sport = :$port"
+    else
+        echo "Stopped"
+        return 1
+    fi
+}
+if [ "$action" = status ]; then report; exit; fi
+if [ "$action" = pause-current ]; then
+    # A benchmark may only pause the exact version that it will resume.
+    # This check and the stop share the same remote control lock.
+    running || { echo 'Expected a running process' >&2; exit 1; }
+    echo "$expected  /proc/$pid/exe" | sha256sum --check --quiet
+    ss -H -lnpt "sport = :$port" | grep -F "$ip:$port " | grep -q "pid=$pid,"
+    for value in "BLOOD_THREADS=$7" "BLOOD_VIEW_DISTANCE=$8" "BLOOD_SEED=$9" "BLOOD_TRACE_STREAM=${10}"; do
+        tr '\000' '\n' < "/proc/$pid/environ" | grep -Fxq "$value" ||
+            { echo 'Live settings differ. Leaving the server running.' >&2; exit 1; }
+    done
+    action=stop
+fi
+if running; then
+    [ "$action" != start ] || { echo 'Already running' >&2; exit 1; }
+    offset=$(wc -c < server.log)
+    kill -TERM "$pid"
+    for i in $(seq 1 100); do
+        if ! running; then break; fi
+        sleep 0.1
+    done
+    if running; then echo "Still stopping" >&2; exit 1; fi
+    if ! tail -c "+$((offset + 1))" server.log | grep -qx 'Clean shutdown'; then
+        echo "Shutdown did not confirm the final save. Check server.log before starting." >&2
+        exit 1
+    fi
+fi
+[ "$action" != stop ] || exit 0
+if [ -n "$(ss -H -lnt "sport = :$port")" ]; then
+    echo "Port already occupied" >&2
+    exit 1
+fi
+# Publish the complete directory at once. An interrupted copy can never
+# become a future restore source. Each server write replaces its file.
+dest="snapshots/before-$5"
+if [ -f "$world" ] && [ ! -e "$dest" ]; then
+    mkdir -p snapshots
+    staging=$(mktemp -d snapshots/.pending.XXXXXXXX)
+    if [ -d "$world.d" ]; then cp -al "$world.d" "$staging/$world.d"; fi
+    if [ -f "$world.legacy.bak" ]; then cp -p "$world.legacy.bak" "$staging/"; fi
+    cp -p "$world" "$staging/"
+    mv -T "$staging" "$dest"
+fi
+touch server.log
+offset=$(wc -c < server.log)
+nohup setsid "$exe" "$ip:$port" "$world" >>server.log 2>&1 </dev/null 9>&- &
+echo $! > pid
+for i in $(seq 1 100); do
+    sleep 0.1
+    if ! running; then break; fi
+    if tail -c "+$((offset + 1))" server.log | grep -qx 'Ready' &&
+       ss -H -lnpt "sport = :$port" | grep -q "pid=$pid,"; then
+        report
+        exit 0
+    fi
+done
+tail -5 server.log
+echo "Could not confirm listener readiness" >&2
+exit 1
+REMOTE

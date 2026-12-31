@@ -1,0 +1,159 @@
+// Only pure, edited water and lava cells can supply a stream. A resident
+// column's sparse changes distinguish player liquids from still terrain.
+priv const FLUID_LANE_LIMIT: u64 = 512
+priv const FLUID_COLUMNS: u64 = 32
+priv const FLUID_GROWTH: u64 = 768
+
+priv struct FlowLane {
+    priv order: std.VecDeque<u64> = std.VecDeque.new()
+    priv seen: Set<u64> = Set.new()
+    priv delay: u32 = 0
+}
+
+pub struct FluidQueue {
+    priv water: FlowLane = FlowLane {}
+    priv lava: FlowLane = FlowLane {}
+    priv contacts: Set<u64> = Set.new()
+    priv columns: Map<ChunkPos, u64> = Map.new()
+    priv remaining: u64 = 0
+    pub skipped: u64 = 0
+}
+
+pub fn fluids_pending(w: World) -> bool { !w.fluids.columns.is_empty() }
+
+pub fn fluids_in_chunk(w: World, key: ChunkPos) -> bool {
+    fluids_pending(w) && w.fluids.columns.contains(key)
+}
+
+priv fn pure_fluid(id: u16) -> u8 {
+    if state_traits(id) & 256 == 0 { return 0 }
+    let block = state_block(id)
+    if block == block_id(WATER) { 1 } else if block == block_id(LAVA) { 2 } else { 0 }
+}
+
+priv fn edited_liquid(w: World, p: Block, id: u16) -> u8 {
+    let kind = pure_fluid(id)
+    if kind == 0 { return 0 }
+    let .Some(c) = w.chunks.get_view(block_chunk(p)) else { return 0 }
+    if c.changes.contains(local_cell(p.x, p.y, p.z).to_u32()) { kind } else { 0 }
+}
+
+priv fn push_flow(mut lane: FlowLane, packed: u64) -> bool {
+    if lane.order.len() >= FLUID_LANE_LIMIT { return false }
+    let _ = lane.seen.insert(packed)
+    lane.order.push_back(packed)
+    true
+}
+
+priv fn schedule_liquid(mut q: FluidQueue, p: Block, kind: u8) {
+    let packed = pack(p)
+    let key = block_chunk(p)
+    if kind == 1 && q.water.seen.contains(packed) || kind == 2 && q.lava.seen.contains(packed) { return }
+    let count = q.columns.get(key) ?? 0
+    if count == 0 && q.columns.len() >= FLUID_COLUMNS {
+        q.skipped += 1
+        return
+    }
+    let ok = if kind == 1 { push_flow(mut q.water, packed) } else { push_flow(mut q.lava, packed) }
+    if ok { q.columns.insert(key, count + 1) } else { q.skipped += 1 }
+}
+
+priv fn wake_liquid(mut w: World, p: Block) -> bool {
+    let kind = edited_liquid(w, p, block_at(p, w))
+    if kind == 0 { return false }
+    schedule_liquid(mut w.fluids, p, kind)
+    if kind == 2 && w.fluids.lava.seen.contains(pack(p)) && liquid_touching_water(w, p) {
+        let _ = w.fluids.contacts.insert(pack(p))
+    }
+    true
+}
+
+// A change just below a liquid can open a waterfall and cut off a shelf.
+// Revisit the four shelf cells too, without scanning the whole column.
+priv fn fluid_changed(mut w: World, target: Block, external: bool) {
+    let active = wake_liquid(mut w, target)
+    for side in 0..6 {
+        let other = offset(target, side.to_u32())
+        if wake_liquid(mut w, other) {
+            active = true
+            if side == 1 {
+                for d in 2..6 { let _ = wake_liquid(mut w, offset(other, d.to_u32())) }
+            }
+        }
+    }
+    if active && external {
+        w.fluids.remaining = std.num.min(FLUID_GROWTH * 3, w.fluids.remaining + FLUID_GROWTH)
+    }
+}
+
+// Each lane advances on its own timer even when the world clock is paused.
+// A snapshot prevents a new stream from taking two steps in one tick.
+priv fn flow_batch(mut lane: FlowLane, interval: u32, budget: u64) -> u64 {
+    if lane.order.is_empty() { lane.delay = 0; return 0 }
+    lane.delay += 1
+    if lane.delay < interval { return 0 }
+    lane.delay = 0
+    std.num.min(lane.order.len(), budget)
+}
+
+priv fn pop_flow(mut lane: FlowLane) -> u64 {
+    let .Some(key) = lane.order.pop_front() else { assert false; return 0 }
+    let _ = lane.seen.remove(key)
+    key
+}
+
+priv fn drain_flow(mut w: World, mut peers: Vec<Peer>, kind: u8, count: u64, limit: u64) {
+    let writes: u64 = 0
+    for _ in 0..count {
+        // A single visit writes at most four horizontal neighbors.
+        if writes + 4 > limit { break }
+        let packed = if kind == 1 { pop_flow(mut w.fluids.water) } else { pop_flow(mut w.fluids.lava) }
+        let p = unpack(packed)
+        let id = block_at(p, w)
+        if edited_liquid(w, p, id) == kind { writes += flow_step(mut w, mut peers, p, id, kind) }
+        let key = block_chunk(p)
+        let n = w.fluids.columns.get(key) ?? 0
+        if n <= 1 {
+            let _ = w.fluids.columns.remove(key)
+            w.sweep = true
+        } else {
+            w.fluids.columns.insert(key, n - 1)
+        }
+    }
+}
+
+// Hardening is a contact event. Keep it independent of the much slower
+// lava timer, without adding a second retention ticket for the column.
+priv fn tick_contacts(mut w: World, mut peers: Vec<Peer>) {
+    if w.fluids.contacts.is_empty() { return }
+    let batch: [u64; 8] = [0; 8]
+    let n = 0u64
+    for key in w.fluids.contacts.items_view() {
+        batch[n] = key
+        n += 1
+        if n == batch.len() { break }
+    }
+    for i in 0..n {
+        let _ = w.fluids.contacts.remove(batch[i])
+        let p = unpack(batch[i])
+        let id = block_at(p, w)
+        if edited_liquid(w, p, id) == 2 && liquid_touching_water(w, p) {
+            let _ = flow_step(mut w, mut peers, p, id, 2)
+        }
+    }
+}
+
+pub fn tick_fluids(mut w: World, mut peers: Vec<Peer>) {
+    if !fluids_pending(w) { return }
+    tick_contacts(mut w, mut peers)
+    let water = flow_batch(mut w.fluids.water, 5, 32)
+    let lava = flow_batch(mut w.fluids.lava, 30, 12)
+    drain_flow(mut w, mut peers, 1, water, 16)
+    drain_flow(mut w, mut peers, 2, lava, 8)
+    if !fluids_pending(w) {
+        w.fluids.contacts.clear()
+        w.fluids.remaining = 0
+        w.fluids.water.delay = 0
+        w.fluids.lava.delay = 0
+    }
+}

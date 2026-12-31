@@ -1,0 +1,187 @@
+// A single small snapshot suffices for the capped population. Checksum,
+// world identity and every entry must validate before the pool is replaced.
+priv const ANIMAL_HEADER: u64 = 18
+priv const ANIMAL_RECORD: u64 = 131
+priv const ANIMAL_FILE_LIMIT: u64 = ANIMAL_HEADER + ANIMAL_RECORD * ANIMAL_LIMIT + 4
+
+priv fn encode_animals(w: World) -> Vec<u8> {
+    let raw = std.bytes.Bytes.with_capacity(ANIMAL_FILE_LIMIT)
+    raw.push_str("BCA1")
+    raw.push_u64_be(w.meta.seed)
+    raw.push_byte(if w.meta.legacy { 1 } else { 0 })
+    raw.push_u32_be(w.entities.serial)
+    raw.push_byte(0)
+    let count: u8 = 0
+    for a in w.entities.animals {
+        let .Some(profile) = a.summoner else { continue }
+        let e: view Body = a.body
+        if !e.alive || e.hp == 0 || a.remove_at != 0 { continue }
+        count += 1
+        raw.push_u32_be(e.id)
+        put_uuid(mut raw, profile.uuid)
+        raw.push_bytes(profile.name)
+        raw.push_byte(match e.kind {
+            .Sheep => 1
+            .Cow => 2
+            .Pig => 3
+            .Chicken => 4
+            .Rabbit => 5
+            .Goat => 6
+            _ => 0
+        })
+        raw.push_byte(e.hp)
+        raw.push_byte(e.value.to_u8())
+        // Home anchors are always centered on integer landing cells.
+        for n in [a.anchor.x, a.anchor.y, a.anchor.z] {
+            raw.push_u32_be(n.floor().to_i32().to_u32())
+        }
+        raw.push_u64_be(a.salt)
+        for n in [e.pose.x, e.pose.y, e.pose.z] { raw.push_u64_be(n.to_bits()) }
+        raw.push_u32_be(e.pose.yaw.to_bits())
+        raw.push_byte(if e.pose.ground { 1 } else { 0 })
+        for n in [e.vx, e.vy, e.vz, a.target.x, a.target.z] { raw.push_u64_be(n.to_bits()) }
+        let at = a.paused_at ?? w.age
+        for deadline in [a.decision, a.hurt_until, a.calm_until] {
+            raw.push_byte(animal_delay(deadline, at).to_u8())
+        }
+    }
+    raw.set(ANIMAL_HEADER - 1, count)
+    let crc = std.hash.crc32(raw)
+    raw.push_u32_be(crc)
+    std.bytes.Bytes.into_vec(move raw)
+}
+
+priv fn read_summoner(mut r: std.bytes.Reader) -> Option<Summoner> {
+    let .Some(hi) = r.u64_be() else { return .None }
+    let .Some(lo) = r.u64_be() else { return .None }
+    let .Some(name) = r.take(16) else { return .None }
+    let profile = Summoner { uuid: std.Uuid { hi, lo } }
+    let anonymous = profile.uuid == std.Uuid.nil()
+    if anonymous != (name[0] != 0) { return .None }
+    let ended = false
+    for i in 0..16 {
+        let c = name[i]
+        if c == 0 { ended = true; continue }
+        if ended || !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_') { return .None }
+        profile.name[i] = c
+    }
+    .Some(profile)
+}
+
+priv fn animal_number(mut r: std.bytes.Reader, limit: f64) -> Option<f64> {
+    let .Some(bits) = r.u64_be() else { return .None }
+    let n = std.f64.from_bits(bits)
+    if !n.is_finite() || n.abs() > limit { .None } else { .Some(n) }
+}
+
+priv fn read_animal(mut r: std.bytes.Reader, age: u64) -> Option<Animal> {
+    let .Some(id) = r.u32_be() else { return .None }
+    if id < FIRST_ENTITY || id > 0x7fffffff { return .None }
+    let .Some(profile) = read_summoner(mut r) else { return .None }
+    let kind: EntityKind = match r.u8() {
+        .Some(1) => EntityKind.Sheep
+        .Some(2) => .Cow
+        .Some(3) => .Pig
+        .Some(4) => .Chicken
+        .Some(5) => .Rabbit
+        .Some(6) => .Goat
+        _ => return .None
+    }
+    let .Some(hp) = r.u8() else { return .None }
+    let .Some(variant) = r.u8() else { return .None }
+    let maximum: u8 = match kind {
+        .Sheep => 15
+        .Rabbit => 5
+        .Goat => 1
+        _ => 2
+    }
+    if hp == 0 || hp > entity_spec(kind).health || variant > maximum { return .None }
+    let .Some(ax) = r.i32_be() else { return .None }
+    let .Some(ay) = r.i32_be() else { return .None }
+    let .Some(az) = r.i32_be() else { return .None }
+    if ax < -BORDER || ax >= BORDER || az < -BORDER || az >= BORDER || ay <= MIN_Y || ay >= MAX_Y {
+        return .None
+    }
+    let anchor = Pose { x: ax.to_f64() + 0.5, y: ay.to_f64(), z: az.to_f64() + 0.5, ground: true }
+    let .Some(salt) = r.u64_be() else { return .None }
+    let edge = BORDER.to_f64()
+    let .Some(x) = animal_number(mut r, edge) else { return .None }
+    let .Some(y) = animal_number(mut r, MAX_Y.to_f64() + 4.0) else { return .None }
+    let .Some(z) = animal_number(mut r, edge) else { return .None }
+    let .Some(bits) = r.u32_be() else { return .None }
+    let yaw = std.f32.from_bits(bits)
+    if x.abs() >= edge || z.abs() >= edge || y < MIN_Y.to_f64() - 1.0 ||
+        !yaw.is_finite() || yaw.abs() > 180.0 { return .None }
+    let .Some(ground) = r.bool() else { return .None }
+    let pose = Pose { x, y, z, yaw, ground }
+    let .Some(vx) = animal_number(mut r, 0.25) else { return .None }
+    let .Some(vy) = animal_number(mut r, 0.72) else { return .None }
+    let .Some(vz) = animal_number(mut r, 0.25) else { return .None }
+    // Steering can aim just outside the border, even though bodies cannot cross it.
+    let .Some(tx) = animal_number(mut r, edge + 8.0) else { return .None }
+    let .Some(tz) = animal_number(mut r, edge + 8.0) else { return .None }
+    let .Some(decision) = r.u8() else { return .None }
+    let .Some(hurt) = r.u8() else { return .None }
+    let .Some(calm) = r.u8() else { return .None }
+    if decision > 124 || hurt > 8 || calm > 60 { return .None }
+    let body = Body {
+        id, owner: 0, born: age, kind, hp, value: variant.to_u16(), pose, vx, vy, vz,
+    }
+    .Some(Animal {
+        body: move body, summoner: .Some(profile), home: chunk_of(ax, az), anchor, salt,
+        target: Pose { x: tx, z: tz }, paused_at: .Some(age),
+        decision: age + decision.to_u64(), hurt_until: age + hurt.to_u64(), calm_until: age + calm.to_u64(),
+    })
+}
+
+priv fn decode_animals(raw: [u8], meta: WorldMeta, age: u64) -> Option<EntityPool> {
+    if raw.len() < ANIMAL_HEADER + 4 || raw.len() > ANIMAL_FILE_LIMIT || !std.bytes.eq(raw[..4], "BCA1") {
+        return .None
+    }
+    let end = raw.len() - 4
+    if std.bytes.load_u32_be(raw, end) != std.hash.crc32(raw[..end]) { return .None }
+    let r = std.bytes.Reader.new(raw[4..end])
+    if r.u64_be() != .Some(meta.seed) || r.bool() != .Some(meta.legacy) { return .None }
+    let .Some(serial) = r.u32_be() else { return .None }
+    let .Some(count) = r.u8() else { return .None }
+    if serial < FIRST_ENTITY || serial > 0x7fffffff || count.to_u64() > ANIMAL_LIMIT ||
+        r.remaining() != count.to_u64() * ANIMAL_RECORD { return .None }
+    let pool = EntityPool { serial }
+    for _ in 0..count.to_u64() {
+        let .Some(a) = read_animal(mut r, age) else { return .None }
+        let owned: u64 = 0
+        for other in pool.animals {
+            if other.body.id == a.body.id { return .None }
+            if other.summoner == a.summoner { owned += 1 }
+        }
+        if owned >= SUMMON_LIMIT { return .None }
+        pool.animals.push(move a)
+    }
+    if !r.is_empty() { return .None }
+    .Some(move pool)
+}
+
+pub fn load_animals(mut w: World) -> bool needs { std.sys.Fs } {
+    if w.path == "" { return true }
+    require_directory("${w.path}.d") catch { std.sys.IoError { .. } => return false }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow("${w.path}.d/animals.bca", ANIMAL_FILE_LIMIT) catch {
+        std.sys.IoError { kind, .. } => return kind is .NotFound
+    }
+    let .Some(pool) = decode_animals(raw, w.meta, w.age) else { return false }
+    if !w.entities.active.is_empty() || !w.entities.animals.is_empty() { return false }
+    w.entities = move pool
+    true
+}
+
+pub fn store_animals(w: World) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if w.path == "" { return }
+    require_directory("${w.path}.d")?
+    let file = "${w.path}.d/animals.bca"
+    let exists = regular_exists(file)?
+    let bytes = encode_animals(w)
+    // Do not create a sidecar for worlds that have no summons. An existing
+    // snapshot still needs replacement after its last animal has died.
+    if !exists && bytes.len() == ANIMAL_HEADER + 4 { return }
+    if decode_animals(bytes, w.meta, w.age).is_none() { fail invalid_file(file) }
+    std.sys.Fs.write_durable(file, bytes, .Stable)?
+}

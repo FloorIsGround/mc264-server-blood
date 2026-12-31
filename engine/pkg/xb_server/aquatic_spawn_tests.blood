@@ -1,0 +1,240 @@
+namespace xb_server
+
+test "axolotls and glow squid retain independent rosters in either key order" {
+    let a = "\"axolotls\":[{\"type\":\"minecraft:axolotl\",\"weight\":10,\"count\":4}]"
+    let g = "\"underground_water_creature\":[{\"type\":\"minecraft:glow_squid\",\"weight\":10,\"count\":5}]"
+    for entries in ["$a,$g", "$g,$a"] {
+        let raw = "{\"spawns_by_category\":{$entries}}"
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str(raw)
+        let .Some(b) = ns_parse_biome_json(bytes.view_of()) else { assert false; return }
+        let i = xb_mobs.MobCategory.Axolotls.index()
+        let j = xb_mobs.MobCategory.UndergroundWater.index()
+        assert b.entries.len() == 2 && i != j
+        assert b.entries[b.starts[i].to_u64()].kind == .Axolotl
+        assert b.entries[b.starts[j].to_u64()].kind == .GlowSquid
+    }
+    let d = xb_mobs.NatSpawnData.fallback()
+    let .Some(deep) = d.lookup("minecraft:deep_ocean") else { assert false; return }
+    assert deep.entries[deep.starts[xb_mobs.MobCategory.WaterCreature.index()].to_u64()].kind == .Squid
+    assert deep.entries[deep.starts[xb_mobs.MobCategory.WaterAmbient.index()].to_u64()].kind == .Cod
+}
+
+// Each digest covers 4 biomes, 44 heights, 24 vertical arrangements and 3
+// brightnesses. Bit 1 records placement and bit 0 the natural spawn rule,
+// observed separately with 26.4.1 SpawnPlacements on synthetic columns.
+@overflow(wrap)
+priv fn aquatic_predicates(mut srv: ServerState) {
+    let names: [str; 4] = ["minecraft:cold_ocean", "minecraft:warm_ocean", "minecraft:lush_caves", "minecraft:river"]
+    let kinds: [xb_mobs.MobKind; 9] = [.Cod, .Salmon, .Squid, .GlowSquid, .Dolphin, .Pufferfish, .TropicalFish, .Nautilus, .Axolotl]
+    let ys: [i32; 44] = [
+        -55, 0, 20, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45,
+        46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 70, 80, 100,
+    ]
+    let common = 1342501037379658149u64
+    let expected: [u64; 9] = [common, common, common, 17681714192211948597, common, common,
+        10471548374943140549, 10849263674517418469, 4808236921240737573]
+    let digest: [u64; 9] = [14695981039346656037u64; 9]
+    let cp = xb_math.ChunkPos.new(-2, 1)
+    let water = srv.stage6.fluids.table.water_state_for_level(0)
+    let flow = srv.stage6.fluids.table.water_state_for_level(4)
+    let lava = srv.stage6.fluids.table.lava_state_for_level(0)
+    let .Some(grass) = resolve_block_state_arg(srv, "seagrass") else { assert false; return }
+    let .Some(stone) = resolve_block_state_arg(srv, "stone") else { assert false; return }
+    let .Some(clay) = resolve_block_state_arg(srv, "clay") else { assert false; return }
+    let .Some(bubble) = resolve_block_state_arg(srv, "bubble_column") else { assert false; return }
+    let tops: [u32; 6] = [water, 0, stone, grass, flow, lava]
+    let feet: [u32; 3] = [grass, flow, 0]
+    let bases: [u32; 5] = [grass, 0, flow, lava, bubble]
+    let depths: [i32; 10] = [1, 2, 3, -1, -2, -3, -4, -5, -6, -8]
+    for name in names {
+        let .Some(biome) = srv.synced_registries.entry_index("minecraft:worldgen/biome", name) else { assert false; return }
+        for y in ys {
+            let c = xb_world_core.ChunkColumn.empty(cp, -64, 24, biome)
+            for v in 0..24u64 {
+                let x = v & 7
+                let z = v >> 3
+                let _ = c.set_block(x, y + 1, z, if v < 6 { tops[v] } else { water })
+                let _ = c.set_block(x, y, z, if v >= 6 && v < 9 { feet[v - 6] } else { water })
+                let depth = if v >= 9 && v < 19 { depths[v - 9] } else { 0i32 }
+                for i in 1i32..=8i32 {
+                    let base = if i == 1 && v >= 19 { bases[v - 19] }
+                        else if depth > 0 && i >= depth { stone }
+                        else if depth < 0 && i >= -depth { clay } else { water }
+                    let _ = c.set_block(x, y - i, z, base)
+                }
+            }
+            srv.world.insert_chunk(move c)
+            for v in 0i32..24i32 {
+                let p = xb_math.BlockPos.new(-32 + (v & 7), y, 16 + (v >> 3))
+                for k in 0..kinds.len() {
+                    let placed = ns_spawn_position_ok(srv, 0, kinds[k], p)
+                    for light in [0i32, 1, 15] {
+                        let eligible = ns_aquatic_rule(srv, 0, kinds[k], p, 63, light)
+                        let code = (if placed { 2u64 } else { 0u64 }) + (if eligible { 1u64 } else { 0u64 })
+                        digest[k] = (digest[k] ^ code) * 1099511628211u64
+                    }
+                }
+            }
+        }
+    }
+    let _ = srv.world.unload_chunk(cp)
+    for i in 0..expected.len() { assert digest[i] == expected[i] }
+}
+
+priv fn aquatic_population(
+    mut srv: ServerState,
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>, mut stats: str,
+) needs { std.sys.Fs, xb_net.NetTransport } {
+    // The reference world has an ocean close enough for surface schools
+    // and natural squid. Only generate the three columns in this fixture.
+    let owned: Vec<i64> = []
+    for (x, z) in [(2i32, 1i32), (2, 2), (1, 3)] {
+        let cp = xb_math.ChunkPos.new(x, z)
+        let _ = ensure_chunk_loaded_internal(mut srv, cp)
+        owned.push(cp.pack_long())
+    }
+    let cid = xb_net.client_connect(hub, "127.0.0.1:46100")
+    let center = xb_math.ChunkPos.new(0, 0)
+    let s = Session.new(cid, "loopback")
+    s.phase = .Play
+    s.loaded = true
+    s.vitals.gamemode = .Survival
+    s.x = 8.5
+    s.y = 64.0
+    s.z = 8.5
+    s.entity_id = srv.next_entity_id
+    srv.next_entity_id += 1
+    srv.sessions.insert(cid.raw, move s)
+    let _ = srv.play_conns.insert(cid.raw)
+    let entered: Vec<xb_math.ChunkPos> = []
+    srv.streamer.add_player(cid.raw, center, 5, mut entered)
+    srv.stage7.gamerules.spawn_monsters = false
+    srv.stage7.gamerules.do_mob_spawning = false
+    srv.tick = 3
+    s8_natural_spawn_tick(mut srv)
+    assert srv.stage8.mobs.count_in_category(.WaterAmbient) == 0
+    srv.stage7.gamerules.do_mob_spawning = true
+    for _ in 0..80 {
+        srv.tick += 1
+        s8_natural_spawn_tick(mut srv)
+        if srv.stage8.mobs.count_in_category(.WaterAmbient) >= 3 &&
+            srv.stage8.mobs.count_in_category(.WaterCreature) >= 1 { break }
+    }
+    stats.push("surface tick ${srv.tick} fish ${srv.stage8.mobs.count_in_category(.WaterAmbient)} swimmers ${srv.stage8.mobs.count_in_category(.WaterCreature)}")
+    assert srv.stage8.mobs.count_in_category(.WaterAmbient) >= 3
+    assert srv.stage8.mobs.count_in_category(.WaterCreature) >= 1
+    let pending = drain_s2c(hub, cid)
+    assert s5_count_pkt(pending.view_of(), xb_proto.PLAY_CB_ADD_ENTITY) == 0
+    srv.streamer.restore_loaded_keys(cid.raw, owned.view_of())
+    tr_reconcile_conn_now(mut srv, cid.raw)
+    let seen: Set<i32> = Set.new()
+    for frame in drain_s2c(hub, cid) {
+        let .Ok((pid, reader)) = try read_pkt_id(frame.view_of()) else { assert false; return }
+        if pid != xb_proto.PLAY_CB_ADD_ENTITY { continue }
+        let .Ok(add) = try xb_proto.AddEntity.decode(mut reader) else { assert false; return }
+        assert !seen.contains(add.id)
+        let _ = seen.insert(add.id)
+        let .Some(kind) = srv.stage8.mobs.kind_of(add.id.cast_unsigned()) else { assert false; return }
+        if kind == .Cod || kind == .Salmon || kind == .Squid {
+            assert add.y >= 50.0 && add.y <= 63.0
+            let p = xb_math.BlockPos.new(floor_to_i32(add.x), floor_to_i32(add.y), floor_to_i32(add.z))
+            assert ns_is_water_at(srv, 0, p) && ns_is_water_at(srv, 0, p.offset(0, -1, 0))
+            assert ns_list_contains(srv, 0, xb_mobs.mob_spec(kind).category, kind, p)
+        } else if kind == .GlowSquid {
+            assert add.y < 31.0
+        }
+    }
+    assert seen.len() >= 4
+    // Move the view to an independent habitat. This removes the ocean
+    // population from the local caps before testing the second school.
+    let initial_glow = srv.stage8.mobs.count_in_category(.UndergroundWater)
+    persistence_suspend_chunk_entities(mut srv, 0, owned.view_of())
+    for key in owned {
+        let cp = xb_math.ChunkPos.unpack_long(key)
+        let _ = srv.world.unload_chunk(cp)
+        srv.light.unload_chunk(cp)
+        stage6_unload_chunk(mut srv, cp)
+    }
+    assert srv.stage8.mobs.count_in_category(.UndergroundWater) == 0
+    let _ = drain_s2c(hub, cid)
+    // A separate unlit, full-depth water column exercises glow squid
+    // eligibility and pairing while the viewer is already present.
+    let cave = xb_math.ChunkPos.new(-2, 0)
+    let .Some(biome) = srv.synced_registries.entry_index("minecraft:worldgen/biome", "minecraft:lush_caves") else { assert false; return }
+    let .Some(clay) = resolve_block_state_arg(srv, "clay") else { assert false; return }
+    let .Some(stone) = resolve_block_state_arg(srv, "stone") else { assert false; return }
+    let col = xb_world_core.ChunkColumn.empty(cave, -64, 24, biome)
+    let water = srv.stage6.fluids.table.water_state_for_level(0)
+    col.sections[3] = xb_world_core.ChunkSection.uniform(clay, biome)
+    for i in 4..6 { col.sections[i] = xb_world_core.ChunkSection.uniform(water, biome) }
+    col.sections[6] = xb_world_core.ChunkSection.uniform(stone, biome)
+    col.world_surface.set_uniform(112)
+    srv.world.insert_chunk(move col)
+    srv.light.init_chunk(srv.world, cave)
+    srv.streamer.restore_loaded_keys(cid.raw, [cave.pack_long()])
+    let point = xb_math.BlockPos.new(-24, 0, 8)
+    assert ns_raw_brightness(srv, 0, point, 0) == 0
+    assert ns_list_contains(srv, 0, .Axolotls, .Axolotl, point)
+    assert ns_list_contains(srv, 0, .UndergroundWater, .GlowSquid, point)
+    let ps: [xb_mobs.PlayerSnapshot; 1] = [xb_mobs.PlayerSnapshot.new(1, 8.5, 64.0, 8.5)]
+    let rng = xb_rng.LegacyRandom.new(23)
+    ns_census(mut srv, 0, ps)
+    s8_sync_next_id_in(mut srv)
+    ns_spawn_category_for_position(mut srv, mut rng, 0, .Axolotls, cave, point, ps, false)
+    s8_sync_next_id_out(mut srv)
+    assert srv.stage8.mobs.count_in_category(.Axolotls) > 0
+    let before = srv.stage8.mobs.len()
+    for _ in 0..40 {
+        srv.tick += 1
+        s8_natural_spawn_tick(mut srv)
+        if srv.stage8.mobs.count_in_category(.UndergroundWater) >= 4 { break }
+    }
+    let mut_count = 0u64
+    let rows = srv.stage8.mobs.hot.view_of()
+    for i in before..srv.stage8.mobs.hot.len() {
+        if rows.kind_id[i] != xb_mobs.MobKind.GlowSquid.to_id() { continue }
+        assert rows.y[i] < 31.0 && tr_is_tracked(srv, cid.raw, rows.entity_id[i].cast_signed())
+        mut_count += 1
+    }
+    stats.push(" initial glow $initial_glow, cave glow $mut_count, axolotls ${srv.stage8.mobs.count_in_category(.Axolotls)}")
+    assert mut_count > 0
+    for frame in drain_s2c(hub, cid) {
+        let .Ok((pid, reader)) = try read_pkt_id(frame.view_of()) else { assert false; return }
+        if pid == xb_proto.PLAY_CB_ADD_ENTITY {
+            let .Ok(add) = try xb_proto.AddEntity.decode(mut reader) else { assert false; return }
+            assert !seen.contains(add.id)
+            let _ = seen.insert(add.id)
+        }
+    }
+    tr_reconcile_all_now(mut srv)
+    assert drain_s2c(hub, cid).is_empty()
+}
+
+test "779 water placement and spawn rules, roster selection and live pack visibility" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let .Ok(synced) = try xb_synced_reg.SyncedRegistries.load(root) else { assert false; return }
+        let config = ServerConfig.default()
+        config.vanilla_data_dir = .Some(root)
+        config.world_seed = 34
+        config.view_distance = 5
+        let srv = ServerState.new_live(move config, move synced, .Some(move data))
+        ns_ensure_spawn_data(mut srv)
+        aquatic_predicates(mut srv)
+        srv.stage9.enabled = true
+        srv.stage9.seed = 34
+        s9_load_vanilla_generator(mut srv)
+        assert srv.stage9.vanilla_gen.is_some()
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        let stats = ""
+        provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay) } {
+            aquatic_population(mut srv, hub, mut stats)
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+        if std.sys.Env.var("XBEICHEN_WATER_REPORT") is .Some(path) { std.sys.write_text(path, stats)? }
+    }
+}

@@ -1,0 +1,209 @@
+/// Resolve directional states from the active runtime, then carve only
+/// the part of a mineshaft that belongs to this decoration column.
+namespace xb_worldgen
+
+@derive(Copy)
+priv struct MineBlocks {
+    air: u32,
+    planks: u32,
+    wood: u32,
+    chain: u32,
+    fence: u32,
+    fences: [u32; 4],
+    torches: [u32; 4],
+    rails: [u32; 2],
+    web: u32,
+    spawner: u32,
+}
+
+priv fn mine_prop(reg: BlockStateResolver, name: str, key: str, value: str) -> u32 {
+    let props: Map<str, str> = Map.new()
+    props.insert(key.clone(), value.clone())
+    reg.resolve_with_props(name, props)
+}
+
+priv fn mine_palette(reg: BlockStateResolver, mesa: bool) -> MineBlocks {
+    let species = if mesa { "dark_oak" } else { "oak" }
+    let fence = "minecraft:${species}_fence"
+    let fences: [u32; 4] = [0; 4]
+    let torches: [u32; 4] = [0; 4]
+    let names: [str; 4] = ["north", "south", "west", "east"]
+    for i in 0..4u64 {
+        fences[i] = mine_prop(reg, fence, names[i], "true")
+        torches[i] = mine_prop(reg, "minecraft:wall_torch", "facing", names[i])
+    }
+    MineBlocks {
+        air: reg.cave_air,
+        planks: reg.resolve("minecraft:${species}_planks"),
+        wood: reg.resolve("minecraft:${species}_log"),
+        chain: reg.resolve("minecraft:iron_chain"),
+        fence: reg.resolve(fence), fences, torches,
+        rails: [mine_prop(reg, "minecraft:rail", "shape", "north_south"),
+                mine_prop(reg, "minecraft:rail", "shape", "east_west")],
+        web: reg.resolve("minecraft:cobweb"),
+        spawner: reg.blocks.spawner,
+    }
+}
+
+priv fn mine_direction(d: Direction) -> u64 {
+    match d { .North => 0, .South => 1, .West => 2, _ => 3 }
+}
+
+@inline
+priv fn mine_local(piece: MinePiece, lateral: i32, up: i32, along: i32) -> xb_math.BlockPos {
+    let b = piece.bbox
+    let y = b.min_y + up
+    match piece.facing {
+        .North => xb_math.BlockPos.new(b.min_x + lateral, y, b.max_z - along),
+        .South => xb_math.BlockPos.new(b.min_x + lateral, y, b.min_z + along),
+        .West => xb_math.BlockPos.new(b.max_x - along, y, b.min_z + lateral),
+        _ => xb_math.BlockPos.new(b.min_x + along, y, b.min_z + lateral),
+    }
+}
+
+@inline
+priv fn mine_inside(r: Region3x3, p: xb_math.BlockPos) -> bool {
+    (p.x >> 4) == r.center_cx && (p.z >> 4) == r.center_cz && p.y >= r.min_y && p.y < r.max_y
+}
+
+@inline
+priv fn mine_read(r: Region3x3, p: xb_math.BlockPos) -> u32 {
+    if mine_inside(r, p) { r.get_block(p.x, p.y, p.z) } else { r.resolver.blocks.air }
+}
+
+@inline
+priv fn mine_state_in(values: [u32; 4], state: u32) -> bool {
+    state == values[0] || state == values[1] || state == values[2] || state == values[3]
+}
+
+priv fn mine_sturdy(r: Region3x3, b: MineBlocks, p: xb_math.BlockPos) -> bool {
+    let s = mine_read(r, p)
+    s != b.web && s != b.chain && s != b.fence && s != b.spawner
+        && s != b.rails[0] && s != b.rails[1] && !mine_state_in(b.fences, s) && !mine_state_in(b.torches, s)
+        && r.is_solid_state(s)
+}
+
+priv fn mine_interior(mut r: Region3x3, p: xb_math.BlockPos) -> bool {
+    if !mine_inside(r, p) || p.y + 1 >= r.max_y { return false }
+    let key = (16 + (p.z & 15)).to_u64() * 48 + (16 + (p.x & 15)).to_u64()
+    if r.ore_floor[key] == 0 {
+        let y = r.get_heightmap(.OceanFloorWg, p.x, p.z)
+        r.ore_floor[key] = (y - r.min_y + 1).to_u16()
+    }
+    p.y + 1 < r.min_y + r.ore_floor[key].to_i32() - 1
+}
+
+priv fn mine_write(mut r: Region3x3, b: MineBlocks, p: xb_math.BlockPos, state: u32) {
+    if !mine_inside(r, p) { return }
+    let old = r.get_block(p.x, p.y, p.z)
+    if old != b.planks && old != b.wood && old != b.chain && old != b.fence && !mine_state_in(b.fences, old) {
+        let _ = r.set_block(p.x, p.y, p.z, state)
+    }
+}
+
+priv fn mine_face(r: Region3x3, b: MineBlocks, tags: BlockTagTable, p: xb_math.BlockPos, face: u8) -> bool {
+    if tags.sturdy.is_empty() { return mine_sturdy(r, b, p) }
+    patch_support(tags, r, mine_read(r, p), face)
+}
+
+priv fn mine_floor(mut r: Region3x3, b: MineBlocks, tags: BlockTagTable, p: xb_math.BlockPos) {
+    if mine_interior(mut r, p) && !mine_face(r, b, tags, p, 1) {
+        let _ = r.set_block(p.x, p.y, p.z, b.planks)
+    }
+}
+
+// The liquid test includes the perimeter just outside the piece, clipped
+// to the column receiving the writes. Blocked pieces use no decoration draws.
+priv fn mine_blocked(r: Region3x3, box: BoundingBox) -> bool {
+    let x0 = std.num.max(box.min_x - 1, r.center_cx << 4)
+    let z0 = std.num.max(box.min_z - 1, r.center_cz << 4)
+    let x1 = std.num.min(box.max_x + 1, (r.center_cx << 4) + 15)
+    let z1 = std.num.min(box.max_z + 1, (r.center_cz << 4) + 15)
+    let y0 = std.num.max(box.min_y - 1, r.min_y)
+    let y1 = std.num.min(box.max_y + 1, r.max_y - 1)
+    if x0 > x1 || z0 > z1 || y0 > y1 { return true }
+    if r.feature_biome((x0 + x1) / 2, (y0 + y1) / 2, (z0 + z1) / 2) == BIOME_DEEP_DARK { return true }
+    for x in x0..=x1 {
+        for z in z0..=z1 {
+            if r.is_fluid(x, y0, z) || r.is_fluid(x, y1, z) { return true }
+        }
+    }
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            if r.is_fluid(x, y, z0) || r.is_fluid(x, y, z1) { return true }
+        }
+        for z in z0..=z1 {
+            if r.is_fluid(x0, y, z) || r.is_fluid(x1, y, z) { return true }
+        }
+    }
+    false
+}
+
+priv fn mine_carve(mut r: Region3x3, b: MineBlocks, box: BoundingBox) {
+    for y in box.min_y..=box.max_y {
+        for z in box.min_z..=box.max_z {
+            for x in box.min_x..=box.max_x { mine_write(mut r, b, xb_math.BlockPos.new(x, y, z), b.air) }
+        }
+    }
+}
+
+priv fn mine_room(mut r: Region3x3, b: MineBlocks, box: BoundingBox, entrances: [BoundingBox]) {
+    mine_carve(mut r, b, BoundingBox.new(box.min_x, box.min_y + 1, box.min_z, box.max_x,
+        std.num.min(box.min_y + 3, box.max_y), box.max_z))
+    for door in entrances {
+        mine_carve(mut r, b, BoundingBox.new(door.min_x, door.max_y - 2, door.min_z,
+            door.max_x, door.max_y, door.max_z))
+    }
+    let start = box.min_y + 4
+    if start > box.max_y { return }
+    let rx = box.x_span().to_f32() * 0.5f32
+    let rz = box.z_span().to_f32() * 0.5f32
+    let cx = box.min_x.to_f32() + rx
+    let cz = box.min_z.to_f32() + rz
+    for y in start..=box.max_y {
+        let dy = (y - start).to_f32() / (box.max_y - start + 1).to_f32()
+        for x in box.min_x..=box.max_x {
+            let dx = (x.to_f32() - cx) / rx
+            for z in box.min_z..=box.max_z {
+                let dz = (z.to_f32() - cz) / rz
+                if dx * dx + dy * dy + dz * dz <= 1.05f32 {
+                    mine_write(mut r, b, xb_math.BlockPos.new(x, y, z), b.air)
+                }
+            }
+        }
+    }
+}
+
+priv fn mine_crossing(mut r: Region3x3, b: MineBlocks, tags: BlockTagTable, box: BoundingBox) {
+    for x in box.min_x..=box.max_x {
+        let inner_x = x > box.min_x && x < box.max_x
+        for z in box.min_z..=box.max_z {
+            let inner_z = z > box.min_z && z < box.max_z
+            if inner_x || inner_z {
+                for y in box.min_y..=box.max_y {
+                    if y != box.min_y + 3 || (inner_x && inner_z) {
+                        mine_write(mut r, b, xb_math.BlockPos.new(x, y, z), b.air)
+                    }
+                }
+            }
+            if (x == box.min_x + 1 || x == box.max_x - 1)
+                && (z == box.min_z + 1 || z == box.max_z - 1)
+                && !r.resolver.is_air(mine_read(r, xb_math.BlockPos.new(x, box.max_y + 1, z))) {
+                for y in box.min_y..=box.max_y {
+                    mine_write(mut r, b, xb_math.BlockPos.new(x, y, z), b.planks)
+                }
+            }
+            mine_floor(mut r, b, tags, xb_math.BlockPos.new(x, box.min_y - 1, z))
+        }
+    }
+}
+
+priv fn mine_stairs(mut r: Region3x3, b: MineBlocks, piece: MinePiece) {
+    for step in 0..9i32 {
+        let low = if step < 2 { 5 } else if step < 6 { 6 - step } else { if step == 6 { 1 } else { 0 } }
+        let high = if step < 2 { 7 } else if step < 7 { 9 - step } else { 2 }
+        for y in low..=high {
+            for x in 0..3i32 { mine_write(mut r, b, mine_local(piece, x, y, step), b.air) }
+        }
+    }
+}

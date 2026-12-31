@@ -1,0 +1,73 @@
+namespace xb_server
+
+// Wither charge, dragon death and End portal activation use a shared world
+// event. Its packet origin is relative to each listener, even across worlds.
+priv fn world_event_origin(
+    source: xb_math.BlockPos, same_world: bool, global: bool,
+    x: f64, y: f64, z: f64,
+) -> Option<xb_math.BlockPos> {
+    if !same_world {
+        if !global { return .None }
+        return .Some(xb_math.BlockPos.new(floor_to_i32(x), floor_to_i32(y), floor_to_i32(z)))
+    }
+    let dx = source.x.to_f64() - x
+    let dy = source.y.to_f64() - y
+    let dz = source.z.to_f64() - z
+    if !global {
+        if dx * dx + dy * dy + dz * dz >= 4096.0 { return .None }
+        return .Some(source)
+    }
+    dx += 0.5
+    dy += 0.5
+    dz += 0.5
+    let squared = dx * dx + dy * dy + dz * dz
+    if squared <= 1024.0 { return .Some(source) }
+    let scale = 32.0 / squared.sqrt()
+    .Some(xb_math.BlockPos.new(
+        floor_to_i32(x + dx * scale),
+        floor_to_i32(y + dy * scale),
+        floor_to_i32(z + dz * scale),
+    ))
+}
+
+priv fn world_event_listener(srv: ServerState, cid: u64) -> Option<(f64, f64, f64)> {
+    if srv.sessions.get_view(cid) is .Some(s) { return .Some((s.x, s.y, s.z)) }
+    // During a use-on action the player filling the last portal frame can
+    // temporarily own the session outside the table.
+    if srv.players_cache.conn_to_idx.lookup(cid) is .Some(i) {
+        let snaps = srv.players_cache.snaps.view_of()
+        if i < snaps.len() && snaps[i].id.raw == cid {
+            return .Some((snaps[i].x, snaps[i].y, snaps[i].z))
+        }
+    }
+    .None
+}
+
+priv fn routed_world_event(
+    mut srv: ServerState, dim: u8, event_type: i32, source: xb_math.BlockPos,
+    data: i32, exclude_conn: Option<u64>,
+) needs { xb_net.NetTransport } {
+    let global = srv.stage7.gamerules.global_sound_events
+    let ids = snapshot_play_conns(srv)
+    for i in 0..ids.len() {
+        let cid = ids[i]
+        if exclude_conn == .Some(cid) { continue }
+        let same = s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) == dim
+        let .Some((x, y, z)) = world_event_listener(srv, cid) else { continue }
+        let .Some(pos) = world_event_origin(source, same, global, x, y, z) else { continue }
+        srv.writer.clear()
+        xb_proto.LevelEvent { event_type, pos, data, global }.encode(mut srv.writer)
+        let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: cid }, xb_proto.PLAY_CB_LEVEL_EVENT)
+    }
+}
+
+test "779 global events clip in three dimensions and local events use the source world" {
+    let pos = xb_math.BlockPos.new(2, 164, 0)
+    assert world_event_origin(pos, true, true, 2.5, 164.5, 0.5) == .Some(pos)
+    assert world_event_origin(pos, true, true, 103.5, 170.0, 0.5) == .Some(xb_math.BlockPos.new(71, 168, 0))
+    assert world_event_origin(pos, true, true, -90.1, 164.5, 0.5) == .Some(xb_math.BlockPos.new(-59, 164, 0))
+    assert world_event_origin(pos, false, true, -1.1, 40.0, 4.3) == .Some(xb_math.BlockPos.new(-2, 40, 4))
+    assert world_event_origin(pos, false, false, 2.0, 164.0, 0.0) == .None
+    assert world_event_origin(pos, true, false, 65.99, 164.0, 0.0) == .Some(pos)
+    assert world_event_origin(pos, true, false, 66.0, 164.0, 0.0) == .None
+}

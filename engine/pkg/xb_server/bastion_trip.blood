@@ -1,0 +1,75 @@
+/// A creative trip uses the existing Nether worker. Resolve and load the
+/// actual destination without blocking the tick thread or granting commands.
+namespace xb_server
+
+@derive(Copy)
+priv struct BamOuting {
+    cid: u64,
+    eid: i32,
+    near: xb_math.ChunkPos,
+    token: u64,
+}
+
+priv fn bam_landing(
+    srv: ServerState, col: xb_world_core.ChunkColumn, chest: xb_math.BlockPos,
+) -> Option<(xb_math.BlockPos, f32)> {
+    let x = chest.x & 15
+    let z = chest.z & 15
+    if col.pos != chest.chunk_pos() || !s6_state_name_is(srv, col.get_block(x.to_u64(), chest.y, z.to_u64()), "minecraft:chest") {
+        return .None
+    }
+    let best: Option<(xb_math.BlockPos, f32)> = .None
+    let score = -1i32
+    for (dx, dz, yaw) in [(0i32, 1i32, 180.0f32), (0, -1, 0.0f32), (1, 0, 90.0f32), (-1, 0, -90.0f32)] {
+        for n in 1i32..=5i32 {
+            let xx = x + n*dx
+            let zz = z + n*dz
+            if xx < 0 || xx >= 16 || zz < 0 || zz >= 16 { break }
+            let u = xx.to_u64()
+            let v = zz.to_u64()
+            if col.get_block(u, chest.y, v) != 0 || col.get_block(u, chest.y+1, v) != 0 { break }
+            let floor = col.get_block(u, chest.y-1, v)
+            if !s8_state_is_solid(srv, floor) || s6_state_name_is(srv, floor, "minecraft:magma_block") { continue }
+            let points = 5 - (n-3).abs()
+            if points > score {
+                score = points
+                best = .Some((chest.offset(n*dx, 0, n*dz), yaw))
+            }
+        }
+    }
+    best
+}
+
+priv fn bam_resolve_outing(
+    srv: ServerState, reply: DimReply,
+) -> Option<(xb_math.BlockPos, f32)> {
+    let .Some(chest) = reply.dest else { return .None }
+    let cp = chest.chunk_pos()
+    if srv.stage10.nether_world.get_chunk_view(cp) is .Some(col) { return bam_landing(srv, col, chest) }
+    if !reply.errors.is_empty() || srv.stage9.secondary.superseded.contains(cp.pack_long()) { return .None }
+    for record in reply.saved { if record.chunk.pos == cp { return bam_landing(srv, record.chunk, chest) } }
+    for item in reply.results { if item.pos == cp { return bam_landing(srv, item.gc.chunk, chest) } }
+    .None
+}
+
+priv fn bam_finish_outing(mut srv: ServerState, route: BamOuting, reply: DimReply)
+    needs { std.sys.Fs, xb_net.NetTransport } {
+    let .Some(s) = srv.sessions.get_view(route.cid) else { return }
+    if s.entity_id != route.eid || s.phase != .Play || s.vitals.gamemode != .Creative || s.vitals.dead ||
+        !s.bastion_requested || s.next_wild_tick != route.token || srv.stage8.rider_vehicle.lookup(s.entity_id).is_some() ||
+        stage10_player_dim(srv.stage10, route.cid) != .Overworld || !srv.config.workshop_tools { return }
+    let .Some(player) = srv.sessions.remove(route.cid) else { return }
+    player.bastion_requested = false
+    srv.sessions.insert(route.cid, move player)
+    let conn = xb_net.ConnId { raw: route.cid }
+    let .Some((p, angle)) = bam_resolve_outing(srv, reply) else {
+        let _ = send_system_chat(mut srv, conn, "No safe bastion landing found nearby", .None, false)
+        return
+    }
+    let _ = srv.stage10.doorways.waiting.remove(route.cid)
+    let old = dim_suspend(mut srv)
+    s7_teleport_player_to_dim(mut srv, route.cid, .Nether, p.x.to_f64()+0.5, p.y.to_f64(), p.z.to_f64()+0.5,
+        angle, 14.0f32, true)
+    dim_resume(mut srv, old)
+    let _ = send_system_chat(mut srv, conn, "Bastion at ${p.x} ${p.y} ${p.z} | /spawn to return", .None, false)
+}

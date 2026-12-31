@@ -1,0 +1,149 @@
+namespace xb_server
+
+test "a delayed teleport follows its destination batch and ignores old movement and confirmations" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let id = chunk_pacing_join(mut srv, hub, "Arrival")
+        let _ = chunk_pacing_drain(hub, id)
+        srv.stage9.async_gen_active = true
+        let player = Session.new(id, "loopback")
+        player.phase = .Play
+        extra_teleport_session(mut srv, mut player, 134.5, -25.0, -113.5, 90.0f32, 15.0f32)
+        let revoked = srv.next_teleport_id - 1
+        assert srv.landings.get_view(id.raw) is .Some(first) && first.target == xb_math.ChunkPos.new(8, -8)
+        extra_teleport_session(mut srv, mut player, -333.5, 68.0, -160.5, 90.0f32, 15.0f32)
+        let tid = srv.next_teleport_id - 1
+        assert srv.landings.len() == 1
+        let pos = xb_math.ChunkPos.new(-21, -11)
+        let _ = srv.world.get_or_generate_flat(pos, srv.flat_spec)
+        complete_landing(mut srv, id, [xb_math.ChunkPos.new(8, -8)])
+        acknowledge_landing(mut srv, id.raw, tid)
+        assert landing_blocks_move(mut srv, id.raw)
+        assert chunk_pacing_drain(hub, id).is_empty()
+        assert send_chunk_batch_to_player(mut srv, id, [pos])
+        let packets = chunk_pacing_drain(hub, id)
+        assert packets.len() == 4
+        assert packets[0] == xb_proto.PLAY_CB_CHUNK_BATCH_START && packets[1] == xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT
+        assert packets[2] == xb_proto.PLAY_CB_CHUNK_BATCH_FINISHED && packets[3] == xb_proto.PLAY_CB_PLAYER_POSITION
+        acknowledge_landing(mut srv, id.raw, revoked)
+        assert landing_blocks_move(mut srv, id.raw)
+        acknowledge_landing(mut srv, id.raw, tid)
+        assert !landing_blocks_move(mut srv, id.raw)
+        complete_landing(mut srv, id, [pos])
+        assert chunk_pacing_drain(hub, id).is_empty()
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "flat jumps wait for the destination batch and permit acknowledgements while held" {
+    let cfg = ServerConfig.default()
+    cfg.view_distance = 2
+    cfg.compression_threshold = -1
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let id = chunk_pacing_join(mut srv, hub, "FlatJump")
+        let _ = chunk_pacing_drain(hub, id)
+        assert !srv.stage9.enabled && !srv.stage9.async_gen_active
+        let dest = xb_math.ChunkPos.new(8, 0)
+        assert !srv.streamer.has_chunk_loaded(id.raw, dest)
+        let player = srv.sessions.remove(id.raw) ?? Session.new(id, "loopback")
+        extra_teleport_session(mut srv, mut player, 135.5, 160.0, 8.5, 0.0f32, 0.0f32)
+        srv.sessions.insert(id.raw, move player)
+        let tid = srv.next_teleport_id - 1
+        assert landing_blocks_move(mut srv, id.raw)
+        assert chunk_pacing_drain(hub, id).is_empty()
+        handle_player_chunk_center_change(mut srv, id, 135.5, 160.0, 8.5)
+        chunk_pacing_send_move(hub, id, 0.5, 65.0, 0.5)
+        chunk_pacing_send_ack(hub, id, 20.0f32)
+        step_tick(mut srv, .Some(0u64))
+        let packets = chunk_pacing_drain(hub, id)
+        assert srv.streamer.has_chunk_loaded(id.raw, dest)
+        assert chunk_pacing_count_pkt(packets.view_of(), xb_proto.PLAY_CB_PLAYER_POSITION) == 1u64
+        for i in 0..packets.len() {
+            if packets[i] == xb_proto.PLAY_CB_PLAYER_POSITION {
+                assert i > 1 && packets[i - 1] == xb_proto.PLAY_CB_CHUNK_BATCH_FINISHED
+                assert packets[i - 2] == xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT
+            }
+        }
+        assert srv.sessions.get_view(id.raw) is .Some(sess) && sess.x == 135.5
+        let w = xb_proto.PacketWriter.new()
+        w.write_varint(xb_proto.PLAY_SB_ACCEPT_TELEPORTATION)
+        xb_proto.AcceptTeleportation {
+            id: tid, x: 135.5, y: 160.0, z: 8.5, y_rot: 0.0f32, x_rot: 0.0f32,
+        }.encode(mut w)
+        xb_net.client_send_raw_frame(hub, id, w.view_of())
+        process_io_once(mut srv, .Some(0u64))
+        assert !landing_blocks_move(mut srv, id.raw)
+        let _ = chunk_pacing_drain(hub, id)
+        let again = srv.sessions.remove(id.raw) ?? Session.new(id, "loopback")
+        extra_teleport_session(mut srv, mut again, 136.5, 160.0, 8.5, 0.0f32, 0.0f32)
+        assert !landing_blocks_move(mut srv, id.raw)
+        assert chunk_pacing_count_pkt(chunk_pacing_drain(hub, id).view_of(), xb_proto.PLAY_CB_PLAYER_POSITION) == 1u64
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "synthetic flat views without a play connection cannot wait for a landing" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let id = xb_net.client_connect(hub, "127.0.0.1:45000")
+        process_io_once(mut srv, .Some(0u64))
+        let player = Session.new(id, "loopback")
+        player.phase = .Play
+        let pending: Vec<xb_math.ChunkPos> = []
+        srv.streamer.add_player(id.raw, xb_math.ChunkPos.new(0, 0), 2u8, mut pending)
+        assert !pending.is_empty() && !srv.play_conns.contains(id.raw)
+        extra_teleport_session(mut srv, mut player, 135.5, 160.0, 8.5, 0.0f32, 0.0f32)
+        assert !landing_blocks_move(mut srv, id.raw)
+        assert chunk_pacing_count_pkt(chunk_pacing_drain(hub, id).view_of(), xb_proto.PLAY_CB_PLAYER_POSITION) == 1u64
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "an old falling position cannot move the End view before the new teleport is accepted" {
+    let config = ServerConfig.default()
+    config.view_distance = 2
+    config.compression_threshold = -1
+    let srv = ServerState.minimal(move config)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let id = chunk_pacing_join(mut srv, hub, "Drop")
+        let _ = chunk_pacing_drain(hub, id)
+        s7_teleport_player_to_dim(mut srv, id.raw, .TheEnd, 100.5, 49.0, 0.5, 90.0f32, 0.0f32, true)
+        let ticket = srv.next_teleport_id - 1
+        let _ = chunk_pacing_drain(hub, id)
+        assert landing_blocks_move(mut srv, id.raw)
+        acknowledge_landing(mut srv, id.raw, ticket - 1)
+        chunk_pacing_send_move(hub, id, 12.5, 143.21, 12.5)
+        chunk_pacing_send_ack(hub, id, 20.0f32)
+        process_io_once(mut srv, .Some(0u64))
+        assert srv.sessions.get_view(id.raw) is .Some(p) && p.x == 100.5 && p.y == 49.0 && p.z == 0.5
+        assert srv.stage10.dim_streamer.get_player_view(id.raw) is .Some(v) && v.center == xb_math.ChunkPos.new(6, 0)
+        let w = xb_proto.PacketWriter.new()
+        w.write_varint(xb_proto.PLAY_SB_ACCEPT_TELEPORTATION)
+        xb_proto.AcceptTeleportation {
+            id: ticket, x: 100.5, y: 49.0, z: 0.5, y_rot: 90.0f32, x_rot: 0.0f32,
+        }.encode(mut w)
+        xb_net.client_send_raw_frame(hub, id, w.view_of())
+        process_io_once(mut srv, .Some(0u64))
+        assert !landing_blocks_move(mut srv, id.raw)
+        chunk_pacing_send_move(hub, id, 100.25, 49.0, 0.5)
+        process_io_once(mut srv, .Some(0u64))
+        assert srv.sessions.get_view(id.raw) is .Some(moved) && moved.x == 100.25
+        await_dimension_landing(mut srv, id.raw, ticket + 1, 1.5, 1.5)
+        dim_stop_streams(mut srv, id.raw)
+        assert !srv.landings.contains(id.raw)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

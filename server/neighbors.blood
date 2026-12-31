@@ -1,0 +1,126 @@
+// Block descriptors store the family in bits 0..2, a per-state flag in
+// bit 3 and a shared profile offset in bits 4..15. Each horizontal face
+// has one bit per attachment family: wood, brick, pane/bars and wall.
+priv const LINK_WALL: u16 = 4
+priv const LINK_GATE: u16 = 5
+priv const LINK_STAIR: u16 = 6
+
+priv fn link_family(id: u16) -> u16 {
+    NEIGHBOR_BLOCKS[state_block(id).to_u64()] & 7
+}
+
+priv fn link_profile(id: u16) -> u32 {
+    let block = state_block(id).to_u64()
+    let descriptor = NEIGHBOR_BLOCKS[block]
+    let base = (descriptor >> 4).to_u64()
+    let variant = if descriptor & 8 == 0 { 0 } else {
+        raw_state(id).to_u64() - BLOCK_FIRST[block].to_u64()
+    }
+    NEIGHBOR_PROFILES[base + variant]
+}
+
+priv fn adjacent_cell(w: World, p: Block, face: u32) -> Option<u16> {
+    let q = offset(p, face)
+    if !in_bounds(q) { return .Some(0) }
+    let .Some(c) = w.chunks.get_view(block_chunk(q)) else { return .None }
+    .Some(cell_value(c, local_cell(q.x, q.y, q.z)))
+}
+
+priv fn horizontal_facing(id: u16) -> u32 {
+    match state_property(id, "facing") ?? "" {
+        "south" => 3
+        "west" => 4
+        "east" => 5
+        _ => 2
+    }
+}
+
+priv fn gate_links(w: World, p: Block, id: u16) -> u16 {
+    // Only walls at the hinge ends of the gate lower its profile.
+    let first: u32 = if horizontal_facing(id) < 4 { 4 } else { 2 }
+    let missing = false
+    for face in first..first + 2 {
+        if adjacent_cell(w, p, face) is .Some(other) {
+            if link_family(other) == LINK_WALL { return with_property(id, "in_wall", "true") ?? id }
+        } else { missing = true }
+    }
+    if missing { id } else { with_property(id, "in_wall", "false") ?? id }
+}
+
+priv fn matching_stair(id: u16, half: str) -> bool {
+    link_family(id) == LINK_STAIR && (state_property(id, "half") ?? "") == half
+}
+
+priv fn stair_links(w: World, p: Block, id: u16) -> u16 {
+    let facing = horizontal_facing(id)
+    let half = state_property(id, "half") ?? ""
+    let left = [4u32, 5, 3, 2][facing.to_u64() - 2]
+    // A turn ahead trims an outer corner. A turn behind fills an inner
+    // corner. A matching stair continuing along the cut side blocks it.
+    for front in [true, false] {
+        let direction = if front { facing } else { facing ^ 1 }
+        let .Some(other) = adjacent_cell(w, p, direction) else { return id }
+        if !matching_stair(other, half) { continue }
+        let turn = horizontal_facing(other)
+        if turn / 2 == facing / 2 { continue }
+        let guard = if front { turn ^ 1 } else { turn }
+        let .Some(next) = adjacent_cell(w, p, guard) else { return id }
+        if matching_stair(next, half) && horizontal_facing(next) == facing { continue }
+        let shape = if front {
+            if turn == left { "outer_left" } else { "outer_right" }
+        } else {
+            if turn == left { "inner_left" } else { "inner_right" }
+        }
+        return with_property(id, "shape", shape) ?? id
+    }
+    with_property(id, "shape", "straight") ?? id
+}
+
+priv fn wall_post(cover: u32, arms: u32) -> bool {
+    match arms {
+        3 => (cover & 32) != 0
+        12 => (cover & 64) != 0
+        15 => (cover & 16) != 0
+        _ => true
+    }
+}
+
+priv fn horizontal_links(w: World, p: Block, id: u16, family: u16) -> u16 {
+    let result = id
+    let wall = family == LINK_WALL
+    let cover = if wall { link_profile(block_at(offset(p, 1), w)) >> 16 } else { 0 }
+    let arms: u32 = 0
+    let family_bit: u32 = 1 << (family.to_u32() - 1)
+    for side in 0..4 {
+        let name = DIRECTION_KEYS[side + 2]
+        let bit: u32 = 1 << side.to_u32()
+        let .Some(other) = adjacent_cell(w, p, side.to_u32() + 2) else {
+            // Preserve saved geometry on an unloaded edge, including its
+            // contribution to a wall's central post.
+            if wall && (state_property(id, name) ?? "none") != "none" { arms |= bit }
+            continue
+        }
+        let linked = (link_profile(other) & (family_bit << (4 * side).to_u32())) != 0
+        if linked { arms |= bit }
+        let shape = if wall {
+            if !linked { "none" } else if cover & bit != 0 { "tall" } else { "low" }
+        } else if linked { "true" } else { "false" }
+        result = with_property(result, name, shape) ?? result
+    }
+    if wall {
+        let post = if wall_post(cover, arms) { "true" } else { "false" }
+        result = with_property(result, "up", post) ?? result
+    }
+    result
+}
+
+/// Resolve only the properties determined by immediate neighbors. A caller
+/// can supply a proposed state before committing the edit to the world.
+pub fn connected_state(w: World, p: Block, id: u16) -> u16 {
+    if id.to_u64() < BLOCK_COUNT { return id }
+    let family = link_family(id)
+    if family == 0 { return id }
+    if family == LINK_GATE { return gate_links(w, p, id) }
+    if family == LINK_STAIR { return stair_links(w, p, id) }
+    horizontal_links(w, p, id, family)
+}

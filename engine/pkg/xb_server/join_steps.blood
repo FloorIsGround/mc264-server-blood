@@ -1,0 +1,96 @@
+namespace xb_server
+
+/// Only the acknowledgement for the active task may advance a connection.
+@derive(Copy, Eq, Show)
+pub enum JoinWait { Registries, Conduct, Pack, Finish }
+
+priv const JOIN_UNEXPECTED: str = "multiplayer.disconnect.unexpected_query_response"
+priv const JOIN_DECLINED: str = "multiplayer.requiredTexturePrompt.disconnect"
+
+priv fn join_refuse(mut srv: ServerState, conn: xb_net.ConnId, phase: ConnPhase, key: str) -> bool
+    needs { xb_net.NetTransport } {
+    if phase == .Play {
+        play_disconnect_key(mut srv, conn, key)
+    } else {
+        let reason = xb_proto.TextComponent.translatable(key, [])
+        srv.writer.clear()
+        if phase == .Configuration {
+            if (try xb_proto.ConfigDisconnect { reason: move reason }.encode(mut srv.writer)) is .Ok(_) {
+                let _ = send_packet_from_writer(mut srv, conn, xb_proto.CONFIG_CB_DISCONNECT)
+            }
+        } else {
+            xb_proto.LoginDisconnect { reason_json: reason.to_json() }.encode(mut srv.writer)
+            let _ = send_packet_from_writer(mut srv, conn, xb_proto.LOGIN_CB_DISCONNECT)
+        }
+        xb_net.NetTransport.disconnect(conn, key)
+    }
+    false
+}
+
+priv fn answer_challenge(mut srv: ServerState, mut s: Session, mut r: xb_proto.PacketReader) -> bool
+    needs { xb_net.NetTransport } {
+    if (try r.read_i64_be()) is .Ok(id) && r.is_empty() && s.pending_keepalive_id == .Some(id) {
+        s.pending_keepalive_id = .None
+        return true
+    }
+    join_refuse(mut srv, s.conn_id, s.phase, "disconnect.timeout")
+}
+
+priv fn join_links(mut srv: ServerState, conn: xb_net.ConnId) -> bool needs { xb_net.NetTransport } {
+    if srv.config.joining.report.is_empty() { return true }
+    srv.writer.clear()
+    srv.writer.write_varint(1)
+    srv.writer.write_bool(true)
+    srv.writer.write_varint(0)
+    srv.writer.write_str(srv.config.joining.report)
+    send_packet_from_writer(mut srv, conn, xb_proto.CONFIG_CB_SERVER_LINKS)
+}
+
+priv fn join_finish(mut srv: ServerState, mut s: Session) -> bool needs { xb_net.NetTransport } {
+    if s.join_wait == .Finish { return false }
+    srv.writer.clear()
+    xb_proto.FinishConfiguration {}.encode(mut srv.writer)
+    s.join_wait = .Finish
+    send_packet_from_writer(mut srv, s.conn_id, xb_proto.CONFIG_CB_FINISH_CONFIGURATION)
+}
+
+priv fn join_offer(mut srv: ServerState, mut s: Session) -> bool needs { xb_net.NetTransport } {
+    if srv.config.joining.pack is .Some(offer) {
+        srv.writer.clear()
+        srv.writer.write_uuid(offer.id)
+        srv.writer.write_str(offer.url)
+        srv.writer.write_str(offer.hash)
+        srv.writer.write_bool(offer.required)
+        srv.writer.write_bool(offer.prompt.is_some())
+        if offer.prompt is .Some(prompt) {
+            if (try srv.writer.write_text_component(prompt)) is .Err(_) { return false }
+        }
+        s.join_wait = .Pack
+        return send_packet_from_writer(mut srv, s.conn_id, xb_proto.CONFIG_CB_RESOURCE_PACK_PUSH)
+    }
+    join_finish(mut srv, mut s)
+}
+
+priv fn join_options(mut srv: ServerState, mut s: Session) -> bool needs { xb_net.NetTransport } {
+    if srv.config.joining.conduct.is_empty() { return join_offer(mut srv, mut s) }
+    let n = conduct_choice(srv.config.joining.conduct, s.locale)
+    srv.writer.clear()
+    srv.writer.write_str(srv.config.joining.conduct[n].1)
+    s.join_wait = .Conduct
+    send_packet_from_writer(mut srv, s.conn_id, xb_proto.CONFIG_CB_CODE_OF_CONDUCT)
+}
+
+/// An accepted or downloaded pack can still fail to load. Only a terminal
+/// response ends configuration. An explicit decline also applies during play.
+priv fn join_pack_response(mut srv: ServerState, mut s: Session, mut r: xb_proto.PacketReader) -> bool
+    needs { xb_net.NetTransport } {
+    let .Ok(response) = try xb_proto.SbResourcePack.decode(mut r) else { return false }
+    if !r.is_empty() { return false }
+    if response.action == xb_proto.RESOURCE_PACK_ACTION_DECLINED
+        && srv.config.joining.pack is .Some(offer) && offer.required {
+        return join_refuse(mut srv, s.conn_id, s.phase, JOIN_DECLINED)
+    }
+    if s.phase == .Play || response.action == 3 || response.action == 4 { return true }
+    if s.join_wait != .Pack { return join_refuse(mut srv, s.conn_id, s.phase, JOIN_UNEXPECTED) }
+    join_finish(mut srv, mut s)
+}

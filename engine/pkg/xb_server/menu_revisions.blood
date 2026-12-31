@@ -1,0 +1,116 @@
+namespace xb_server
+
+// Revisions belong to packets a client has actually received. The mutation
+// counter on PlayerInventory still drives local recipe and equipment changes.
+priv fn storage_clicks(kind: u8) -> bool {
+    kind == OPEN_CONT_CHEST || kind == OPEN_CONT_SHULKER
+        || kind == OPEN_CONT_HOPPER || kind == OPEN_CONT_DISPENSER
+}
+
+priv fn emit_menu_slot(
+    mut srv: ServerState, conn: xb_net.ConnId, cid: i32, rev: i32,
+    slot: i16, stack: xb_proto.WireItemStack,
+) -> bool needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    xb_proto.ContainerSetSlot { container_id: cid, state_id: rev, slot,
+        stack: wire_stack_clone(stack) }.encode(mut srv.writer)
+    send_packet_from_writer(mut srv, conn, xb_proto.PLAY_CB_CONTAINER_SET_SLOT)
+}
+
+priv fn menu_revision(srv: ServerState, raw: u64, cid: i32, fallback: i32) -> i32 {
+    if srv.menu_remote.get_view(raw) is .Some(previous) && previous.valid && previous.container_id == cid {
+        return previous.state_id
+    }
+    fallback
+}
+
+// Only compare predictions. Slots, cursor and component data always come
+// from the server's post-click transaction. The same function also updates
+// a different viewer who did not submit any predictions.
+priv fn reconcile_slots(
+    mut srv: ServerState, conn: xb_net.ConnId, cid: i32, fallback: i32,
+    move slots: Vec<xb_proto.WireItemStack>, move cursor: xb_proto.WireItemStack,
+    prediction: Option<view xb_proto.ContainerClick>,
+) -> bool needs { xb_net.NetTransport } {
+    let matched = menu_remote_valid_for(srv, conn.raw, cid, slots.len())
+    let revision = menu_revision(srv, conn.raw, cid, fallback)
+    let stale = match prediction {
+        .Some(packet) => packet.state_id != revision,
+        .None => false,
+    }
+    if !matched || stale {
+        let next = xb_menu.advance_state_id(revision)
+        let packet = xb_proto.ContainerSetContent {
+            container_id: cid, state_id: next, items: move slots, carried: move cursor,
+        }
+        srv.writer.clear()
+        packet.encode(mut srv.writer)
+        if !send_packet_from_writer(mut srv, conn, xb_proto.PLAY_CB_CONTAINER_SET_CONTENT) { return false }
+        // An unrelated player-inventory refresh must not erase a live workstation's snapshot.
+        if cid == 0 && srv.menu_remote.get_view(conn.raw) is .Some(active)
+            && active.valid && active.container_id != 0 { return true }
+        menu_remote_store(mut srv, conn.raw, cid, next, packet.items.view_of(), packet.carried)
+        return true
+    }
+
+    let .Some(old) = srv.menu_remote.remove(conn.raw) else { return false }
+    let indices: Vec<u64> = []
+    if prediction is .Some(click) && !click.changed_slots.is_empty() {
+        indices = Vec.with_capacity(slots.len())
+        for _ in 0..slots.len() { indices.push(0) }
+        for i in 0..click.changed_slots.len() {
+            let slot = click.changed_slots[i].slot
+            if slot >= 0 && slot.to_u64() < indices.len() { indices[slot.to_u64()] = i + 1 }
+        }
+    }
+    let success = true
+    for i in 0..slots.len() {
+        let agrees = if prediction is .Some(click) && !indices.is_empty() && indices[i] > 0 {
+            play_matches_hashed(srv, slots[i], click.changed_slots[indices[i] - 1].stack)
+        } else {
+            slots[i] == old.slots[i]
+        }
+        if !agrees {
+            old.state_id = xb_menu.advance_state_id(old.state_id)
+            if !emit_menu_slot(mut srv, conn, cid, old.state_id, i.to_i16(), slots[i]) {
+                success = false
+                break
+            }
+        }
+    }
+    let same_cursor = match prediction {
+        .Some(click) => play_matches_hashed(srv, cursor, click.carried_item),
+        .None => cursor == old.cursor,
+    }
+    if success && !same_cursor {
+        srv.writer.clear()
+        xb_proto.SetCursorItem { contents: wire_stack_clone(cursor) }.encode(mut srv.writer)
+        success = send_packet_from_writer(mut srv, conn, xb_proto.PLAY_CB_SET_CURSOR_ITEM)
+    }
+    old.slots = move slots
+    old.cursor = move cursor
+    old.valid = success
+    srv.menu_remote.insert(conn.raw, move old)
+    success
+}
+
+priv fn reconcile_personal(
+    mut srv: ServerState, conn: xb_net.ConnId, inv: xb_menu.PlayerInventory, click: Option<view xb_proto.ContainerClick>,
+) -> bool needs { xb_net.NetTransport } {
+    let items = play_inventory_wire_slots(srv, inv)
+    let cursor = to_wire_item_stack(srv, inv.cursor)
+    reconcile_slots(mut srv, conn, 0, 0, move items, move cursor, click)
+}
+
+priv fn reconcile_storage(
+    mut srv: ServerState, s: Session, prediction: Option<view xb_proto.ContainerClick>,
+) -> bool needs { xb_net.NetTransport } {
+    let n = menu_container_top_count(s)
+    if n == 0 { return false }
+    let .Some(top) = menu_container_top(srv, s, n) else { return false }
+    let items: Vec<xb_proto.WireItemStack> = Vec.with_capacity(n + 36)
+    for i in 0..n { items.push(to_wire_item_stack(srv, top[i])) }
+    for i in 9u64..45u64 { items.push(to_wire_item_stack(srv, s.inventory.slots[i])) }
+    let cursor = to_wire_item_stack(srv, s.inventory.cursor)
+    reconcile_slots(mut srv, s.conn_id, s.open_container_id, 0, move items, move cursor, prediction)
+}

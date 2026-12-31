@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+# Controlled multi-speed trials with the same binary and a new world per flight.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if [[ $# -lt 4 || $1 == -* || ! $2 =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ || ! $3 =~ ^[a-zA-Z0-9_-]+$ ]]; then
+    echo 'Usage: scripts/compare-flight user@host bind-ip label speed [speed...]' >&2
+    exit 2
+fi
+host=$1
+ip=$2
+dir="build/beichen/flight-$3"
+shift 3
+for speed in "$@"; do
+    if ! [[ $speed =~ ^([1-7][0-9]|80)$ ]]; then
+        echo 'Choose integer speeds from 10 to 80 blocks/s for the long route.' >&2
+        exit 2
+    fi
+done
+mkdir "$dir"
+exec 8>build/.arm64.lock
+flock 8
+sha256sum build/bam-arm64 > "$dir/release.sha256"
+scripts/box "$host" status
+paused=no
+resume() {
+    local rc=$?
+    trap - EXIT INT TERM HUP
+    set +e
+    if [[ $paused == yes ]]; then
+        sha256sum --quiet --check "$dir/release.sha256" &&
+            scripts/box "$host" start "$ip" || rc=1
+    fi
+    exit "$rc"
+}
+trap resume EXIT
+trap 'exit 130' INT TERM HUP
+scripts/box "$host" pause-current "$ip"
+paused=yes
+i=0
+miss=0
+for speed in "$@"; do
+    i=$((i+1))
+    log="$dir/$i-$speed"
+    sha256sum --quiet --check "$dir/release.sha256"
+    if ! nice -n 18 python3 -Bu tests/beichen_flight.py "$host" --workers 4 --worker-sky \
+        --share-terrain 3 --strict --stage-regions --save-batch-frames 16 --flight-lead 2 \
+        --terrain-lanes 8 --batch-light --speed "$speed" --route-scale 3 --output "$log.json" \
+        >"$log.log" 2>&1; then
+        tail -8 "$log.log" >&2
+        # The probe retains failed speeds for comparison. Other failures
+        # (including an incomplete shutdown) are fatal immediately.
+        test -s "$log.json" || exit 1
+        miss=1
+    fi
+    python3 -B - "$log.json" <<'PY'
+import json
+import sys
+from pathlib import Path
+data = json.loads(Path(sys.argv[1]).read_text())
+s, m = data['summary'], data['metrics']
+print('blocks/s', data['setup']['speed'], 'server TPS', s['server_tps'],
+      'nearby misses', s['nearby']['any'], 'underfoot', s['underfoot']['any'],
+      'ticks over 50 ms', m['all_ticks']['over50'], 'CPU cores', m['travel_cpu_cores'])
+assert m['save_images']['failed'] == 0 and m['save_images']['staged'] > 0
+assert abs(s['server_tps'] - 20) <= .005, 'Server clock departed from 20.00 TPS'
+PY
+done
+exit "$miss"

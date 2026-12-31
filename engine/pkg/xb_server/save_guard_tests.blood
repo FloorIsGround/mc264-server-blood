@@ -1,0 +1,62 @@
+namespace xb_server
+
+// The fallback column for an unreadable save is disposable. Neither
+// automatic saves nor manual flushes may replace the original record.
+test "779 disk damaged terrain never reaches async or manual save and a neighbor still saves" {
+    provide { std.sys.MemFs } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let store = xb_anvil.AnvilWorldStore.open("/protected")?
+        let dir = store.region_dir.clone()
+        let bad = xb_math.ChunkPos.new(-34, 0)
+        let good = xb_math.ChunkPos.new(-33, 0)
+        assert !srv.world.contains_chunk(bad) && !srv.world.contains_chunk(good)
+        restore_test_write(dir, bad, good, "minecraft:full", 3, srv.biome_names.view_of())?
+        restore_test_write(dir, good, good, "minecraft:full", 1, srv.biome_names.view_of())?
+        let .Some(before) = xb_anvil.read_region_payload(dir, bad)? else { assert false; return }
+        srv.anvil = .Some(move store)
+        let _ = ensure_chunk_loaded_internal(mut srv, bad)
+        let _ = ensure_chunk_loaded_internal(mut srv, good)
+        assert persistence_is_unreadable(srv, .Overworld, bad)
+        assert !persistence_is_unreadable(srv, .Overworld, good)
+        let _ = srv.world.set_block(xb_math.BlockPos.new(-513, 64, 0), 2)
+        let positions: Vec<xb_math.ChunkPos> = [bad, good]
+        for pos in positions.view_of() { srv.tickets.mark_dirty(pos) }
+        srv.save_work.async_enabled = true
+        assert flush_chunk_list(mut srv, positions.view_of()) is .Ok(1)
+        assert srv.save_work.pending.len() == 1 && srv.save_work.pending[0] == good
+        assert snapshot_save_chunk_input(srv, bad).is_none()
+        assert srv.tickets.phase_of(bad) == .LoadedClean
+        cancel_save_work(mut srv)
+        srv.tickets.mark_dirty(bad)
+        assert flush_chunk_list_sync(mut srv, positions.view_of()) is .Ok(1)
+        let .Some(after) = xb_anvil.read_region_payload(dir, bad)? else { assert false; return }
+        assert after.payload == before.payload && after.timestamp == before.timestamp && after.codec == before.codec
+        let .Some(saved) = xb_anvil.read_region_payload(dir, good)? else { assert false; return }
+        let fresh = xb_anvil.decode_stored_chunk(good, saved, .None, srv.biome_names.view_of())?
+        assert fresh.chunk.get_block(15, 64, 0) == 2
+    }
+}
+
+test "779 disk late unreadable mark aborts a prepared batch without replacing siblings" {
+    provide { std.sys.MemFs } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let store = xb_anvil.AnvilWorldStore.open("/late")?
+        let dir = store.region_dir.clone()
+        let opts = store.options
+        srv.anvil = .Some(move store)
+        let pos = xb_math.ChunkPos.new(-3, -3)
+        srv.tickets.mark_loaded(pos, true)
+        assert srv.tickets.begin_flush(pos)
+        srv.save_work.inflight_positions.push(pos)
+        srv.save_work.active_seq = 9
+        srv.save_work.outstanding_seq = .Some(9)
+        let staged: Vec<xb_anvil.PendingRegion> = []
+        let items: Vec<SaveJobResultItem> = [mock_prepared(-3, 44)]
+        assert stage_job_regions(dir, items.view_of(), opts, 30, 9, mut staged)?
+        persistence_mark_unreadable(mut srv, .Overworld, pos)
+        handle_save_result(mut srv, SaveJobResult { seq: 9, items: move items, staged: move staged })
+        assert xb_anvil.read_region_payload(dir, pos)?.is_none()
+        assert srv.save_work.failed == 1 && srv.save_work.staged_chunks == 0
+        assert srv.tickets.phase_of(pos) == .LoadedDirty
+    }
+}

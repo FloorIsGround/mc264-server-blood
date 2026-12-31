@@ -1,0 +1,206 @@
+pub const PLAYER_LIMIT: u32 = 8
+pub const MAX_QUEUE: u64 = 524288
+
+@derive(Copy, Eq)
+pub enum Phase {
+    Hello, Status, Ping, Login, Acknowledge, Packs, Ready, Play, Closing
+}
+
+@derive(Copy)
+pub struct Pose {
+    pub x: f64 = 0.5
+    pub y: f64 = 65.0
+    pub z: f64 = 0.5
+    pub yaw: f32 = 0.0
+    pub pitch: f32 = 0.0
+    pub ground: bool = false
+}
+
+pub struct Peer {
+    pub id: u32
+    pub phase: Phase = .Hello
+    pub name: str = ""
+    pub uuid: std.Uuid = std.Uuid { hi: 0, lo: 0 }
+    pub pose: Pose = Pose {}
+    pub previous_pose: Pose = Pose {}
+    pub movement_warp: bool = false
+    pub sprinting: bool = false
+    pub swing: u8 = 0
+    pub offhand: BlockStack = BlockStack {}
+    pub shown: Appearance = Appearance {}
+    pub view: View
+    pub visible: Set<u32>
+    pub travel: Option<Block> = .None
+    pub scenic: bool = false
+    pub slots: [u16; 9] = HOTBAR
+    pub pack: [u16; 27] = [0; 27]
+    pub counts: [u8; 36] = START_COUNTS
+    pub selected: u64 = 0
+    pub guest: bool = false
+    pub flying: bool = false
+    pub moved: bool = false
+    pub crouch: bool = false
+    pub riding: u32 = 0
+    pub sent_position: bool = false
+    pub teleport: u32 = 0
+    pub waiting: bool = false
+    pub load_until: u64 = 0
+    pub out: std.bytes.Bytes
+    pub deadline: u64
+    pub ping: u64 = 0
+    pub latency: Option<u64> = .None
+    pub next_ping: u64 = 0
+    pub packets: u32 = 0
+    pub decoded: u64 = 0
+    pub edits: u32 = 0
+    pub search: Option<BiomeRequest> = .None
+    pub search_sent: bool = false
+    pub next_search: u64 = 0
+    pub next_chat: u64 = 0
+    pub menu: ContainerMenu = ContainerMenu {}
+    pub sign_edit: Option<SignEdit> = .None
+    pub next_drop: u64 = 0
+    pub next_entity_action: u64 = 0
+    pub xp: u32 = 0
+}
+
+pub fn new_peer(id: u32, now: u64) -> Peer {
+    Peer { id, view: new_view(), visible: Set.new(), out: std.bytes.Bytes.new(), deadline: now + 15000 }
+}
+
+pub fn put_uuid(mut b: std.bytes.Bytes, uuid: std.Uuid) {
+    b.push_u64_be(uuid.hi)
+    b.push_u64_be(uuid.lo)
+}
+
+pub fn count_online(peers: Vec<Peer>) -> u32 {
+    let n: u32 = 0
+    for p in peers { if p.phase == .Play { n += 1 } }
+    n
+}
+
+priv fn handshake(mut p: Peer, mut r: std.bytes.Reader) -> bool {
+    let .Some(version) = get_var(mut r) else { return false }
+    if get_text(mut r, 765).is_none() || r.u16_be().is_none() { return false }
+    let .Some(intent) = get_var(mut r) else { return false }
+    if !r.is_empty() { return false }
+    if intent == 1 {
+        p.phase = .Status
+    } else if intent == 2 {
+        if version != PROTOCOL {
+            login_error(mut p, "Use Java $VERSION")
+        } else {
+            p.phase = .Login
+        }
+    } else { return false }
+    true
+}
+
+priv fn login_error(mut p: Peer, reason: str) {
+    let b = packet(0)
+    put_text(mut b, std.json.encode(reason))
+    frame(mut p.out, b)
+    p.phase = .Closing
+}
+
+priv fn valid_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 16 { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_') {
+            return false
+        }
+    }
+    true
+}
+
+priv fn login(mut peers: Vec<Peer>, i: u64, mut r: std.bytes.Reader) -> bool needs { std.sys.Random } {
+    let .Some(name) = get_text(mut r, 16) else { return false }
+    let .Some(hi) = r.u64_be() else { return false }
+    let .Some(lo) = r.u64_be() else { return false }
+    if !r.is_empty() || !valid_name(name) { return false }
+    let uuid = std.Uuid { hi, lo }
+    let reserved: u32 = 0
+    let duplicate = false
+    for other in peers {
+        if other.name != "" {
+            reserved += 1
+            if std.text.ascii_lower_str(name) == std.text.ascii_lower_str(other.name) || other.uuid == uuid {
+                duplicate = true
+            }
+        }
+    }
+    if duplicate || reserved >= PLAYER_LIMIT {
+        login_error(mut peers[i], if duplicate { "Already connected" } else { "Server full" })
+        return true
+    }
+    let session = std.Uuid.v4() catch { std.os.Errno { .. } => return false }
+    let setup = packet(3)
+    put_var(mut setup, THRESHOLD)
+    frame(mut peers[i].out, setup)
+    let b = packet(2)
+    put_uuid(mut b, uuid)
+    put_text(mut b, name)
+    b.push_byte(0) // profile properties
+    put_uuid(mut b, session)
+    b.push_byte(2) // enable compression after acknowledgement
+    frame(mut peers[i].out, b)
+    peers[i].uuid = uuid
+    peers[i].name = move name
+    peers[i].phase = .Acknowledge
+    true
+}
+
+pub fn dispatch(mut peers: Vec<Peer>, i: u64, mut w: World, config: std.bytes.Bytes,
+                data: [u8], now: u64) -> bool needs { std.sys.Random } {
+    let r = std.bytes.Reader.new(data)
+    let .Some(id) = get_var(mut r) else { return false }
+    let phase = peers[i].phase
+    match phase {
+        .Hello => return id == 0 && handshake(mut peers[i], mut r)
+        .Status => {
+            if id != 0 || !r.is_empty() { return false }
+            let b = packet(0)
+            let online = count_online(peers)
+            let json = "{\"version\":{\"name\":\"$VERSION\",\"protocol\":$PROTOCOL},\"players\":{\"max\":$PLAYER_LIMIT,\"online\":$online},\"description\":\"$BRAND | Overworld\",\"enforcesSecureChat\":false}"
+            put_text(mut b, json)
+            frame(mut peers[i].out, b)
+            peers[i].phase = .Ping
+        }
+        .Ping => {
+            if id != 1 || r.remaining() != 8 { return false }
+            let b = packet(1)
+            b.push_bytes(data[r.pos()..])
+            frame(mut peers[i].out, b)
+            peers[i].phase = .Closing
+        }
+        .Login => return id == 0 && login(mut peers, i, mut r)
+        .Acknowledge => {
+            if id != 3 || !r.is_empty() { return false }
+            let offer = std.bytes.Bytes.new()
+            offer_packs(mut offer)
+            compress_batch(mut peers[i].out, offer)
+            peers[i].phase = .Packs
+        }
+        .Packs | .Ready => {
+            if id == 0 { return client_settings(mut peers[i].view, mut r) }
+            if id == 2 { return true }
+            if id == 7 && phase == .Packs {
+                if !accepts_packs(data[r.pos()..]) {
+                    let b = packet(2)
+                    component(mut b, "The Java $VERSION core pack is required.")
+                    session_frame(mut peers[i].out, b)
+                    peers[i].phase = .Closing
+                    return true
+                }
+                peers[i].out.push_bytes(config)
+                peers[i].phase = .Ready
+            } else if id == 3 && phase == .Ready && r.is_empty() {
+                enter_world(mut peers, i, mut w, now)
+            } else { return false }
+        }
+        .Play => return play(mut peers, i, mut w, id, mut r, now)
+        .Closing => return false
+    }
+    true
+}

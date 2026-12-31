@@ -1,0 +1,83 @@
+// An unmodified sky section costs a single value. Nonuniform sections
+// retain byte indexing, even when sparse edits use wider registry IDs.
+// Store packed slots in insertion order so a first edit to an empty
+// section only appends 4 KiB and never changes another section's slot.
+@derive(Copy)
+pub struct Layout {
+    pub compact: bool = false
+    pub slots: [u8; 24] = [0; 24]
+    pub fill: [u8; 24] = [0; 24]
+}
+
+pub fn compact_column(mut cells: Vec<u8>) -> Layout {
+    compact_plane(mut cells, false)
+}
+
+// Biomes are immutable while a chunk is loaded, so consecutive identical
+// layers can share one slot. Editable state planes always own their slots.
+priv fn compact_plane(mut cells: Vec<u8>, readonly: bool) -> Layout {
+    let layout = Layout { compact: true }
+    let count: u64 = 0
+    for s in 0..24 {
+        let start = s * 4096
+        let first = cells[start]
+        if std.bytes.eq(cells[start..start + 4095], cells[start + 1..start + 4096]) {
+            layout.fill[s] = first
+        } else if readonly && s > 0 && std.bytes.eq(cells[start..start + 4096], cells[start - 4096..start]) {
+            layout.slots[s] = layout.slots[s - 1]
+        } else {
+            count += 1
+            layout.slots[s] = count.to_u8()
+        }
+    }
+    if count == 24 { return Layout {} }
+    let compact = Vec.filled<u8>(count * 4096, 0)
+    for s in 0..24 {
+        let slot = layout.slots[s].to_u64()
+        if slot != 0 { compact.copy_from_slice((slot - 1) * 4096, cells, s * 4096, 4096) }
+    }
+    cells = move compact
+    layout
+}
+
+pub fn expand_column(move cells: Vec<u8>, layout: Layout) -> Vec<u8> {
+    if !layout.compact { return move cells }
+    let full = Vec.with_capacity_u8(CHUNK_CELLS)
+    for s in 0..24 {
+        let slot = layout.slots[s].to_u64()
+        full.resize_u8((s + 1) * 4096, layout.fill[s])
+        if slot != 0 { full.copy_from_slice(s * 4096, cells, (slot - 1) * 4096, 4096) }
+    }
+    move full
+}
+
+@inline
+priv fn plane_get(layout: Layout, cells: [u8], index: u64) -> u8 {
+    if !layout.compact { return cells[index] }
+    let section = index >> 12
+    let slot = layout.slots[section].to_u64()
+    if slot == 0 { return layout.fill[section] }
+    cells[(slot - 1) * 4096 + (index & 4095)]
+}
+
+priv fn plane_put(mut layout: Layout, mut cells: Vec<u8>, index: u64, id: u8) {
+    if !layout.compact { cells[index] = id; return }
+    let section = index >> 12
+    let slot = layout.slots[section].to_u64()
+    if slot == 0 {
+        if id == layout.fill[section] { return }
+        slot = cells.len() / 4096 + 1
+        cells.resize_u8(slot * 4096, layout.fill[section])
+        layout.slots[section] = slot.to_u8()
+    }
+    cells[(slot - 1) * 4096 + (index & 4095)] = id
+}
+
+@inline
+pub fn compact_get(c: Column, index: u64) -> u8 {
+    plane_get(c.layout, c.data.cells, index)
+}
+
+pub fn compact_put(mut c: Column, index: u64, id: u8) {
+    plane_put(mut c.layout, mut c.data.cells, index, id)
+}

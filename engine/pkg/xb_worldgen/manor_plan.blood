@@ -1,0 +1,161 @@
+namespace xb_worldgen
+
+priv fn manor_variant(mut rng:xb_rng.WorldgenRandom,key:str,total:i32) -> str {
+    let n = rng.next_int_bounded(total)+1
+    "${key}$n"
+}
+
+priv fn manor_room(
+    mut rng:xb_rng.WorldgenRandom,g:ManorFloor,i:i32,door:i32,ground:bool,
+) -> (str,i32,i32,i32,u64) {
+    let flags = g.room[i.to_u64()]
+    let stairs = (flags&MH_STAIR)!=0
+    let area = (flags>>16)&15
+    if area==1 {
+        // Single rooms make a common selection even when it is later
+        // replaced by a hidden variant.
+        let key = manor_variant(mut rng,if ground { "1x1_a" } else { "1x1_b" },5)
+        if door==4 { key=manor_variant(mut rng,"1x1_as",4) }
+        let r = if door==4 { 0i32 } else { (door+3)&3 }
+        return (key,if r==1 || r==2 { 7 } else { 1 },if r>=2 { 6 } else { 0 },r,0)
+    }
+    let side = manor_other(g,i)
+    if area==2 {
+        if door==4 {
+            let key = if ground { manor_variant(mut rng,"1x2_s",2) } else { manor_variant(mut rng,"1x2_se",1) }
+            return (key,if side==1 { 15 } else { 1 },0,if side==1 { 1 } else { 0 },0)
+        }
+        if ((door+2)&3)==side {
+            let key = if stairs { "1x2_d_stairs" } else { manor_variant(mut rng,if ground { "1x2_b" } else { "1x2_d" },5) }
+            let (x,z) = match door { 0 => (7i32,14i32), 1 => (-7i32,6i32), 2 => (1i32,-8i32), _ => (15i32,0i32) }
+            return (key,x,z,(door+2)&3,0)
+        }
+        let key = if stairs { "1x2_c_stairs" } else if ground { manor_variant(mut rng,"1x2_a",9) }
+            else { manor_variant(mut rng,"1x2_c",4) }
+        let (x,z,r,m) = match door*4+side {
+            1 => (1i32,6i32,3i32,0u64), 3 => (7i32,6i32,1i32,2u64),
+            4 => (1i32,6i32,0i32,1u64), 6 => (1i32,0i32,0i32,0u64),
+            9 => (1i32,0i32,1i32,1u64), 11 => (7i32,0i32,1i32,0u64),
+            12 => (7i32,6i32,2i32,0u64), _ => (7i32,0i32,0i32,2u64),
+        }
+        return (key,x,z,r,m)
+    }
+    if door==4 { return ("2x2_s1",1,0,0,0) }
+    let key = if ground { manor_variant(mut rng,"2x2_a",4) } else { manor_variant(mut rng,"2x2_b",5) }
+    let cw = manor_shares(g,i,i+manor_step(door+1))
+    let (x,z,r,m) = match door*2+(if cw { 1i32 } else { 0i32 }) {
+        0 => (7i32,14i32,3i32,1u64), 1 => (1i32,14i32,3i32,0u64),
+        2 => (-7i32,6i32,0i32,1u64), 3 => (-7i32,0i32,0i32,0u64),
+        4 => (1i32,-8i32,1i32,1u64), 5 => (7i32,-8i32,1i32,0u64),
+        6 => (15i32,0i32,0i32,2u64), _ => (15i32,6i32,2i32,0u64),
+    }
+    (key,x,z,r,m)
+}
+
+priv fn manor_connects(g:ManorFloor,i:i32) -> bool {
+    g.tile[i.to_u64()]==1 || (g.room[i.to_u64()]&MH_HALL)!=0
+}
+
+priv fn manor_furnish(
+    mut plan:ManorPlan,lib:ScatterPack,g:ManorFloor,y:i32,mut rng:xb_rng.WorldgenRandom,
+) {
+    let style = if y==0 { "1" } else { "2" }
+    for i in 34i32..205i32 {
+        if g.tile[i.to_u64()]!=1 { continue }
+        let x=manor_x(i)
+        let z=manor_z(i)
+        manor_stamp(mut plan,lib,"corridor_floor",x,y,z,0,0)
+        if manor_connects(g,i-16) { manor_stamp(mut plan,lib,"carpet_north",x+1,y+1,z,0,0) }
+        if manor_connects(g,i+1) { manor_stamp(mut plan,lib,"carpet_east",x+5,y+1,z+1,0,0) }
+        if manor_connects(g,i+16) { manor_stamp(mut plan,lib,"carpet_south_$style",x-1,y,z+5,0,0) }
+        if manor_connects(g,i-1) { manor_stamp(mut plan,lib,"carpet_west_$style",x-1,y,z-1,0,0) }
+    }
+    let wall = "indoors_wall_$style"
+    let opening = "indoors_door_$style"
+    for i in 34i32..205i32 {
+        let tile=g.tile[i.to_u64()]
+        if tile!=2 && !(y==19 && tile==3) { continue }
+        let x=manor_x(i)-1
+        let z=manor_z(i)
+        let flags=g.room[i.to_u64()]
+        let landing = tile==3 && (flags&MH_HALL)!=0
+        let door = -1i32
+        if (flags&MH_DOOR)!=0 {
+            let choices:Vec<i32> = []
+            for d in 0i32..4i32 {
+                if g.tile[(i+manor_step(d)).to_u64()]==1 { choices.push(d) }
+            }
+            if !choices.is_empty() { door=choices[rng.next_int_bounded(choices.len().to_i32()).to_u64()] }
+        }
+        if door<0 && (flags&MH_MAIN)!=0 { door=4 }
+        if manor_has(g,i-1) && !manor_shares(g,i,i-1) {
+            manor_stamp(mut plan,lib,if door==3 { opening } else { wall },x,y,z,0,0)
+        }
+        if !landing && g.tile[(i+1).to_u64()]==1 {
+            manor_stamp(mut plan,lib,if door==1 { opening } else { wall },x+8,y,z,0,0)
+        }
+        if manor_has(g,i+16) && !manor_shares(g,i,i+16) {
+            manor_stamp(mut plan,lib,if door==2 { opening } else { wall },x+7,y,z+7,1,0)
+        }
+        if !landing && g.tile[(i-16).to_u64()]==1 {
+            manor_stamp(mut plan,lib,if door==0 { opening } else { wall },x+7,y,z-1,1,0)
+        }
+        if door>=0 && tile==2 {
+            let (key,dx,dz,r,mirror)=manor_room(mut rng,g,i,door,y==0)
+            manor_stamp(mut plan,lib,key,x+dx,y,z+dz,r,mirror)
+        }
+    }
+}
+
+/// Shared foundation survey for starts anchored at the low point
+/// of a rotated five-block span.
+priv fn landmark_corner(
+    data:VanillaPipelineData,mut scratch:VanillaChunkScratch,at:xb_math.ChunkPos,rot:Rotation,
+) -> xb_math.BlockPos {
+    let x=at.x*16+7
+    let z=at.z*16+7
+    let (dx,_,dz)=rot.rotate_pos(5,0,5)
+    let survey=VillageSurvey {}
+    let y=data.rs.min_y+data.rs.height
+    for bx in [x,x+dx] {
+        for bz in [z,z+dz] {
+            let floor=village_height(data,mut scratch.noise_scratch,mut survey,bx,bz)-1
+            if floor<y { y=floor }
+        }
+    }
+    xb_math.BlockPos.new(x,y,z)
+}
+
+priv fn manor_layout(
+    data:VanillaPipelineData,mut scratch:VanillaChunkScratch,at:xb_math.ChunkPos,k:u64,
+) -> Option<ScatterLayout> {
+    let lib=data.feature_pack.scattered
+    let rng=xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
+    rng.set_large_feature_seed(data.structure_state.level_seed,at.x,at.z)
+    let turn=Rotation.random(mut rng)
+    let origin=landmark_corner(data,mut scratch,at,turn)
+    if origin.y<60 { return .None }
+    let biome = scratch.biome_source.get_noise_biome_name(origin.x>>2,origin.y>>2,origin.z>>2,data.rs)
+    if !lib.variants[k].biomes.contains(biome) { return .None }
+    let ground=manor_base(mut rng)
+    let second=ManorFloor { tile:ground.tile.clone() }
+    manor_partition(mut ground,mut rng)
+    manor_partition(mut second,mut rng)
+    for z in [4i32,5] {
+        let j=manor_index(8,z).to_u64()
+        ground.room[j]=MH_HALL
+        second.room[j]=MH_HALL
+    }
+    let attic=manor_attic(mut second,mut rng)
+    let plan=ManorPlan { origin,turn }
+    manor_stamp(mut plan,lib,"entrance",-9,0,0,0,0)
+    manor_perimeter(mut plan,lib,ground,0)
+    manor_perimeter(mut plan,lib,second,8)
+    manor_perimeter(mut plan,lib,attic,19)
+    manor_roof(mut plan,lib,ground,attic,16)
+    manor_roof(mut plan,lib,attic,ManorFloor {},27)
+    manor_furnish(mut plan,lib,ground,0,mut rng)
+    manor_furnish(mut plan,lib,second,8,mut rng)
+    manor_furnish(mut plan,lib,attic,19,mut rng)
+    .Some(ScatterLayout { kind:k, center:origin, pieces:move plan.parts })
+}

@@ -1,0 +1,134 @@
+// The local palette is a permutation of protocol 779 state IDs. Only the
+// positions exchanged to preserve old material indices need a translation.
+@inline
+priv fn translate_state(id: u16, exceptions: [u16]) -> u16 {
+    let page = id.to_u64() / 64
+    let bit: u64 = 1 << (id.to_u64() % 64)
+    let mask = STATE_EXCEPTIONS[page]
+    if mask & bit == 0 { return id }
+    exceptions[STATE_OFFSETS[page].to_u64() + (mask & (bit - 1)).popcount()]
+}
+
+pub fn raw_state(id: u16) -> u32 { translate_state(id, WIRE_EXCEPTIONS).to_u32() }
+
+pub fn local_state(raw: u32) -> Option<u16> {
+    if raw.to_u64() >= STATE_COUNT { return .None }
+    .Some(translate_state(raw.to_u16(), LOCAL_EXCEPTIONS))
+}
+
+// Traits are intentionally in local order. The light flood can read them
+// with two fixed-width loads, without ever computing a wire identifier.
+@inline
+pub fn state_traits(id: u16) -> u16 {
+    let n = id.to_u64()
+    TRAIT_WORDS[TRAIT_PAGES[n / 32].to_u64() + (n % 32)]
+}
+
+pub fn state_block(id: u16) -> u32 {
+    let raw = raw_state(id)
+    let page = (raw / 32).to_u64()
+    let bit: u32 = 1 << (raw % 32)
+    let changes = BLOCK_STEPS[page] & (bit | (bit - 1))
+    BLOCK_PAGES[page].to_u32() + changes.popcount()
+}
+
+pub fn state_item(id: u16) -> u32 { BLOCK_ITEMS[state_block(id).to_u64()].to_u32() }
+
+pub fn state_fluid(id: u16) -> u8 {
+    if state_traits(id) & 256 == 0 { 0 }
+    else if state_block(id) == LAVA_BLOCK_ID { 2 }
+    else { 1 }
+}
+
+pub fn item_state(item: u32) -> Option<u16> {
+    if item.to_u64() >= ITEM_STATES.len() { return .None }
+    let value = ITEM_STATES[item.to_u64()]
+    if value == 65535 { .None } else { .Some(value) }
+}
+
+pub fn default_state(block: u32) -> Option<u16> {
+    if block.to_u64() >= BLOCK_DEFAULTS.len() { return .None }
+    .Some(BLOCK_DEFAULTS[block.to_u64()])
+}
+
+pub fn state_name(id: u16) -> str { BLOCK_NAMES[state_block(id).to_u64()].clone() }
+
+priv fn lookup_block(name: str) -> Option<u16> {
+    let low: u64 = 0
+    let high = BLOCK_NAME_ORDER.len()
+    while low < high {
+        let mid = (low + high) / 2
+        let block = BLOCK_NAME_ORDER[mid].to_u64()
+        match std.bytes.cmp(BLOCK_NAMES[block], name) {
+            .Less => low = mid + 1
+            .Equal => return default_state(block.to_u32())
+            .Greater => high = mid
+        }
+    }
+    .None
+}
+
+priv fn property_index(block: u64, key: str) -> Option<u64> {
+    let start = FIELD_OFFSETS[block].to_u64()
+    for i in start..start + FIELD_COUNTS[block].to_u64() {
+        if STATE_FIELDS[i].0 == key { return .Some(i) }
+    }
+    .None
+}
+
+// Each state of a block occupies one position in the Cartesian product of
+// its properties. The generator checks all transitions against setValue().
+priv fn field_ordinal(id: u16, block: u64, field: u64) -> u64 {
+    let raw = raw_state(id).to_u64()
+    let (_, stride, _, count) = STATE_FIELDS[field]
+    ((raw - BLOCK_FIRST[block].to_u64()) / stride.to_u64()) % count.to_u64()
+}
+
+priv fn change_field(id: u16, block: u64, field: u64, value: str) -> Option<u16> {
+    let (_, step, first, count) = STATE_FIELDS[field]
+    for i in 0..count.to_u64() {
+        if FIELD_VALUES[first.to_u64() + i] == value {
+            let old = field_ordinal(id, block, field)
+            let base = raw_state(id) - old.to_u32() * step.to_u32()
+            return local_state(base + i.to_u32() * step.to_u32())
+        }
+    }
+    .None
+}
+
+pub fn state_property(id: u16, key: str) -> Option<str> {
+    let block = state_block(id).to_u64()
+    let .Some(field) = property_index(block, key) else { return .None }
+    let first = STATE_FIELDS[field].2.to_u64()
+    .Some(FIELD_VALUES[first + field_ordinal(id, block, field)].clone())
+}
+
+pub fn with_property(id: u16, key: str, value: str) -> Option<u16> {
+    let block = state_block(id).to_u64()
+    let .Some(field) = property_index(block, key) else { return .None }
+    change_field(id, block, field, value)
+}
+
+/// Accept short or minecraft-prefixed names with optional property overrides.
+pub fn named_state(name: str) -> Option<u16> {
+    let start: u64 = if name.starts_with("minecraft:") { 10 } else { 0 }
+    let end = name.find("[") ?? name.len()
+    if end <= start { return .None }
+    let .Some(id) = lookup_block(name[start..end]) else { return .None }
+    if end == name.len() { return .Some(id) }
+    if !name.ends_with("]") || end + 2 >= name.len() || name.len() > 512 { return .None }
+    let block = state_block(id).to_u64()
+    let seen: u32 = 0
+    let assignments = name[end + 1..name.len() - 1].clone()
+    for pair in assignments.split(",") {
+        let eq = pair.find("=") ?? pair.len()
+        if eq == 0 || eq + 1 >= pair.len() { return .None }
+        let .Some(field) = property_index(block, pair[..eq]) else { return .None }
+        let bit: u32 = 1 << (field - FIELD_OFFSETS[block].to_u64()).to_u32()
+        if seen & bit != 0 { return .None }
+        seen |= bit
+        let .Some(next) = change_field(id, block, field, pair[eq + 1..]) else { return .None }
+        id = next
+    }
+    .Some(id)
+}

@@ -1,0 +1,163 @@
+/// Portal work is requested on the tick thread. The same bounded workers
+/// as ordinary travel produce the terrain, including saved chunks.
+namespace xb_server
+
+@derive(Copy)
+priv struct DoorLoad {
+    source: xb_math.BlockPos,
+    from_code: u8,
+    kind: u8,
+    target: u8,
+    min: xb_math.ChunkPos,
+    max: xb_math.ChunkPos,
+    deadline: u64,
+    frame: Option<xb_math.BlockPos> = .None,
+}
+
+priv struct DoorQueue {
+    waiting: Map<u64, DoorLoad> = Map.new(),
+    pending: Set<S10DimKey> = Set.new(),
+    next: u8 = 1,
+    yield_view: bool = false,
+}
+
+priv fn door_async(srv: ServerState, code: u8) -> bool {
+    srv.stage9.async_gen_active && (code == 0 || dim_uses_dataset(srv, code))
+}
+
+priv fn door_pin(
+    mut srv: ServerState, code: u8, pos: xb_math.ChunkPos, expiry: u64,
+) {
+    let key = S10DimKey { dim: code, pos: pos.pack_long() }
+    let previous = srv.stage10.portal_tickets.lookup(key) ?? 0u64
+    srv.stage10.portal_tickets.insert(key, std.num.max(previous, expiry))
+    if !dim_has_chunk(srv, code, pos) {
+        let _ = srv.stage10.doorways.pending.insert(key)
+    }
+}
+
+priv fn door_ready(srv: ServerState, job: DoorLoad) -> bool {
+    if job.frame is .Some(p) {
+        for cp in frame_neighbors(srv, job.target, p) {
+            if !dim_has_chunk(srv, job.target, cp) { return false }
+        }
+    }
+    for x in job.min.x..=job.max.x {
+        for z in job.min.z..=job.max.z {
+            if !dim_has_chunk(srv, job.target, xb_math.ChunkPos.new(x, z)) { return false }
+        }
+    }
+    true
+}
+
+// Wait for the requested footprint, including chunks straddled by a frame.
+// Include the nearest known exit even when the wider search crosses
+// unloaded columns. Validate against actual blocks after the load.
+priv fn door_prepare(
+    mut srv: ServerState, cid: u64, pos: xb_math.BlockPos, code: u8, kind: u8,
+) -> bool {
+    if !srv.stage9.async_gen_active { return true }
+    let .Some(s) = srv.sessions.get_view(cid) else { return false }
+    let target: u8 = 0
+    let x = 0i32
+    let z = 0i32
+    let left = 0i32
+    let right = 0i32
+    if kind == 1u8 {
+        target = if code == 1 { 0u8 } else { 1u8 }
+        let (tx, tz) = xb_survival.scale_nether_coords_at_tick(s.x, s.z,
+            dim_of_code(code), dim_of_code(target), srv.stage7.world_border, srv.tick)
+        x = floor_to_i32(tx)
+        z = floor_to_i32(tz)
+        left = 17
+        right = 18
+    } else if kind == 3u8 {
+        target = 2
+        x = if s.x >= 0.0 { 1000 } else { -1000 }
+        z = if s.z >= 0.0 { 1000 } else { -1000 }
+        left = 2
+        right = 2
+    } else if kind == 2 && code == 0 {
+        target = 2
+        x = xb_survival.END_PLATFORM_X
+        z = xb_survival.END_PLATFORM_Z
+        left = 2
+        right = 2
+    } else if kind == 2 && code == 2 {
+        x = floor_to_i32(srv.spawn_x)
+        z = floor_to_i32(srv.spawn_z)
+    } else {
+        return true
+    }
+    if !door_async(srv, target) { return true }
+    let frame: Option<xb_math.BlockPos> = if kind == 1u8 {
+        frame_nearest(srv, target, xb_math.BlockPos.new(x, floor_to_i32(s.y), z))
+    } else { .None }
+    let job = DoorLoad {
+        frame,
+        source: pos, from_code: code, kind, target,
+        min: xb_math.ChunkPos.new((x - left) >> 4, (z - left) >> 4),
+        max: xb_math.ChunkPos.new((x + right) >> 4, (z + right) >> 4),
+        deadline: srv.tick + 240,
+    }
+    if frame is .Some(p) {
+        let hint = frame_neighbors(srv, target, p)
+        for cp in hint { door_pin(mut srv, target, cp, srv.tick + 300) }
+    }
+    for cx in job.min.x..=job.max.x {
+        for cz in job.min.z..=job.max.z {
+            door_pin(mut srv, target, xb_math.ChunkPos.new(cx, cz), srv.tick + 300)
+        }
+    }
+    if door_ready(srv, job) { return true }
+    srv.stage10.doorways.waiting.insert(cid, job)
+    false
+}
+
+priv fn door_continue(
+    mut srv: ServerState, cid: u64, pos: xb_math.BlockPos, code: u8, kind: u8, eid: u32,
+) -> bool {
+    let .Some(job) = srv.stage10.doorways.waiting.lookup(cid) else { return false }
+    if job.source != pos || job.kind != kind || job.from_code != code || srv.tick >= job.deadline {
+        let _ = srv.stage10.doorways.waiting.remove(cid)
+        srv.stage10.portal_tracker.reset_entity(eid)
+        return false
+    }
+    if !door_ready(srv, job) && door_async(srv, job.target) { return false }
+    let _ = srv.stage10.doorways.waiting.remove(cid)
+    true
+}
+
+// End portal contact takes effect on the first tick. Ignore position
+// updates until the platform is ready, even if gravity would carry the
+// player through an unsupported portal. Nether warmup remains cancellable.
+priv fn door_hold_movement(srv: ServerState, cid: u64) -> bool {
+    let .Some(job) = srv.stage10.doorways.waiting.lookup(cid) else { return false }
+    job.kind == 2u8 && srv.tick < job.deadline
+}
+
+priv fn door_clear_ready(mut srv: ServerState) {
+    if srv.stage10.doorways.pending.is_empty() { return }
+    let gone: Vec<S10DimKey> = []
+    for item in srv.stage10.doorways.pending.items_view() {
+        let pos = xb_math.ChunkPos.unpack_long(item.pos)
+        if dim_has_chunk(srv, item.dim, pos) || !door_async(srv, item.dim)
+            || !s10_dim_chunk_ticketed(srv, dim_of_code(item.dim), item.pos) {
+            gone.push(item)
+        }
+    }
+    for item in gone { let _ = srv.stage10.doorways.pending.remove(item) }
+}
+
+priv fn door_batch(srv: ServerState, code: u8, limit: u64) -> Vec<xb_math.ChunkPos> {
+    let positions: Vec<xb_math.ChunkPos> = []
+    for item in srv.stage10.doorways.pending.items_view() {
+        if item.dim != code || srv.stage9.secondary.pending_keys.contains(item) { continue }
+        if code == 0 && srv.stage9.in_flight_gen_set.contains(item.pos) { continue }
+        let pos = xb_math.ChunkPos.unpack_long(item.pos)
+        if dim_has_chunk(srv, code, pos) || !s10_dim_chunk_ticketed(srv, dim_of_code(code), item.pos) { continue }
+        positions.push(pos)
+        if positions.len() == limit { break }
+    }
+    positions
+}

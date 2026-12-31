@@ -1,0 +1,101 @@
+// Paired chests retain one ordinary 27-slot record per physical block.
+// The right-hand state comes first in the screen, whichever side opened it.
+priv fn chest_kind(id: u16) -> bool {
+    if state_traits(id) & 32768 == 0 { return false }
+    let name: view str = BLOCK_NAMES[state_block(id).to_u64()]
+    name == "chest" || name == "trapped_chest" || name.ends_with("copper_chest")
+}
+
+priv fn chest_side(id: u16, left: bool) -> u32 {
+    let facing = horizontal_facing(id)
+    let clockwise = [5u32, 4, 2, 3][facing.to_u64() - 2]
+    if left { clockwise } else { clockwise ^ 1 }
+}
+
+priv fn chest_neighbor(at: Block, id: u16) -> Option<Block> {
+    if !chest_kind(id) { return .None }
+    match state_property(id, "type") {
+        .Some("left") => .Some(offset(at, chest_side(id, true)))
+        .Some("right") => .Some(offset(at, chest_side(id, false)))
+        _ => .None
+    }
+}
+
+priv fn matching_chest(at: Block, id: u16, other: Block, there: u16) -> bool {
+    state_block(id) == state_block(there) && horizontal_facing(id) == horizontal_facing(there) &&
+        chest_neighbor(at, id) == .Some(other) && chest_neighbor(other, there) == .Some(at)
+}
+
+// Crouching keeps a chest single unless the player clicked the side of a
+// matching unpaired chest. In that case use the clicked chest's facing.
+priv fn planned_chest(w: World, p: Peer, target: Block, value: u16, forced: Option<Block>) -> u16 {
+    if !chest_kind(value) || state_property(value, "type") != .Some("single") { return value }
+    let base = value
+    if forced is .Some(clicked) {
+        let id = block_at(clicked, w)
+        if state_block(id) != state_block(value) { return value }
+        let .Some(facing) = state_property(id, "facing") else { return value }
+        base = with_property(base, "facing", facing) ?? base
+    }
+    for left in [true, false] {
+        let other = offset(target, chest_side(base, left))
+        if forced.is_some() && forced != .Some(other) { continue }
+        if !p.view.seen.contains(block_chunk(other)) { continue }
+        let there = block_at(other, w)
+        if state_block(there) == state_block(base) && horizontal_facing(there) == horizontal_facing(base) &&
+            state_property(there, "type") == .Some("single") {
+            return with_property(base, "type", if left { "left" } else { "right" }) ?? value
+        }
+    }
+    value
+}
+
+// Only change a partner's type. Its block identity and tile stay intact.
+// Write it first so a rejected second edit can restore it without ever
+// discarding the target's original inventory.
+priv fn edit_chest(mut peers: Vec<Peer>, i: u64, mut w: World, at: Block, value: u16) -> bool {
+    let old = block_at(at, w)
+    if old == value || !in_bounds(at) || protected_floor(at) || edit_limit(w, at) { return false }
+    let partner: Option<Block> = .None
+    let before: u16 = 0
+    let after: u16 = 0
+    if chest_neighbor(at, old) is .Some(other) {
+        if !w.chunks.contains(block_chunk(other)) || !peers[i].view.seen.contains(block_chunk(other)) {
+            return false
+        }
+        let there = block_at(other, w)
+        if matching_chest(at, old, other, there) {
+            partner = .Some(other)
+            before = there
+            after = with_property(there, "type", "single") ?? there
+        }
+    }
+    if chest_neighbor(at, value) is .Some(other) {
+        if partner.is_some() && partner != .Some(other) { return false }
+        if !peers[i].view.seen.contains(block_chunk(other)) { return false }
+        let there = block_at(other, w)
+        if partner.is_none() && state_property(there, "type") != .Some("single") { return false }
+        let part = if state_property(value, "type") == .Some("left") { "right" } else { "left" }
+        let .Some(next) = with_property(there, "type", part) else { return false }
+        if !matching_chest(at, value, other, next) { return false }
+        partner = .Some(other)
+        before = there
+        after = next
+    }
+    if partner is .Some(other) && before != after {
+        if protected_floor(other) || !set_block(mut w, other, after) { return false }
+    }
+    if !set_block(mut w, at, value) {
+        if partner is .Some(other) && before != after { assert set_block(mut w, other, before) }
+        return false
+    }
+    report_change(mut peers, at, value)
+    if partner is .Some(other) && before != after {
+        report_change(mut peers, other, after)
+        refresh_links(mut peers, mut w, other)
+        support_changed(mut w, other)
+    }
+    refresh_links(mut peers, mut w, at)
+    support_changed(mut w, at)
+    true
+}

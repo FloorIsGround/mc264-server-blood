@@ -1,0 +1,165 @@
+/// Sparse frame locations survive chunk eviction. A record can request an
+/// existing column but cannot authorize a transfer without a live block check.
+namespace xb_server
+
+priv const FRAME_DATA: str = "data/bam/nether_frames.dat"
+
+// Keep writing the original index for an existing world so a rollback
+// sees the same frame positions. New worlds use the BAM namespace.
+priv const LEGACY_FRAME_DATA: str = "data/bloody_arm_mc/nether_frames.dat"
+
+priv struct FrameIndex {
+    legacy_path: bool = false,
+    by_chunk: Map<S10DimKey, Set<i64>> = Map.new(),
+    changed: bool = false,
+}
+
+priv fn frame_key(code: u8, cp: xb_math.ChunkPos) -> S10DimKey {
+    S10DimKey { dim: code, pos: cp.pack_long() }
+}
+
+priv fn frame_record(mut index: FrameIndex, code: u8, pos: xb_math.BlockPos, exists: bool) {
+    if code > 1u8 { return }
+    let key = frame_key(code, pos.chunk_pos())
+    let packed = pos.pack_long()
+    let cells = index.by_chunk.remove(key) ?? Set.new<i64>()
+    if cells.contains(packed) != exists {
+        if exists { let _ = cells.insert(packed) } else { let _ = cells.remove(packed) }
+        index.changed = true
+    }
+    if !cells.is_empty() { index.by_chunk.insert(key, move cells) }
+}
+
+priv fn frame_save(mut index: FrameIndex, root: str) -> Result<(), str> needs { std.sys.Fs } {
+    if !index.changed { return .Ok(()) }
+    let data = xb_nbt.NbtCompound.new()
+    let over: Vec<i64> = []
+    let under: Vec<i64> = []
+    for key in index.by_chunk.keys_view() {
+        let .Some(cells) = index.by_chunk.get_view(key) else { continue }
+        for id in cells.items_view() {
+            if key.dim == 0 { over.push(id) } else { under.push(id) }
+        }
+    }
+    over.sort()
+    under.sort()
+    data.put_long_array("overworld", move over)
+    data.put_long_array("nether", move under)
+    let file = if index.legacy_path { LEGACY_FRAME_DATA } else { FRAME_DATA }
+    xb_anvil.write_saved_data(root, file, move data, PB_DATA_VERSION) catch {
+        err => return .Err("failed to save portal positions: ${std.text.show(err)}"),
+    }
+    index.changed = false
+    .Ok(())
+}
+
+priv fn frame_restore(mut index: FrameIndex, root: str) needs { std.sys.Fs } {
+    let current = std.sys.Fs.exists(std.path.join(root, FRAME_DATA)) ?? true
+    index.legacy_path = !current && (std.sys.Fs.exists(std.path.join(root, LEGACY_FRAME_DATA)) ?? false)
+    let file = if index.legacy_path { LEGACY_FRAME_DATA } else { FRAME_DATA }
+    let .Some(data) = xb_anvil.read_saved_data(root, file) else { return }
+    for (code, name) in [(0u8, "overworld"), (1u8, "nether")] {
+        let .Some(cells) = data.get_long_array(name) else { continue }
+        for id in cells {
+            let p = xb_math.BlockPos.unpack_long(id)
+            if p.x < -29999984 || p.x > 29999984 || p.z < -29999984 || p.z > 29999984 { continue }
+            if p.y < -64 || p.y >= 320 { continue }
+            frame_record(mut index, code, p, true)
+        }
+    }
+    index.changed = false
+}
+
+priv fn frame_section_possible(stage: Stage10State, section: xb_world_core.ChunkSection) -> bool {
+    if section.has_only_air() { return false }
+    let n = section.blocks.palette_len()
+    if n == 0 { return true }
+    for i in 0..n {
+        if section.blocks.palette_entry(i) is .Some(state) && is_nether_portal(stage, state) { return true }
+    }
+    false
+}
+
+priv fn frame_column(srv: ServerState, code: u8, pos: xb_math.ChunkPos) -> Option<view xb_world_core.ChunkColumn> {
+    if code == srv.active_dim { return srv.world.get_chunk_view(pos) }
+    if code == 1 || (code == 0 && srv.active_dim == 1) { return srv.stage10.nether_world.get_chunk_view(pos) }
+    srv.stage10.end_world.get_chunk_view(pos)
+}
+
+priv fn frame_scan(srv: ServerState, code: u8, cp: xb_math.ChunkPos) -> Set<i64> {
+    let found: Set<i64> = Set.new()
+    let .Some(col) = frame_column(srv, code, cp) else { return found }
+    for i in 0..col.sections.len() {
+        let section = col.sections[i]
+        if !frame_section_possible(srv.stage10, section) { continue }
+        for n in 0..4096u64 {
+            if !is_nether_portal(srv.stage10, section.blocks.get_at(n)) { continue }
+            let x = (cp.x << 4) + (n & 15).to_i32()
+            let z = (cp.z << 4) + ((n >> 4) & 15).to_i32()
+            let y = col.min_y + 16 * i.to_i32() + (n >> 8).to_i32()
+            let _ = found.insert(xb_math.BlockPos.new(x, y, z).pack_long())
+        }
+    }
+    found
+}
+
+priv fn frame_rescan(mut srv: ServerState, code: u8, cp: xb_math.ChunkPos) {
+    if code > 1u8 || !dim_has_chunk(srv, code, cp) { return }
+    let key = frame_key(code, cp)
+    let found = frame_scan(srv, code, cp)
+    if found.is_empty() {
+        if srv.stage10.frames.by_chunk.remove(key).is_some() { srv.stage10.frames.changed = true }
+        return
+    }
+    if srv.stage10.frames.by_chunk.get_view(key) is .Some(prev) && prev.len() == found.len() {
+        let same = true
+        for id in found.items_view() {
+            if !prev.contains(id) { same = false; break }
+        }
+        if same { return }
+    }
+    srv.stage10.frames.by_chunk.insert(key, move found)
+    srv.stage10.frames.changed = true
+}
+
+// A bounded square of index lookups avoids generating all 289 chunks in
+// a full Overworld search. The short side of the destination stays local.
+priv fn frame_nearest(srv: ServerState, code: u8, origin: xb_math.BlockPos) -> Option<xb_math.BlockPos> {
+    let radius = if code == 1 { xb_survival.NETHER_PORTAL_SEARCH_RADIUS_NETHER } else { xb_survival.NETHER_PORTAL_SEARCH_RADIUS_OVERWORLD }
+    let selected: Option<xb_math.BlockPos> = .None
+    let best = std.i64.MAX
+    let level = std.i32.MAX
+    if srv.stage10.frames.by_chunk.is_empty() { return .None }
+    for x in ((origin.x-radius) >> 4)..=((origin.x+radius) >> 4) {
+        for z in ((origin.z-radius) >> 4)..=((origin.z+radius) >> 4) {
+            let cp = xb_math.ChunkPos.new(x, z)
+            let .Some(cells) = srv.stage10.frames.by_chunk.get_view(frame_key(code, cp)) else { continue }
+            for id in cells.items_view() {
+                let p = xb_math.BlockPos.unpack_long(id)
+                if (p.x - origin.x).abs() > radius || (p.z - origin.z).abs() > radius { continue }
+                let dist = gate_distance(origin, p)
+                if dist > best || (dist == best && p.y >= level) { continue }
+                if !srv.stage7.world_border.is_inside(srv.tick, p.x.to_f64(), p.z.to_f64()) { continue }
+                if dim_has_chunk(srv, code, cp) && !is_nether_portal(srv.stage10, dim_get_block(srv, code, p)) { continue }
+                best = dist
+                level = p.y
+                selected = .Some(p)
+            }
+        }
+    }
+    selected
+}
+
+// Only adjacent chunks containing portal records can extend a frame.
+// Retain these as well if it straddles an edge of the selected column.
+priv fn frame_neighbors(srv: ServerState, code: u8, p: xb_math.BlockPos) -> Vec<xb_math.ChunkPos> {
+    let columns: Vec<xb_math.ChunkPos> = []
+    for x in ((p.x - 20) >> 4)..=((p.x + 20) >> 4) {
+        for z in ((p.z - 20) >> 4)..=((p.z + 20) >> 4) {
+            if x != (p.x >> 4) && z != (p.z >> 4) { continue }
+            let cp = xb_math.ChunkPos.new(x, z)
+            if srv.stage10.frames.by_chunk.contains(frame_key(code, cp)) { columns.push(cp) }
+        }
+    }
+    columns
+}

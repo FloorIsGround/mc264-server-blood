@@ -1,0 +1,42 @@
+namespace xb_server
+
+test "frozen server frames replenish terrain credit once without stepping simulation" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let player = chunk_pacing_join(mut srv, hub, "Timer")
+        let _ = chunk_pacing_drain(hub, player)
+        srv.stage7.tick_ctrl.apply(.Freeze)
+        let time = srv.tick
+        let server_frame = chunk_batch_clock(srv)
+        for i in 0..10u64 {
+            chunk_pacing_send_ack(hub, player, 4.0f32)
+            step_tick(mut srv, .Some(0u64))
+            let _ = chunk_pacing_drain(hub, player)
+            assert time == srv.tick && chunk_batch_clock(srv) == server_frame + i + 1
+            chunk_batch_advance_for_tick(mut srv, player.raw, true)
+            let amount = chunk_send_budget(srv, player.raw)
+            assert amount >= 4 && amount <= 8
+            chunk_batch_on_sent(mut srv, player.raw, amount)
+            for _ in 0..3 { chunk_batch_advance_for_tick(mut srv, player.raw, true) }
+            assert chunk_send_budget(srv, player.raw) == 0
+        }
+        srv.stage7.tick_ctrl.apply(.Step(1))
+        step_tick(mut srv, .Some(0u64))
+        assert srv.tick == time + 1 && chunk_batch_clock(srv) == server_frame + 11
+        step_tick(mut srv, .Some(0u64))
+        assert srv.tick == time + 1 && chunk_batch_clock(srv) == server_frame + 12
+        xb_net.client_close(hub, player)
+        step_tick(mut srv, .Some(0u64))
+        assert srv.tickets.total_tickets() == 0 && srv.world.chunk_count() > 0
+        for _ in 0..(UNLOAD_GRACE_TICKS + 2) { step_tick(mut srv, .Some(0u64)) }
+        assert srv.tick == time + 1
+        assert srv.world.chunk_count() == 0 && srv.light.loaded_chunk_count() == 0
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

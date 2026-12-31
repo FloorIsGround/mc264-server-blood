@@ -1,0 +1,265 @@
+priv fn fluid_put(mut w: World, at: Block, value: u16) {
+    assert set_block(mut w, at, value)
+    support_changed(mut w, at)
+}
+
+priv fn settle_fluids(mut w: World, steps: u64) {
+    let peers: Vec<Peer> = []
+    for _ in 0..steps {
+        if !fluids_pending(w) { break }
+        tick_fluids(mut w, mut peers)
+    }
+    assert !fluids_pending(w)
+    assert w.fluids.water.order.is_empty() && w.fluids.lava.order.is_empty()
+    assert w.fluids.water.seen.is_empty() && w.fluids.lava.seen.is_empty()
+    assert w.fluids.remaining == 0
+}
+
+priv const POUR: Block = Block { x: 8, y: 65, z: 8 }
+
+test "fluid level encoding is exact and excludes waterlogged states" {
+    for level in 0..16 {
+        let water = support_id("water[level=$level]")
+        let lava = support_id("lava[level=$level]")
+        assert pure_fluid(water) == 1 && pure_fluid(lava) == 2
+        assert flow_id(1, level.to_u32()) == water && flow_id(2, level.to_u32()) == lava
+        assert flow_level(water, 1) == level.to_u32() && flow_level(lava, 2) == level.to_u32()
+        assert after_break(water) == 0 && after_break(lava) == 0
+    }
+    let slab = support_id("oak_slab[waterlogged=true]")
+    assert pure_fluid(slab) == 0 && after_break(slab) == WATER.to_u16()
+}
+
+test "water and lava spread by distance and retract after source removal" {
+    for kind in [1u8, 2] {
+        let w = entity_world()
+        let peers: Vec<Peer> = []
+        let source = flow_id(kind, 0)
+        fluid_put(mut w, POUR, source)
+        for _ in 0..50 { support_changed(mut w, POUR) }
+        assert (w.fluids.columns.get(ORIGIN) ?? 0) == 1
+        let delay: u64 = if kind == 1 { 5 } else { 30 }
+        for _ in 0..delay - 1 { tick_fluids(mut w, mut peers) }
+        assert w.memory_edits == 1
+        tick_fluids(mut w, mut peers)
+        assert w.memory_edits == 5
+        settle_fluids(mut w, 1200)
+        let radius = if kind == 1 { 7i32 } else { 3i32 }
+        for z in 0..16 {
+            for x in 0..16 {
+                let distance = (x.to_i32() - POUR.x).abs() + (z.to_i32() - POUR.z).abs()
+                let value = block_at(Block { x: x.to_i32(), y: 65, z: z.to_i32() }, w)
+                if distance <= radius { assert value == flow_id(kind, distance.to_u32() * horizontal_loss(kind)) }
+                else { assert value == 0 }
+            }
+        }
+        assert w.memory_edits == (if kind == 1 { 113 } else { 25 })
+        assert w.fluids.skipped == 0 && w.age == 0
+        fluid_put(mut w, POUR, 0)
+        settle_fluids(mut w, 1800)
+        assert w.memory_edits == 0 && w.age == 0
+    }
+}
+
+test "an elevated source spills after the first drop, restores depth and drains" {
+    let w = entity_world()
+    let top = Block { x: 8, y: 68, z: 8 }
+    fluid_put(mut w, top, WATER.to_u16())
+    settle_fluids(mut w, 1800)
+    for y in 65..68 {
+        let p = Block { x: 8, y: y.to_i32(), z: 8 }
+        assert block_at(p, w) == flow_id(1, 8)
+        assert block_at(offset(p, 5), w) == flow_id(1, 8)
+    }
+    assert block_at(offset(top, 5), w) == flow_id(1, 1)
+    assert block_at(offset(offset(POUR, 5), 5), w) == flow_id(1, 1)
+    assert w.memory_edits == 158
+    fluid_put(mut w, top, 0)
+    settle_fluids(mut w, 1800)
+    assert w.memory_edits == 0 && w.age == 0
+}
+
+test "contact solidifies edited lava and preserves the water source" {
+    let w = entity_world()
+    let east = offset(POUR, 5)
+    fluid_put(mut w, POUR, LAVA.to_u16())
+    fluid_put(mut w, east, WATER.to_u16())
+    settle_fluids(mut w, 1800)
+    assert block_at(POUR, w) == OBSIDIAN.to_u16()
+    assert block_at(east, w) == WATER.to_u16()
+    fluid_put(mut w, east, 0)
+    settle_fluids(mut w, 1800)
+    assert w.memory_edits == 1
+}
+
+test "natural sources stay inert and nearby builds survive edited flow" {
+    let w = entity_world()
+    let west = offset(POUR, 4)
+    let east = offset(POUR, 5)
+    let south = offset(POUR, 3)
+    let north = offset(POUR, 2)
+    w.chunks.with_value_mut(0) { mut c => compact_put(mut c, local_cell(west.x, west.y, west.z), WATER) }
+    let wet = support_id("oak_slab[waterlogged=true]")
+    fluid_put(mut w, east, wet)
+    fluid_put(mut w, south, support_id("torch"))
+    fluid_put(mut w, north, support_id("barrel"))
+    support_changed(mut w, POUR)
+    assert !fluids_pending(w)
+    fluid_put(mut w, POUR, WATER.to_u16())
+    settle_fluids(mut w, 100)
+    assert w.memory_edits == 4 && block_at(east, w) == wet
+    assert block_at(west, w) == WATER.to_u16() && block_at(south, w) == support_id("torch")
+    assert block_at(north, w) == support_id("barrel")
+    fluid_put(mut w, south, 0)
+    settle_fluids(mut w, 1800)
+    assert block_at(south, w) == flow_id(1, 1)
+    fluid_put(mut w, POUR, 0)
+    settle_fluids(mut w, 1800)
+    assert w.memory_edits == 2 && block_at(west, w) == WATER.to_u16()
+}
+
+test "changing ground redirects pressure and a surviving source feeds the pool" {
+    let w = entity_world()
+    let floor = offset(POUR, 0)
+    let bottom = offset(floor, 0)
+    let second = Block { x: 11, y: 65, z: 8 }
+    fluid_put(mut w, POUR, WATER.to_u16())
+    settle_fluids(mut w, 1800)
+    fluid_put(mut w, bottom, 1)
+    for d in 2..6 { fluid_put(mut w, offset(bottom, d.to_u32()), 1) }
+    fluid_put(mut w, floor, 0)
+    // A source continues to feed the surface as well as the lined shaft.
+    settle_fluids(mut w, 1800)
+    assert block_at(floor, w) == flow_id(1, 8)
+    assert block_at(offset(POUR, 5), w) == flow_id(1, 1)
+    fluid_put(mut w, floor, 1)
+    settle_fluids(mut w, 1800)
+    assert block_at(offset(POUR, 5), w) == flow_id(1, 1)
+    fluid_put(mut w, second, WATER.to_u16())
+    settle_fluids(mut w, 1800)
+    fluid_put(mut w, POUR, 0)
+    settle_fluids(mut w, 1800)
+    assert block_at(POUR, w) == flow_id(1, 3) && block_at(second, w) == WATER.to_u16()
+    fluid_put(mut w, second, 0)
+    settle_fluids(mut w, 1800)
+    assert w.memory_edits == 5
+}
+
+test "edge flows visit only loaded columns and stale tickets cannot revive replaced sources" {
+    let w = entity_world()
+    let edge = Block { x: 15, y: 65, z: 9 }
+    let east = offset(edge, 5)
+    let key = block_chunk(east)
+    fluid_put(mut w, edge, WATER.to_u16())
+    fluid_put(mut w, edge, 1)
+    settle_fluids(mut w, 100)
+    assert w.memory_edits == 1
+    fluid_put(mut w, edge, WATER.to_u16())
+    settle_fluids(mut w, 1800)
+    assert w.chunks.len() == 1 && w.loading.is_empty() && w.pending == 0
+    assert !w.chunks.contains(key) && block_at(east, w) == 0
+    // A later edit at the boundary wakes its existing source.
+    support_column(mut w, key)
+    let peers: Vec<Peer> = []
+    fluid_put(mut w, east, 1)
+    fluid_put(mut w, east, 0)
+    for _ in 0..5 { tick_fluids(mut w, mut peers) }
+    assert fluids_in_chunk(w, key)
+    assert block_at(east, w) == flow_id(1, 1)
+    assert block_at(offset(east, 0), w) == 0
+    settle_fluids(mut w, 5000)
+    assert block_at(offset(east, 0), w) == flow_id(1, 8)
+    assert !fluids_in_chunk(w, key)
+    fluid_put(mut w, edge, 0)
+    settle_fluids(mut w, 5000)
+    assert w.memory_edits == 0
+}
+
+test "flowing lava cools to cobblestone and reactions never entomb players" {
+    let w = entity_world()
+    let east = offset(POUR, 5)
+    let other = offset(east, 5)
+    fluid_put(mut w, POUR, LAVA.to_u16())
+    settle_fluids(mut w, 1800)
+    fluid_put(mut w, other, WATER.to_u16())
+    settle_fluids(mut w, 1800)
+    assert block_at(east, w) == COBBLESTONE.to_u16()
+    assert block_at(POUR, w) == LAVA.to_u16()
+    let occupied_world = entity_world()
+    let peers: Vec<Peer> = [entity_peer(1)]
+    peers[0].pose.x = 8.5
+    peers[0].pose.z = 8.5
+    fluid_put(mut occupied_world, POUR, LAVA.to_u16())
+    fluid_put(mut occupied_world, east, WATER.to_u16())
+    for _ in 0..200 { tick_fluids(mut occupied_world, mut peers) }
+    assert !fluids_pending(occupied_world) && block_at(POUR, occupied_world) == LAVA.to_u16()
+}
+
+test "queue length, column and write caps hold under repeated activity" {
+    let q = FluidQueue {}
+    for i in 0..600 {
+        let p = Block { x: (i % 16).to_i32(), y: (i / 16).to_i32(), z: 0 }
+        schedule_liquid(mut q, p, 1)
+        schedule_liquid(mut q, p, 2)
+    }
+    assert q.water.order.len() == FLUID_LANE_LIMIT && q.lava.order.len() == FLUID_LANE_LIMIT
+    assert q.skipped == 176
+    let columns = FluidQueue {}
+    for i in 0..40 { schedule_liquid(mut columns, Block { x: (16 * i).to_i32(), y: 75, z: 0 }, 1) }
+    assert columns.columns.len() == FLUID_COLUMNS && columns.skipped == 8
+    let w = entity_world()
+    let peers: Vec<Peer> = []
+    for x in [1i32, 4, 7, 10, 13] {
+        for z in [1i32, 4, 7, 10, 13] { fluid_put(mut w, Block { x, y: 65, z }, WATER.to_u16()) }
+    }
+    for _ in 0..200 {
+        let before = w.chunks.values_view()[0].version
+        tick_fluids(mut w, mut peers)
+        assert w.chunks.values_view()[0].version - before <= 16
+    }
+    assert !fluids_pending(w) && w.memory_edits == 256
+    let scarce = entity_world()
+    fluid_put(mut scarce, POUR, WATER.to_u16())
+    scarce.fluids.remaining = 3
+    settle_fluids(mut scarce, 50)
+    assert scarce.memory_edits == 4 && scarce.fluids.skipped > 0
+    fluid_put(mut scarce, POUR, 0)
+    settle_fluids(mut scarce, 50)
+    assert scarce.memory_edits == 0
+}
+
+test "release channel spill, falling neighbors and contact match the reference cells" {
+    let meta = WorldMeta { seed: 34, legacy: false }
+    let w = new_world(meta, "", 2)
+    for x in [-1i32, 0] {
+        for z in [-1i32, 0] {
+            let pos = ChunkPos { x, z }
+            w.chunks.insert(pos, create_column(meta, pos, []))
+        }
+    }
+    for z in [3i32, 5] {
+        for x in [-1i32, 0, 1] { fluid_put(mut w, Block { x, y: 65, z }, STONE.to_u16()) }
+    }
+    for x in [-2i32, 2] { fluid_put(mut w, Block { x, y: 65, z: 4 }, STONE.to_u16()) }
+    let source = Block { x: -1, y: 67, z: 4 }
+    let below = offset(source, 0)
+    let fall = offset(below, 0)
+    let next = offset(fall, 5)
+    let last = offset(next, 5)
+    let peers: Vec<Peer> = []
+    fluid_put(mut w, source, WATER.to_u16())
+    for _ in 0..5 { tick_fluids(mut w, mut peers) }
+    assert block_at(below, w) == flow_id(1, 8) && block_at(offset(source, 5), w) == 0
+    for _ in 0..5 { tick_fluids(mut w, mut peers) }
+    assert block_at(fall, w) == flow_id(1, 8) && block_at(offset(source, 5), w) == flow_id(1, 1)
+    for _ in 0..35 { tick_fluids(mut w, mut peers) }
+    assert block_at(next, w) == flow_id(1, 8)
+    assert block_at(last, w) == flow_id(1, 1)
+    fluid_put(mut w, last, LAVA.to_u16())
+    tick_fluids(mut w, mut peers)
+    assert block_at(last, w) == OBSIDIAN.to_u16()
+    fluid_put(mut w, source, 0)
+    for _ in 0..120 { tick_fluids(mut w, mut peers) }
+    assert block_at(below, w) == 0 && block_at(fall, w) == 0 && block_at(next, w) == 0
+    assert block_at(last, w) == OBSIDIAN.to_u16()
+}

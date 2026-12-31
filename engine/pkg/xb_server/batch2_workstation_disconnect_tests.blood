@@ -1,0 +1,121 @@
+namespace xb_server
+
+priv fn batch2_workstation_exit_case(kind: u8, close_first: bool) {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let cid = xb_net.client_connect(hub, "loopback")
+        process_io_once(mut srv, .Some(0u64))
+        let .Some(player) = srv.sessions.remove(cid.raw) else { assert false; return }
+        player.phase = .Play
+        player.loaded = true
+        player.name = "Worker"
+        player.vitals.gamemode = .Survival
+        player.x = 8.5
+        player.y = 65.0
+        player.z = 10.5
+        player.xp_level = 17
+        player.open_container_id = 1
+        player.open_container_kind = kind
+        player.inventory.cursor = xb_menu.ItemStack.new(xb_menu.FALLBACK_COAL, 6, 64)
+        srv.sessions.insert(cid.raw, move player)
+        let _ = srv.play_conns.insert(cid.raw)
+        srv.stage10.player_dims.insert(cid.raw, .Nether)
+
+        let chest = xb_menu.EnderChestContainer.new()
+        chest.slots[0] = xb_menu.ItemStack.new(xb_menu.FALLBACK_DIAMOND, 7, 64)
+        srv.ender_chests.insert(cid.raw, move chest)
+
+        let sword = xb_menu.FALLBACK_IRON_SWORD
+        let expected: u64 = 0
+        if kind == OPEN_CONT_ANVIL {
+            let an = xb_menu.AnvilSession.new()
+            an.left = xb_menu.ItemStack.new(sword, 1, 1)
+            an.right = xb_menu.ItemStack.new(xb_menu.FALLBACK_IRON_INGOT, 3, 64)
+            an.result = xb_menu.ItemStack.new(sword, 1, 1)
+            an.cost_levels = 4u32
+            srv.anvils.insert(cid.raw, move an)
+            expected = 10
+        } else if kind == OPEN_CONT_ENCHANT {
+            let es = xb_menu.EnchantingSession.new(5i64)
+            es.item = xb_menu.ItemStack.new(sword, 1, 1)
+            es.lapis = xb_menu.ItemStack.new(xb_menu.FALLBACK_LAPIS_LAZULI, 5, 64)
+            es.offers.push(xb_menu.EnchantOffer { level_cost: 3u32, clue_id: 0, clue_level: 1u8 })
+            srv.enchant_sessions.insert(cid.raw, move es)
+            expected = 12
+        } else if kind == OPEN_CONT_STONECUTTER {
+            let sc = xb_menu.StonecutterSession.new()
+            sc.input = xb_menu.ItemStack.new(xb_menu.FALLBACK_STONE, 4, 64)
+            sc.output = xb_menu.ItemStack.new(xb_menu.FALLBACK_STONE_SLAB, 2, 64)
+            srv.stonecutter_sessions.insert(cid.raw, move sc)
+            expected = 10
+        } else {
+            let gs = xb_menu.GrindstoneSession.new()
+            gs.top = xb_menu.ItemStack.new(sword, 1, 1)
+            gs.bottom = xb_menu.ItemStack.new(sword, 1, 1)
+            gs.output = xb_menu.ItemStack.new(sword, 1, 1)
+            srv.grindstone_sessions.insert(cid.raw, move gs)
+            expected = 8
+        }
+        if close_first {
+            ws_close(mut srv, cid)
+        }
+        xb_net.client_close(hub, cid)
+        process_io_once(mut srv, .Some(0u64))
+
+        assert !srv.anvils.contains(cid.raw) && !srv.enchant_sessions.contains(cid.raw)
+        assert !srv.stonecutter_sessions.contains(cid.raw) && !srv.grindstone_sessions.contains(cid.raw)
+        assert !srv.sessions.contains(cid.raw) && srv.departed_players.len() == 1
+        assert srv.ender_chests.get_view(cid.raw) is .Some(stored)
+            && stored.slots[0].item_id == xb_menu.FALLBACK_DIAMOND && stored.slots[0].count == 7u8
+        let departed = srv.departed_players[0]
+        assert departed.dim == .Nether && departed.session.xp_level == 17
+        assert xb_menu.is_empty(departed.session.inventory.cursor)
+        if close_first {
+            assert xb_menu.total_item_count(departed.session.inventory) == expected
+            assert srv.ground_stacks.is_empty()
+        } else {
+            assert xb_menu.total_item_count(departed.session.inventory) == 0u64
+            let drop_count = if kind == OPEN_CONT_STONECUTTER { 2u64 } else { 3u64 }
+            assert srv.ground_stacks.len() == drop_count
+            let drops: Map<u32, u64> = Map.new()
+            for eid in srv.ground_stacks.keys_view() {
+                let .Some(stack) = srv.ground_stacks.get_view(eid) else { assert false; return }
+                assert s8_entity_dim_u8(srv, eid) == 1u8
+                let before = drops.lookup(stack.item_id) ?? 0u64
+                drops.insert(stack.item_id, before + stack.count.to_u64())
+            }
+            assert (drops.lookup(xb_menu.FALLBACK_COAL) ?? 0u64) == 6u64
+            if kind == OPEN_CONT_ANVIL {
+                assert (drops.lookup(sword) ?? 0u64) == 1u64
+                assert (drops.lookup(xb_menu.FALLBACK_IRON_INGOT) ?? 0u64) == 3u64
+            } else if kind == OPEN_CONT_ENCHANT {
+                assert (drops.lookup(sword) ?? 0u64) == 1u64
+                assert (drops.lookup(xb_menu.FALLBACK_LAPIS_LAZULI) ?? 0u64) == 5u64
+            } else if kind == OPEN_CONT_STONECUTTER {
+                assert (drops.lookup(xb_menu.FALLBACK_STONE) ?? 0u64) == 4u64
+            } else {
+                assert (drops.lookup(sword) ?? 0u64) == 2u64
+            }
+            remove_session(mut srv, cid.raw)
+            assert srv.ground_stacks.len() == drop_count && srv.departed_players.len() == 1
+        }
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "BAM batch2 workstation EOF drops real inputs and cursor exactly once in the same dimension" {
+    batch2_workstation_exit_case(OPEN_CONT_ANVIL, false)
+    batch2_workstation_exit_case(OPEN_CONT_ENCHANT, false)
+    batch2_workstation_exit_case(OPEN_CONT_STONECUTTER, false)
+    batch2_workstation_exit_case(OPEN_CONT_GRINDSTONE, false)
+}
+
+test "BAM batch2 normal workstation close keeps real inputs and cursor in inventory" {
+    batch2_workstation_exit_case(OPEN_CONT_ANVIL, true)
+    batch2_workstation_exit_case(OPEN_CONT_ENCHANT, true)
+    batch2_workstation_exit_case(OPEN_CONT_STONECUTTER, true)
+    batch2_workstation_exit_case(OPEN_CONT_GRINDSTONE, true)
+}

@@ -1,0 +1,138 @@
+/// A surface rule and the finished biome palette need the same climate
+/// neighborhood. A miss samples only climate, never terrain or features.
+namespace xb_worldgen
+
+// 1,536 bytes per Overworld column, plus the small map and queue.
+priv const CLIMATE_LIMIT: u64 = 640
+priv const MIXED_BIOME: u8 = 255
+
+priv struct ClimateTile {
+    priv samples: Vec<u8>
+    priv primary: u32
+}
+
+priv fn surface_tile(
+    data: VanillaPipelineData, mut scratch: VanillaChunkScratch,
+    cache: view std.sync.Mutex<TerrainMemo>, cx: i32, cz: i32,
+) -> ClimateTile {
+    let key = xb_math.ChunkPos.new(cx, cz).pack_long()
+    let hit = cache.with { mut memo => memo.climate.get_cloned(key) }
+    if hit is .Some(tile) { return move tile }
+
+    // The R-tree's tie-breaking cursor must not depend on worker order.
+    let state = std.mem.replace(mut scratch.biome_source.params, .None)
+    if state is .Some(params) {
+        let tree = params
+        tree.reset_cursor()
+        scratch.biome_source.params = .Some(move tree)
+    }
+    let tile = pg_climate_tile(mut scratch.biome_source, data.rs, cx, cz,
+        data.rs.min_y, generated_sections(data.rs), mut scratch.noise_scratch.df_cache)
+    cache.with { mut memo =>
+        if !memo.climate.contains(key) {
+            if memo.climate.len() >= CLIMATE_LIMIT {
+                if memo.climate_keys.pop_front() is .Some(old) { let _ = memo.climate.remove(old) }
+            }
+            memo.climate_keys.push_back(key)
+            memo.climate.insert(key, tile.clone())
+        }
+    }
+    tile
+}
+
+// Copy the central 4x4 quarts and just one strip from each neighbor.
+// The resulting 6x6 layers cover all possible Voronoi corners.
+priv fn copy_climate_border(tile: ClimateTile, slot: u64, mut output: [u8]) {
+    let bx = slot % 3
+    let bz = slot / 3
+    let x0 = if bx == 0 { 0u64 } else if bx == 1 { 1u64 } else { 5u64 }
+    let z0 = if bz == 0 { 0u64 } else if bz == 1 { 1u64 } else { 5u64 }
+    let x1 = x0 + if bx == 1 { 4u64 } else { 1u64 }
+    let z1 = z0 + if bz == 1 { 4u64 } else { 1u64 }
+    for y in 0..tile.samples.len() / 16 {
+        for z in z0..z1 {
+            let src = y * 16 + ((z + 3) & 3) * 4
+            let dst = y * 36 + z * 6
+            for x in x0..x1 { output[dst + x] = tile.samples[src + ((x + 3) & 3)] }
+        }
+    }
+}
+
+priv fn surface_quarts(
+    data: VanillaPipelineData, mut scratch: VanillaChunkScratch,
+    cache: view std.sync.Mutex<TerrainMemo>, mut chunk: xb_world_core.ChunkColumn,
+) -> (u32, Vec<u8>) {
+    let grid = Vec.filled<u8>(chunk.sections.len() * 144, 0)
+    let primary = BIOME_PLAINS
+    for slot in 0..9u64 {
+        let x = chunk.pos.x + (slot % 3).to_i32() - 1
+        let z = chunk.pos.z + (slot / 3).to_i32() - 1
+        let tile = surface_tile(data, mut scratch, cache, x, z)
+        copy_climate_border(tile, slot, mut grid.view_of_mut())
+        if slot == 4 {
+            pg_store_climate(tile, mut chunk)
+            primary = tile.primary
+        }
+    }
+    (primary, move grid)
+}
+
+priv fn surface_climate_mask(samples: [u8]) -> (u64, u64, u32) {
+    let low = 0u64
+    let high = 0u64
+    let single = samples[0].to_u32()
+    for id in samples {
+        if id < 64 { low |= 1u64 << id.to_u64() }
+        else if id < 128 { high |= 1u64 << (id - 64).to_u64() }
+        if id.to_u32() != single { single = std.u32.MAX }
+    }
+    (low, high, single)
+}
+
+// A 4-block interval can skip distance comparisons wherever all eight
+// potential biome samples agree. Only mixed intervals need Voronoi math.
+priv fn surface_intervals(samples: [u8]) -> Vec<u8> {
+    let layers = samples.len() / 36
+    let cells = Vec.with_capacity<u8>((layers + 1) * 25)
+    for y in 0..=layers {
+        let low = if y == 0 { 0u64 } else { (y - 1) * 36 }
+        let high = std.num.min(y, layers - 1) * 36
+        for z in 0..5u64 {
+            for x in 0..5u64 {
+                let p = z * 6 + x
+                let a = low + p
+                let b = high + p
+                let id = samples[a]
+                let uniform = samples[a + 1] == id && samples[a + 6] == id && samples[a + 7] == id &&
+                    samples[b] == id && samples[b + 1] == id && samples[b + 6] == id && samples[b + 7] == id
+                cells.push(if uniform { id } else { MIXED_BIOME })
+            }
+        }
+    }
+    cells
+}
+
+@inline
+priv fn surface_climate_at(
+    samples: [u8], intervals: [u8], min_y: i32, x: i32, y: i32, z: i32,
+    zoom_seed: i64, mut memo: xb_worldgen_noise.ZoomFiddleMemo264,
+) -> u32 {
+    let ix = (((x & 15) + 2) >> 2).to_u64()
+    let iz = (((z & 15) + 2) >> 2).to_u64()
+    let iy = ((y - min_y + 2) >> 2).to_u64()
+    let id = intervals[iy * 25 + iz * 5 + ix]
+    if id != MIXED_BIOME { return id.to_u32() }
+    zoomed_surface_biome(samples, min_y, x, y, z, zoom_seed, mut memo)
+}
+
+@inline
+priv fn zoomed_surface_biome(
+    samples: [u8], min_y: i32, x: i32, y: i32, z: i32,
+    zoom_seed: i64, mut memo: xb_worldgen_noise.ZoomFiddleMemo264,
+) -> u32 {
+    let (qx, qy, qz) = xb_worldgen_noise.chunk_quart_memo_264(mut memo, zoom_seed, x, y, z)
+    let sy = std.num.clamp(qy - (min_y >> 2), 0, (samples.len() / 36).to_i32() - 1)
+    let sx = qx - ((x >> 4) << 2) + 1
+    let sz = qz - ((z >> 4) << 2) + 1
+    samples[(sy * 36 + sz * 6 + sx).to_u64()].to_u32()
+}

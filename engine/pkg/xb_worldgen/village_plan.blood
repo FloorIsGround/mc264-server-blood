@@ -1,0 +1,206 @@
+/// Expand a weighted village candidate without loading or generating any
+/// surrounding column. Heights here precede terrain adaptation and carvers.
+namespace xb_worldgen
+
+@derive(Copy)
+priv struct VillagePiece {
+    id: u64,
+    rules: u64,
+    rot: Rotation,
+    origin: xb_math.BlockPos,
+    box: BoundingBox,
+    rigid: bool,
+    ground: i32,
+    depth: i32,
+    room: u64,
+}
+
+priv struct VillagePlan {
+    variant: u64,
+    center: xb_math.BlockPos,
+    box: BoundingBox,
+    parts: Vec<VillagePiece>,
+    links: Vec<Vec<JigsawJunction>>,
+}
+
+priv fn village_piece(
+    lib: VillageLibrary, code: i32, rot: Rotation, origin: xb_math.BlockPos, ground: i32, depth: i32, room: u64,
+) -> VillagePiece {
+    let id = (code & 65535).to_u64()
+    let far = bast_transform(origin, rot, lib.shapes[id].extent)
+    let top = if depth == 0 { far.y } else { std.num.max(far.y, origin.y + lib.shapes[id].clearance) }
+    VillagePiece {
+        id, rules: ((code >> 16) & 255).to_u64(), rot, origin, ground, depth, room, rigid: (code >> 24) == 0,
+        box: BoundingBox.new(origin.x, origin.y, origin.z, far.x, top, far.z),
+    }
+}
+
+priv fn village_available(parts: [VillagePiece], piece: VillagePiece, limits: BoundingBox) -> bool {
+    let b = piece.box
+    if !limits.is_inside(b.min_x, b.min_y, b.min_z) || !limits.is_inside(b.max_x, b.max_y, b.max_z) {
+        return false
+    }
+    for other in parts {
+        if other.room == piece.room && b.intersects(other.box) { return false }
+    }
+    true
+}
+
+priv fn village_connect(
+    mut plan: VillagePlan, parent_index: u64, child: VillagePiece,
+    port: xb_math.BlockPos, dest: xb_math.BlockPos, src_y: i32, dst_y: i32, delta: i32, height: i32,
+) {
+    let parent = plan.parts[parent_index]
+    let ground = if parent.rigid { port.y } else if child.rigid { child.origin.y + dst_y }
+        else { height + delta / 2 }
+    plan.links[parent_index].push(JigsawJunction {
+        source_x: dest.x, source_z: dest.z, source_ground_y: ground - src_y + parent.ground, delta_y: delta,
+        dest_projection: if child.rigid { .Rigid } else { .TerrainMatching },
+    })
+    let link = JigsawJunction {
+        source_x: port.x, source_z: port.z, source_ground_y: ground - dst_y + child.ground, delta_y: -delta,
+        dest_projection: if parent.rigid { .Rigid } else { .TerrainMatching },
+    }
+    plan.links.push([link])
+    plan.parts.push(child)
+    plan.box = plan.box.encapsulate(child.box)
+}
+
+priv fn village_child(
+    lib: VillageLibrary, data: VanillaPipelineData, mut scratch: VanillaChunkScratch,
+    mut rng: xb_rng.WorldgenRandom, mut plan: VillagePlan, mut survey: VillageSurvey, bounds: BoundingBox,
+    parent_index: u64, src: BastionJoint, max_depth: i32,
+) {
+    if src.pool == 0 { return }
+    let parent = plan.parts[parent_index]
+    let front = parent.rot.rotate_dir(src.front)
+    let top = parent.rot.rotate_dir(src.top)
+    let port = bast_transform(parent.origin, parent.rot, src.at)
+    let dest = port.offset(front.step_x(), front.step_y(), front.step_z())
+    let inside = parent.box.is_inside(dest.x, dest.y, dest.z)
+    let room = if inside { parent_index + 1 } else { parent.room }
+    let limits = if room == 0 { bounds } else { plan.parts[room-1].box }
+
+    // Both shuffles happen before testing even the first candidate. At
+    // maximum street depth only the fallback (terminators) remains.
+    let pool = lib.pools[src.pool]
+    let tail = lib.pools[lib.fallback[src.pool].to_u64()]
+    let primary = bast_order(mut rng, if parent.depth < max_depth { pool.len() } else { 0 })
+    let extra = bast_order(mut rng, tail.len())
+    let height = -1024i32
+    for i in 0..(primary.len() + extra.len()) {
+        let code = if i < primary.len() { pool[primary[i]] } else { tail[extra[i-primary.len()]] }
+        if code < 0 { return }
+        let shape = (code & 65535).to_u64()
+        let rigid = (code >> 24) == 0
+        let turns = bast_order(mut rng, 4)
+        for t in turns {
+            let rot = Rotation.from_index(t.to_i32())
+            let order = joint_order(mut rng, lib.shapes[shape])
+            for j in order {
+                let other = lib.shapes[shape].joints[j]
+                // Placed features have an unnamed, downward-facing connector.
+                // They can attach to both the camp and village socket names.
+                let feature = lib.shapes[shape].name.starts_with("minecraft:")
+                let cap = if feature { other.top } else { rot.rotate_dir(other.top) }
+                if (!feature && other.name != src.target) || rot.rotate_dir(other.front) != front.opposite() ||
+                    (!src.loose && cap != top) { continue }
+                let (u, v, w) = rot.rotate_pos(other.at.x, other.at.y, other.at.z)
+                let delta = src.at.y - v + front.step_y()
+                if (!parent.rigid || !rigid) && height == -1024 {
+                    height = village_height(data, mut scratch.noise_scratch, mut survey, port.x, port.z)
+                }
+                let y = if parent.rigid && rigid { parent.origin.y + delta } else { height - v }
+                let base = xb_math.BlockPos.new(dest.x-u, y, dest.z-w)
+                let ground = if rigid { parent.ground - delta } else { 1 }
+                let piece = village_piece(lib, code, rot, base, ground, parent.depth + 1, room)
+                if !village_available(plan.parts.view_of(), piece, limits) { continue }
+                village_connect(mut plan, parent_index, piece, port, dest, src.at.y, v, delta, height)
+                return
+            }
+        }
+    }
+}
+
+priv fn village_attempt(
+    lib: VillageLibrary, data: VanillaPipelineData, mut scratch: VanillaChunkScratch,
+    at: xb_math.ChunkPos, variant: u64, mut survey: VillageSurvey, center_only: bool,
+) -> Option<VillagePlan> {
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
+    rng.set_large_feature_seed(data.structure_state.level_seed, at.x, at.z)
+    let rot = Rotation.random(mut rng)
+    let entry = lib.variants[variant]
+    let pool = lib.pools[entry.pool]
+    let code = pool[rng.next_int_bounded(pool.len().to_i32()).to_u64()]
+    let anchor = xb_math.BlockPos.new(at.x << 4, 0, at.z << 4)
+    let far = bast_transform(anchor, rot, lib.shapes[(code & 65535).to_u64()].extent)
+    let x = (anchor.x + far.x) / 2
+    let z = (anchor.z + far.z) / 2
+    let y = village_height(data, mut scratch.noise_scratch, mut survey, x, z)
+    let biome = scratch.biome_source.get_noise_biome_name(x >> 2, y >> 2, z >> 2, data.rs)
+    if !entry.biomes.contains(biome) { return .None }
+    let center = xb_math.BlockPos.new(x, y, z)
+    let root = village_piece(lib, code, rot, anchor.offset(0, y-1, 0), 1, 0, 0)
+    if root.box.min_y < -64 || root.box.max_y >= 320 { return .None }
+    let bounds = BoundingBox.new(x-80, std.num.max(-64, y-80), z-80, x+80, std.num.min(319, y+80), z+80)
+    let plan = VillagePlan { variant, center, box: root.box, parts: [root], links: [[]] }
+    if center_only { return .Some(move plan) }
+    let i = 0u64
+    while i < plan.parts.len() {
+        let parent = plan.parts[i]
+        if parent.depth <= entry.max_depth {
+            let order = bast_order(mut rng, lib.shapes[parent.id].joints.len())
+            for j in order {
+                let src = lib.shapes[parent.id].joints[j]
+                village_child(lib, data, mut scratch, mut rng, mut plan, mut survey, bounds, i, src, entry.max_depth)
+            }
+        }
+        i += 1
+    }
+    .Some(move plan)
+}
+
+priv fn village_select(
+    lib: VillageLibrary, data: VanillaPipelineData, mut scratch: VanillaChunkScratch, at: xb_math.ChunkPos, center_only: bool,
+) -> Option<VillagePlan> {
+    surface_select(lib, data, mut scratch, at, 0, center_only)
+}
+
+priv fn surface_select(
+    lib: VillageLibrary, data: VanillaPipelineData, mut scratch: VanillaChunkScratch, at: xb_math.ChunkPos,
+    first: u64, center_only: bool,
+) -> Option<VillagePlan> {
+    if first >= lib.variants.len() { return .None }
+    // Each of the three groups has equal weights within the group.
+    // Failed attempts leave the relative order of remaining variants intact.
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
+    rng.set_large_feature_seed(data.structure_state.level_seed, at.x, at.z)
+    let survey = VillageSurvey {}
+    let state = std.mem.replace(mut scratch.biome_source.params, .None)
+    if state is .Some(params) {
+        let tree = params
+        tree.reset_cursor()
+        scratch.biome_source.params = .Some(move tree)
+    }
+    let options: [u64; 24] = [0; 24]
+    let n = 0u64
+    for i in first..lib.variants.len() {
+        if lib.variants[i].group != lib.variants[first].group { break }
+        options[n] = i
+        n += 1
+    }
+    while n > 0 {
+        let i = rng.next_int_bounded(n.to_i32()).to_u64()
+        let result = village_attempt(lib, data, mut scratch, at, options[i], mut survey, center_only)
+        if result.is_some() { return move result }
+        n -= 1
+        for j in i..n { options[j] = options[j+1] }
+    }
+    .None
+}
+
+priv fn village_plan(
+    lib: VillageLibrary, data: VanillaPipelineData, mut scratch: VanillaChunkScratch, at: xb_math.ChunkPos,
+) -> Option<VillagePlan> {
+    village_select(lib, data, mut scratch, at, false)
+}

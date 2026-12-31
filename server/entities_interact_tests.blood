@@ -1,0 +1,168 @@
+priv fn animal_click(mut peers: Vec<Peer>, i: u64, mut w: World, target: u32, attack: bool) {
+    let raw = std.bytes.Bytes.new()
+    put_var(mut raw, target)
+    if !attack { raw.push_bytes(b"\x00\x29\x33\x5f\xff\x99\x96\x00") }
+    let r = std.bytes.Reader.new(raw)
+    assert interact_entity(mut peers, i, mut w, if attack { 1 } else { 26 }, mut r)
+}
+
+test "experience thresholds and level progress span all three ranges" {
+    for (level, points) in [(0u64, 0u32), (1, 7), (2, 16), (15, 315), (16, 352),
+                             (30, 1395), (31, 1507), (32, 1628)] {
+        assert xp_threshold(level) == points.to_u64()
+        assert xp_level(points) == level
+        if points != 0 { assert xp_level(points - 1) == level - 1 }
+    }
+    let p = entity_peer(1)
+    give_xp(mut p, 11)
+    let r = std.bytes.Reader.new(p.out)
+    assert get_var(mut r) == .Some(8) && get_var(mut r) == .Some(0)
+    assert get_var(mut r) == .Some(106)
+    assert r.u32_be() == .Some((4.0f32 / 9.0).to_bits())
+    assert get_var(mut r) == .Some(1) && get_var(mut r) == .Some(11)
+    assert r.is_empty()
+    give_xp(mut p, std.u32.MAX)
+    assert p.xp == 2147483647
+    let high = xp_level(p.xp)
+    assert xp_threshold(high) <= p.xp.to_u64() && xp_threshold(high + 1) > p.xp.to_u64()
+}
+
+test "interaction payloads accept protocol vectors and reject incomplete frames" {
+    let short = std.bytes.Reader.new(b"\x00\x00\x01")
+    assert use_hand(mut short) == .Some(0)
+    let secondary = std.bytes.Reader.new(b"\x01\x92\x99\x8e\xb7\xa6\x61\x01")
+    assert use_hand(mut secondary) == .Some(1)
+    let scaled = std.bytes.Reader.new(b"\x00\x1c\x49\xff\xfd\x28\x36\x23\x01")
+    assert use_hand(mut scaled) == .Some(0)
+    let invalid = std.bytes.Reader.new(b"\x02\x00\x00")
+    assert use_hand(mut invalid).is_none()
+    let truncated = std.bytes.Reader.new(b"\x00\x29\x33\x5f\xff\x99\x96")
+    assert use_hand(mut truncated).is_none()
+    let trailing = std.bytes.Reader.new(b"\x00\x00\x01\x01")
+    assert use_hand(mut trailing).is_none()
+}
+
+test "attacks require delivery, proximity and clear sight" {
+    let w = entity_world()
+    let peers: Vec<Peer> = [entity_peer(1)]
+    assert entity_command(mut w, mut peers[0], "summon sheep")
+    let id = w.entities.animals[0].body.id
+    animal_click(mut peers, 0, mut w, id, true)
+    assert w.entities.animals[0].body.hp == 8
+    tick_entities(mut w, mut peers)
+    peers[0].out.clear()
+    peers[0].pose.z = 10.0
+    animal_click(mut peers, 0, mut w, id, true)
+    peers[0].pose.z = 0.5
+    peers[0].waiting = true
+    animal_click(mut peers, 0, mut w, id, true)
+    peers[0].waiting = false
+    let _ = peers[0].view.seen.remove(ORIGIN)
+    animal_click(mut peers, 0, mut w, id, true)
+    let _ = peers[0].view.seen.insert(ORIGIN)
+    for y in [65i32, 66] {
+        assert set_block(mut w, Block { x: 0, y, z: 2 }, 1)
+    }
+    animal_click(mut peers, 0, mut w, id, true)
+    assert w.entities.animals[0].body.hp == 8 && peers[0].out.is_empty()
+    for y in [65i32, 66] {
+        assert set_block(mut w, Block { x: 0, y, z: 2 }, 0)
+    }
+    animal_click(mut peers, 0, mut w, id, true)
+    assert w.entities.animals[0].body.hp == 6
+    assert w.entities.animals[0].body.vz > 0.0 && w.entities.animals[0].body.vy > 0.0
+    w.age += 1
+    tick_entities(mut w, mut peers)
+    assert w.entities.animals[0].body.pose.y > 65.0
+}
+
+test "single response per hit and one XP reward per observed death" {
+    let w = entity_world()
+    let peers: Vec<Peer> = [entity_peer(1), entity_peer(2), entity_peer(3)]
+    let _ = peers[2].view.seen.remove(ORIGIN)
+    assert entity_command(mut w, mut peers[0], "summon chicken")
+    tick_entities(mut w, mut peers)
+    let id = w.entities.animals[0].body.id
+    for p in mut peers { p.out.clear() }
+    animal_click(mut peers, 0, mut w, id, true)
+    let len = peers[0].out.len()
+    assert len > 0 && peers[0].out.byte(2) == 26
+    assert peers[1].out.len() == len && peers[2].out.is_empty()
+    animal_click(mut peers, 0, mut w, id, true)
+    animal_click(mut peers, 1, mut w, id, true)
+    assert w.entities.animals[0].body.hp == 2 && peers[0].out.len() == len
+    w.age = 8
+    animal_click(mut peers, 1, mut w, id, true)
+    assert w.entities.animals[0].body.hp == 0
+    assert peers[0].out.byte(len + 2) == 35 && peers[0].out.byte(len + 7) == 3
+    let size = peers[0].out.len()
+    w.age = 27
+    animal_click(mut peers, 1, mut w, id, true)
+    tick_entities(mut w, mut peers)
+    assert w.entities.animals.len() == 1 && peers[0].out.len() == size
+    w.age = 28
+    tick_entities(mut w, mut peers)
+    assert w.entities.animals.is_empty() && w.entities.active.len() == 1
+    assert w.entities.active[0].kind == .Orb && w.entities.active[0].value == 1
+    for p in peers { assert !p.visible.contains(id) }
+    animal_click(mut peers, 0, mut w, id, true)
+    for age in 29..=60 {
+        w.age = age
+        tick_entities(mut w, mut peers)
+    }
+    assert w.entities.active.is_empty()
+    assert peers[0].xp + peers[1].xp == 1 && peers[2].xp == 0
+}
+
+test "use soothes once and does not refill health through repeated hand packets" {
+    let w = entity_world()
+    let peers: Vec<Peer> = [entity_peer(1), entity_peer(2)]
+    assert entity_command(mut w, mut peers[0], "summon cow")
+    tick_entities(mut w, mut peers)
+    let id = w.entities.animals[0].body.id
+    animal_click(mut peers, 0, mut w, id, true)
+    assert w.entities.animals[0].body.hp == 8
+    w.age = 10
+    animal_click(mut peers, 0, mut w, id, false)
+    assert w.entities.animals[0].body.hp == 9
+    let len = peers[0].out.len()
+    animal_click(mut peers, 1, mut w, id, false)
+    assert w.entities.animals[0].body.hp == 9 && peers[0].out.len() == len
+    w.age = 70
+    animal_click(mut peers, 1, mut w, id, false)
+    assert w.entities.animals[0].body.hp == 10
+}
+
+test "animal variants resolve compact imported biome fills and nonuniform slots" {
+    let w = entity_world()
+    let c = Candidate { kind: .Cow, x: 3, z: 4, salt: 0 }
+    let cells = Vec.filled<u8>(CHUNK_CELLS, SAVANNA)
+    cells[local_cell(3, 66, 4)] = SNOWY_TAIGA
+    let layout = compact_plane(mut cells, true)
+    assert layout.compact && cells.len() == 4096
+    let columns = w.chunks.values_view_mut()
+    columns[0].direct.source = true
+    columns[0].direct.zones = layout
+    columns[0].data.biomes = move cells
+    assert appearance(c, w, 66) == 0
+    assert appearance(c, w, 113) == 2
+}
+
+test "unloading during a death clears all observers without resurrecting an orb" {
+    let w = entity_world()
+    let peers: Vec<Peer> = [entity_peer(1), entity_peer(2)]
+    assert entity_command(mut w, mut peers[0], "summon chicken")
+    tick_entities(mut w, mut peers)
+    let id = w.entities.animals[0].body.id
+    animal_click(mut peers, 0, mut w, id, true)
+    w.age = 8
+    animal_click(mut peers, 0, mut w, id, true)
+    assert w.entities.animals[0].remove_at == 28
+    let _ = peers[0].view.seen.remove(ORIGIN)
+    tick_entities(mut w, mut peers)
+    assert !peers[0].visible.contains(id) && peers[1].visible.contains(id)
+    let _ = w.chunks.remove(ORIGIN)
+    tick_entities(mut w, mut peers)
+    assert !peers[1].visible.contains(id)
+    assert w.entities.animals.is_empty() && w.entities.active.is_empty()
+}

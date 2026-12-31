@@ -1,0 +1,135 @@
+namespace xb_server
+
+priv fn mining_action(mut srv: ServerState, cid: xb_net.ConnId, pos: xb_math.BlockPos, action: i32)
+    needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let w = xb_proto.PacketWriter.new()
+    w.write_varint(xb_proto.PLAY_SB_PLAYER_ACTION)
+    xb_proto.PlayerAction { action, pos, direction: 1u8, sequence: srv.tick.to_i32() + 1 }.encode(mut w)
+    handle_frame(mut srv, cid, w.view_of())
+    srv.tick += 1
+}
+
+priv fn mining_case(
+    mut srv: ServerState, cid: xb_net.ConnId, spec: str, tool: str, drop: str, count: i32, wear: u16,
+) -> bool needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let .Some((_, block)) = s7_resolve_block_spec(srv, spec) else { assert false; return false }
+    let floor = if spec == "dandelion" { srv.stage6.blocks.ids.dirt } else { srv.stage6.blocks.ids.stone }
+    let pos = xb_math.BlockPos.new(-1, 65, 8)
+    let col = xb_world_core.ChunkColumn.empty(pos.chunk_pos(), -64, 24, 0)
+    let _ = col.set_block(15, 64, 8, floor)
+    let _ = col.set_block(15, 65, 8, block)
+    srv.world.insert_chunk(move col)
+    srv.stage6.obu_level = .Some(xb_blocks.obu_live_level_new(0, "minecraft:overworld", false, false, 0))
+    let player = Session.new(cid, "loopback")
+    player.phase = .Play
+    player.loaded = true
+    player.name = "Miner"
+    player.x = -0.5
+    player.y = 65.0
+    player.z = 11.5
+    player.on_ground = true
+    player.vitals.gamemode = .Creative
+    srv.sessions.insert(cid.raw, move player)
+    dust_equip(mut srv, cid, "minecraft:$tool", 1)
+    let .Some(s) = srv.sessions.remove(cid.raw) else { assert false; return false }
+    s.vitals.gamemode = .Survival
+    s.op_level = 0
+    srv.sessions.insert(cid.raw, move s)
+    let first = srv.next_entity_id
+    if spec == "stone" {
+        mining_action(mut srv, cid, pos, xb_proto.PLAYER_ACTION_START_DESTROY_BLOCK)
+        mining_action(mut srv, cid, pos, xb_proto.PLAYER_ACTION_ABORT_DESTROY_BLOCK)
+        assert srv.world.get_block(pos) == block && srv.next_entity_id == first
+    }
+    mining_action(mut srv, cid, pos, xb_proto.PLAYER_ACTION_START_DESTROY_BLOCK)
+    if srv.sessions.get_view(cid.raw) is .Some(p) && p.dig_active {
+        if spec == "oak_slab[type=double]" || spec == "stone_slab[type=double]" || spec == "cobweb" {
+            assert p.dig_expected_ticks == 8
+        }
+        srv.tick += p.dig_expected_ticks.to_u64()
+        mining_action(mut srv, cid, pos, xb_proto.PLAYER_ACTION_STOP_DESTROY_BLOCK)
+    }
+    let .Some(after) = srv.sessions.get_view(cid.raw) else { assert false; return false }
+    let held = after.inventory.slots[36]
+    assert held.count == 1 && item_name_by_id(srv, held.item_id) == "minecraft:$tool"
+    let damage = held.damage
+    let total = 0i32
+    let mismatch = false
+    for id in first..srv.next_entity_id {
+        if srv.ground_stacks.get_view(id) is .Some(stack) {
+            total += stack.count.to_i32()
+            if item_name_by_id(srv, stack.item_id) != "minecraft:$drop" { mismatch = true }
+        }
+    }
+    let expected = if spec == "bedrock" { block } else { 0u32 }
+    srv.world.get_block(pos) == expected && damage == wear && !mismatch && total == count
+}
+
+priv fn mining_component_overrides(srv: ServerState) {
+    let .Some((_, stone)) = s7_resolve_block_spec(srv, "stone") else { assert false; return }
+    let name = "minecraft:diamond_pickaxe"
+    let .Some(stack) = new_item_stack_by_name(srv, name, 1) else { assert false; return }
+    let .Ok(custom) = try xb_nbt.parse_snbt_compound(
+        "{damage_per_block:3,rules:[{blocks:['minecraft:stone'],correct_for_drops:0b},{blocks:'#minecraft:mineable/pickaxe',speed:5.0f,correct_for_drops:1b}]}"
+    ) else { assert false; return }
+    stack.components.put_compound("minecraft:tool", move custom)
+    let spec = wi_tool_spec(srv, stone, name, stack)
+    assert spec.mining_speed == .Some(5.0f32) && spec.damage_per_block == 3
+    assert !spec.can_harvest(srv.stage6.blocks.meta(stone))
+    stack.components.put_compound("minecraft:unbreakable", xb_nbt.NbtCompound.new())
+    assert wi_tool_spec(srv, stone, name, stack).damage_per_block == 0
+    let _ = stack.components.remove("minecraft:tool")
+    let _ = stack.components.remove("minecraft:unbreakable")
+    stack.components.put_compound("!minecraft:tool", xb_nbt.NbtCompound.new())
+    let plain = wi_tool_spec(srv, stone, name, stack)
+    assert plain.mining_speed == .Some(1.0f32) && plain.damage_per_block == 0
+    assert !plain.can_harvest(srv.stage6.blocks.meta(stone))
+}
+
+test "779 survival block breaks preserve property-sensitive yields and tool wear" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let cfg = ServerConfig.default()
+        cfg.spawn_protection = 0
+        let srv = ServerState.new_live(move cfg, xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        for name in ["stone", "oak_log", "clay", "dirt", "sand", "torch", "glass", "iron_ore", "oak_slab", "stone_slab",
+            "snow", "white_wool", "sea_pickle", "candle", "cobweb", "dandelion", "moss_block"] {
+            let .Ok(bytes) = try std.sys.Fs.read("$root/loot/blocks/$name.json") else { assert false; return }
+            let .Some(table) = xb_loot.parse_loot_table_json("minecraft:blocks/$name", bytes.view_of()) else { assert false; return }
+            srv.stage7.loot_reg.insert(move table)
+        }
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+            let cid = xb_net.client_connect(hub, "127.0.0.1:45000")
+            let _ = srv.play_conns.insert(cid.raw)
+            assert s6_live_ensure(mut srv)
+            mining_component_overrides(srv)
+            assert mining_case(mut srv, cid, "stone", "iron_pickaxe", "cobblestone", 1, 1)
+            assert mining_case(mut srv, cid, "oak_log", "diamond_axe", "oak_log", 1, 1)
+            assert mining_case(mut srv, cid, "clay", "diamond_shovel", "clay_ball", 4, 1)
+            assert mining_case(mut srv, cid, "dirt", "diamond_sword", "dirt", 1, 2)
+            assert mining_case(mut srv, cid, "sand", "bow", "sand", 1, 0)
+            assert mining_case(mut srv, cid, "torch", "diamond_pickaxe", "torch", 1, 0)
+            assert mining_case(mut srv, cid, "glass", "iron_pickaxe", "", 0, 1)
+            assert mining_case(mut srv, cid, "iron_ore", "iron_pickaxe", "raw_iron", 1, 1)
+            assert mining_case(mut srv, cid, "oak_slab[type=double]", "diamond_axe", "oak_slab", 2, 1)
+            assert mining_case(mut srv, cid, "stone_slab[type=double]", "diamond_pickaxe", "stone_slab", 2, 1)
+            assert mining_case(mut srv, cid, "snow[layers=5]", "diamond_shovel", "snowball", 5, 1)
+            assert mining_case(mut srv, cid, "white_wool", "shears", "white_wool", 1, 1)
+            assert mining_case(mut srv, cid, "sea_pickle[pickles=3,waterlogged=false]", "iron_axe", "sea_pickle", 3, 0)
+            assert mining_case(mut srv, cid, "candle[candles=4]", "golden_axe", "candle", 4, 1)
+            assert mining_case(mut srv, cid, "cobweb", "shears", "cobweb", 1, 1)
+            assert mining_case(mut srv, cid, "dandelion", "diamond_hoe", "dandelion", 1, 0)
+            assert mining_case(mut srv, cid, "moss_block", "diamond_hoe", "moss_block", 1, 1)
+            assert mining_case(mut srv, cid, "bedrock", "iron_pickaxe", "", 0, 0)
+            assert mining_case(mut srv, cid, "oak_slab[type=top]", "diamond_axe", "oak_slab", 1, 1)
+            assert mining_case(mut srv, cid, "snow[layers=1]", "diamond_shovel", "snowball", 1, 1)
+            assert mining_case(mut srv, cid, "candle[candles=2]", "iron_axe", "candle", 2, 1)
+            assert mining_case(mut srv, cid, "iron_ore", "wooden_pickaxe", "", 0, 1)
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}

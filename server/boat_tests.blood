@@ -1,0 +1,174 @@
+priv fn lake_world() -> World {
+    let w = entity_world()
+    let columns = w.chunks.values_view_mut()
+    for i in 0..256 { columns[0].data.cells[local_cell(0, 64, 0) + i] = WATER }
+    w
+}
+
+priv fn sailor(id: u32) -> Peer {
+    let p = entity_peer(id)
+    p.pose = Pose { x: 7.5, z: 4.5 }
+    p
+}
+
+priv fn submit_boat_motion(mut w: World, mut p: Peer, goal: Pose) -> bool {
+    let raw = std.bytes.Bytes.new()
+    put_position(mut raw, goal)
+    raw.push_u32_be(goal.yaw.to_bits())
+    raw.push_u32_be(goal.pitch.to_bits())
+    raw.push_byte(0)
+    let r = std.bytes.Reader.new(raw)
+    boat_packet(mut p, mut w, 34, mut r)
+}
+
+test "only the owner with reach and sight can board one visible watercraft" {
+    let w = lake_world()
+    let peers: Vec<Peer> = [sailor(1), sailor(2)]
+    assert entity_command(mut w, mut peers[0], "summon boat")
+    summon_boat(mut w, mut peers[0])
+    assert w.entities.boats.len() == 1
+    let id = w.entities.boats[0].body.id
+    w.entities.serial = id
+    assert allocate_id(mut w.entities) != id
+    assert interact_boat(mut peers[0], mut w, id, false)
+    assert peers[0].riding == 0
+    sync_movement(mut peers)
+    tick_entities(mut w, mut peers)
+    assert peers[0].visible.contains(id) && peers[1].visible.contains(id)
+    assert interact_boat(mut peers[1], mut w, id, true)
+    assert interact_boat(mut peers[1], mut w, id, false)
+    assert peers[1].riding == 0 && w.entities.boats[0].body.alive
+    peers[0].pose.x = 1.0
+    assert interact_boat(mut peers[0], mut w, id, false)
+    assert peers[0].riding == 0
+    peers[0].pose.x = 7.5
+    let wall = Block { x: 7, y: 65, z: 5 }
+    assert set_block(mut w, wall, 1)
+    assert interact_boat(mut peers[0], mut w, id, false)
+    assert peers[0].riding == 0
+    assert set_block(mut w, wall, 0)
+    for p in mut peers { p.out.clear() }
+    assert interact_boat(mut peers[0], mut w, id, false)
+    assert peers[0].riding == id
+    tick_entities(mut w, mut peers)
+    assert peers[0].out.byte(2) == 110 && std.bytes.eq(peers[0].out, peers[1].out)
+    assert peers[0].pose.z == 7.5
+    for p in mut peers { p.out.clear() }
+    let shifted = std.bytes.Reader.new(b"\x20")
+    assert play(mut peers, 0, mut w, 43, mut shifted, 0)
+    assert peers[0].riding == 0 && peers[0].out.byte(2) == 110 && peers[0].waiting
+    tick_entities(mut w, mut peers)
+    assert peers[1].out.byte(2) == 110 && !w.entities.boats[0].attached
+    w.age = 6
+    peers[0].waiting = false
+    assert interact_boat(mut peers[0], mut w, id, true)
+    tick_entities(mut w, mut peers)
+    assert !peers[0].visible.contains(id) && !peers[1].visible.contains(id)
+    assert w.entities.boats.is_empty()
+}
+
+test "a controlled boat checks steering, bursts, ordinary movement and observer transport" {
+    let w = lake_world()
+    let peers: Vec<Peer> = [sailor(1), sailor(2)]
+    summon_boat(mut w, mut peers[0])
+    sync_movement(mut peers)
+    tick_entities(mut w, mut peers)
+    let id = w.entities.boats[0].body.id
+    let pos = w.entities.boats[0].body.pose
+    let goal = pos
+    goal.x += 0.5
+    assert submit_boat_motion(mut w, mut peers[1], goal)
+    assert w.entities.boats[0].body.pose.x == pos.x
+    assert interact_boat(mut peers[0], mut w, id, false)
+    tick_entities(mut w, mut peers)
+    for p in mut peers { p.out.clear() }
+    assert submit_boat_motion(mut w, mut peers[0], goal)
+    assert peers[0].pose.x == goal.x && peers[0].out.is_empty()
+    let raw = std.bytes.Bytes.new()
+    put_position(mut raw, Pose { x: 5000.0 })
+    raw.push_byte(0)
+    let r = std.bytes.Reader.new(raw)
+    assert movement(mut peers[0], w, 30, mut r)
+    assert peers[0].pose.x == goal.x
+    sync_movement(mut peers)
+    tick_entities(mut w, mut peers)
+    assert peers[0].out.is_empty() && peers[1].out.byte(2) == 129
+    peers[1].out.clear()
+    let _ = peers[1].view.seen.remove(ORIGIN)
+    tick_entities(mut w, mut peers)
+    assert peers[1].out.byte(2) == 79 && !peers[1].visible.contains(id)
+    let _ = peers[1].view.seen.insert(ORIGIN)
+    peers[1].out.clear()
+    tick_entities(mut w, mut peers)
+    assert peers[1].out.byte(2) == 1 && peers[1].visible.contains(id)
+    for _ in 0..8 {
+        goal.x += 0.5
+        assert submit_boat_motion(mut w, mut peers[0], goal)
+    }
+    assert peers[0].pose.x == 9.5
+    assert peers[0].out.byte(2) == 59 && peers[0].out.len() == 35
+    assert w.entities.boats[0].attempts == 4
+    tick_entities(mut w, mut peers)
+    assert w.entities.boats[0].allowance < 1.0
+    let tiny = std.bytes.Reader.new(b"\x01\x00")
+    assert boat_packet(mut peers[0], mut w, 35, mut tiny)
+    let malformed = std.bytes.Reader.new(b"\x02\x00")
+    assert !boat_packet(mut peers[0], mut w, 35, mut malformed)
+    goal.x = std.f64.from_bits(0x7ff8000000000001)
+    assert !submit_boat_motion(mut w, mut peers[0], goal)
+}
+
+test "boats need delivered water, rider clearance and a clear route with no extra loads" {
+    let dry = entity_world()
+    let p = sailor(1)
+    summon_boat(mut dry, mut p)
+    assert dry.entities.boats.is_empty()
+    let w = lake_world()
+    summon_boat(mut w, mut p)
+    assert w.entities.boats.len() == 1
+    let site = w.entities.boats[0].body.pose
+    assert !hull_clear(w, site, 0)
+    let goal = site
+    goal.y += 3.0
+    assert can_row(w, p, w.entities.boats[0], goal).is_none()
+    goal.y = site.y
+    goal.z += 1.5
+    assert can_row(w, p, w.entities.boats[0], goal).is_some()
+    let shore = Block { x: 7, y: 64, z: 9 }
+    for y in [64i32, 65, 66] {
+        let obstruction = Block { x: 7, y, z: 9 }
+        assert set_block(mut w, obstruction, 1)
+        assert can_row(w, p, w.entities.boats[0], goal).is_none()
+        assert set_block(mut w, obstruction, if y == 64 { WATER.to_u16() } else { 0 })
+    }
+    assert set_block(mut w, shore, LAVA.to_u16())
+    assert can_row(w, p, w.entities.boats[0], goal).is_none()
+    let edge = Pose { x: 15.6, y: 64.6, z: 8.0 }
+    assert !water_clear(w, p, edge, 64)
+    let _ = p.view.seen.remove(ORIGIN)
+    assert !water_clear(w, p, site, 64)
+    assert w.loading.is_empty() && w.chunks.len() == 1
+}
+
+test "teleport, disconnect, terrain changes and eviction release passengers and transient IDs" {
+    for mode in 0..4 {
+        let w = lake_world()
+        let peers: Vec<Peer> = [sailor(1), sailor(2)]
+        summon_boat(mut w, mut peers[0])
+        let id = w.entities.boats[0].body.id
+        sync_movement(mut peers)
+        tick_entities(mut w, mut peers)
+        assert interact_boat(mut peers[0], mut w, id, false)
+        tick_entities(mut w, mut peers)
+        assert w.entities.boats[0].attached
+        peers[0].out.clear()
+        if mode == 0 { spawn(mut peers[0], w) }
+        if mode == 1 { peers[0].phase = .Closing }
+        if mode == 2 { assert set_block(mut w, Block { x: 7, y: 64, z: 7 }, STONE.to_u16()) }
+        if mode == 3 { let _ = w.chunks.remove(ORIGIN) }
+        tick_entities(mut w, mut peers)
+        assert w.entities.boats.is_empty() && !peers[1].visible.contains(id)
+        if mode != 1 { assert peers[0].riding == 0 && peers[0].out.byte(2) == 110 }
+        assert w.loading.is_empty() && w.pending == 0
+    }
+}

@@ -1,0 +1,156 @@
+/// One byte per registry state, shared by every column of a dimension.
+/// The generator, save reader and live edits use the same fluid semantics.
+namespace xb_world_core
+
+priv const WS_MASK: u8 = 1
+priv const MB_MASK: u8 = 2
+priv const NL_MASK: u8 = 4
+priv const FL_MASK: u8 = 8
+priv const FLOOR_MASK: u8 = 16
+
+pub fn build_state_masks(reg: xb_data.BlockRegistry) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(reg.states.len())
+    for st in reg.states {
+        let bits: u8 = 0
+        if !st.is_air {
+            bits = WS_MASK
+            if !st.liquid { bits |= FLOOR_MASK }
+            if st.has_fluid || st.liquid {
+                // Even a waterlogged leaf has a fluid surface.
+                bits |= FL_MASK | MB_MASK | NL_MASK
+            } else if st.blocks_motion {
+                bits |= MB_MASK
+                if reg.block_by_id(st.block_id) is .Some(blk) && !blk.name.ends_with("_leaves") {
+                    bits |= NL_MASK
+                }
+            }
+        }
+        out.push(bits)
+    }
+    out
+}
+
+@inline(always)
+priv fn column_mask(masks: [u8], state: u32) -> u8 {
+    if state.to_u64() < masks.len() { masks[state.to_u64()] }
+    else if state == 0 { 0u8 } else { 23u8 }
+}
+
+// Uniform flags are common, including indirect palettes entirely
+// composed of solid rock. Only mixed sections need a cell-by-cell count.
+priv fn count_section(mut sec: ChunkSection, masks: [u8]) {
+    let same = true
+    let first: u8 = 0
+    let counts_mask = WS_MASK | FL_MASK
+    let len = sec.blocks.palette_len()
+    if len == 0 || len > 256 { same = false }
+    if same {
+        first = column_mask(masks, sec.blocks.palette_entry(0) ?? 0) & counts_mask
+        for k in 1..len {
+            let mask = column_mask(masks, sec.blocks.palette_entry(k) ?? 0)
+            if (mask & counts_mask) != first { same = false; break }
+        }
+    }
+    if same {
+        sec.non_empty_block_count = if first & WS_MASK != 0 { 4096 } else { 0 }
+        sec.fluid_count = if first & FL_MASK != 0 { 4096 } else { 0 }
+        return
+    }
+    let non_air: u16 = 0
+    let wet: u16 = 0
+    for i in 0..4096 {
+        let mask = column_mask(masks, sec.blocks.get_at(i))
+        non_air += (mask & WS_MASK).to_u16()
+        wet += ((mask & FL_MASK) >> 3).to_u16()
+    }
+    sec.non_empty_block_count = non_air
+    sec.fluid_count = wet
+}
+
+pub fn finish_registered_column(mut chunk: ChunkColumn, masks: [u8]) -> [i16; 256] {
+    let surface: [i16; 256] = [(chunk.min_y - 1).to_i16(); 256]
+    let top: u64 = 0
+    for i in 0..chunk.sections.len() {
+        count_section(mut chunk.sections[i], masks)
+        if !chunk.sections[i].has_only_air() { top = i + 1 }
+    }
+    for zi in 0..256 {
+        let ws: u32 = 0
+        let mb: u32 = 0
+        let nl: u32 = 0
+        let floor: u32 = 0
+        let s = top
+        while s > 0 {
+            s -= 1
+            let sec = chunk.sections[s]
+            if sec.has_only_air() { continue }
+            let y: u64 = 16
+            while y > 0 {
+                y -= 1
+                let mask = column_mask(masks, sec.blocks.get_at(zi + y * 256))
+                if mask == 0 { continue }
+                let off = (s * 16 + y + 1).to_u32()
+                if ws == 0 { ws = off }
+                if mb == 0 && mask & MB_MASK != 0 { mb = off }
+                if nl == 0 && mask & NL_MASK != 0 { nl = off }
+                if floor == 0 && mask & FLOOR_MASK != 0 { floor = off }
+                if floor > 0 && nl > 0 { break }
+            }
+            if floor > 0 && nl > 0 { break }
+        }
+        chunk.world_surface.set_offset(zi & 15, zi >> 4, ws)
+        chunk.motion_blocking.set_offset(zi & 15, zi >> 4, mb)
+        chunk.motion_blocking_no_leaves.set_offset(zi & 15, zi >> 4, nl)
+        surface[zi] = (chunk.min_y + floor.to_i32() - 1).to_i16()
+    }
+    surface
+}
+
+priv fn revised_height(chunk: ChunkColumn, masks: [u8], x: u64, z: u64,
+    mask: u8, before: u32, offset: u32, after: u8) -> u32 {
+    if after & mask != 0 { return std.num.max(offset, before) }
+    if before != offset { return before }
+    let cursor = offset - 1
+    while cursor > 0 {
+        let si = ((cursor - 1) >> 4).to_u64()
+        if chunk.sections[si].has_only_air() {
+            cursor = (si * 16).to_u32()
+            continue
+        }
+        let state = chunk.sections[si].get_block(x, ((cursor - 1) & 15).to_u64(), z)
+        if column_mask(masks, state) & mask != 0 { break }
+        cursor -= 1
+    }
+    cursor
+}
+
+priv fn set_registered(mut c: ChunkColumn, masks: [u8], pos: xb_math.BlockPos, state: u32) -> u32 {
+    let x = (pos.x & 15).to_u64()
+    let z = (pos.z & 15).to_u64()
+    if masks.is_empty() { return c.set_block(x, pos.y, z, state) }
+    let .Some(si) = c.section_index(pos.y) else { return 0 }
+    let y = (pos.y - c.min_y).to_u64()
+    let prev = c.sections[si].get_block(x, y & 15, z)
+    if prev == state { return prev }
+    let old = column_mask(masks, prev)
+    let cur = column_mask(masks, state)
+    let _ = c.sections[si].set_block_with_flags(x, y & 15, z, state,
+        BlockFlags { is_air: old == 0, has_fluid: old & FL_MASK != 0 },
+        BlockFlags { is_air: cur == 0, has_fluid: cur & FL_MASK != 0 }, DEFAULT_BLOCK_DIRECT_BITS)
+    c.dirty = true
+    let changed = old ^ cur
+    let off = (y + 1).to_u32()
+    if changed & WS_MASK != 0 {
+        let ws = revised_height(c, masks, x, z, WS_MASK, c.world_surface.get_offset(x, z), off, cur)
+        c.world_surface.set_offset(x, z, ws)
+    }
+    if changed & MB_MASK != 0 {
+        let mb = revised_height(c, masks, x, z, MB_MASK, c.motion_blocking.get_offset(x, z), off, cur)
+        c.motion_blocking.set_offset(x, z, mb)
+    }
+    if changed & NL_MASK != 0 {
+        let nl = revised_height(c, masks, x, z, NL_MASK, c.motion_blocking_no_leaves.get_offset(x, z), off, cur)
+        c.motion_blocking_no_leaves.set_offset(x, z, nl)
+    }
+    prev
+}

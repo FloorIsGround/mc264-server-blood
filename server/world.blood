@@ -1,0 +1,315 @@
+// World coordinates fit the protocol's signed 26-bit X/Z fields. A
+// generation margin keeps the outermost visible columns inside that range.
+pub const BORDER: i32 = 29999984
+pub const DEFAULT_SEED: u64 = 34
+pub const DEFAULT_RADIUS: i32 = 8
+pub const MAX_RADIUS: i32 = 10
+
+@derive(Copy, Eq, Hash)
+pub struct ChunkPos {
+    pub x: i32
+    pub z: i32
+}
+
+pub const ORIGIN: ChunkPos = ChunkPos { x: 0, z: 0 }
+
+@derive(Copy, Eq)
+pub struct Block {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+}
+
+// Arithmetic right shift is floor division, including west and north of 0.
+pub fn chunk_of(x: i32, z: i32) -> ChunkPos { ChunkPos { x: x >> 4, z: z >> 4 } }
+
+pub fn block_chunk(p: Block) -> ChunkPos { chunk_of(p.x, p.z) }
+
+priv fn signed_coord(n: u64, sign: i32) -> i32 {
+    let masked = (n & (2 * sign - 1).to_u64()).to_i32()
+    if masked >= sign { masked - 2 * sign } else { masked }
+}
+
+pub fn unpack(pos: u64) -> Block {
+    Block {
+        x: signed_coord(pos >> 38, 33554432)
+        z: signed_coord(pos >> 12, 33554432)
+        y: signed_coord(pos, 2048)
+    }
+}
+
+pub fn pack(p: Block) -> u64 {
+    ((p.x.to_u64() & 0x3ffffff) << 38) |
+        ((p.z.to_u64() & 0x3ffffff) << 12) | (p.y.to_u64() & 4095)
+}
+
+pub fn offset(p: Block, face: u32) -> Block {
+    let b = p
+    match face {
+        0 => b.y -= 1
+        1 => b.y += 1
+        2 => b.z -= 1
+        3 => b.z += 1
+        4 => b.x -= 1
+        5 => b.x += 1
+        _ => ()
+    }
+    b
+}
+
+pub fn in_bounds(p: Block) -> bool {
+    p.y >= MIN_Y && p.y <= MAX_Y && p.x >= -BORDER && p.x < BORDER && p.z >= -BORDER && p.z < BORDER
+}
+
+// Only the owner thread changes these. Store the original value alongside
+// each edit so placing the generated block back removes the saved override.
+@derive(Copy)
+pub struct Change {
+    pub initial: u16
+    pub value: u16
+}
+
+pub struct Column {
+    pub pos: ChunkPos
+    pub data: Landscape
+    pub layout: Layout = Layout {}
+    pub direct: RegionPlanes = RegionPlanes {}
+    pub frame_bytes: std.bytes.Bytes
+    pub correction: std.bytes.Bytes
+    pub faces: LightFaces
+    pub sides: u8 = 0
+    pub light_revision: u64 = 0
+    pub changes: Map<u32, Change>
+    pub farm: Cultivation = Cultivation {}
+    pub special: u64 = 0
+    pub tiles: Vec<Tile> = []
+    pub version: u64 = 0
+    pub saved: u64 = 0
+    pub writing: bool = false
+    pub encoding: bool = false
+    pub next_save: u64 = 0
+    pub failed: bool = false
+}
+
+pub struct World {
+    pub meta: WorldMeta
+    pub path: str
+    pub region_path: str = ""
+    pub base: Map<ChunkPos, BaseRecord> = Map.new()
+    pub radius: i32
+    pub chunks: Map<ChunkPos, Column>
+    pub entities: EntityPool = EntityPool {}
+    pub profiles: Profiles = Profiles {}
+    pub support: SupportQueue = SupportQueue {}
+    pub fluids: FluidQueue = FluidQueue {}
+    pub power: PowerQueue = PowerQueue {}
+    pub farms: FarmIndex = FarmIndex {}
+    pub loading: Set<ChunkPos>
+    pub unavailable: Map<ChunkPos, u64>
+    pub memory: Map<ChunkPos, SavedColumn>
+    pub memory_tile_bytes: u64 = 0
+    pub pending: u64 = 0
+    pub pending_writes: u64 = 0
+    pub retiring: u64 = 0
+    pub retired: Vec<Column> = []
+    pub work_limit: u64 = 24
+    pub memory_edits: u64 = 0
+    pub memory_columns: u64 = 0
+    pub dirty: u64 = 0
+    pub generated: u64 = 0
+    pub evicted: u64 = 0
+    pub sent: u64 = 0
+    pub forgotten: u64 = 0
+    pub discarded: u64 = 0
+    pub saves: u64 = 0
+    pub failed_saves: u64 = 0
+    pub workers: Set<u64>
+    pub borders: Set<ChunkPos>
+    pub lit: Set<ChunkPos>
+    pub relights: Set<ChunkPos> = Set.new()
+    pub rebuilds: Set<ChunkPos> = Set.new()
+    pub sweep: bool = true
+    pub timing: Timing = Timing {}
+    pub first_peer: u64 = 0
+    pub search_results: Vec<BiomeResult> = []
+    pub age: u64 = 0
+    pub daytime: u64 = 6000
+    pub trace: bool = false
+}
+
+pub fn new_world(meta: WorldMeta, path: str, radius: i32) -> World {
+    World { meta, path: path.clone(), radius, chunks: Map.new(), loading: Set.new(),
+        unavailable: Map.new(), memory: Map.new(), workers: Set.new(), borders: Set.new(), lit: Set.new() }
+}
+
+pub fn encode_column(pos: ChunkPos, data: Landscape, extra: [Edit], incoming: LightFaces, reset: bool, mut encoder: Compressor)
+    -> (std.bytes.Bytes, LightFaces, std.bytes.Bytes) {
+    let raw = std.bytes.Bytes.new()
+    let edges = LightFaces {}
+    let update = std.bytes.Bytes.new()
+    send_chunk_lit(mut raw, pos.x, pos.z, data.cells, data.biomes, extra, incoming, mut edges, mut update, reset, mut encoder)
+    let out = std.bytes.Bytes.with_capacity(8192)
+    encode_batch(mut out, raw, mut encoder)
+    (move out, move edges, move update)
+}
+
+pub fn create_column(meta: WorldMeta, pos: ChunkPos, edits: [Edit]) -> Column {
+    let encoder = new_compressor()
+    build_column(meta, pos, edits, mut encoder)
+}
+
+pub fn build_column(meta: WorldMeta, pos: ChunkPos, edits: [Edit], mut encoder: Compressor) -> Column {
+    let data = generate(meta.seed, pos.x, pos.z, meta.legacy)
+    let changes = Map.new<u32, Change>()
+    let farm = Cultivation {}
+    let extra: Vec<Edit> = []
+    for e in edits {
+        let index = e.index.to_u64()
+        let initial = data.cells[index]
+        if initial.to_u16() != e.value {
+            index_plant(mut farm, e.index, e.value)
+            changes.insert(e.index, Change { initial: initial.to_u16(), value: e.value })
+            if e.value.to_u64() >= BLOCK_COUNT {
+                data.cells[index] = SPECIAL_CELL
+                extra.push(e)
+            } else { data.cells[index] = e.value.to_u8() }
+        }
+    }
+    let (frame_bytes, faces, correction) = encode_column(pos, data, extra, LightFaces {}, false, mut encoder)
+    let layout = compact_column(mut data.cells)
+    Column { pos, layout, data: move data, changes: move changes, farm: move farm, special: extra.len(), frame_bytes: move frame_bytes, faces: move faces, correction: move correction }
+}
+
+pub fn column_edits(c: Column) -> Vec<Edit> {
+    let edits = Vec.with_capacity<Edit>(c.changes.len())
+    c.changes.for_each { index, delta => edits.push(Edit { index, value: delta.value }) }
+    edits
+}
+
+// Ordinary terrain stays at one byte per cell. For edited cells outside
+// that palette, the existing sparse change record stores the full state.
+pub const SPECIAL_CELL: u8 = 255
+
+pub fn special_edits(c: Column) -> Vec<Edit> {
+    if c.special == 0 { return [] }
+    let edits = Vec.with_capacity<Edit>(c.special)
+    c.changes.for_each { index, delta =>
+        if delta.value.to_u64() >= BLOCK_COUNT { edits.push(Edit { index, value: delta.value }) }
+    }
+    edits
+}
+
+priv fn cell_value(c: Column, index: u64) -> u16 {
+    let id = compact_get(c, index)
+    if c.direct.source {
+        let upper = plane_get(c.direct.upper, c.direct.high, index)
+        return id.to_u16() | (upper.to_u16() << 8)
+    }
+    if id != SPECIAL_CELL { return id.to_u16() }
+    let .Some(delta) = c.changes.lookup(index.to_u32()) else { assert false; return 0 }
+    delta.value
+}
+
+pub fn block_at(p: Block, w: World) -> u16 {
+    if !in_bounds(p) { return 0 }
+    let .Some(c) = w.chunks.get_view(block_chunk(p)) else { return 0 }
+    cell_value(c, local_cell(p.x, p.y, p.z))
+}
+
+priv fn edit_column(mut c: Column, index: u32, value: u16) {
+    let previous = cell_value(c, index.to_u64())
+    let initial = if c.changes.lookup(index) is .Some(delta) { delta.initial } else { previous }
+    if !c.farm.cells.is_empty() || growing_plant(value) {
+        index_plant(mut c.farm, index, if value == initial { 0 } else { value })
+    }
+    if value == initial {
+        let _ = c.changes.remove(index)
+    } else {
+        c.changes.insert(index, Change { initial, value })
+    }
+    if c.direct.source {
+        compact_put(mut c, index.to_u64(), (value & 255).to_u8())
+        plane_put(mut c.direct.upper, mut c.direct.high, index.to_u64(), (value >> 8).to_u8())
+    } else {
+        if previous.to_u64() >= BLOCK_COUNT { c.special -= 1 }
+        if value.to_u64() >= BLOCK_COUNT {
+            c.special += 1
+            compact_put(mut c, index.to_u64(), SPECIAL_CELL)
+        } else { compact_put(mut c, index.to_u64(), value.to_u8()) }
+    }
+    c.frame_bytes.clear()
+    c.correction.clear()
+    c.version += 1
+}
+
+pub fn edit_limit(w: World, p: Block) -> bool {
+    let .Some(c) = w.chunks.get_view(block_chunk(p)) else { return false }
+    if c.version == c.saved && w.dirty >= 256 { return true }
+    if w.path != "" { return false }
+    if c.changes.is_empty() && w.memory_columns >= 16384 { return true }
+    w.memory_edits >= 1048576 && !c.changes.contains(local_cell(p.x, p.y, p.z).to_u32())
+}
+
+pub fn set_block(mut w: World, p: Block, value: u16) -> bool {
+    if !in_bounds(p) || value.to_u64() >= STATE_COUNT { return false }
+    let .Some(i) = w.chunks.index_of_opt(block_chunk(p)) else { return false }
+    let index = local_cell(p.x, p.y, p.z)
+    let col = w.chunks.values_view()
+    let previous = cell_value(col[i], index)
+    if previous == value { return false }
+    if edit_limit(w, p) { return false }
+    let before = col[i].changes.len()
+    let farm_empty = col[i].farm.cells.is_empty()
+    if col[i].version == col[i].saved { w.dirty += 1 }
+    if !col[i].tiles.is_empty() && state_block(previous) != state_block(value) {
+        if tile_index(col[i], index.to_u32()) is .Some(slot) {
+            if w.path == "" { w.memory_tile_bytes -= col[i].tiles[slot].data.len() }
+            w.chunks.with_value_mut(i) { mut c =>
+                let removed = try c.tiles.swap_remove(slot)
+                assert removed.is_ok()
+            }
+        }
+    }
+    w.chunks.with_value_mut(i) { mut c => edit_column(mut c, index.to_u32(), value) }
+    if farm_empty != w.chunks.values_view()[i].farm.cells.is_empty() { register_farm(mut w, block_chunk(p)) }
+    let _ = w.rebuilds.insert(block_chunk(p))
+    if w.path == "" {
+        let after = w.chunks.values_view()[i].changes.len()
+        w.memory_edits = w.memory_edits - before + after
+        if before == 0 && after != 0 { w.memory_columns += 1 }
+        if before != 0 && after == 0 { w.memory_columns -= 1 }
+    }
+    true
+}
+
+pub fn landing_height(w: World, x: i32, z: i32) -> i32 {
+    let .Some(c) = w.chunks.get_view(chunk_of(x, z)) else { return MAX_Y + 1 }
+    let y = MAX_Y
+    while y >= MIN_Y {
+        let id = cell_value(c, local_cell(x, y, z))
+        if (state_traits(id) & 4096) != 0 || id == SNOW.to_u16() { return y + 1 }
+        y -= 1
+    }
+    SEA + 8
+}
+
+pub fn flush_world(w: World) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if w.path == "" { return }
+    let failures: u64 = 0
+    let first: Option<std.sys.IoError> = .None
+    for c in w.chunks.values_view() {
+        if c.saved == c.version { continue }
+        let edits = column_edits(c)
+        store_record(w.path, c.pos.x, c.pos.z, edits, c.tiles) catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("Failed to flush ${c.pos.x},${c.pos.z}: ${kind.message()}")
+                if failures == 0 { first = .Some(std.sys.IoError { kind, path }) }
+                failures += 1
+            }
+        }
+    }
+    if first is .Some(err) {
+        std.sys.Stdio.eprintln("Unsaved columns: $failures")
+        fail err.clone()
+    }
+}

@@ -1,0 +1,133 @@
+// The four low bits of Column.sides track direct imports, the high four
+// track changes that crossed a second edge. Only direct light feeds a relay.
+priv fn neighbor(pos: ChunkPos, side: u8) -> ChunkPos {
+    let other = pos
+    match side {
+        0 => other.x -= 1
+        1 => other.x += 1
+        2 => other.z -= 1
+        _ => other.z += 1
+    }
+    other
+}
+
+priv fn set_imports(mut c: Column, mask: u8, active: u8) -> bool {
+    // Even an empty new contribution can remove an old shadow or glow.
+    if active == 0 && (c.sides & mask) == 0 { return false }
+    c.sides = (c.sides & (255 ^ mask)) | active
+    c.light_revision += 1
+    true
+}
+
+priv fn shared_edge(mut w: World, target: ChunkPos, side: u8) {
+    let .Some(i) = w.chunks.index_of_opt(target) else { return }
+    let active: u8 = 0
+    if w.chunks.get_view(neighbor(target, side)) is .Some(adjacent) {
+        let opposite = (side ^ 1).to_u64()
+        let from = side_levels(adjacent.faces, opposite)
+        let into = side_levels(w.chunks.values_view()[i].faces, side.to_u64())
+        if light_spills(from, into) { active |= 1 << side }
+        if relay_spills(adjacent.faces.relay[opposite], into) { active |= 0x10 << side }
+    }
+    let cols = w.chunks.values_view_mut()
+    if set_imports(mut cols[i], 0x11 << side, active) { let _ = w.relights.insert(target) }
+}
+
+// Only called for a current worker revision. A change here affects exactly
+// one more edge. Leave the neighbor's direct source mask untouched.
+priv fn publish_relay(mut w: World, index: u64, move faces: LightFaces) {
+    let pos = w.chunks.values_view()[index].pos
+    for dir in 0..4 {
+        let old = w.chunks.values_view()[index].faces.relay[dir]
+        let fresh = faces.relay[dir]
+        if old.start == fresh.start && std.bytes.eq(old.levels, fresh.levels) { continue }
+        let target = neighbor(pos, dir.to_u8())
+        let .Some(i) = w.chunks.index_of_opt(target) else { continue }
+        let side = dir ^ 1
+        let bit: u8 = 0x10 << side.to_u8()
+        let into = side_levels(w.chunks.values_view()[i].faces, side)
+        let active = if relay_spills(fresh, into) { bit } else { 0 }
+        let cols = w.chunks.values_view_mut()
+        if set_imports(mut cols[i], bit, active) { let _ = w.relights.insert(target) }
+    }
+    let LightFaces { relay, .. } = move faces
+    let cols = w.chunks.values_view_mut()
+    cols[index].faces.relay = move relay
+}
+
+pub fn check_edges(mut w: World) {
+    if w.borders.is_empty() { return }
+    let changed = std.mem.replace(mut w.borders, Set.new<ChunkPos>())
+    for pos in changed.items_view() {
+        for dir in 0..4 {
+            let side = dir.to_u8()
+            let other = neighbor(pos, side)
+            // When both arrived together, their opposite edges are already
+            // in this pass. A missing source can remove a prior contribution.
+            if w.chunks.contains(pos) { shared_edge(mut w, pos, side) }
+            if !changed.contains(other) { shared_edge(mut w, other, side ^ 1) }
+        }
+    }
+}
+
+pub fn incoming_faces(w: World, pos: ChunkPos, mask: u8) -> LightFaces {
+    let incoming = LightFaces {}
+    for dir in 0..4 {
+        let side = dir.to_u8()
+        if (mask & (0x11u8 << side)) == 0 { continue }
+        let .Some(adj) = w.chunks.get_view(neighbor(pos, side)) else { continue }
+        if (mask & (0x10u8 << side)) != 0 {
+            incoming.relay[dir] = adj.faces.relay[dir ^ 1].clone()
+        }
+        if (mask & (1u8 << side)) == 0 { continue }
+        match side {
+            0 => incoming.west = adj.faces.east.clone()
+            1 => incoming.east = adj.faces.west.clone()
+            2 => incoming.north = adj.faces.south.clone()
+            _ => incoming.south = adj.faces.north.clone()
+        }
+    }
+    incoming
+}
+
+// If a neighbor changes while this job is running, ignore its answer
+// and coalesce the newer edges into a single replacement job.
+pub fn queue_lights(mut w: World, jobs: std.sync.Channel<Work>, limit: u64) {
+    if w.pending >= limit || w.relights.is_empty() { return }
+    let sent: Vec<ChunkPos> = []
+    for pos in w.relights.items_view() {
+        if w.pending >= limit { break }
+        let .Some(i) = w.chunks.index_of_opt(pos) else { sent.push(pos); continue }
+        let c: view Column = w.chunks.values_view()[i]
+        if c.encoding || c.frame_bytes.is_empty() { continue }
+        let faces = incoming_faces(w, pos, c.sides)
+        let job = Work { kind: .Light, pos, direct: c.direct.clone(), version: c.version,
+            light_revision: c.light_revision, layout: c.layout, edits: special_edits(c),
+            cells: c.data.cells.clone(), faces: move faces }
+        if !submit(jobs, move job) { break }
+        w.chunks.with_value_mut(i) { mut col => col.encoding = true }
+        w.pending += 1
+        sent.push(pos)
+    }
+    for pos in sent { let _ = w.relights.remove(pos) }
+}
+
+pub fn deliver_lights(mut w: World, mut peers: Vec<Peer>) {
+    for p in mut peers {
+        if p.phase != .Play { continue }
+        for pos in w.lit.items_view() {
+            if p.view.seen.contains(pos) { let _ = p.view.lights.insert(pos) }
+        }
+        // Coalesce repeated corrections for the same column. The client
+        // must receive the enclosing chunk batch before any update.
+        let start = p.out.len()
+        while !p.view.lights.is_empty() && p.out.len() < MAX_QUEUE / 2 && p.out.len() - start < 65536 {
+            let pos = p.view.lights.items_view()[0]
+            let _ = p.view.lights.remove(pos)
+            if !p.view.seen.contains(pos) { continue }
+            let .Some(c) = w.chunks.get_view(pos) else { continue }
+            p.out.push_bytes(c.correction)
+        }
+    }
+    w.lit.clear()
+}

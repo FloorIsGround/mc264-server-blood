@@ -1,0 +1,91 @@
+namespace xb_server
+
+priv fn batch2_personal_crafting_exit_case(close_first: bool) {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let cid = xb_net.client_connect(hub, "loopback")
+        process_io_once(mut srv, .Some(0u64))
+        let .Some(player) = srv.sessions.remove(cid.raw) else { assert false; return }
+        player.phase = .Play
+        player.loaded = true
+        player.name = "PersonalCrafter"
+        player.uuid = xb_proto.Uuid.offline_player("PersonalCrafter")
+        player.vitals.gamemode = .Survival
+        player.x = 8.5
+        player.y = 65.0
+        player.z = 10.5
+        srv.stage10.player_dims.insert(cid.raw, .Nether)
+
+        let uuid = player.uuid
+        let logs = xb_menu.FALLBACK_OAK_LOG
+        let diamonds = xb_menu.FALLBACK_DIAMOND
+        player.inventory.slots[36] = xb_menu.ItemStack.new(logs, 2, 64)
+        player.inventory.slots[37] = xb_menu.ItemStack.new(diamonds, 3, 64)
+        player.inventory.slots[38] = xb_menu.ItemStack.new(xb_menu.FALLBACK_COBBLESTONE, 6, 64)
+        let stale = xb_nbt.NbtCompound.new()
+        pb_build_player_root(srv, player, mut stale)
+        srv.player_data_memory.insert(uuid.to_dashed_str(), move stale)
+
+        let grid_input = std.mem.replace(mut player.inventory.slots[36], xb_menu.ItemStack.empty())
+        player.inventory.slots[1] = move grid_input
+        let carried = std.mem.replace(mut player.inventory.slots[37], xb_menu.ItemStack.empty())
+        player.inventory.cursor = move carried
+        player.inventory.slots[0] = xb_menu.ItemStack.new(xb_menu.FALLBACK_OAK_PLANKS, 4, 64)
+        srv.sessions.insert(cid.raw, move player)
+        let _ = srv.play_conns.insert(cid.raw)
+
+        if close_first {
+            ws_close(mut srv, cid)
+        }
+        xb_net.client_close(hub, cid)
+        process_io_once(mut srv, .Some(0u64))
+        assert !srv.sessions.contains(cid.raw) && srv.departed_players.len() == 1
+
+        let drops = if close_first { 0u64 } else { 2u64 }
+        let kept = if close_first { 11u64 } else { 6u64 }
+        let departed = srv.departed_players[0]
+        assert departed.dim == .Nether
+        assert xb_menu.is_empty(departed.session.inventory.cursor)
+        for slot in xb_menu.SLOT_CRAFT_RESULT..=xb_menu.SLOT_CRAFT_END {
+            assert xb_menu.is_empty(departed.session.inventory.slots[slot])
+        }
+        assert xb_menu.total_item_count(departed.session.inventory) == kept
+        assert srv.ground_stacks.len() == drops
+        let saw_logs = false
+        let saw_diamonds = false
+        for eid in srv.ground_stacks.keys_view() {
+            let .Some(stack) = srv.ground_stacks.get_view(eid) else { assert false; return }
+            assert s8_entity_dim_u8(srv, eid) == 1u8
+            if stack.item_id == logs && stack.count == 2u8 {
+                saw_logs = true
+            }
+            if stack.item_id == diamonds && stack.count == 3u8 {
+                saw_diamonds = true
+            }
+        }
+        assert saw_logs == !close_first && saw_diamonds == !close_first
+        remove_session(mut srv, cid.raw)
+        assert srv.ground_stacks.len() == drops && srv.departed_players.len() == 1
+
+        // A rejoin flushes the final inventory before loading the previous save.
+        persistence_flush_departed(mut srv)
+        let after = Session.new(xb_net.ConnId { raw: 50u64 }, "loopback")
+        after.uuid = uuid
+        persistence_load_player(mut srv, mut after)
+        assert xb_menu.total_item_count(after.inventory) == kept
+        assert ws_stack(srv, after.inventory.slots[38], "cobblestone", 6)
+        assert srv.ground_stacks.len() == drops
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "BAM batch2 personal crafting EOF drops real inputs and cursor without restoring them on rejoin" {
+    batch2_personal_crafting_exit_case(false)
+}
+
+test "BAM batch2 normal personal crafting close returns inputs and cursor before disconnect" {
+    batch2_personal_crafting_exit_case(true)
+}

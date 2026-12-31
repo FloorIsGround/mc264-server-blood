@@ -1,0 +1,170 @@
+priv fn creative_stack(mut w: World, mut p: Peer, slot: u16, item: u32, count: u32, patch: u16) {
+    let b = std.bytes.Bytes.new()
+    b.push_u16_be(slot)
+    put_var(mut b, count)
+    if count != 0 {
+        put_var(mut b, item)
+        b.push_u16_be(patch)
+    }
+    let r = std.bytes.Reader.new(b)
+    assert creative_slot(mut w, mut p, mut r, 0)
+}
+
+test "all protocol 779 block items have a canonical stack limit" {
+    let single: u64 = 0
+    let small: u64 = 0
+    let regular: u64 = 0
+    for i in 1..ITEM_STATES.len() {
+        let .Some(value) = item_state(i.to_u32()) else { continue }
+        assert state_item(value) == i.to_u32()
+        match stack_limit(value) {
+            1 => single += 1
+            16 => small += 1
+            64 => regular += 1
+            _ => { assert false }
+        }
+    }
+    assert single == 35 && small == 43 && regular == 1088
+    assert stack_limit(0) == 0 && stack_limit(65535) == 0 && stack_limit(WATER.to_u16()) == 0
+}
+
+test "creative slots map the whole pack and reject excess counts and components" {
+    let p = entity_peer(1)
+    let w = entity_world()
+    for index in 9..45 {
+        let slot = if index < 36 { index } else { index - 36 }
+        creative_stack(mut w, mut p, index.to_u16(), 1, index.to_u32(), 0)
+        assert inventory_item(p, slot) == 1 && inventory_count(p, slot) == index.to_u8()
+        creative_stack(mut w, mut p, index.to_u16(), 0, 0, 0)
+        assert inventory_item(p, slot) == 0 && inventory_count(p, slot) == 0
+    }
+    assert p.out.is_empty()
+    creative_stack(mut w, mut p, 9, 1125, 16, 0)
+    creative_stack(mut w, mut p, 9, 1125, 17, 0)
+    creative_stack(mut w, mut p, 9, 1, 65, 0)
+    creative_stack(mut w, mut p, 9, 678, 2, 0)
+    creative_stack(mut w, mut p, 9, 1, 1, 1)
+    assert !p.out.is_empty() && p.counts[9] == 16 && state_item(p.pack[0]) == 1125
+    creative_stack(mut w, mut p, 65535, 1, 43, 0)
+    assert w.entities.active.len() == 1 && w.entities.active[0].count == 43
+}
+
+test "container versions reject invalid quantities and downgrade when stacks become single items" {
+    assert valid_container(b"\x01\x00\x00\x01")
+    assert valid_container(b"\x02\x00\x00\x01\x40")
+    assert !valid_container(b"\x02\x00\x00\x01\x41")
+    assert !valid_container(b"\x02\x00\x00\x01\x00")
+    assert !valid_container(b"\x02\x00\x00\x01\x40\x00\x00\x01\x01")
+    let w = entity_world()
+    assert set_block(mut w, TEST_CONTAINER, support_id("chest"))
+    let full: [BlockStack; 27] = [BlockStack { value: 1, count: 64 }; 27]
+    assert store_container(mut w, TEST_CONTAINER, full)
+    assert w.memory_tile_bytes == 109 && load_container(w, TEST_CONTAINER) == .Some(full)
+    for i in 0..27 { full[i].count = 1 }
+    assert store_container(mut w, TEST_CONTAINER, full)
+    assert w.memory_tile_bytes == 82 && load_container(w, TEST_CONTAINER) == .Some(full)
+}
+
+test "split, place one, fill to a cap and release the exact uncommitted amount" {
+    let w = entity_world()
+    let peers: Vec<Peer> = [entity_peer(1), entity_peer(2)]
+    assert set_block(mut w, TEST_CONTAINER, support_id("chest"))
+    set_inventory(mut peers[0], 9, 1, 35)
+    set_inventory(mut peers[0], 35, 1, 62)
+    for i in 0..2 { assert open_container(mut peers, i, w, TEST_CONTAINER, 0) }
+    click_packet(mut peers, 0, mut w, 27, 0, 1)
+    assert peers[0].menu.held == 18 && peers[0].counts[9] == 35
+    click_packet(mut peers, 0, mut w, 0, 0, 1)
+    assert peers[0].menu.held == 17 && peers[0].counts[9] == 34
+    assert peers[1].menu.contents[0].count == 1
+    click_packet(mut peers, 0, mut w, 53, 0, 0)
+    assert peers[0].menu.held == 15 && peers[0].counts[35] == 64
+    click_packet(mut peers, 0, mut w, 27, 0, 1)
+    assert peers[0].menu.held == 14
+    click_packet(mut peers, 0, mut w, 0, 0, 0)
+    assert peers[0].menu.held == 0 && peers[0].counts[9] == 18
+    assert peers[1].menu.contents[0].count == 15
+    click_packet(mut peers, 1, mut w, 0, 0, 1)
+    assert peers[1].menu.held == 8
+    click_packet(mut peers, 0, mut w, 27, 1, 0)
+    assert peers[1].menu.held == 0 && peers[1].menu.picked == NO_PICK
+    assert peers[1].menu.contents[0].count == 33 && peers[0].counts[9] == 0
+    click_packet(mut peers, 0, mut w, 0, 2, 0)
+    assert peers[0].slots[0] == 1 && peers[0].counts[0] == 33
+    assert peers[1].menu.contents[0].count == 1
+}
+
+test "count-only external changes cancel a split and shift fills partial stacks before free slots" {
+    let w = entity_world()
+    let peers: Vec<Peer> = [entity_peer(1)]
+    assert set_block(mut w, TEST_CONTAINER, support_id("barrel"))
+    set_inventory(mut peers[0], 9, 1, 50)
+    assert open_container(mut peers, 0, w, TEST_CONTAINER, 0)
+    click_packet(mut peers, 0, mut w, 27, 0, 1)
+    assert peers[0].menu.held == 25
+    set_inventory(mut peers[0], 9, 1, 49)
+    tick_containers(mut peers, w)
+    assert peers[0].menu.held == 0
+    click_packet(mut peers, 0, mut w, 27, 1, 0)
+    set_inventory(mut peers[0], 0, 1, 62)
+    set_inventory(mut peers[0], 35, 1, 60)
+    tick_containers(mut peers, w)
+    click_packet(mut peers, 0, mut w, 0, 1, 0)
+    assert peers[0].counts[0] == 64 && peers[0].counts[35] == 64
+    assert peers[0].counts[34] == 43 && peers[0].menu.contents[0].count == 0
+}
+
+test "drop and partial pickup conserve quantities in a full player inventory" {
+    let w = entity_world()
+    let p = entity_peer(1)
+    set_inventory(mut p, 0, 1, 42)
+    drop_selected(mut w, mut p)
+    assert w.entities.active[0].count == 1 && p.counts[0] == 41
+    drop_selected_amount(mut w, mut p, true)
+    assert w.entities.active.len() == 1 && p.counts[0] == 41
+    w.age = 4
+    drop_selected_amount(mut w, mut p, true)
+    assert w.entities.active.len() == 2 && p.counts[0] == 0 && p.slots[0] == 0
+    for i in 0..36 { set_inventory(mut p, i, 1, 64) }
+    p.counts[5] = 58
+    p.counts[11] = 60
+    assert collect(mut p, mut w.entities.active[1]) == 10
+    assert w.entities.active[1].count == 31 && p.counts[5] == 64 && p.counts[11] == 64
+    assert collect(mut p, mut w.entities.active[1]) == 0
+    set_inventory(mut p, 35, 0, 0)
+    assert collect(mut p, mut w.entities.active[1]) == 31
+    assert w.entities.active[1].count == 0 && p.counts[35] == 31 && p.pack[26] == 1
+}
+
+test "a split swap reserves the displaced stack and refuses to overwrite a full pack" {
+    let w = entity_world()
+    let peers: Vec<Peer> = [entity_peer(1)]
+    assert set_block(mut w, TEST_CONTAINER, support_id("chest"))
+    set_inventory(mut peers[0], 0, 1, 9)
+    for i in 9..36 { set_inventory(mut peers[0], i, 1, 64) }
+    assert open_container(mut peers, 0, w, TEST_CONTAINER, 0)
+    click_packet(mut peers, 0, mut w, 54, 0, 1)
+    click_packet(mut peers, 0, mut w, 55, 0, 0)
+    assert peers[0].menu.held == 5 && peers[0].slots == HOTBAR && peers[0].counts[0] == 9
+    set_inventory(mut peers[0], 9, 0, 0)
+    tick_containers(mut peers, w)
+    click_packet(mut peers, 0, mut w, 54, 0, 1)
+    click_packet(mut peers, 0, mut w, 55, 0, 0)
+    assert peers[0].counts[0] == 4 && peers[0].counts[1] == 5 && peers[0].slots[1] == 1
+    assert peers[0].menu.picked == 27 && peers[0].menu.held == 1 && peers[0].pack[0] == HOTBAR[1]
+    leave_container(mut peers, 0)
+    assert inventory_count(peers[0], 9) == 1 && peers[0].pack[0] == HOTBAR[1]
+}
+
+test "a partial shift into full storage leaves every excess item in its container" {
+    let w = entity_world()
+    let peers: Vec<Peer> = [entity_peer(1)]
+    assert set_block(mut w, TEST_CONTAINER, support_id("chest"))
+    for i in 0..36 { set_inventory(mut peers[0], i, 1, 64) }
+    set_inventory(mut peers[0], 21, 1, 61)
+    assert set_tile_data(mut w, TEST_CONTAINER, TILE_CONTAINER, b"\x02\x00\x00\x01\x10")
+    assert open_container(mut peers, 0, w, TEST_CONTAINER, 0)
+    click_packet(mut peers, 0, mut w, 0, 1, 0)
+    assert peers[0].counts[21] == 64 && peers[0].menu.contents[0].count == 13
+    assert std.bytes.eq(tile_data(w, TEST_CONTAINER, TILE_CONTAINER), b"\x02\x00\x00\x01\x0d")
+}

@@ -1,0 +1,187 @@
+/// Find a complete assignment for the recipe before withdrawing anything.
+/// Supplies with the same item ID but incompatible patches stay distinct.
+namespace xb_menu
+
+priv struct CraftSupply {
+    item: u32,
+    prototype: u64,
+    slots: u64,
+    count: u64,
+    limit: u64,
+}
+
+priv fn craft_supplies(inv: PlayerInventory, items: Option<view xb_data.ItemRegistry>) -> Vec<CraftSupply> {
+    let groups: Vec<CraftSupply> = []
+    for slot in SLOT_MAIN_START..=SLOT_HOTBAR_END {
+        if slot >= inv.slots.len() { break }
+        let stack = inv.slots[slot]
+        if !recipe_book_usable_stack(stack) { continue }
+        let bit = 1u64 << slot
+        let index = for g in 0..groups.len() {
+            if groups[g].item == stack.item_id && can_stack_with(inv.slots[groups[g].prototype], stack) {
+                break g
+            }
+        } else { groups.len() }
+        if index == groups.len() {
+            let cap = if stack.components.contains("minecraft:max_stack_size") {
+                max_stack_size(stack)
+            } else { item_registry_max_stack(items, stack.item_id, max_stack_size(stack)) }
+            groups.push(CraftSupply {
+                item: stack.item_id, prototype: slot, slots: bit, count: stack.count.to_u64(), limit: cap.to_u64(),
+            })
+        } else {
+            groups[index].slots = groups[index].slots | bit
+            groups[index].count += stack.count.to_u64()
+        }
+    }
+    groups
+}
+
+// Up to nine demands compete for at most 36 groups. If the preferred
+// group is full, move an earlier flexible demand to a different source.
+priv fn claim_ingredient(
+    at: u64, choices: [IngredientChoice], groups: [CraftSupply], amount: u64,
+    mut owner: Vec<u64>, mut visited: u64,
+) -> bool {
+    for move_others in [false, true] {
+        for g in 0..groups.len() {
+            let bit = 1u64 << g
+            if (visited & bit) != 0 || groups[g].limit < amount || groups[g].count < amount { continue }
+            if !choice_matches(choices[at], groups[g].item) { continue }
+            let used = 0u64
+            for k in 0..owner.len() { if owner[k] == g { used += 1 } }
+            if (used + 1) * amount <= groups[g].count {
+                owner[at] = g
+                return true
+            }
+            if !move_others { continue }
+            visited = visited | bit
+            for k in 0..owner.len() {
+                if owner[k] == g && claim_ingredient(k, choices, groups, amount, mut owner, mut visited) {
+                    owner[at] = g
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn fit_grid(
+    choices: [IngredientChoice], groups: [CraftSupply], amount: u64,
+) -> Option<Vec<u64>> {
+    // When one compatible supply covers the whole shape, avoid mixing
+    // materials unnecessarily. Otherwise find a complete matching.
+    for g in 0..groups.len() {
+        if groups[g].count < amount * choices.len() || groups[g].limit < amount { continue }
+        let covers = for i in 0..choices.len() {
+            if !choice_matches(choices[i], groups[g].item) { break false }
+        } else { true }
+        if covers { return .Some(Vec.filled<u64>(choices.len(), g)) }
+    }
+    let owner = Vec.filled<u64>(choices.len(), groups.len())
+    for i in 0..choices.len() {
+        let seen = 0u64
+        if !claim_ingredient(i, choices, groups, amount, mut owner, mut seen) { return .None }
+    }
+    .Some(move owner)
+}
+
+pub fn recipe_supplies(
+    inv: PlayerInventory, items: Option<view xb_data.ItemRegistry>, choices: [IngredientChoice], ceiling: u64,
+) -> RecipePlacePlan {
+    let plan = RecipePlacePlan { amount: 0, chosen: [], mapping: [] }
+    if choices.is_empty() || choices.len() > 9 || ceiling == 0 { return move plan }
+    let groups = craft_supplies(inv, items)
+    let best: Vec<u64> = []
+    let upper = std.num.min(ceiling, 99u64)
+    while plan.amount < upper {
+        let trial = (plan.amount + upper + 1) / 2
+        if fit_grid(choices, groups.view_of(), trial) is .Some(owners) {
+            plan.amount = trial
+            best = move owners
+        } else {
+            upper = trial - 1
+        }
+    }
+    for index in best.view_of() {
+        plan.chosen.push(groups[index].item)
+        plan.sources.push(groups[index].slots)
+    }
+    move plan
+}
+
+pub fn recipe_grid_plan(
+    book: RecipeBook, items: Option<view xb_data.ItemRegistry>, inv: PlayerInventory,
+    dref: RecipeDisplayRef, width: u64, ceiling: u64,
+) -> RecipePlacePlan {
+    let choices: Vec<IngredientChoice> = []
+    let entries: Vec<i32> = []
+    let (w,h) = recipe_book_build_plan(book, dref, width, mut choices, mut entries)
+    let plan = recipe_supplies(inv, items, choices.view_of(), ceiling)
+    if plan.amount > 0 {
+        // Java checks the full ingredient list before walking only the
+        // cells available in the open window. A too-wide recipe consumes
+        // the visible prefix in row-major order. Never consume hidden cells.
+        let cols = std.num.min(width, w)
+        let rows = std.num.min(width, h)
+        plan.mapping = recipe_book_walk_map(width, width, cols, rows, entries.view_of())
+        if entries.len() > cols * rows {
+            let visible = 0u64
+            for (_, entry) in plan.mapping.view_of() {
+                if entry >= 0 { visible += 1 }
+            }
+            plan.chosen.truncate(visible)
+            plan.sources.truncate(visible)
+        }
+    }
+    move plan
+}
+
+/// Preview only the bag and hotbar. Menu state, cursor, recipes and active
+/// drag operations are owned by the session and never copied here.
+pub fn recipe_inventory_copy(inv: PlayerInventory) -> PlayerInventory {
+    let trial = PlayerInventory.new()
+    trial.selected = inv.selected
+    for slot in SLOT_MAIN_START..=SLOT_HOTBAR_END { trial.slots[slot] = clone_stack(inv.slots[slot]) }
+    move trial
+}
+
+pub fn recipe_apply_bag(mut inv: PlayerInventory, move trial: PlayerInventory) {
+    for slot in SLOT_MAIN_START..=SLOT_HOTBAR_END {
+        inv.slots[slot] = std.mem.replace(mut trial.slots[slot], ItemStack.empty())
+    }
+}
+
+/// Withdraw exactly one complete assignment. A changed input or malformed
+/// cell map must never partially consume a stack or duplicate an output.
+pub fn recipe_book_place_into_cells(
+    mut inv: PlayerInventory, plan: RecipePlacePlan, cell_count: u64,
+) -> (bool, Vec<ItemStack>) {
+    let cells: Vec<ItemStack> = []
+    for _ in 0..cell_count { cells.push(ItemStack.empty()) }
+    if plan.amount == 0 || plan.amount > 99 || plan.chosen.is_empty() { return (false, move cells) }
+    let preview = recipe_inventory_copy(inv)
+    let filled = 0u64
+    let used = 0u64
+    let valid = for (slot, index) in plan.mapping.view_of() {
+        if index < 0 { continue }
+        let at = index.to_u64()
+        if slot >= cell_count || at >= plan.chosen.len() || at >= 9 || !is_empty(cells[slot])
+            || (used & (1u64 << at)) != 0 { break false }
+        let mask = if plan.sources.is_empty() { 0xffffffffffffffffu64 } else if at < plan.sources.len() {
+            plan.sources[at]
+        } else { 0 }
+        let stack = take_recipe_group(mut preview, plan.chosen[at], plan.amount, mask)
+        if stack.count.to_u64() != plan.amount { break false }
+        cells[slot] = move stack
+        filled += 1
+        used = used | (1u64 << at)
+    } else { true }
+    if !valid || filled != plan.chosen.len() {
+        for i in 0..cells.len() { cells[i] = ItemStack.empty() }
+        return (false, move cells)
+    }
+    recipe_apply_bag(mut inv, move preview)
+    (true, move cells)
+}

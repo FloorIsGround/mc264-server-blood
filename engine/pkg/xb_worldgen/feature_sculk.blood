@@ -1,0 +1,339 @@
+/// A worldgen sculk patch is a group of independent moving charges.
+/// Positions are local to the decorator's 3x3 area. The codec resolves
+/// all vein facings once and uses fixed-size buffers on the worker.
+namespace xb_worldgen
+
+pub struct SculkPatchDef {
+    priv count: i32,
+    priv amount: i32,
+    priv steps: i32,
+    priv spread: i32,
+    priv growth: i32,
+    priv host: u32,
+    priv substrate: u32,
+    priv inhibitors: u32,
+    priv cover: u32,
+    priv fire: u32,
+    priv vein: MultifaceGrowthDef,
+    priv catalyst: u32,
+    priv piston: u32,
+    priv growth_states: [u32; 4],
+}
+
+priv fn sculk_definition(
+    c: std.json.Cursor, resolver: BlockStateResolver, tags: BlockTagTable,
+) -> SculkPatchDef {
+    let states: [u32; 4] = [0; 4]
+    for i in 0..4u64 {
+        let props: Map<str,str> = Map.new()
+        let block = if i < 2 { "minecraft:sculk_sensor" } else { "minecraft:sculk_shrieker" }
+        if i >= 2 { props.insert("can_summon", "true") }
+        props.insert("waterlogged", if (i & 1) == 1 { "true" } else { "false" })
+        states[i] = resolver.resolve_with_props(block, props)
+    }
+    let vein = resolver.resolve("minecraft:sculk_vein")
+    SculkPatchDef {
+        count: std.num.clamp(st_opt_i64_field(c,"charge_count") ?? 0,0,32).to_i32(),
+        amount: std.num.clamp(st_opt_i64_field(c,"amount_per_charge") ?? 0,0,1000).to_i32(),
+        steps: std.num.clamp(st_opt_i64_field(c,"spread_attempts") ?? 0,0,128).to_i32(),
+        spread: std.num.clamp(st_opt_i64_field(c,"spread_rounds") ?? 0,0,8).to_i32(),
+        growth: std.num.clamp(st_opt_i64_field(c,"growth_rounds") ?? 0,0,8).to_i32(),
+        host: tags.find_tag("minecraft:sculk_replaceable_world_gen") ?? 0xffffffffu32,
+        substrate: tags.find_tag("minecraft:sculk_replaceable") ?? 0xffffffffu32,
+        inhibitors: tags.find_tag("minecraft:sculk_growth_inhibitors") ?? 0xffffffffu32,
+        cover: tags.find_tag("minecraft:replaceable") ?? 0xffffffffu32,
+        fire: tags.find_tag("minecraft:fire") ?? 0xffffffffu32,
+        vein: ft_growth_definition(c, resolver, vein, 0, 1.0f32, true, true, true),
+        catalyst: resolver.resolve("minecraft:sculk_catalyst"),
+        piston: resolver.resolve("minecraft:moving_piston"),
+        growth_states: states,
+    }
+}
+
+@derive(Copy)
+priv struct PatchCharge {
+    p: xb_math.BlockPos,
+    left: i32,
+    faces: i32 = -1,
+    decay: bool = false,
+}
+
+@inline(always)
+priv fn sc_read(r: Region3x3, p: xb_math.BlockPos) -> u32 {
+    r.get_block(p.x,p.y,p.z)
+}
+
+@inline(always)
+priv fn sc_side(p: xb_math.BlockPos, side: u8) -> xb_math.BlockPos {
+    let d = xb_math.Direction.from_index(side) ?? xb_math.Direction.Down
+    p.offset_dir(d,1)
+}
+
+@inline(always)
+priv fn sc_vein(c: SculkPatchDef, state: u32) -> bool {
+    state >= c.vein.first && (state-c.vein.first).to_u64() < c.vein.masks.len()
+}
+
+@inline(always)
+priv fn sc_faces(c: SculkPatchDef, state: u32) -> u8 {
+    if sc_vein(c,state) { c.vein.masks[(state-c.vein.first).to_u64()] } else { 0 }
+}
+
+priv fn multiface_contact(tags:BlockTagTable,r:Region3x3,id:u32,d:u8) -> bool {
+    // Soul sand supports a face despite the recessed collision surface.
+    patch_support(tags,r,id,d) || (id.to_u64()<tags.faces.len() && (tags.faces[id.to_u64()] & (1u8<<d))!=0)
+}
+
+// In 26.4.1 all fluid-bearing states outside the water and lava block
+// ranges contain source water, including submerged plants and wet lichen.
+// Keep that water when the replacement becomes a vein.
+@inline(always)
+priv fn sc_source_water(r: Region3x3, tags: BlockTagTable, state: u32) -> bool {
+    if r.resolver.is_liquid_block(state) { return state == r.resolver.blocks.water }
+    state.to_u64() < tags.faces.len() && (tags.faces[state.to_u64()] & 128) != 0
+}
+
+priv fn sc_attach(
+    mut r: Region3x3, c: SculkPatchDef, tags: BlockTagTable,
+    p: xb_math.BlockPos, dir: u8,
+) -> bool {
+    let old = sc_read(r,p)
+    let flag = 1u8 << dir
+    let faces = if sc_vein(c,old) { sc_faces(c, old) }
+        else if r.resolver.is_air(old) { 0u8 }
+        else if r.resolver.is_liquid_block(old) {
+            if old != r.resolver.blocks.water { return false }
+            64u8
+        } else if tags.contains_id(c.cover, old) && !tags.contains_id(c.fire, old) {
+            if sc_source_water(r,tags,old) { 64u8 } else { 0u8 }
+        }
+        else { return false }
+    if (faces & flag) != 0 { return false }
+    let support = sc_read(r, sc_side(p, dir))
+    if support == r.resolver.blocks.sculk || support == c.catalyst || support == c.piston ||
+        !multiface_contact(tags, r, support, dir ^ 1) { return false }
+    let target = c.vein.states[(faces | flag).to_u64()]
+    r.set_block(p.x,p.y,p.z,target)
+}
+
+priv fn sc_grow(
+    mut r: Region3x3, c: SculkPatchDef, tags: BlockTagTable,
+    p: xb_math.BlockPos, original: u32, prior: i32,
+) {
+    let vein = sc_vein(c,original)
+    let plain = !vein && original != r.resolver.blocks.sculk
+    let bits = sc_faces(c,original)
+    if plain && prior != 0 {
+        if prior > 0 {
+            let wet = sc_source_water(r,tags,original)
+            if !r.resolver.is_air(original) && !wet { return }
+            let keep = if wet { 64u8 } else { 0u8 }
+            for d in 0u8..6u8 {
+                if (prior & (1i32 << d.to_i32())) != 0 && multiface_contact(tags, r, sc_read(r,sc_side(p,d)),d^1) {
+                    keep |= 1u8 << d
+                }
+            }
+            if (keep & 63) != 0 { let _ = r.set_block(p.x,p.y,p.z,c.vein.states[keep.to_u64()]) }
+        } else {
+            for d in 0u8..6u8 { let _ = sc_attach(mut r,c,tags,p,d) }
+        }
+        return
+    }
+    // Each source face tries a turn in place, then an extension on
+    // the same surface, finally the back side of an exposed corner.
+    for from in 0u8..6u8 {
+        if vein && (bits & (1u8<<from)) == 0 { continue }
+        for d in 0u8..6u8 {
+            if (d >> 1) == (from >> 1) || (vein && (bits & (1u8<<d)) != 0) { continue }
+            if sc_attach(mut r,c,tags,p,d) { continue }
+            let q = sc_side(p,d)
+            if sc_attach(mut r,c,tags,q,from) { continue }
+            if patch_support(tags,r,sc_read(r,q),d^1) { continue }
+            let _ = sc_attach(mut r,c,tags,sc_side(q,from),d^1)
+        }
+    }
+}
+
+priv fn sc_discharge(mut r: Region3x3, c: SculkPatchDef, p: xb_math.BlockPos, state: u32) {
+    if !sc_vein(c,state) { return }
+    let bits = sc_faces(c,state)
+    for d in 0u8..6u8 {
+        if (bits & (1u8<<d)) == 0 { continue }
+        if sc_read(r, sc_side(p,d)) == r.resolver.blocks.sculk { bits ^= 1u8 << d }
+    }
+    let result = if bits == 0 { r.resolver.blocks.air } else if bits == 64 { r.resolver.blocks.water }
+        else { c.vein.states[bits.to_u64()] }
+    let _ = r.set_block(p.x,p.y,p.z,result)
+}
+
+priv fn sc_convert(
+    mut r: Region3x3, c: SculkPatchDef, tags: BlockTagTable,
+    p: xb_math.BlockPos, mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let directions = growth_order(63,true,mut rng)
+    let bits = sc_faces(c,sc_read(r,p))
+    for dir in directions.faces {
+        if (bits & (1u8 << dir.index())) == 0 { continue }
+        let q = p.offset_dir(dir,1)
+        if !tags.contains_id(c.host, sc_read(r,q)) { continue }
+        let sculk = r.resolver.blocks.sculk
+        let _ = r.set_block(q.x,q.y,q.z,sculk)
+        sc_grow(mut r,c,tags,q,sculk,-1)
+        for d in 0u8..6u8 {
+            if d == (dir.index() ^ 1) { continue }
+            let v = sc_side(q,d)
+            let before = sc_read(r,v)
+            sc_discharge(mut r,c,v,before)
+        }
+        return true
+    }
+    false
+}
+
+priv fn sc_sensor_room(r: Region3x3, c: SculkPatchDef, tags: BlockTagTable, p: xb_math.BlockPos) -> bool {
+    let above = sc_read(r,sc_side(p,1))
+    if !r.resolver.is_air(above) && above != r.resolver.blocks.water { return false }
+    let count = 0i32
+    for y in p.y..=(p.y+2) {
+        for z in (p.z-4)..=(p.z+4) {
+            for x in (p.x-4)..=(p.x+4) {
+                if tags.contains_id(c.inhibitors,r.get_block(x,y,z)) {
+                    count += 1
+                    if count > 2 { return false }
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn sc_use(
+    mut r: Region3x3, c: SculkPatchDef, tags: BlockTagTable, pos: xb_math.BlockPos,
+    cursor: PatchCharge, state: u32, spread: bool, mut rng: xb_rng.WorldgenRandom,
+) -> i32 {
+    let p = cursor.p
+    let left = cursor.left
+    if sc_vein(c,state) {
+        if spread && sc_convert(mut r,c,tags,p,mut rng) { return left-1 }
+        if rng.next_int_bounded(5) == 0 { return left / 2 }
+        return left
+    }
+    if state != r.resolver.blocks.sculk { return if cursor.decay { 0 } else { left } }
+    if rng.next_int_bounded(5) != 0 { return left }
+    let squared = p.dist_sq(pos)
+    if squared >= 1 && sc_sensor_room(r,c,tags,p) {
+        if rng.next_int_bounded(50) < left {
+            let top = sc_side(p,1)
+            let wet = sc_read(r,top) == r.resolver.blocks.water
+            let variant = if rng.next_int_bounded(11) == 0 { 2u64 } else { 0u64 }
+            let sprout = c.growth_states[variant + (if wet { 1u64 } else { 0u64 })]
+            let _ = r.set_block(top.x,top.y,top.z,sprout)
+        }
+        return std.num.max(0,left-50)
+    }
+    if rng.next_int_bounded(10) != 0 { return left }
+    if squared < 1 { return left-1 }
+    let delta = squared.to_f64().sqrt().to_f32() - 1.0f32
+    let attenuation = std.num.min(1.0f32,delta*delta/529.0f32)
+    left - std.num.max(1,xb_math.floor_f32(left.to_f32()*attenuation*0.5f32))
+}
+
+// Preserve the shuffle of all 18 non-corner neighbors without a list
+// allocation per hop. Direction pairs allow either orthogonal path.
+priv fn sc_hop(
+    r: Region3x3, c: SculkPatchDef, tags: BlockTagTable,
+    pos: xb_math.BlockPos, p: xb_math.BlockPos, mut rng: xb_rng.WorldgenRandom,
+) -> Option<xb_math.BlockPos> {
+    let offsets: [(i32,i32,i32);18] = [
+        (0,-1,-1),(-1,0,-1),(0,0,-1),(1,0,-1),(0,1,-1),
+        (-1,-1,0),(0,-1,0),(1,-1,0),(-1,0,0),(1,0,0),(-1,1,0),(0,1,0),(1,1,0),
+        (0,-1,1),(-1,0,1),(0,0,1),(1,0,1),(0,1,1),
+    ]
+    let order: [u8;18] = [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17]
+    let n = 18u64
+    while n > 1 {
+        let other = rng.next_int_bounded(n.to_i32()).to_u64()
+        n -= 1
+        let temp = order[n]
+        order[n] = order[other]
+        order[other] = temp
+    }
+    let choice: Option<xb_math.BlockPos> = .None
+    for i in order {
+        let (dx,dy,dz) = offsets[i.to_u64()]
+        let q = p.offset(dx,dy,dz)
+        let x = q.x - pos.x
+        let z = q.z - pos.z
+        if x*x + z*z > 144 { continue }
+        let state = sc_read(r,q)
+        if state != r.resolver.blocks.sculk && !sc_vein(c,state) { continue }
+        if dx.abs()+dy.abs()+dz.abs() > 1 {
+            let a = if dx != 0 { if dx < 0 { 4u8 } else { 5u8 } } else if dy < 0 { 0u8 } else { 1u8 }
+            let b = if dz != 0 { if dz < 0 { 2u8 } else { 3u8 } } else if dy < 0 { 0u8 } else { 1u8 }
+            if patch_support(tags,r,sc_read(r,sc_side(p,a)),a^1) &&
+                patch_support(tags,r,sc_read(r,sc_side(p,b)),b^1) { continue }
+        }
+        choice = .Some(q)
+        let bits = sc_faces(c,state)
+        for d in 0u8..6u8 {
+            if (bits & (1u8<<d)) != 0 && tags.contains_id(c.substrate,sc_read(r,sc_side(q,d))) { return .Some(q) }
+        }
+    }
+    choice
+}
+
+priv fn sc_advance(
+    mut r: Region3x3, c: SculkPatchDef, tags: BlockTagTable, pos: xb_math.BlockPos,
+    mut cursor: PatchCharge, spread: bool, mut rng: xb_rng.WorldgenRandom,
+) {
+    let p = cursor.p
+    let before = sc_read(r,p)
+    if spread { sc_grow(mut r,c,tags,p,before,cursor.faces) }
+    let state = sc_read(r,p)
+    let next = sc_use(mut r,c,tags,pos,cursor,state,spread,mut rng)
+    cursor.left = next
+    let target: Option<xb_math.BlockPos> = if next > 0 { sc_hop(r,c,tags,pos,p,mut rng) } else { .None }
+    sc_discharge(mut r,c,p,state)
+    let .Some(q) = target else { cursor.left = 0; return }
+    cursor.decay = state != r.resolver.blocks.sculk && !sc_vein(c,state)
+    cursor.p = q
+    cursor.faces = (sc_faces(c, sc_read(r,q)) & 63).to_i32()
+}
+
+priv fn place_sculk_patch_feature(
+    mut r: Region3x3, origin: xb_math.BlockPos, c: SculkPatchDef, tags: BlockTagTable,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    if c.vein.states.len() != 128 { return false }
+    let here = sc_read(r,origin)
+    if !sc_vein(c,here) && here != r.resolver.blocks.sculk {
+        if !r.resolver.is_air(here) && here != r.resolver.blocks.water { return false }
+        let close = false
+        for d in 0u8..6u8 {
+            let st = sc_read(r,sc_side(origin,d))
+            if st.to_u64() < tags.faces.len() && (tags.faces[st.to_u64()] & 63) == 63 { close = true; break }
+        }
+        if !close { return false }
+    }
+    let empty = PatchCharge { p:origin,left:c.amount }
+    for round in 0i32..(c.spread+c.growth) {
+        let active = [empty;32]
+        let n = c.count.to_u64()
+        // Generation never merges cursors. All surviving charges have a
+        // single idle tick, so an entire idle pass can be skipped together.
+        for _ in 0i32..((c.steps+1)/2) {
+            if n == 0 { break }
+            let j = 0u64
+            for i in 0..n {
+                let cursor = active[i]
+                sc_advance(mut r,c,tags,origin,mut cursor,round<c.spread,mut rng)
+                if cursor.left > 0 {
+                    active[j] = cursor
+                    j += 1
+                }
+            }
+            n = j
+        }
+    }
+    true
+}

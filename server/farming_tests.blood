@@ -1,0 +1,262 @@
+priv fn farm_fixture() -> World {
+    let w = new_world(WorldMeta { seed: 34, legacy: true }, "fixture", 2)
+    for x in [0i32, 1] {
+        let pos = ChunkPos { x, z: 0 }
+        w.chunks.insert(pos, Column {
+            pos, layout: Layout { compact: true }, data: Landscape { cells: [], biomes: [] },
+            frame_bytes: std.bytes.Bytes.new(), correction: std.bytes.Bytes.new(),
+            changes: Map.new(), faces: LightFaces {},
+        })
+    }
+    move w
+}
+
+priv fn farm_peer(id: u32) -> Peer {
+    let peer = new_peer(id, 0)
+    peer.phase = .Play
+    let _ = peer.view.seen.insert(ORIGIN)
+    let _ = peer.view.seen.insert(ChunkPos { x: 1, z: 0 })
+    move peer
+}
+
+priv fn field_steps(mut w: World, mut peers: Vec<Peer>, n: u64) {
+    for _ in 0..n {
+        if count_online(peers) != 0 { advance_time(mut w) }
+        tick_farms(mut w, mut peers)
+    }
+}
+
+priv fn farm_id(name: str) -> u16 {
+    let .Some(id) = named_state(name) else { assert false; return 0 }
+    id
+}
+
+priv fn farm_put(mut w: World, p: Block, name: str) {
+    assert set_block(mut w, p, farm_id(name))
+}
+
+test "cultivation uses protocol ages and species, never a world scan" {
+    for id in BLOCK_DEFAULTS {
+        let name = state_name(id)
+        let block = state_block(id)
+        let field = name == "wheat" || name == "carrots" || name == "potatoes" ||
+            name == "melon_stem" || name == "pumpkin_stem" || name == "beetroots" ||
+            name == "sweet_berry_bush" || name == "nether_wart" || name == "torchflower_crop"
+        assert (crop_limit(block) > 0) == field
+        if field {
+            let first = BLOCK_FIRST[block.to_u64()].to_u32()
+            for age in 0..=crop_limit(block) {
+                let next = local_state(first + age) ?? 0
+                assert state_property(next, "age") == .Some("$age")
+                assert state_name(next) == name
+            }
+        }
+    }
+    for species in ["oak", "spruce", "birch", "jungle", "acacia", "cherry", "poplar"] {
+        let sapling = farm_id("${species}_sapling")
+        let log = farm_id("${species}_log")
+        assert sapling_block(state_block(sapling)) && growing_plant(sapling)
+        assert state_block(log) == state_block(sapling) + 25
+    }
+    assert !growing_plant(farm_id("wheat[age=7]"))
+    assert !growing_plant(farm_id("sweet_berry_bush[age=3]"))
+    assert !growing_plant(farm_id("potted_oak_sapling"))
+}
+
+test "water reaches four blocks across a column edge and missing water never dries soil" {
+    let w = farm_fixture()
+    let peers: Vec<Peer> = [farm_peer(1)]
+    let soil = Block { x: 13, y: 68, z: 7 }
+    let water = Block { x: 17, y: 69, z: 11 }
+    let key = block_chunk(water)
+    farm_put(mut w, soil, "farmland")
+    farm_put(mut w, water, "water")
+    assert irrigated(w, soil) == .Some(true)
+    field_steps(mut w, mut peers, 20)
+    assert block_at(soil, w) == farm_id("farmland[moisture=7]")
+    farm_put(mut w, water, "air")
+    farm_put(mut w, offset(water, 5), "water")
+    assert irrigated(w, soil) == .Some(false)
+    field_steps(mut w, mut peers, 20)
+    assert block_at(soil, w) == farm_id("farmland[moisture=6]")
+    let _ = w.chunks.remove(key)
+    assert irrigated(w, soil).is_none()
+    field_steps(mut w, mut peers, 180)
+    assert w.chunks.len() == 1 && block_at(soil, w) == farm_id("farmland[moisture=6]")
+}
+
+test "crop growth observes simulation distance, light, paused time and irrigation" {
+    let w = farm_fixture()
+    let peers: Vec<Peer> = [farm_peer(1), farm_peer(2)]
+    let p = Block { x: 6, y: 69, z: 6 }
+    let soil = offset(p, 0)
+    farm_put(mut w, soil, "farmland")
+    farm_put(mut w, offset(soil, 5), "water")
+    farm_put(mut w, p, "wheat")
+    field_steps(mut w, mut peers, 90)
+    assert block_at(p, w) == farm_id("wheat")
+    for peer in mut peers { peer.pose.x = 49.0 }
+    field_steps(mut w, mut peers, 200)
+    assert block_at(p, w) == farm_id("wheat")
+    let nobody: Vec<Peer> = []
+    let age = w.age
+    field_steps(mut w, mut nobody, 1000)
+    assert w.age == age && block_at(p, w) == farm_id("wheat")
+    peers[0].pose.x = 1.0
+    field_steps(mut w, mut peers, 40)
+    assert block_at(p, w) == farm_id("wheat[age=1]")
+    w.daytime = 15000
+    field_steps(mut w, mut peers, 200)
+    assert block_at(p, w) == farm_id("wheat[age=1]")
+    farm_put(mut w, offset(p, 4), "glowstone")
+    field_steps(mut w, mut peers, 110)
+    assert block_at(p, w) == farm_id("wheat[age=2]")
+    farm_put(mut w, offset(p, 4), "air")
+    w.daytime = 6000
+    farm_put(mut w, offset(p, 1), "stone")
+    field_steps(mut w, mut peers, 200)
+    assert block_at(p, w) == farm_id("wheat[age=2]")
+    farm_put(mut w, offset(p, 1), "air")
+    farm_put(mut w, p, "gold_block")
+    field_steps(mut w, mut peers, 200)
+    assert block_at(p, w) == farm_id("gold_block")
+    farm_put(mut w, soil, "stone")
+    assert w.farms.columns.is_empty()
+}
+
+test "dry crop, torchflower bloom, berries and nether wart obey their substrates" {
+    let w = farm_fixture()
+    let peers: Vec<Peer> = [farm_peer(1)]
+    let a = Block { x: 5, y: 69, z: 7 }
+    let b = offset(a, 5)
+    let c = offset(b, 5)
+    let d = offset(c, 5)
+    farm_put(mut w, offset(a, 0), "farmland")
+    farm_put(mut w, a, "potatoes[age=6]")
+    farm_put(mut w, offset(b, 0), "farmland")
+    farm_put(mut w, b, "torchflower_crop[age=1]")
+    farm_put(mut w, offset(c, 0), "dirt")
+    farm_put(mut w, c, "sweet_berry_bush[age=2]")
+    farm_put(mut w, offset(d, 0), "soul_sand")
+    farm_put(mut w, d, "nether_wart[age=2]")
+    field_steps(mut w, mut peers, 220)
+    assert block_at(a, w) == farm_id("potatoes[age=6]")
+    assert block_at(c, w) == farm_id("sweet_berry_bush[age=3]")
+    assert block_at(d, w) == farm_id("nether_wart[age=3]")
+    field_steps(mut w, mut peers, 180)
+    assert block_at(a, w) == farm_id("potatoes[age=7]")
+    assert block_at(b, w) == farm_id("torchflower")
+}
+
+test "a fruit needs a free adjacent cell and reattaches after harvest" {
+    let w = farm_fixture()
+    let peers: Vec<Peer> = [farm_peer(1)]
+    let p = Block { x: 15, y: 69, z: 7 }
+    let fruit = offset(p, 5)
+    let soil = offset(p, 0)
+    farm_put(mut w, soil, "farmland")
+    farm_put(mut w, offset(soil, 4), "water")
+    farm_put(mut w, offset(fruit, 0), "dirt")
+    farm_put(mut w, fruit, "gold_block")
+    farm_put(mut w, p, "pumpkin_stem[age=7]")
+    field_steps(mut w, mut peers, 150)
+    assert block_at(fruit, w) == farm_id("gold_block")
+    farm_put(mut w, fruit, "air")
+    field_steps(mut w, mut peers, 30)
+    assert block_at(fruit, w) == farm_id("pumpkin")
+    assert block_at(p, w) == farm_id("attached_pumpkin_stem[facing=east]")
+    farm_put(mut w, fruit, "air")
+    field_steps(mut w, mut peers, 120)
+    assert block_at(p, w) == farm_id("pumpkin_stem[age=7]")
+    field_steps(mut w, mut peers, 120)
+    assert block_at(fruit, w) == farm_id("pumpkin")
+}
+
+test "tree expansion checks both columns, occupancy, builds and edit limits before publishing" {
+    let w = farm_fixture()
+    let peers: Vec<Peer> = [farm_peer(1)]
+    let p = Block { x: 15, y: 69, z: 7 }
+    let branch = Block { x: 16, y: 72, z: 7 }
+    let key = block_chunk(branch)
+    farm_put(mut w, offset(p, 0), "grass_block")
+    farm_put(mut w, p, "oak_sapling")
+    let _ = peers[0].view.seen.remove(key)
+    field_steps(mut w, mut peers, 430)
+    let ready = farm_id("oak_sapling[stage=1]")
+    assert block_at(p, w) == ready && block_at(branch, w) == 0
+    let _ = peers[0].view.seen.insert(key)
+    peers[0].pose = Pose { x: 15.5, y: 69.0, z: 7.5 }
+    field_steps(mut w, mut peers, 25)
+    assert block_at(p, w) == ready && block_at(offset(p, 1), w) == 0
+    peers[0].pose = Pose {}
+    farm_put(mut w, branch, "gold_block")
+    field_steps(mut w, mut peers, 25)
+    assert block_at(branch, w) == farm_id("gold_block") && block_at(p, w) == ready
+    farm_put(mut w, branch, "air")
+    let dirty = w.dirty
+    w.dirty = 254
+    field_steps(mut w, mut peers, 25)
+    assert block_at(p, w) == ready && block_at(offset(p, 1), w) == 0
+    w.dirty = dirty
+    field_steps(mut w, mut peers, 25)
+    assert block_at(p, w) == farm_id("oak_log")
+    assert state_name(block_at(branch, w)) == "oak_leaves"
+    assert w.farms.columns.is_empty()
+}
+
+test "cultivation restores crop stage from sparse records, untouched imported plants stay still" {
+    let pos = ORIGIN
+    let raw = Vec.filled<u16>(CHUNK_CELLS, 0)
+    let biomes = Vec.filled<u8>(CHUNK_CELLS, PLAINS)
+    let p = Block { x: 5, y: 65, z: 6 }
+    let soil = offset(p, 0)
+    let other = offset(p, 5)
+    let removed = offset(other, 5)
+    raw[local_cell(p.x, soil.y, p.z)] = farm_id("farmland[moisture=7]")
+    raw[local_cell(other.x, soil.y, p.z)] = farm_id("farmland[moisture=7]")
+    raw[local_cell(other.x, p.y, p.z)] = farm_id("carrots")
+    raw[local_cell(removed.x, p.y, p.z)] = farm_id("stone")
+    let encoder = new_compressor()
+    let w = new_world(WorldMeta { seed: 34, legacy: true }, "fixture", 2)
+    let peers: Vec<Peer> = [farm_peer(1)]
+    w.chunks.insert(pos, region_column(pos, move raw, move biomes, [], mut encoder))
+    register_farm(mut w, pos)
+    assert w.farms.columns.is_empty()
+    field_steps(mut w, mut peers, 400)
+    assert w.dirty == 0 && block_at(other, w) == farm_id("carrots")
+    farm_put(mut w, removed, "air")
+    assert !growing_room(w, peers, removed)
+    farm_put(mut w, p, "wheat[age=5]")
+    field_steps(mut w, mut peers, 100)
+    assert block_at(p, w) == farm_id("wheat[age=6]")
+    assert block_at(other, w) == farm_id("carrots")
+    assert block_at(soil, w) == farm_id("farmland[moisture=7]")
+    let .Some(column) = w.chunks.remove(pos) else { assert false; return }
+    let saved = column_edits(column)
+    remove_farm(mut w, pos)
+    assert w.farms.columns.is_empty()
+    let base = Vec.filled<u16>(CHUNK_CELLS, 0)
+    base[local_cell(p.x, soil.y, p.z)] = farm_id("farmland[moisture=7]")
+    let zones = Vec.filled<u8>(CHUNK_CELLS, PLAINS)
+    w.chunks.insert(pos, region_column(pos, move base, move zones, saved, mut encoder))
+    register_farm(mut w, pos)
+    assert w.farms.columns.contains(pos)
+    field_steps(mut w, mut peers, 100)
+    assert block_at(p, w) == farm_id("wheat[age=7]")
+    assert w.farms.columns.is_empty()
+}
+
+test "an obstructed tree cannot starve a synchronized tree in another column" {
+    let w = farm_fixture()
+    let peers: Vec<Peer> = [farm_peer(1)]
+    let left = Block { x: 6, y: 69, z: 6 }
+    let right = Block { x: 22, y: 69, z: 6 }
+    for p in [left, right] {
+        farm_put(mut w, offset(p, 0), "dirt")
+        farm_put(mut w, p, "spruce_sapling[stage=1]")
+    }
+    farm_put(mut w, Block { x: 7, y: 72, z: 6 }, "gold_block")
+    field_steps(mut w, mut peers, 225)
+    assert block_at(left, w) == farm_id("spruce_sapling[stage=1]")
+    assert block_at(right, w) == farm_id("spruce_log")
+}

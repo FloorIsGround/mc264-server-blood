@@ -1,0 +1,222 @@
+/// Oriented corridor details share one random stream per structure type
+/// in the owning column. A clipped write can still consume a random draw.
+namespace xb_worldgen
+
+priv fn mine_beam(mut r: Region3x3, b: MineBlocks, piece: MinePiece, z: i32, mut rng: xb_rng.WorldgenRandom) {
+    for x in 0..3i32 {
+        if r.resolver.is_air(mine_read(r, mine_local(piece, x, 3, z))) { return }
+    }
+    let axis = if piece.facing.step_x() == 0 { 2u64 } else { 0u64 }
+    for y in 0..2i32 {
+        mine_write(mut r, b, mine_local(piece, 0, y, z), b.fences[axis])
+        mine_write(mut r, b, mine_local(piece, 2, y, z), b.fences[axis + 1])
+    }
+    mine_write(mut r, b, mine_local(piece, 0, 2, z), b.planks)
+    mine_write(mut r, b, mine_local(piece, 2, 2, z), b.planks)
+    if rng.next_int_bounded(4) == 0 { return }
+    mine_write(mut r, b, mine_local(piece, 1, 2, z), b.planks)
+    if rng.next_float() < 0.05f32 {
+        mine_write(mut r, b, mine_local(piece, 1, 2, z - 1), b.torches[mine_direction(piece.facing.opposite())])
+    }
+    if rng.next_float() < 0.05f32 {
+        mine_write(mut r, b, mine_local(piece, 1, 2, z + 1), b.torches[mine_direction(piece.facing)])
+    }
+}
+
+priv fn mine_web(mut r: Region3x3, b: MineBlocks, tags: BlockTagTable, p: xb_math.BlockPos, chance: f32, mut rng: xb_rng.WorldgenRandom) {
+    if !mine_interior(mut r, p) || rng.next_float() >= chance { return }
+    let sturdy = 0i32
+    for side in 0u8..6u8 {
+        let next = sc_side(p, side)
+        if mine_face(r, b, tags, next, side^1) {
+            sturdy += 1
+            if sturdy == 2 {
+                mine_write(mut r, b, p, b.web)
+                return
+            }
+        }
+    }
+}
+
+priv fn mine_cart(mut r: Region3x3, b: MineBlocks, piece: MinePiece, p: xb_math.BlockPos, mut rng: xb_rng.WorldgenRandom) {
+    if rng.next_int_bounded(100) != 0 || !mine_inside(r, p) { return }
+    if !r.is_air(p.x, p.y, p.z) || r.is_air(p.x, p.y - 1, p.z) { return }
+    let along_z = rng.next_bool() == (piece.facing.step_x() == 0)
+    mine_write(mut r, b, p, if along_z { b.rails[0] } else { b.rails[1] })
+    r.mine_markers.push(.Cart(p, rng.next_long()))
+}
+
+// Low six bits still describe full faces. Reuse the two high bits
+// for downward center support and clearance to avoid per-beam tag scans.
+priv const MINE_HANG: u8 = 64
+priv const MINE_OPEN: u8 = 128
+
+priv fn mine_support_rules(reg: xb_data.BlockRegistry, mut tags: BlockTagTable) {
+    let unstable = tags.find_tag("minecraft:unstable_bottom_center") ?? std.u32.MAX
+    for block in reg.blocks {
+        let name = block.name
+        let open = name == "minecraft:glow_lichen" || name == "minecraft:seagrass" ||
+            name == "minecraft:tall_seagrass"
+        let falling = name == "minecraft:gravel" || name == "minecraft:suspicious_gravel" ||
+            name == "minecraft:sand" || name == "minecraft:suspicious_sand" ||
+            name == "minecraft:red_sand" || name == "minecraft:dragon_egg" ||
+            name.ends_with("anvil") || name.ends_with("_concrete_powder")
+        let anchor = !falling && !tags.contains_id(unstable,block.default_state_id)
+        for id in block.min_state_id..=block.max_state_id {
+            let i = id.to_u64()
+            let row = reg.states[i]
+            let bits = tags.sturdy[i] & 63
+            if open || row.is_air || row.liquid { bits |= MINE_OPEN }
+            else if anchor && (row.sturdy_center & 1) != 0 { bits |= MINE_HANG }
+            tags.sturdy[i] = bits
+        }
+    }
+}
+
+priv fn mine_trestle(mut r: Region3x3, b: MineBlocks, tags: BlockTagTable, p: xb_math.BlockPos) {
+    if mine_read(r, p) != b.planks { return }
+    let down = true
+    let up = true
+    for d in 1..=51i32 {
+        if down {
+            let q = xb_math.BlockPos.new(p.x, p.y - d, p.z)
+            let old = mine_read(r,q)
+            let open = if old.to_u64() < tags.sturdy.len() { (tags.sturdy[old.to_u64()] & MINE_OPEN) != 0 }
+                else { r.resolver.is_air(old) || r.resolver.is_fluid(old) }
+            let lava = r.resolver.layer_fluids[1]
+            let through = open && (old < lava.0 || old > lava.1)
+            if !through && mine_face(r, b, tags, q, 1) {
+                for y in (q.y + 1)..p.y { let _ = r.set_block(p.x, y, p.z, b.wood) }
+                return
+            }
+            down = through && d <= 20 && q.y > r.min_y + 1
+        }
+        if up {
+            let q = xb_math.BlockPos.new(p.x, p.y + d, p.z)
+            let old = mine_read(r,q)
+            let known = old.to_u64() < tags.sturdy.len()
+            let hang = if known { (tags.sturdy[old.to_u64()] & MINE_HANG) != 0 } else {
+                let falling = old==r.resolver.blocks.gravel || old==r.resolver.blocks.sand ||
+                    old==r.resolver.blocks.red_sand
+                old==b.fence || old==b.chain || mine_state_in(b.fences,old) || (!falling && mine_sturdy(r,b,q))
+            }
+            if hang {
+                let _ = r.set_block(p.x, p.y + 1, p.z, b.fence)
+                for y in (p.y + 2)..q.y { let _ = r.set_block(p.x, y, p.z, b.chain) }
+                return
+            }
+            let open = if known { (tags.sturdy[old.to_u64()] & MINE_OPEN) != 0 }
+                else { r.resolver.is_air(old) || r.resolver.is_fluid(old) }
+            up = open && d <= 50 && q.y < r.max_y - 1
+        }
+        if !down && !up { break }
+    }
+}
+
+// A sturdy top face can carry the walkway without passing the solid
+// render test for rails. In particular, azaleas must not spend a rail draw.
+priv fn mine_rail_bed(r: Region3x3, b: MineBlocks, p: xb_math.BlockPos) -> bool {
+    let state = mine_read(r, p)
+    if r.resolver.is_air(state) { return false }
+    if state.to_u64() < r.resolver.tree_categories.len() {
+        return (r.resolver.tree_categories[state.to_u64()] & 32) != 0
+    }
+    mine_sturdy(r, b, p)
+}
+
+priv fn mine_corridor(mut r: Region3x3, b: MineBlocks, tags: BlockTagTable, piece: MinePiece, mut rng: xb_rng.WorldgenRandom) {
+    let length = std.num.max(piece.bbox.x_span(), piece.bbox.z_span())
+    // Sample the entire roof before cutting side slots or placing timber.
+    for y in 0..3i32 {
+        for x in 0..3i32 {
+            for z in 0..length {
+                if y < 2 || rng.next_float() <= 0.8f32 {
+                    mine_write(mut r, b, mine_local(piece, x, y, z), b.air)
+                }
+            }
+        }
+    }
+    if piece.spiders {
+        for y in 0..2i32 {
+            for x in 0..3i32 {
+                for z in 0..length {
+                    let p = mine_local(piece, x, y, z)
+                    if rng.next_float() <= 0.6f32 && mine_interior(mut r, p) {
+                        mine_write(mut r, b, p, b.web)
+                    }
+                }
+            }
+        }
+    }
+    // Only successful earlier rolls close the search. Each unsuccessful
+    // section still consumes the position draw in this owner's stream.
+    // Isolated columns have no joint history and use a fixed owner.
+    let anchor_pos = mine_local(piece, 1, 0, 2)
+    let spawned = !r.projected_deltas && !mine_inside(r, anchor_pos)
+    if piece.spiders && r.projected_deltas {
+        for p in r.earlier_spawners {
+            if p.y != anchor_pos.y || !piece.bbox.is_inside(p.x,p.y,p.z) { continue }
+            if (piece.facing.step_x() == 0 && p.x == anchor_pos.x)
+                || (piece.facing.step_z() == 0 && p.z == anchor_pos.z) {
+                spawned = true
+                break
+            }
+        }
+    }
+    for i in 0..(length / 5) {
+        let z = 2 + i * 5
+        mine_beam(mut r, b, piece, z, mut rng)
+        for off in [-1i32, 1, -2, 2] {
+            let chance = if off == 1 || off == -1 { 0.1f32 } else { 0.05f32 }
+            mine_web(mut r, b, tags, mine_local(piece, 0, 2, z + off), chance, mut rng)
+            mine_web(mut r, b, tags, mine_local(piece, 2, 2, z + off), chance, mut rng)
+        }
+        mine_cart(mut r, b, piece, mine_local(piece, 2, 0, z - 1), mut rng)
+        mine_cart(mut r, b, piece, mine_local(piece, 0, 0, z + 1), mut rng)
+        if piece.spiders && !spawned {
+            let site = mine_local(piece, 1, 0, z - 1 + rng.next_int_bounded(3))
+            let p = if !r.projected_deltas && i == 0 && !mine_inside(r, site) { anchor_pos } else { site }
+            if mine_interior(mut r, p) {
+                spawned = true
+                let _ = r.set_block(p.x, p.y, p.z, b.spawner)
+                r.mine_markers.push(.Spawner(p))
+            }
+        }
+    }
+    for x in 0..3i32 {
+        for z in 0..length { mine_floor(mut r, b, tags, mine_local(piece, x, -1, z)) }
+    }
+    for anchor in [2i32, length - 3] {
+        mine_trestle(mut r, b, tags, mine_local(piece, 0, -1, anchor))
+        mine_trestle(mut r, b, tags, mine_local(piece, 2, -1, anchor))
+        if length == 5 { break }
+    }
+    if piece.rails {
+        let rail = if piece.facing.step_x() == 0 { b.rails[0] } else { b.rails[1] }
+        for z in 0..length {
+            if mine_rail_bed(r, b, mine_local(piece, 1, -1, z)) {
+                let p = mine_local(piece, 1, 0, z)
+                let chance = if mine_interior(mut r, p) { 0.7f32 } else { 0.9f32 }
+                if rng.next_float() < chance { mine_write(mut r, b, p, rail) }
+            }
+        }
+    }
+}
+
+priv fn mine_finish_supports(mut r: Region3x3, b: MineBlocks, piece: MinePiece) {
+    let length = std.num.max(piece.bbox.x_span(), piece.bbox.z_span())
+    let axis = if piece.facing.step_x() == 0 { 2u64 } else { 0u64 }
+    for i in 0..(length / 5) {
+        for y in 0..2i32 {
+            for x in [0i32, 2] {
+                let z = 2 + i * 5
+                let p = mine_local(piece, x, y, z)
+                if mine_read(r, p) != b.fences[axis + (x / 2).to_u64()] { continue }
+                let outer = mine_local(piece, if x == 0 { -1 } else { 3 }, y, z)
+                if r.is_air(outer.x, outer.y, outer.z) || r.is_fluid(outer.x, outer.y, outer.z) {
+                    let _ = r.set_block(p.x, p.y, p.z, b.fence)
+                }
+            }
+        }
+    }
+}

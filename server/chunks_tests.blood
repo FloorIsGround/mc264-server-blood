@@ -1,0 +1,176 @@
+/// Append one raw frame for compression. Malformed inputs leave the queue intact.
+priv fn send_chunk(mut out: std.bytes.Bytes, cx: i32, cz: i32, cells: [u8], biomes: [u8]) {
+    let fields: Vec<u8> = []
+    let _ = encode_chunk(mut out, cx, cz, cells, biomes, [], mut fields)
+}
+
+test "all sections, distinct surface and motion heights, fluid and biome counts" {
+    let cells = Vec.filled<u8>(98304, AIR)
+    let biomes = Vec.filled<u8>(1536, 0)
+    for i in 0..1536 { biomes[i] = (40 + i / 64).to_u8() }
+    for i in 0..8192 { cells[i] = STONE }
+    for i in 8192..12288 { cells[i] = WATER }
+    cells[128 * 256] = OAK_LEAVES
+    cells[129 * 256] = SHORT_GRASS
+    cells[130 * 256 + 1] = SEAGRASS
+    cells[131 * 256 + 2] = WATER
+    cells[98303] = STONE
+    let b = std.bytes.Bytes.new()
+    b.push_byte(42)
+    send_chunk(mut b, -5, 7, cells, biomes)
+    let r = std.bytes.Reader.new(b)
+    assert r.u8() == .Some(42)
+    let size = get_var(mut r) ?? 0
+    assert size.to_u64() == r.remaining()
+    assert r.u8() == .Some(47)
+    assert r.i32_be() == .Some(-5)
+    assert r.i32_be() == .Some(7)
+    assert r.u8() == .Some(3)
+    for kind in [1u8, 4, 5] {
+        assert r.u8() == .Some(kind)
+        assert r.u8() == .Some(37)
+        for i in 0..37 {
+            let word = r.u64_be() ?? std.u64.MAX
+            for j in 0..7 {
+                let col = i * 7 + j
+                let h: u64 = if col >= 256 { 0 }
+                    else if col == 255 { 384 }
+                    else if col == 2 { 132 }
+                    else if col == 1 { 131 }
+                    else if col == 0 && kind == 1 { 130 }
+                    else if col == 0 && kind == 4 { 129 }
+                    else { 48 }
+                assert ((word >> (j * 9)) & 511) == h
+            }
+        }
+    }
+    let sections = get_var(mut r) ?? 0
+    let end = r.pos() + sections.to_u64()
+    for i in 0..24 {
+        let solids: u16 = if i < 3 { 4096 } else if i == 8 { 4 } else if i == 23 { 1 } else { 0 }
+        let fluid: u16 = if i == 2 { 4096 } else if i == 8 { 2 } else { 0 }
+        assert r.u16_be() == .Some(solids)
+        assert r.u16_be() == .Some(fluid)
+        if i == 8 || i == 23 {
+            assert r.u8() == .Some(4)
+            let count = get_var(mut r) ?? 0
+            assert count == (if i == 8 { 5 } else { 2 })
+            for _ in 0..count { assert get_var(mut r).is_some() }
+            assert r.skip(2048) is .Some(_)
+        } else {
+            assert r.u8() == .Some(0)
+            assert get_var(mut r) == .Some(state_id(cells[i * 4096]))
+        }
+        assert r.u8() == .Some(0)
+        assert r.u8() == .Some((40 + i).to_u8())
+    }
+    assert r.pos() == end
+    assert r.u8() == .Some(0)
+}
+
+priv fn check_packed(mut r: std.bytes.Reader, size: u64, bits: u64, biome: bool) {
+    assert r.u8() == .Some(bits.to_u8())
+    assert get_var(mut r) == .Some(size.to_u32())
+    for i in 0..size {
+        let id = if biome { i.to_u32() } else { state_id(i.to_u8()) }
+        assert get_var(mut r) == .Some(id)
+    }
+    let per_word = 64 / bits
+    let word: u64 = 0
+    for p in 0..4096 {
+        if p % per_word == 0 {
+            assert word == 0
+            word = r.u64_be() ?? std.u64.MAX
+        }
+        let x = p % 16
+        let z = (p / 16) % 16
+        let y = p / 256
+        let index = if biome { (y / 4 * 4 + z / 4) * 4 + x / 4 } else { p }
+        assert (word & ((1 << bits) - 1)) == index % size
+        word = word >> bits
+    }
+    assert word == 0
+}
+
+test "block and biome palette widths, per-block biomes and three-byte frame lengths" {
+    let cells = Vec.filled<u8>(98304, AIR)
+    let biomes = Vec.filled<u8>(1536, 0)
+    let blocks = [16u64, 17, 32, 33, 64, 65, 128, 129, BLOCK_COUNT]
+    let zones = [2u64, 3, 5, 9, 17, 33, 64]
+    for s in 0..24 {
+        for i in 0..4096 { cells[s * 4096 + i] = (i % blocks[s % 9]).to_u8() }
+        for i in 0..64 { biomes[s * 64 + i] = (i % zones[s / 2 % 7]).to_u8() }
+    }
+    let b = std.bytes.Bytes.new()
+    send_chunk(mut b, 0, 0, cells, biomes)
+    let r = std.bytes.Reader.new(b)
+    assert get_var(mut r) == .Some((b.len() - 3).to_u32())
+    assert r.skip(904) is .Some(_)
+    let sections = get_var(mut r) ?? 0
+    assert sections > 65536
+    let end = r.pos() + sections.to_u64()
+    for s in 0..24 {
+        assert r.skip(4) is .Some(_)
+        check_packed(mut r, blocks[s % 9], [4u64, 5, 5, 6, 6, 7, 7, 8, 8][s % 9], false)
+        check_packed(mut r, zones[s / 2 % 7], std.num.min(6, 1 + s / 2 % 7), true)
+    }
+    assert r.pos() == end
+}
+
+test "invalid chunk inputs leave the output queue untouched" {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(42)
+    let cells = Vec.filled<u8>(98304, AIR)
+    let biomes = Vec.filled<u8>(1536, 0)
+    send_chunk(mut b, 0, 0, cells[..98303], biomes)
+    send_chunk(mut b, 0, 0, cells, biomes[..1535])
+    biomes[1535] = 68
+    send_chunk(mut b, 0, 0, cells, biomes)
+    if BLOCK_COUNT < 256 {
+        biomes[1535] = 0
+        cells[0] = BLOCK_COUNT.to_u8()
+        cells[98303] = STONE
+        send_chunk(mut b, 0, 0, cells, biomes)
+        send_block(mut b, 0, STATE_COUNT.to_u16())
+    }
+    assert b.len() == 1
+    assert b.byte(0) == 42
+}
+
+test "block updates preserve all position bits and encode natural states" {
+    for id in [AIR, STONE, WATER, LAVA, OAK_LEAVES, SHORT_GRASS] {
+        let b = std.bytes.Bytes.new()
+        send_block(mut b, 0xfffffff1_abcde041, id.to_u16())
+        let r = std.bytes.Reader.new(b)
+        let size = get_var(mut r) ?? 0
+        assert size.to_u64() == r.remaining()
+        assert r.u8() == .Some(0)
+        assert r.u8() == .Some(9)
+        assert r.u64_be() == .Some(0xfffffff1_abcde041)
+        assert get_var(mut r) == .Some(state_id(id))
+        assert r.is_empty()
+    }
+}
+
+test "an empty chunk uses single-entry palettes, a short frame and no block light" {
+    let cells = Vec.filled<u8>(98304, AIR)
+    let biomes = Vec.filled<u8>(1536, 0)
+    let b = std.bytes.Bytes.new()
+    send_chunk(mut b, 3, -1, cells, biomes)
+    let r = std.bytes.Reader.new(b)
+    assert get_var(mut r) == .Some((b.len() - 2).to_u32())
+    assert r.skip(904) is .Some(_)
+    assert get_var(mut r) == .Some(192)
+    for _ in 0..24 { assert r.u64_be() == .Some(0) }
+    assert r.u8() == .Some(0)
+    assert r.u16_be() == .Some(0x0102)
+    assert r.u8() == .Some(0)
+    assert r.u16_be() == .Some(0x0101)
+    assert r.u8() == .Some(4)
+    assert r.u32_le() == .Some(0x03ffffff)
+    assert r.u8() == .Some(1)
+    assert get_var(mut r) == .Some(2048)
+    for _ in 0..256 { assert r.u64_be() == .Some(std.u64.MAX) }
+    assert r.u8() == .Some(0)
+    assert r.is_empty()
+}

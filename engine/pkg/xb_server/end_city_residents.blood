@@ -1,0 +1,101 @@
+/// End city residents belong to the chunk containing the template
+/// marker, including on a ship that crosses the starting city's region.
+namespace xb_server
+
+priv fn city_frame(mut srv:ServerState,mark:xb_worldgen.VillageMob,uuid:xb_proto.Uuid) -> bool {
+    for e in srv.stage8.extras {
+        if !e.alive || e.kind!=S8_EXTRA_ITEM_FRAME || e.dim!=2 { continue }
+        let other=entity_uuid(srv,e.entity_id.cast_unsigned())
+        if other.hi==uuid.hi && other.lo==uuid.lo { return false }
+    }
+    let .Some(stack)=new_item_stack_by_name(srv,"minecraft:elytra",1) else { return false }
+    let p=mark.pos
+    let dirs:[u8;4]=[3,4,2,5]
+    let face=dirs[mark.rotation.to_u64()]
+    let (x,y,z)=decor_center_of(p.x,p.y,p.z,face,1,1)
+    let (yaw,pitch)=decor_rotation_of(face)
+    let nbt=xb_nbt.NbtCompound.new()
+    pb_put_uuid(mut nbt,uuid)
+    pb_put_rotation(mut nbt,yaw,pitch)
+    nbt.put_byte("Facing",face.to_i8())
+    nbt.put_int_array("block_pos",[p.x,p.y,p.z])
+    nbt.put_float("ItemDropChance",1.0f32)
+    nbt.put_byte("ItemRotation",0)
+    nbt.put_bool("Fixed",false)
+    nbt.put_bool("Invisible",false)
+    nbt.put_compound("Item",s7_item_stack_compound(srv,stack))
+    let before=srv.stage8.pending_dim
+    srv.stage8.pending_dim=2
+    s8_sync_next_id_out(mut srv)
+    let ok=s8_load_extra_nbt(mut srv,"minecraft:item_frame",x,y,z,.Some(move nbt)).is_ok()
+    s8_sync_next_id_in(mut srv)
+    srv.stage8.pending_dim=before
+    ok
+}
+
+priv fn pillar_crystal(mut srv:ServerState,mark:xb_worldgen.VillageMob,uuid:xb_proto.Uuid) -> bool {
+    let p=mark.pos
+    let x=p.x.to_f64()+0.5
+    let y=p.y.to_f64()
+    let z=p.z.to_f64()+0.5
+    for e in srv.stage8.extras {
+        if e.alive && e.kind==S8_EXTRA_END_CRYSTAL && e.dim==2 && e.x==x && e.y==y && e.z==z { return false }
+    }
+    let nbt=xb_nbt.NbtCompound.new()
+    pb_put_uuid(mut nbt,uuid)
+    pb_put_rotation(mut nbt,mark.yaw,0.0f32)
+    nbt.put_bool("ShowBottom",true)
+    pb_put_vec3(mut nbt,"Pos",x,y,z)
+    s8_sync_next_id_out(mut srv)
+    let ok=pb_load_extra_entity(mut srv,"minecraft:end_crystal",nbt,2).is_some()
+    s8_sync_next_id_in(mut srv)
+    ok
+}
+
+priv fn city_shulker(mut srv:ServerState,p:xb_math.BlockPos,uuid:xb_proto.Uuid) -> bool {
+    if srv.stage8.mobs.len()>=MAX_S8_MOBS || pb_find_mob_by_uuid(srv,uuid).is_some() { return false }
+    let x=p.x.to_f64()+0.5
+    let y=p.y.to_f64()
+    let z=p.z.to_f64()+0.5
+    let id=srv.stage8.mobs.spawn_mob(.Shulker,x,y,z)
+    s8_set_entity_dim_u8(mut srv,id.cast_signed(),2)
+    let tag=xb_nbt.NbtCompound.new()
+    pb_put_uuid(mut tag,uuid)
+    tag.put_byte("AttachFace",0)
+    tag.put_byte("Peek",0)
+    tag.put_byte("Color",16)
+    srv.stage8.mob_nbt_extra.insert(id,move tag)
+    s8_register_species_state(mut srv,id,.Shulker,2,x,y,z)
+    srv.stage8.last_sent_pos.insert(id,(x,y,z))
+    srv.stage8.pending_mob_first_tick.push((id,srv.tick))
+    true
+}
+
+priv fn s9_attach_city(mut srv:ServerState,owner:xb_math.ChunkPos,entries:[xb_worldgen.VillageMob]) {
+    if srv.active_dim!=2 || entries.is_empty() || !srv.world.contains_chunk(owner) { return }
+    let key=owner.pack_long()
+    if persistence_is_unreadable(srv,.TheEnd,owner) || entity_chunk_is_dirty(srv,2,key) ||
+        srv.stage8.suspended_entities[2].contains(key) { return }
+    let spawned=false
+    let saved=srv.stage8.rng
+    s8_sync_next_id_in(mut srv)
+    for mark in entries {
+        let p=mark.pos
+        if mark.template!=std.u32.MAX || p.chunk_pos()!=owner || mark.rotation>3 || p.y<0 || p.y>=256 { continue }
+        let uuid=xb_proto.Uuid.offline_player("city:${srv.stage9.seed}:${p.pack_long()}:${mark.entity}")
+        if mark.entity==xb_worldgen.CITY_GLIDER {
+            if city_frame(mut srv,mark,uuid) { spawned=true }
+        } else if mark.entity==xb_worldgen.CITY_SENTRY {
+            if city_shulker(mut srv,p,uuid) { spawned=true }
+        } else if mark.entity==xb_worldgen.PILLAR_CRYSTAL {
+            if pillar_crystal(mut srv,mark,uuid) { spawned=true }
+        }
+    }
+    srv.stage8.rng=saved
+    s8_sync_next_id_out(mut srv)
+    if spawned {
+        mark_entity_chunk_dirty(mut srv,2,key)
+        stage6_mark_chunk_dirty(mut srv,owner)
+        tr_mark_all_scan_now(mut srv)
+    }
+}

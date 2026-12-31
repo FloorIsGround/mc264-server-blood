@@ -1,0 +1,157 @@
+/// A village draws only the template rows owned by the decorating chunk.
+/// Feature elements keep their position in the same stream as loot seeds.
+namespace xb_worldgen
+
+@derive(Copy)
+priv struct VillagePixel {
+    at: xb_math.BlockPos,
+    raw: i32,
+    state: u32,
+    label: u64,
+    brush: u8 = 0,
+}
+
+priv struct VillageSlice {
+    piece: VillagePiece,
+    feature: Option<u32> = .None,
+    cells: Vec<VillagePixel> = [],
+}
+
+priv struct VillageWork {
+    settlement: bool = false,
+    index: i32,
+    path: u32,
+    hay: [u32; 3],
+    slices: Vec<VillageSlice> = [],
+    rules: Vec<Vec<i32>>,
+    labels: Vec<str>,
+}
+
+priv fn village_clip(
+    lib: VillageLibrary, part: VillagePiece, ox: i32, oz: i32, mut pixels: Vec<VillagePixel>,
+) {
+    let shape = lib.shapes[part.id]
+    let rotation = part.rot.to_index().to_u64()
+    let dir = part.rot.rotate_dir(.South)
+    let dx = dir.step_x()
+    let dz = dir.step_z()
+    for k in 0..(shape.runs.len()/2) {
+        let run = shape.runs[k*2]
+        let pixel = shape.runs[k*2+1]
+        let local = xb_math.BlockPos.new((run >> 6) & 63, (run >> 12) & 63, run & 63)
+        let base = bast_transform(part.origin, part.rot, local)
+        if dx == 0 && (base.x < ox || base.x >= ox+16) { continue }
+        if dz == 0 && (base.z < oz || base.z >= oz+16) { continue }
+        let offset = if dx != 0 { base.x-ox } else { base.z-oz }
+        let forward = dx + dz > 0
+        let lo = std.num.max(0, if forward { -offset } else { offset-15 })
+        let hi = std.num.min((run >> 18) + 1, if forward { 16-offset } else { offset+1 })
+        if lo >= hi { continue }
+        let palette = lib.palette[(pixel & 65535).to_u64()]
+        for i in lo..hi {
+            let at = base.offset(dx*i, 0, dz*i)
+            if k >= shape.overlay {
+                let random = xb_rng.LegacyRandom.new(xb_rng.block_seed(at.x, at.y, at.z))
+                if random.next_float() > 0.05f32 { continue }
+            }
+            pixels.push(VillagePixel {
+                at, raw: palette[0], state: palette[rotation].to_u32(),
+                label: (pixel >> 16).to_u64(),
+            })
+        }
+    }
+}
+
+priv fn village_slices(
+    data: VanillaPipelineData, mut scratch: VanillaChunkScratch, cache: view std.sync.Mutex<TerrainMemo>,
+    cx: i32, cz: i32,
+) -> Vec<VillageWork> {
+    let plans = village_near(data, mut scratch, cache, cx, cz, 0)
+    let works: Vec<VillageWork> = []
+    for plan in plans {
+        let work = VillageWork {
+            settlement: data.villages.variants[plan.variant].group=="minecraft:villages",
+            index: data.villages.variants[plan.variant].step_index,
+            path: data.resolver.resolve("minecraft:dirt_path"),
+            hay: [mine_prop(data.resolver, "minecraft:hay_block", "axis", "x"),
+                  mine_prop(data.resolver, "minecraft:hay_block", "axis", "y"),
+                  mine_prop(data.resolver, "minecraft:hay_block", "axis", "z")],
+            rules: data.villages.processors.clone(), labels: data.villages.labels.clone(),
+        }
+        for part in plan.parts {
+            if !part.box.is_close_to_chunk(cx, cz, 0) { continue }
+            let slice = VillageSlice { piece: part }
+            if data.villages.shapes[part.id].name.starts_with("minecraft:") {
+                let name = data.villages.shapes[part.id].name
+                slice.feature = data.feature_pack.placed_id_to_idx.get_cloned(name)
+            } else {
+                village_clip(data.villages, part, cx*16, cz*16, mut slice.cells)
+            }
+            work.slices.push(move slice)
+        }
+        works.push(move work)
+    }
+    works
+}
+
+// The location test and seeded random replacement precede projection.
+// Each block tests the rules in order against its unrotated template state.
+priv fn village_rule(
+    rules: [i32], cell: VillagePixel, location: i32, rot: u64,
+) -> u32 {
+    let p = cell.at
+    let rng = xb_rng.LegacyRandom.new(xb_rng.block_seed(p.x, p.y, p.z))
+    for i in 0..(rules.len()/9) {
+        let k = 9*i
+        if cell.raw < rules[k] || cell.raw > rules[k+1] { continue }
+        if rules[k+4] != -1 && rng.next_float() >= std.f32.from_bits(rules[k+4].cast_unsigned()) { continue }
+        if rules[k+2] >= 0 && (location < rules[k+2] || location > rules[k+3]) { continue }
+        return rules[k+5+rot].to_u32()
+    }
+    cell.state
+}
+
+priv fn village_draw(
+    mut r: Region3x3, pack: FeatureDataPack, work: VillageWork, decoration: i64, seed: i64,
+) {
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(0))
+    rng.set_feature_seed(decoration, work.index, 4)
+    for slice in work.slices {
+        let piece = slice.piece
+        if work.settlement { mark_location_piece(mut r,xb_world_core.FOUND_VILLAGE,piece.box) }
+        if slice.feature is .Some(id) {
+            if village_pile(mut r, work, pack, id, piece.origin, mut rng) { continue }
+            let _ = execute_placed_feature(pack, id, mut r, piece.origin, mut rng, seed, false, 0)
+            continue
+        }
+        let rot = piece.rot.to_index().to_u64()
+        let rules = work.rules[piece.rules]
+        let fences: Vec<xb_math.BlockPos> = []
+        for cell in slice.cells {
+            let raw = cell.at
+            let state = if rules.is_empty() { cell.state } else {
+                let at = r.get_block(raw.x, raw.y, raw.z)
+                village_rule(rules.view_of(), cell, at.to_i32(), rot)
+            }
+            if state == r.resolver.blocks.air { continue }
+            let p = if piece.rigid { raw } else {
+                let base = r.get_heightmap(.WorldSurfaceWg, raw.x, raw.z) - 1
+                raw.offset(0, base-piece.origin.y, 0)
+            }
+            let _ = r.set_block(p.x, p.y, p.z, state)
+            if join_shape(pack.scattered,state).kind==2 { fences.push(p) }
+            if cell.label != 0 {
+                r.dungeon_markers.push(.Loot(p, state, rng.next_long(), work.labels[cell.label].clone()))
+            }
+        }
+        // Match a pen to its posts without discarding preconfigured
+        // links to the rest of the pen in a neighboring chunk.
+        for p in fences {
+            for d in 2u8..6u8 {
+                if tree_log(r,sc_read(r,sc_side(p,d))) {
+                    tree_fence(mut r,pack.state_arena,p,sc_read(r,p),d)
+                }
+            }
+        }
+    }
+}

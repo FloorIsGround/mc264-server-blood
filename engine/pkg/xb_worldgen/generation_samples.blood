@@ -1,0 +1,152 @@
+/// Offline diagnostics only. Take bare snapshots before any decorations.
+/// The caller supplies coordinates in the observed owner order, never
+/// Java block states. Keep all nine columns mutable through that pass.
+namespace xb_worldgen
+
+priv fn dump_states(col: xb_world_core.ChunkColumn, mut bytes: std.bytes.Bytes) {
+    for s in 0..col.sections.len() {
+        let blocks = col.sections[s].blocks
+        for i in 0..4096u64 { bytes.push_u16_be(blocks.get_at(i).to_u16()) }
+    }
+}
+
+priv fn inspect_plant(mut r: Region3x3, pos: xb_math.BlockPos, count: i32, tag: u16) {
+    let here = r.get_block(pos.x, pos.y, pos.z)
+    let below = r.get_block(pos.x, pos.y - 1, pos.z)
+    r.sites.push_u16_be(r.journal_step.to_u16())
+    r.sites.push_u16_be(r.step_index.to_u16())
+    r.sites.push_u32_be((count-r.start_count).to_u32())
+    r.sites.push_u32_be(pos.x.cast_unsigned())
+    r.sites.push_u32_be(pos.y.cast_unsigned())
+    r.sites.push_u32_be(pos.z.cast_unsigned())
+    r.sites.push_u16_be(here.to_u16())
+    r.sites.push_u16_be(below.to_u16())
+    r.sites.push_u16_be(tag)
+}
+
+// Expose generated sealed loot separately from the block-state arrays.
+// The Java comparison reads these data from its *closed* region files.
+priv fn sample_markers(r:Region3x3, mut out:std.bytes.Bytes) {
+    let rows = std.bytes.Bytes.new()
+    let ordinary = if r.dim==.Nether { "minecraft:chests/nether_bridge" } else { "minecraft:chests/simple_dungeon" }
+    for record in r.dungeon_markers {
+        match record {
+            .Chest(p,s) => rows.push_str("${p.x} ${p.y} ${p.z} - $s $ordinary\n"),
+            .Loot(p,id,s,t) => rows.push_str("${p.x} ${p.y} ${p.z} $id $s $t\n"),
+            .Template(p,id,s,t) => {
+                if t.contains("LootTable") { rows.push_str("${p.x} ${p.y} ${p.z} $id $s $t\n") }
+            },
+            .Nest(p,id,ages) => rows.push_str("${p.x} ${p.y} ${p.z} $id ${ages.len()} bees\n"),
+            .Spawner(_,_) => {},
+        }
+    }
+    for marker in r.mine_markers {
+        if marker is .Cart(p,s) { rows.push_str("${p.x} ${p.y} ${p.z} - $s cart\n") }
+    }
+    for mark in r.locals {
+        if mark.template==std.u32.MAX && mark.entity==PILLAR_CRYSTAL {
+            let p=mark.pos
+            let yaw=std.f32.to_bits(mark.yaw)
+            rows.push_str("${p.x} ${p.y} ${p.z} - $yaw crystal\n")
+        }
+    }
+    out.push_u32_be(rows.len().to_u32())
+    out.push_bytes(rows)
+}
+
+pub fn sample_generation_stages(
+    data: VanillaPipelineData, seed: i64, dim: DimensionKind,
+    mut scratch: VanillaChunkScratch, cache: view std.sync.Mutex<TerrainMemo>,
+    positions: [xb_math.ChunkPos], restored: [u8], mut out: std.bytes.Bytes,
+) -> bool {
+    // Two visits can share a fringe of already decorated chunks.
+    if !restored.is_empty() && restored.len()!=positions.len() { return false }
+    if positions.is_empty() || positions.len() > 512 { return false }
+    let map: Map<i64, xb_world_core.ChunkColumn> = Map.new()
+    let frozen: Map<i64, FrozenLevels> = Map.new()
+    let cages: Vec<xb_math.BlockPos> = []
+    // Beached pieces choose their level on the first visit.
+    cache.with { mut m =>
+        for p in positions {
+            m.serial += 1
+            m.visits.insert(p.pack_long(),m.serial)
+        }
+    }
+    for pos in positions {
+        let base = bare_column(data, seed, dim, mut scratch, cache, pos.x, pos.z)
+        dump_states(base.chunk, mut out)
+        if dim == .Overworld { frozen.insert(pos.pack_long(),base.levels) }
+        map.insert(pos.pack_long(), move base.chunk)
+    }
+    for index in 0..positions.len() {
+        let pos = positions[index]
+        let cx = pos.x
+        let cz = pos.z
+        let columns = Vec.with_capacity<xb_world_core.ChunkColumn>(9)
+        let levels: Vec<FrozenLevels> = []
+        for dz in -1i32..=1i32 {
+            for dx in -1i32..=1i32 {
+                let p = xb_math.ChunkPos.new(cx+dx, cz+dz)
+                if map.remove(p.pack_long()) is .Some(col) {
+                    columns.push(move col)
+                    if dim == .Overworld {
+                        let .Some(maps) = frozen.get_cloned(p.pack_long()) else { return false }
+                        levels.push(maps)
+                    }
+                }
+                else {
+                    let base = bare_column(data, seed, dim, mut scratch, cache, p.x, p.z)
+                    if dim == .Overworld {
+                        frozen.insert(p.pack_long(), base.levels)
+                        levels.push(base.levels)
+                    }
+                    columns.push(move base.chunk)
+                }
+            }
+        }
+        let r = Region3x3.from_chunks(cx, cz, move columns, dim, scratch.fast_resolver.without_registry())
+        r.inspect = true
+        r.stored_roots = !restored.is_empty() && restored[index]!=0
+        r.projected_deltas = true
+        r.earlier_spawners = cages.clone()
+        r.peaceful = cache.with { mut m => m.peaceful }
+        r.scattered = scatter_near(data,mut scratch,cache,cx,cz)
+        if dim == .Overworld {
+            r.levels = move levels
+            r.villages = village_slices(data, mut scratch, cache, cx, cz)
+            r.stronghold = sh_slices(data, cache, cx, cz)
+            r.mines = mine_set_for_column(data, mut scratch, cache, cx, cz)
+            r.underground = underground_slices(data, mut scratch, cache, cx, cz)
+        } else if dim == .Nether {
+            let mobs: Vec<BastionMob> = []
+            r.fort = fort_slices(data, mut scratch, cache, cx, cz)
+            r.bastion = bast_slices(data, mut scratch, cache, cx, cz, mut mobs)
+            let roots = fossil_neighbors(data, mut scratch, cache, cx, cz)
+            r.fossil_cells = fossil_stamp(data, roots.view_of(), cx, cz)
+        }
+        apply_vanilla_decoration_with_scratch(seed, dim, data.feature_pack, scratch.fast_resolver,
+            mut r, mut scratch.deco_scratch, true)
+        out.push_u32_be(0xc0000000u32 | r.inspection.len().to_u32())
+        for (step, index, draws, writes) in r.inspection {
+            out.push_u32_be(step)
+            out.push_u32_be(index)
+            out.push_u32_be(draws)
+            out.push_u32_be(writes)
+        }
+        out.push_u32_be(r.sites.len().to_u32())
+        out.push_bytes(r.sites)
+        sample_markers(r,mut out)
+        for marker in r.mine_markers {
+            if marker is .Spawner(p) { cages.push(p) }
+        }
+        for col in move r.chunks {
+            let key = col.pos.pack_long()
+            map.insert(key, move col)
+        }
+    }
+    for pos in positions {
+        let .Some(col) = map.get_view(pos.pack_long()) else { return false }
+        dump_states(col, mut out)
+    }
+    true
+}

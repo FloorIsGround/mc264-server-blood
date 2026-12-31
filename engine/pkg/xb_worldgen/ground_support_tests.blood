@@ -1,0 +1,81 @@
+namespace xb_worldgen
+
+test "ground plants validate the sampled block, paired halves and restored column metadata" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = std.sys.Env.var("XBEICHEN_VANILLA_DATA") ?? "vanilla-data"
+        if !std.sys.Fs.exists(std.path.join(root, "worldgen/worldgen/biome"))? { return }
+        let .Ok(reg) = try xb_data.BlockRegistry.load(root) else { assert false; return }
+        let resolver = BlockStateResolver.from_registry(move reg)
+        let cfg = WorldgenConfig.vanilla()
+        let .Ok(data) = try VanillaPipelineData.load(root, 34, .Overworld, cfg, move resolver) else { assert false; return }
+        let fly = data.resolver.resolve("minecraft:firefly_bush")
+        let pot = data.resolver.resolve("minecraft:potted_white_tulip")
+        assert pot!=0 && ft_ground_plant(data.resolver,pot).is_none()
+        assert ground_rule(data.feature_pack.state_arena.flora.view_of(),pot)&GROUND_PLANT==0
+        let dead = data.resolver.dead_bush
+        let rose = data.resolver.resolve("minecraft:wither_rose")
+        let grass = data.resolver.blocks.grass_block
+        let water = data.resolver.blocks.water
+        let tall = data.resolver.tall_grass
+        let upper = data.resolver.tall_grass_upper
+        let props: Map<str, str> = Map.new()
+        props.insert("moisture", "7")
+        let wet = data.resolver.resolve_with_props("minecraft:farmland", props)
+        let red = data.resolver.resolve("minecraft:red_terracotta")
+        let soul = data.resolver.resolve("minecraft:soul_sand")
+        let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(34))
+        let r = Region3x3.empty(0, 0, .Overworld, BIOME_PLAINS, move data.resolver.without_registry())
+        let arena = data.feature_pack.state_arena.clone()
+        let cases: [(u32, u32, bool); 10] = [
+            (fly, 0, false), (fly, water, false), (fly, fly, false), (fly, grass, true),
+            (fly, wet, true), (dead, 0, false), (dead, water, false), (dead, red, true),
+            (rose, soul, true), (fly, soul, false),
+        ]
+        for i in 0..cases.len() {
+            let (plant, soil, valid) = cases[i]
+            let _ = r.set_block(i.to_i32(), 63, 0, soil)
+            let pos = xb_math.BlockPos.new(i.to_i32(), 64, 0)
+            let node = arena.push_simple(plant)
+            assert place_simple_block_feature(mut r, pos, node, arena, mut rng) == valid
+        }
+        let col = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(2, 0), -64, 24, 0)
+        for x in 0..3u64 {
+            let _ = col.set_block(x, 62, 0, if x == 0 { water } else { grass })
+            let _ = col.set_block(x, 63, 0, tall)
+            let _ = col.set_block(x, 64, 0, if x == 2 { fly } else { upper })
+        }
+        let _ = col.set_block(3, 64, 0, upper)
+        let _ = col.set_block(4, 63, 0, red)
+        let _ = col.set_block(4, 64, 0, dead)
+        let _ = col.set_block(5, 63, 0, wet)
+        let _ = col.set_block(5, 64, 0, fly)
+        let _ = col.set_block(6, 64, 0, data.resolver.blocks.stone)
+        col.dirty = false
+        assert repair_ground_plants(data, mut col)
+        assert col.dirty && col.get_block(0, 62, 0) == water
+        assert col.get_block(0, 63, 0) == 0 && col.get_block(0, 64, 0) == 0
+        assert col.get_block(1, 63, 0) == tall && col.get_block(1, 64, 0) == upper
+        assert col.get_block(2, 63, 0) == 0 && col.get_block(2, 64, 0) == 0
+        assert col.get_block(3, 64, 0) == 0 && col.get_block(4, 64, 0) == dead
+        assert col.get_block(5, 64, 0) == fly && col.get_block(6, 64, 0) == data.resolver.blocks.stone
+        assert col.sections[7].non_empty_block_count == 6 && col.sections[7].fluid_count == 1
+        assert col.sections[8].non_empty_block_count == 4 && col.sections[8].fluid_count == 0
+        assert col.world_surface.get_offset(0, 0) == 127 && col.motion_blocking.get_offset(0, 0) == 127
+        assert col.world_surface.get_offset(1, 0) == 129 && col.motion_blocking_no_leaves.get_offset(1, 0) == 127
+        assert col.world_surface.get_offset(3, 0) == 0
+        col.dirty = false
+        assert !repair_ground_plants(data, mut col) && !col.dirty
+
+        // The two seed-34 reports. A saved Java column has air at all four
+        // positions, with live water directly below the first.
+        let scratch = VanillaChunkScratch.new(data)
+        let cache = std.sync.Mutex.new(TerrainMemo.new())
+        let a = generate_with_neighbors(data, 34, .Overworld, cfg, mut scratch, cache, 2, 0)
+        let b = generate_with_neighbors(data, 34, .Overworld, cfg, mut scratch, cache, -132, -1)
+        assert a.chunk.get_block(12, 63, 8) == 0 && a.chunk.get_block(12, 62, 8) == water
+        assert a.chunk.get_block(12, 64, 4) == 0 && a.chunk.get_block(15, 65, 5) == 0
+        assert b.chunk.get_block(13, 68, 0) == 0
+        assert a.chunk.get_block(11, 63, 3) == fly && a.chunk.get_block(8, 64, 2) == fly
+        let _ = std.sync.Mutex.into_inner(move cache)
+    }
+}

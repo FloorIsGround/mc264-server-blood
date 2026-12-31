@@ -1,0 +1,226 @@
+priv const RIGHT_CHEST: Block = Block { x: 0, y: 65, z: 2 }
+priv const LEFT_CHEST: Block = Block { x: -1, y: 65, z: 2 }
+
+priv fn chest_player(id: u32) -> Peer {
+    let p = entity_peer(id)
+    let _ = p.view.seen.insert(block_chunk(LEFT_CHEST))
+    p
+}
+
+priv fn paired_world(mut peers: Vec<Peer>) -> World {
+    let w = support_world()
+    support_column(mut w, block_chunk(LEFT_CHEST))
+    let single = support_id("chest")
+    assert set_block(mut w, LEFT_CHEST, single)
+    let side = planned_chest(w, peers[0], RIGHT_CHEST, single, .None)
+    assert user_change(mut peers, 0, mut w, RIGHT_CHEST, side, true)
+    assert raw_state(block_at(RIGHT_CHEST, w)) == 5548
+    assert raw_state(block_at(LEFT_CHEST, w)) == 5546
+    w
+}
+
+test "four facings pair reciprocally, preserve waterlogging and reject a third chest" {
+    let at = Block { x: 8, y: 65, z: 8 }
+    for (facing, side) in [("north", 5u32), ("south", 4), ("west", 2), ("east", 3)] {
+        let w = support_world()
+        let peers: Vec<Peer> = [entity_peer(1)]
+        let single = support_id("chest[facing=$facing]")
+        let wet = support_id("chest[facing=$facing,waterlogged=true]")
+        let other = offset(at, side)
+        assert set_block(mut w, at, wet)
+        let next = planned_chest(w, peers[0], other, single, .None)
+        assert user_change(mut peers, 0, mut w, other, next, true)
+        assert state_property(block_at(at, w), "type") == .Some("left")
+        assert state_property(block_at(other, w), "type") == .Some("right")
+        assert matching_chest(at, block_at(at, w), other, block_at(other, w))
+        let third = offset(other, side)
+        assert planned_chest(w, peers[0], third, single, .None) == single
+        assert user_change(mut peers, 0, mut w, third, single, true)
+        assert user_change(mut peers, 0, mut w, other, 0, false)
+        assert block_at(at, w) == wet && block_at(third, w) == single
+    }
+}
+
+test "pairing requires equal identity and respects deliberate facing choices" {
+    let w = support_world()
+    let p = entity_peer(1)
+    let at = RIGHT_CHEST
+    let other = offset(at, 5)
+    let north = support_id("chest")
+    let south = support_id("chest[facing=south]")
+    assert set_block(mut w, at, north)
+    for name in ["trapped_chest", "copper_chest", "barrel", "ender_chest", "shulker_box"] {
+        let id = support_id(name)
+        assert planned_chest(w, p, other, id, .None) == id
+    }
+    assert planned_chest(w, p, other, south, .None) == south
+    assert planned_chest(w, p, other, south, .Some(at)) == support_id("chest[type=right]")
+    assert planned_chest(w, p, other, north, .Some(offset(other, 0))) == north
+    assert planned_chest(w, p, offset(at, 3), north, .None) == north
+    for name in ["trapped_chest", "copper_chest", "waxed_oxidized_copper_chest"] {
+        let id = support_id(name)
+        assert set_block(mut w, at, id)
+        assert planned_chest(w, p, other, id, .None) == support_id("$name[type=right]")
+    }
+}
+
+test "both sides share revisions, high slots and quantities across signed column boundaries" {
+    let peers: Vec<Peer> = [chest_player(1), chest_player(2)]
+    let w = paired_world(mut peers)
+    set_inventory(mut peers[0], 8, 1, 42)
+    assert open_container(mut peers, 0, w, LEFT_CHEST, 0)
+    assert open_container(mut peers, 1, w, RIGHT_CHEST, 0)
+    for p in peers {
+        assert p.menu.active && p.menu.anchor == RIGHT_CHEST && p.menu.second == .Some(LEFT_CHEST)
+    }
+    click_packet(mut peers, 0, mut w, 89, 0, 0)
+    click_packet(mut peers, 0, mut w, 53, 0, 0)
+    assert peers[0].counts[8] == 0 && peers[1].menu.extra[26].count == 42
+    click_packet(mut peers, 1, mut w, 53, 0, 1)
+    assert peers[1].menu.held == 21
+    let revision = peers[1].menu.revision
+    click_packet(mut peers, 0, mut w, 53, 0, 0)
+    click_packet(mut peers, 0, mut w, 26, 0, 1)
+    assert peers[1].menu.held == 0 && peers[1].menu.revision != revision
+    assert peers[1].menu.contents[26].count == 1 && peers[1].menu.extra[26].count == 41
+    let .Some(right) = load_container(w, RIGHT_CHEST) else { assert false; return }
+    let .Some(left) = load_container(w, LEFT_CHEST) else { assert false; return }
+    assert right[26].count == 1 && left[26].count == 41
+    let _ = peers[1].view.seen.remove(block_chunk(LEFT_CHEST))
+    tick_containers(mut peers, w)
+    assert !peers[1].menu.active && peers[0].menu.active
+    assert open_container(mut peers, 1, w, RIGHT_CHEST, 0) && !peers[1].menu.active
+    assert !user_change(mut peers, 1, mut w, RIGHT_CHEST, 0, false)
+    assert user_change(mut peers, 0, mut w, LEFT_CHEST, 0, false)
+    assert !peers[0].menu.active && block_at(RIGHT_CHEST, w) == support_id("chest")
+    assert tile_data(w, LEFT_CHEST, TILE_CONTAINER).is_empty()
+    assert load_container(w, RIGHT_CHEST) == .Some(right)
+}
+
+test "packet prediction bits include slots 63 to 89 and reject duplicate or excessive entries" {
+    let raw = b"\x00\x59\x00\x00\x02\x00\x3f\x00\x00\x59\x00\x00"
+    let wide = std.bytes.Reader.new(raw)
+    let narrow = std.bytes.Reader.new(raw)
+    assert menu_click(mut wide, 90).is_some()
+    assert menu_click(mut narrow, 63).is_none()
+    let duplicate = std.bytes.Reader.new(b"\x00\x59\x00\x00\x02\x00\x59\x00\x00\x59\x00\x00")
+    assert menu_click(mut duplicate, 90).is_none()
+    let over = std.bytes.Reader.new(b"\x00\x5a\x00\x00\x00\x00")
+    assert menu_click(mut over, 90).is_none()
+}
+
+priv fn chest_capacity(mut w: World, bytes: bool) {
+    if bytes {
+        // 33 records of 1938 bytes and one of 1582 fill exactly 64 KiB.
+        for i in 0..34 {
+            let data = std.bytes.Bytes.new()
+            data.push_bytes([1u8, SIGN])
+            for j in 0..8 {
+                let n: u64 = if i < 33 { 240 } else if j == 7 { 199 } else { 195 }
+                put_var(mut data, n.to_u32())
+                for _ in 0..n { data.push_byte(97) }
+            }
+            let p = Block { x: -5, y: i.to_i32(), z: 7 }
+            assert set_block(mut w, p, support_id("oak_sign"))
+            assert set_tile_data(mut w, p, TILE_SIGN, data)
+        }
+        assert w.memory_tile_bytes == TILE_BYTES
+    } else {
+        for i in 0..TILE_LIMIT {
+            let p = Block { x: -5, y: i.to_i32(), z: 7 }
+            assert set_block(mut w, p, support_id("barrel"))
+            assert set_tile_data(mut w, p, TILE_CONTAINER, b"\x01\x00\x00\x01")
+        }
+    }
+}
+
+test "a full receiving column cannot consume a source or invalidate another viewer" {
+    for bytes in [true, false] {
+        let peers: Vec<Peer> = [chest_player(1), chest_player(2)]
+        let w = paired_world(mut peers)
+        chest_capacity(mut w, bytes)
+        let data = b"\x02\x00\x00\x01\x40"
+        assert set_tile_data(mut w, RIGHT_CHEST, TILE_CONTAINER, data)
+        let total = w.memory_tile_bytes
+        assert open_container(mut peers, 0, w, LEFT_CHEST, 0)
+        assert open_container(mut peers, 1, w, RIGHT_CHEST, 0)
+        let revision = peers[1].menu.revision
+        click_packet(mut peers, 0, mut w, 0, 0, 0)
+        click_packet(mut peers, 0, mut w, 27, 0, 0)
+        assert peers[0].menu.held == 64 && peers[1].menu.revision == revision
+        assert w.memory_tile_bytes == total
+        assert std.bytes.eq(tile_data(w, RIGHT_CHEST, TILE_CONTAINER), data)
+        assert tile_data(w, LEFT_CHEST, TILE_CONTAINER).is_empty()
+    }
+}
+
+test "dirty column ceilings roll back split and shared slot transactions" {
+    let peers: Vec<Peer> = [chest_player(1)]
+    let w = paired_world(mut peers)
+    let data = b"\x02\x00\x00\x01\x40"
+    assert set_tile_data(mut w, RIGHT_CHEST, TILE_CONTAINER, data)
+    for i in 0..w.chunks.len() { w.chunks.with_value_mut(i) { mut c => c.saved = c.version } }
+    w.dirty = 255
+    assert !user_change(mut peers, 0, mut w, RIGHT_CHEST, 0, false)
+    assert matching_chest(RIGHT_CHEST, block_at(RIGHT_CHEST, w), LEFT_CHEST, block_at(LEFT_CHEST, w))
+    assert std.bytes.eq(tile_data(w, RIGHT_CHEST, TILE_CONTAINER), data)
+    for i in 0..w.chunks.len() { w.chunks.with_value_mut(i) { mut c => c.saved = c.version } }
+    w.dirty = 255
+    assert open_container(mut peers, 0, w, RIGHT_CHEST, 0)
+    click_packet(mut peers, 0, mut w, 0, 0, 0)
+    click_packet(mut peers, 0, mut w, 27, 0, 0)
+    assert peers[0].menu.held == 64 && peers[0].menu.contents[0].count == 64
+    assert std.bytes.eq(tile_data(w, RIGHT_CHEST, TILE_CONTAINER), data)
+    assert tile_data(w, LEFT_CHEST, TILE_CONTAINER).is_empty()
+}
+
+test "two full 27-stack payloads keep independent contents through a cross-half swap" {
+    let peers: Vec<Peer> = [chest_player(1), chest_player(2)]
+    let w = paired_world(mut peers)
+    let right: [BlockStack; 27] = [BlockStack { value: 1, count: 64 }; 27]
+    let left: [BlockStack; 27] = [BlockStack { value: 2, count: 64 }; 27]
+    assert store_container(mut w, RIGHT_CHEST, right) && store_container(mut w, LEFT_CHEST, left)
+    assert w.memory_tile_bytes == 218
+    assert open_container(mut peers, 0, w, RIGHT_CHEST, 0)
+    assert open_container(mut peers, 1, w, LEFT_CHEST, 0)
+    click_packet(mut peers, 0, mut w, 0, 0, 0)
+    click_packet(mut peers, 0, mut w, 53, 0, 0)
+    click_packet(mut peers, 0, mut w, 0, 0, 0)
+    right[0].value = 2
+    left[26].value = 1
+    assert load_container(w, RIGHT_CHEST) == .Some(right) && load_container(w, LEFT_CHEST) == .Some(left)
+    assert peers[1].menu.contents == right && peers[1].menu.extra == left
+    assert w.memory_tile_bytes == 218
+    let _ = w.chunks.remove(block_chunk(LEFT_CHEST))
+    tick_containers(mut peers, w)
+    assert !peers[0].menu.active && !peers[1].menu.active
+    assert !user_change(mut peers, 0, mut w, RIGHT_CHEST, 0, false)
+    assert load_container(w, RIGHT_CHEST) == .Some(right)
+}
+
+test "moves between halves in a full column release capacity before allocating" {
+    let w = support_world()
+    let peers: Vec<Peer> = [entity_peer(1)]
+    let left = RIGHT_CHEST
+    let right = offset(left, 5)
+    assert set_block(mut w, left, support_id("chest[type=left]"))
+    assert set_block(mut w, right, support_id("chest[type=right]"))
+    let stack = b"\x02\x00\x00\x01\x40"
+    for i in 1..TILE_LIMIT {
+        let p = Block { x: 5, y: i.to_i32(), z: 7 }
+        assert set_block(mut w, p, support_id("barrel"))
+        assert set_tile_data(mut w, p, TILE_CONTAINER, b"\x01\x00\x00\x01")
+    }
+    assert set_tile_data(mut w, right, TILE_CONTAINER, stack)
+    w.memory_tile_bytes = MEMORY_TILE_BYTES
+    assert open_container(mut peers, 0, w, right, 0)
+    click_packet(mut peers, 0, mut w, 0, 0, 0)
+    click_packet(mut peers, 0, mut w, 27, 0, 1)
+    assert peers[0].menu.held == 64 && std.bytes.eq(tile_data(w, right, TILE_CONTAINER), stack)
+    click_packet(mut peers, 0, mut w, 27, 0, 0)
+    assert peers[0].menu.held == 0 && std.bytes.eq(tile_data(w, left, TILE_CONTAINER), stack)
+    click_packet(mut peers, 0, mut w, 27, 0, 0)
+    click_packet(mut peers, 0, mut w, 0, 0, 0)
+    assert std.bytes.eq(tile_data(w, right, TILE_CONTAINER), stack) && tile_data(w, left, TILE_CONTAINER).is_empty()
+    assert w.memory_tile_bytes == MEMORY_TILE_BYTES && w.chunks.values_view()[0].tiles.len() == TILE_LIMIT
+}

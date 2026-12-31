@@ -1,0 +1,97 @@
+namespace xb_worldgen
+
+test "generated motion heightmaps include liquids while spawn stays on the solid surface" {
+    let blocks = WorldgenBlocks.default_fallback()
+    blocks.water = 89u32
+    blocks.lava = 105u32
+    blocks.oak_leaves = 294u32
+    blocks.deepslate = 35891u32
+    let c = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(-1, 0), -64, 2, BIOME_PLAINS)
+    for x in 0..3 { let _ = c.set_block(x, -64, 0, blocks.deepslate) }
+    let _ = c.set_block(0, -63, 0, blocks.water)
+    let _ = c.set_block(1, -60, 0, blocks.lava)
+    let _ = c.set_block(2, -62, 0, blocks.water)
+    let _ = c.set_block(2, -61, 0, blocks.oak_leaves)
+    let _ = c.set_block(3, -60, 0, blocks.water)
+    c.sections[1].fluid_count = 9u16
+    let surface = compute_surface_and_heightmaps(mut c, blocks)
+    assert surface[0] == -64 && surface[1] == -64 && surface[2] == -61 && surface[3] == -65
+    assert c.motion_blocking.get_offset(0, 0) == 2
+    assert c.motion_blocking.get_offset(1, 0) == 5
+    assert c.motion_blocking.get_offset(2, 0) == 4
+    assert c.motion_blocking.get_offset(3, 0) == 5
+    assert c.motion_blocking_no_leaves.get_offset(0, 0) == 2
+    assert c.motion_blocking_no_leaves.get_offset(1, 0) == 5
+    assert c.motion_blocking_no_leaves.get_offset(2, 0) == 3
+    assert c.motion_blocking_no_leaves.get_offset(3, 0) == 5
+    assert c.sections[0].fluid_count == 4u16 && c.sections[1].fluid_count == 0u16
+    let body = std.bytes.Bytes.new()
+    c.sections[0].encode_wire(mut body)
+    assert std.bytes.load_u16_be(body, 0) == 8u16 && std.bytes.load_u16_be(body, 2) == 4u16
+    let _ = c.set_block(0, -63, 0, blocks.stone)
+    let _ = compute_surface_and_heightmaps(mut c, blocks)
+    assert c.sections[0].fluid_count == 3u16
+}
+
+test "section fluid totals survive mixed four-bit, wider and direct palettes" {
+    let blocks = WorldgenBlocks.default_fallback()
+    let p = xb_world_core.BlockPalette.single(blocks.water)
+    assert pg_section_fluids(p, blocks) == 4096u16
+    let _ = p.set(15, 15, 15, blocks.lava)
+    let _ = p.set(0, 0, 0, blocks.stone)
+    assert pg_section_fluids(p, blocks) == 4095u16
+    for n in 1..=256u64 {
+        let _ = p.set(n % 16, n / 256, (n / 16) % 16, 1000u32 + n.to_u32())
+        if n == 16 || n == 256 {
+            assert pg_section_fluids(p, blocks) == 4095u16 - n.to_u16()
+        }
+    }
+    assert p.bits() == 16u8
+}
+
+@tag("vanilla")
+test "technical registry feeds protocol 779 state IDs into pure terrain and section headers" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = generation_test_root()
+        let available = try { std.sys.Fs.exists(std.path.join(root, "data/blocks.json"))? } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !available { return }
+        let .Ok(reg) = try xb_data.BlockRegistry.load(root) else { assert false; return }
+        let b = WorldgenBlocks.from_registry(reg)
+        assert b.water == 89 && b.lava == 105 && b.deepslate == 35891 && b.bedrock == 88
+        assert b.grass_block == 9 && b.dirt == 10 && b.oak_leaves == 294
+        let gen = WorldGenerator.new(123456, .Overworld, move b)
+        let c = pg_generate_pure_fallback_chunk(gen.seed, gen.dim, gen.router, gen.sampler, gen.blocks, 48, -64)
+        assert c.chunk.get_block(8, -64, 8) == 88
+        assert c.primary_biome == BIOME_OCEAN
+        let fluids: u64 = 0
+        for section in c.chunk.sections {
+            let count: u16 = 0
+            for i in 0..4096 {
+                if gen.blocks.is_fluid(section.blocks.get_at(i)) { count += 1 }
+            }
+            assert count == section.fluid_count
+            fluids += count.to_u64()
+            assert section.get_biome(2, 0, 2) == c.primary_biome
+        }
+        assert fluids > 0
+    }
+}
+
+test "pure terrain stores every sampled biome quart in the owning section" {
+    let gen = WorldGenerator.overworld(123456)
+    let c = pg_generate_pure_fallback_chunk(gen.seed, gen.dim, gen.router, gen.sampler, gen.blocks, -64, -64)
+    assert c.primary_biome == BIOME_FOREST
+    for qx in 0..4u64 {
+        for qz in 0..4u64 {
+            let name = xb_worldgen_noise.sample_biome(gen.sampler, gen.router, -256 + qx.to_i32(), 16, -256 + qz.to_i32())
+            let expected = pg_fb_surface_biome(biome_id_from_name(name))
+            for section in c.chunk.sections {
+                for qy in 0..4u64 {
+                    assert section.get_biome(qx, qy, qz) == expected
+                }
+            }
+        }
+    }
+}

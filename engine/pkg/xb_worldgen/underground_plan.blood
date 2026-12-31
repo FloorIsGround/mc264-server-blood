@@ -1,0 +1,149 @@
+/// Registry-backed, rigid jigsaw families. No template is decoded while
+/// generating a column. The planner keeps each interior collision set
+/// separate from the much larger space outside its parent.
+namespace xb_worldgen
+
+priv const UNDERGROUND_PATH: str = "worldgen/jigsaw-index.json"
+
+priv fn underground_library(
+    root: str, dim: DimensionKind, pack: StructureDataPack,
+) -> VillageLibrary needs { std.sys.Fs } fails { xb_worldgen_noise.WorldgenDataError } {
+    if dim != .Overworld { return VillageLibrary {} }
+    let path = std.path.join(root, UNDERGROUND_PATH)
+    let exists = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => fail xb_worldgen_noise.WorldgenDataError.Io("cannot read $path"),
+    }
+    if !exists { return VillageLibrary {} }
+    let lib = read_jigsaw_library(path, true)?
+    for i in 0..lib.variants.len() {
+        let .Some(spec) = pack.get_structure(lib.variants[i].id) else { fail village_invalid("structure") }
+        if spec.size < 1 || spec.size > 20 || spec.max_distance_from_center < 1 ||
+            spec.max_distance_from_center > 116 || spec.use_expansion_hack ||
+            spec.dimension_padding_bottom < 0 || spec.dimension_padding_bottom > 64 ||
+            spec.dimension_padding_top < 0 || spec.dimension_padding_top > 64 {
+            fail village_invalid("limits")
+        }
+        lib.variants[i].adaptation = spec.terrain_adaptation
+        lib.variants[i].max_depth = spec.size
+        lib.variants[i].radius = spec.max_distance_from_center
+        lib.variants[i].height = spec.start_height
+        lib.variants[i].projected = spec.project_start_to_heightmap == "WORLD_SURFACE_WG"
+        lib.variants[i].bottom = -64 + spec.dimension_padding_bottom
+        lib.variants[i].top = 319 - spec.dimension_padding_top
+        lib.variants[i].step = if spec.step == "underground_decoration" { 7 } else { 3 }
+        for def in pack.structures {
+            if def.step == spec.step && def.id < spec.id { lib.variants[i].step_index += 1 }
+        }
+    }
+    lib
+}
+
+priv fn underground_choices(lib: VillageLibrary, seed: i64, pos: xb_math.BlockPos) -> [u64; 4] {
+    let source = xb_rng.LegacyRandom.new(seed)
+    let rng = source.fork_positional().at(pos.x, pos.y, pos.z)
+    // A ranged mob and its slow counterpart come from the same draw.
+    let choices = [rng.next_int_bounded(3), rng.next_int_bounded(3), rng.next_int_bounded(4)]
+    let out: [u64; 4] = [0; 4]
+    for i in 0..lib.aliases.len() {
+        let row = lib.aliases[i]
+        out[i] = row[2+choices[row[1].to_u64()].to_u64()].to_u64()
+    }
+    out
+}
+
+priv fn joint_order(mut rng: xb_rng.WorldgenRandom, shape: VillageShape) -> Vec<u64> {
+    let order = bast_order(mut rng, shape.joints.len())
+    if shape.priorities {
+        // Stable insertion sort preserves shuffled order within each tier.
+        for i in 1u64..order.len() {
+            let saved = order[i]
+            let score = shape.joints[saved].selection
+            let j = i
+            while j > 0 && shape.joints[order[j-1]].selection < score {
+                order[j] = order[j-1]
+                j -= 1
+            }
+            order[j] = saved
+        }
+    }
+    order
+}
+
+priv fn underground_plan(
+    lib: VillageLibrary, data: VanillaPipelineData, mut scratch: VanillaChunkScratch,
+    at: xb_math.ChunkPos, variant: u64,
+) -> Option<VillagePlan> {
+    let spec = lib.variants[variant]
+    let seed = data.structure_state.level_seed
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
+    rng.set_large_feature_seed(seed, at.x, at.z)
+    let start = spec.height.sample(mut rng, -64, 319)
+    let request = xb_math.BlockPos.new(at.x << 4, start, at.z << 4)
+    let rot = Rotation.random(mut rng)
+    let pool = lib.pools[spec.pool]
+    let code = pool[rng.next_int_bounded(pool.len().to_i32()).to_u64()]
+    let shape = lib.shapes[(code & 65535).to_u64()]
+    let origin = request
+    if spec.anchor >= 0 {
+        let found = false
+        let order = joint_order(mut rng, shape)
+        for i in order {
+            let joint = shape.joints[i]
+            if joint.name != spec.anchor { continue }
+            let (x, y, z) = rot.rotate_pos(joint.at.x, joint.at.y, joint.at.z)
+            origin = request.offset(-x, -y, -z)
+            found = true
+            break
+        }
+        if !found { return .None }
+    }
+    let far = bast_transform(origin, rot, shape.extent)
+    let cx = (origin.x + far.x) / 2
+    let cz = (origin.z + far.z) / 2
+    let survey = VillageSurvey {}
+    if spec.projected {
+        let y = village_height(data, mut scratch.noise_scratch, mut survey, cx, cz)
+        origin = origin.offset(0, y, 0)
+    }
+    let center = xb_math.BlockPos.new(cx, if spec.projected { origin.y } else { request.y }, cz)
+    let root = village_piece(lib, code, rot, origin.offset(0,-1,0), 1, 0, 0)
+    if root.box.min_y < spec.bottom || root.box.max_y > spec.top { return .None }
+    let state = std.mem.replace(mut scratch.biome_source.params, .None)
+    if state is .Some(params) {
+        let tree = params
+        tree.reset_cursor()
+        scratch.biome_source.params = .Some(move tree)
+    }
+    let biome = scratch.biome_source.get_noise_biome_name(cx >> 2, center.y >> 2, cz >> 2, data.rs)
+    if !spec.biomes.contains(biome) { return .None }
+    let radius = spec.radius
+    let bounds = BoundingBox.new(cx-radius, std.num.max(spec.bottom,origin.y-radius), cz-radius,
+        cx+radius, std.num.min(spec.top,origin.y+radius), cz+radius)
+    let plan = VillagePlan { variant, center, box: root.box, parts: [root], links: [[]] }
+    let aliases = underground_choices(lib, seed, request)
+    let pending: Vec<Vec<u64>> = [[0], [], [], []]
+    let offset: [u64; 4] = [0; 4]
+    loop () {
+        let priority = 4u64
+        while priority > 0 && offset[priority-1] == pending[priority-1].len() { priority -= 1 }
+        if priority == 0 { break }
+        let lane = priority-1
+        let parent_index = pending[lane][offset[lane]]
+        offset[lane] += 1
+        let parent = plan.parts[parent_index]
+        let order = joint_order(mut rng, lib.shapes[parent.id])
+        for j in order {
+            let src = lib.shapes[parent.id].joints[j]
+            for k in 0..4u64 {
+                if src.pool == lib.aliases[k][0].to_u64() { src.pool = aliases[k]; break }
+            }
+            let count = plan.parts.len()
+            village_child(lib, data, mut scratch, mut rng, mut plan, mut survey, bounds, parent_index, src, spec.max_depth)
+            if plan.parts.len() > count && plan.parts[count].depth <= spec.max_depth {
+                pending[src.placement.to_u64()].push(count)
+            }
+        }
+        continue()
+    }
+    .Some(move plan)
+}

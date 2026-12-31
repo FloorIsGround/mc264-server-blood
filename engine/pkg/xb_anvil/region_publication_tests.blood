@@ -1,0 +1,77 @@
+namespace xb_anvil
+
+priv fn small_external() -> RegionOptions {
+    RegionOptions { default_codec: CODEC_NONE, external_threshold_bytes: 3, zlib_level: 2 }
+}
+
+test "779 disk validates all region entries before updating a live external file" {
+    provide { std.sys.MemFs } {
+        let opts = small_external()
+        let pos = xb_math.ChunkPos.new(1, -32)
+        let first: Vec<PrecompressedRegionEntry> = [stage_entry(1, 7, 14)]
+        assert write_region_batch_precompressed("/", 0, -1, move first, opts)? == 1
+        let header = std.sys.Fs.read(region_file_path("/", 0, -1))?
+        let external = std.sys.Fs.read(external_chunk_path("/", pos))?
+        let wrong: Vec<PrecompressedRegionEntry> = [stage_entry(1, 9, 14), stage_entry(32, 45, 16)]
+        assert (try write_region_batch_precompressed("/", 0, -1, move wrong, opts)) is .Err(.InvalidSchema(_))
+        assert std.sys.Fs.read(external_chunk_path("/", pos))? == external
+        let bad: Vec<PrecompressedRegionEntry> = [stage_entry(1, 8, 14), stage_entry(2, 8, 14)]
+        bad[1].codec = 99
+        assert (try write_region_batch_precompressed("/", 0, -1, move bad, opts)) is .Err(.InvalidCodec(_))
+        let same: Vec<PrecompressedRegionEntry> = [stage_entry(1, 12, 2), stage_entry(1, 2, 14)]
+        assert (try write_region_batch_precompressed("/", 0, -1, move same, opts)) is .Err(.InvalidSchema(_))
+        let inline: Vec<PrecompressedRegionEntry> = [stage_entry(2, 9, 2), stage_entry(2, 2, 2)]
+        assert (try stage_inline_region("/", 0, -1, inline.view_of(), opts, 1, 2)) is .Err(.InvalidSchema(_))
+        assert std.sys.Fs.read(external_chunk_path("/", pos))? == external
+        assert std.sys.Fs.read(region_file_path("/", 0, -1))? == header
+    }
+}
+
+test "779 disk changed compression keeps an external payload readable through either header" {
+    provide { std.sys.MemFs } {
+        let opts = small_external()
+        let pos = xb_math.ChunkPos.new(1, -32)
+        let first: Vec<PrecompressedRegionEntry> = [stage_entry(1, 7, 14)]
+        assert write_region_batch_precompressed("/", 0, -1, move first, opts)? == 1
+        let path = region_file_path("/", 0, -1)
+        let old = std.sys.Fs.read(path)?
+        let raw = Vec.filled<u8>(275, 45)
+        let next: Vec<PrecompressedRegionEntry> = [prepare_region_write_entry(pos, raw.view_of(), 218, CODEC_ZLIB, opts)?]
+        assert write_region_batch_precompressed("/", 0, -1, move next, opts)? == 1
+        let .Some(fresh) = read_region_chunk_raw("/", pos)? else { assert false; return }
+        assert fresh.raw_nbt == raw && fresh.timestamp == 218
+        std.sys.Fs.write(path, old)?
+        let .Some(midway) = read_region_chunk_raw("/", pos)? else { assert false; return }
+        assert midway.raw_nbt == raw && midway.timestamp == 197
+    }
+}
+
+test "779 disk refuses and preserves a substituted staging file of the same size" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        put_sample("/", 1, 2, 45)?
+        let rows: Vec<PrecompressedRegionEntry> = [stage_entry(3, 4, 13)]
+        let .Some(img) = stage_inline_region("/", 0, -1, rows.view_of(), RegionOptions.default(), 55, 2)? else {
+            assert false
+            return
+        }
+        let other = Vec.filled<u8>(img.size, 88)
+        let path = "/r.0.-1.mca.bam-55-2.pending"
+        assert std.sys.Fs.exists(path)?
+        std.sys.Fs.write(path, other)?
+        let batch: Vec<PendingRegion> = [move img]
+        assert (try publish_pending_regions("/", batch.view_of(), 1)) is .Err(.CorruptChunk(_))
+        discard_pending_regions(batch.view_of())
+        assert std.sys.Fs.read(path)? == other
+        assert sample_mark("/", 1)? == 2 && sample_mark("/", 3)? == 0
+    }
+}
+
+test "779 disk failed payload write returns an error and retains the previous file" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        std.sys.Fs.write("/saved", std.bytes.of_str("first"))?
+        std.sim.Disk.faults(std.sim.SimFsFaults { eio_at: 2, space: 0 })
+        assert (try atomic_write_file("/saved", std.bytes.of_str("different"))) is .Err(.Io(_))
+        std.sim.Disk.crash(11)
+        assert std.sys.Fs.read("/saved")? == std.bytes.of_str("first")
+    }
+}

@@ -1,0 +1,134 @@
+/// Summoned cubes use the extra-entity collision path. Share the hop
+/// controller with natural mobs and keep the countdown per entity.
+namespace xb_server
+
+priv fn cube_visible(
+    srv: ServerState, e: S8ExtraEntity, x: f64, y: f64, z: f64,
+) -> bool {
+    let eye = e.y + 0.325 * e.size.to_f64()
+    if e.dim == 1 {
+        return xb_ai.has_line_of_sight(srv.stage10.nether_world, srv.stage8.node_table, e.x, eye, e.z, x, y, z)
+    }
+    if e.dim == 2 {
+        return xb_ai.has_line_of_sight(srv.stage10.end_world, srv.stage8.node_table, e.x, eye, e.z, x, y, z)
+    }
+    xb_ai.has_line_of_sight(srv.world, srv.stage8.node_table, e.x, eye, e.z, x, y, z)
+}
+
+priv fn cube_victim(srv: ServerState, e: S8ExtraEntity, tracked: i32) -> Option<(i32, f64, f64, f64)> {
+    let best = 16.0 * 16.0
+    let victim: Option<(i32, f64, f64, f64)> = .None
+    for cid in srv.play_conns.items_view() {
+        let .Some(p) = srv.sessions.get_view(cid) else { continue }
+        if tracked != 0 && p.entity_id != tracked { continue }
+        if !p.loaded || p.vitals.dead || p.vitals.gamemode.is_invulnerable()
+            || s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != e.dim { continue }
+        let dx = p.x-e.x
+        let dy = p.y-e.y
+        let dz = p.z-e.z
+        let d2 = dx*dx + dy*dy + dz*dz
+        if d2 >= best { continue }
+        let eye = if p.sneaking { 1.27 } else { 1.62 }
+        if !cube_visible(srv, e, p.x, p.y+eye, p.z) { continue }
+        best = d2
+        victim = .Some((p.entity_id, dx, dz, d2))
+    }
+    victim
+}
+
+priv fn cube_sound(mut srv: ServerState, e: S8ExtraEntity, launch: bool) needs { xb_net.NetTransport } {
+    if s8_mob_is_silent(srv, e.entity_id.cast_unsigned()) { return }
+    let sound = if e.kind == S8_EXTRA_MAGMA_CUBE {
+        if launch { "minecraft:entity.magma_cube.jump" } else { "minecraft:entity.magma_cube.squish" }
+    } else {
+        if launch { "minecraft:entity.slime.jump" } else { "minecraft:entity.slime.squish" }
+    }
+    broadcast_dimension_sound(mut srv, .Some(e.dim), sound, xb_proto.SOUND_SRC_HOSTILE, e.x, e.y, e.z,
+        0.4f32 * e.size.to_f32(), if launch { 1.0f32 } else { 0.9f32 }, .None)
+}
+
+priv fn s8_tick_slime(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraEntity needs { xb_net.NetTransport } {
+    if srv.stage8.difficulty == 0 {
+        e.alive = false
+        return e
+    }
+    e.age += 1
+    if e.no_ai { return e }
+    let kind = if e.kind == S8_EXTRA_SLIME { xb_mobs.MobKind.Slime } else { xb_mobs.MobKind.MagmaCube }
+    let meta = s8_extra_meta_of(srv, e.entity_id, e.kind)
+    let grounded = e.on_ground
+    let id = e.entity_id.cast_unsigned()
+    // A new search is intermittent. A jump already in progress keeps
+    // its launch delay even when a player comes into view mid-flight.
+    let search = meta.target_eid != 0 || xb_mobs.mob_roll(id, srv.tick, 10) == 0
+    let target: Option<(i32, f64, f64, f64)> = if search {
+        cube_victim(srv, e, meta.target_eid)
+    } else { .None }
+    meta.target_eid = match target { .Some((player, _, _, _)) => player, .None => 0i32 }
+    let aggressive = target.is_some() && (e.size > 1 || kind == .MagmaCube)
+    let phase: xb_mobs.CubePhase = if !grounded { .Air } else if aggressive { .Hunting } else { .Resting }
+    let hop = xb_mobs.cube_step(id, srv.tick, kind, e.size, phase, meta.cube_wait)
+    meta.cube_wait = hop.wait_ticks
+    if target is .Some((player, dx, dz, distance2)) {
+        let facing = (xb_ai.atan2(dz, dx) * xb_ai.RAD_TO_DEG_F64).to_f32() - 90.0f32
+        e.yaw = xb_ai.rotlerp(e.yaw, facing, 10.0f32)
+        let damage = xb_mobs.cube_contact(kind, e.size, distance2)
+        if damage > 0.0f32 {
+            let _ = s8_apply_mob_damage_to_player_ex(mut srv, player,
+                mob_damage_by_difficulty(damage, srv.stage8.difficulty), .MobAttack, e.entity_id,
+                .Some(xb_proto.WireVec3 { x: e.x, y: e.y, z: e.z }), false, false, "was slain by a mob")
+        }
+    } else if hop.rise > 0.0 {
+        e.yaw = xb_ai.rotlerp(e.yaw, xb_mobs.mob_roll(id, srv.tick, 360).to_f32(), 90.0f32)
+    }
+    let bx = xb_math.floor_f64(e.x)
+    let bz = xb_math.floor_f64(e.z)
+    let friction = if grounded {
+        s8_block_friction(srv, bx, xb_math.floor_f64(e.y - 0.500001), bz)
+    } else { 1.0f32 }
+    let push = if grounded {
+        hop.drive * hop.drive * (0.21600002f32 / (friction * friction * friction))
+    } else { hop.drive * 0.02f32 }
+    let vx = e.vx - (xb_math.sin_f32(e.yaw * xb_math.DEG_TO_RAD) * push).to_f64()
+    let vz = e.vz + (xb_math.cos_f32(e.yaw * xb_math.DEG_TO_RAD) * push).to_f64()
+    let vy = if hop.rise > 0.0 { hop.rise } else { e.vy }
+    let box = s8_extra_aabb(e)
+    let mv = s8_sweep_aabb_ctx(srv, box, vx, vy, vz, s8_ctx_moving(box.min_y))
+    e.x += mv.x
+    e.y += mv.y
+    e.z += mv.z
+    e.on_ground = mv.on_ground
+    let drag = (friction * 0.91f32).to_f64()
+    e.vx = if mv.x_collision || vx.abs() < 0.003 { 0.0 } else { vx * drag }
+    e.vz = if mv.z_collision || vz.abs() < 0.003 { 0.0 } else { vz * drag }
+    let vertical = if mv.y_collision { 0.0 } else { vy }
+    let x = xb_math.floor_f64(e.x)
+    let y = xb_math.floor_f64(e.y)
+    let z = xb_math.floor_f64(e.z)
+    let fall = meta.fall_distance + std.f64.max(0.0, -mv.y)
+    if grounded && !e.on_ground && mv.y > 0.0 { cube_sound(mut srv, e, true) }
+    if !grounded && e.on_ground {
+        cube_sound(mut srv, e, false)
+        if vy < -0.08 {
+            let bounce = s8_block_bounce(srv, x, xb_math.floor_f64(e.y-0.2), z).to_f64()
+            vertical = -vy * bounce
+        }
+    }
+    e.vy = (vertical - 0.08) * 0.9800000190734863
+    meta.fall_distance = if e.on_ground { 0.0 } else { fall }
+    s8_extra_meta_put(mut srv, e.entity_id, meta)
+    if e.on_ground && fall > 3.0 && kind != .MagmaCube {
+        let _ = s8_damage_extra_entity(mut srv, e.entity_id, (fall-3.0).ceil().to_f32(), .Fall, 0u64, -1)
+        e.alive = s8_extra_is_slime(srv, e.entity_id)
+    }
+    if e.alive && kind == .Slime && e.age % 10 == 0 {
+        let block = s8_block_record_name(srv, x, y, z)
+        if block == "minecraft:lava" || (block == "minecraft:fire" && e.age % 20 == 0) {
+            let lava = block == "minecraft:lava"
+            let _ = s8_damage_extra_entity(mut srv, e.entity_id, if lava { 4.0f32 } else { 1.0f32 },
+                if lava { .Lava } else { .OnFire }, 0u64, -1)
+            e.alive = s8_extra_is_slime(srv, e.entity_id)
+        }
+    }
+    e
+}

@@ -1,0 +1,191 @@
+// In protocol 779 a repeater's facing names its input side. A wall
+// torch's facing instead points away from the block it is attached to.
+priv const TORCH_BLOCK: u32 = 322
+priv const WALL_TORCH_BLOCK: u32 = 323
+priv const REPEATER_BLOCK: u32 = 352
+priv const TORCH_COOLDOWN: u64 = 160
+
+@derive(Copy)
+priv struct TorchHistory {
+    priv times: [u64; 7] = [0; 7]
+    priv slot: u64 = 0
+}
+
+// A fixed-size history avoids a global scan or a per-tick decay task.
+// Eight off edges within sixty simulation ticks trigger a cooldown.
+priv fn torch_overheated(mut w: World, p: Block) -> bool {
+    let key = pack(p)
+    let history = w.power.heat.get(key) ?? TorchHistory {}
+    let now = std.num.max(w.age, w.power.now) + 1
+    // The next overwrite is the oldest of the seven previous edges.
+    let first = history.times[history.slot]
+    if first != 0 && now <= first + 60 {
+        let _ = w.power.heat.remove(key)
+        return true
+    }
+    history.times[history.slot] = now
+    history.slot = (history.slot + 1) % 7
+    if w.power.heat.len() >= POWER_TIMERS && !w.power.heat.contains(key) {
+        let oldest = w.power.heat.keys_view()[0]
+        let _ = w.power.heat.remove(oldest)
+    }
+    w.power.heat.insert(key, history)
+    false
+}
+
+priv fn pulse_device(block: u32) -> bool {
+    block == REPEATER_BLOCK || block == TORCH_BLOCK || block == WALL_TORCH_BLOCK
+}
+
+priv fn pulse_edited(w: World, p: Block) -> bool {
+    if !in_bounds(p) || protected_floor(p) { return false }
+    let .Some(c) = w.chunks.get_view(block_chunk(p)) else { return false }
+    c.changes.contains(local_cell(p.x, p.y, p.z).to_u32())
+}
+
+priv fn pulse_seen(peers: Vec<Peer>, p: Block) -> bool {
+    let pos = block_chunk(p)
+    for peer in peers {
+        if peer.phase == .Play && peer.view.seen.contains(pos) { return true }
+    }
+    false
+}
+
+// A dormant circuit is a location to revisit, never a running timer or
+// column pin. After new chunks reach a player, recheck in bounded batches.
+priv fn pause_pulse(mut w: World, p: Block) {
+    power_cancel(mut w.power, p)
+    let key = pack(p)
+    if w.power.paused.members.contains(key) { return }
+    if w.power.paused.order.len() >= POWER_TIMERS { w.power.skipped += 1; return }
+    let _ = w.power.paused.members.insert(key)
+    w.power.paused.order.push_back(key)
+}
+
+priv fn resume_pulses(mut w: World, peers: Vec<Peer>) {
+    if w.power.paused.order.is_empty() { return }
+    if w.power.last_sent != w.sent {
+        w.power.last_sent = w.sent
+        w.power.recheck = w.power.paused.order.len()
+    }
+    let n = std.num.min(32u64, w.power.recheck)
+    w.power.recheck -= n
+    for _ in 0..n {
+        let .Some(key) = w.power.paused.order.pop_front() else { break }
+        let p = unpack(key)
+        if !pulse_seen(peers, p) {
+            w.power.paused.order.push_back(key)
+            continue
+        }
+        let _ = w.power.paused.members.remove(key)
+        if pulse_device(state_block(block_at(p, w))) { push_power(mut w.power, p, false) }
+    }
+}
+
+priv fn pulse_connects(id: u16, face: u32) -> bool {
+    let block = state_block(id)
+    if block == REPEATER_BLOCK { return horizontal_facing(id) / 2 == face / 2 }
+    block == TORCH_BLOCK || block == WALL_TORCH_BLOCK || power_input(block)
+}
+
+priv fn pulse_sends(id: u16, block: u32, from: u32, mounted: bool) -> bool {
+    if block == REPEATER_BLOCK {
+        return horizontal_facing(id) == from && state_property(id, "powered") == .Some("true")
+    }
+    // Strong output goes into a solid immediately above the torch.
+    // No output goes into the torch's own supporting block.
+    if mounted && from != 0 { return false }
+    let support = (support_data(id) & 7).to_u32()
+    (from ^ 1) != support && state_property(id, "lit") == .Some("true")
+}
+
+priv fn repeater_delay(id: u16) -> u64 {
+    match state_property(id, "delay") ?? "" {
+        "2" => 4
+        "3" => 6
+        "4" => 8
+        _ => 2
+    }
+}
+
+priv fn repeater_lock(w: World, p: Block, id: u16, old: bool) -> bool {
+    let first = if horizontal_facing(id) < 4 { 4u32 } else { 2u32 }
+    for side in first..first + 2 {
+        let .Some(other) = adjacent_cell(w, p, side) else {
+            if old { return true }
+            continue
+        }
+        if state_block(other) == REPEATER_BLOCK && pulse_sends(other, REPEATER_BLOCK, side, false) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn run_repeater(mut w: World, mut peers: Vec<Peer>, p: Block, id: u16, due: bool) {
+    let locked = state_property(id, "locked") == .Some("true")
+    let hold = repeater_lock(w, p, id, locked)
+    let current = id
+    if hold != locked {
+        power_cancel(mut w.power, p)
+        current = with_property(id, "locked", if hold { "true" } else { "false" }) ?? id
+        if !power_publish(mut w, mut peers, p, current) { return }
+    }
+    if hold { return }
+    let on = state_property(current, "powered") == .Some("true")
+    let high = power_side(w, p, horizontal_facing(current), true, on)
+    if !due || locked {
+        if high != on {
+            let _ = power_schedule(mut w.power, p, current, repeater_delay(current))
+        } else if on {
+            // A short gap leaves an already active repeater on. A short
+            // pulse on an inactive repeater still produces a delayed edge.
+            power_cancel(mut w.power, p)
+        }
+        return
+    }
+    if on && high { return }
+    let next = with_property(current, "powered", if on { "false" } else { "true" }) ?? current
+    if !power_publish(mut w, mut peers, p, next) { return }
+    power_neighbors(mut w, p, true)
+    if !on && !high {
+        // A pulse shorter than the configured delay is stretched to it.
+        let _ = power_schedule(mut w.power, p, next, repeater_delay(next))
+    }
+}
+
+priv fn run_torch(mut w: World, mut peers: Vec<Peer>, p: Block, id: u16, due: bool) {
+    if w.power.timers.lookup(pack(p)) is .Some(timer) && timer.cooling { return }
+    let lit = state_property(id, "lit") == .Some("true")
+    let support = (support_data(id) & 7).to_u32()
+    let mount = offset(p, support)
+    if !in_bounds(mount) || !w.chunks.contains(block_chunk(mount)) { return }
+    if power_receives(w, mount, !lit) != lit {
+        power_cancel(mut w.power, p)
+        return
+    }
+    if !due {
+        let _ = power_schedule(mut w.power, p, id, 2)
+        return
+    }
+    let next = with_property(id, "lit", if lit { "false" } else { "true" }) ?? id
+    if power_publish(mut w, mut peers, p, next) {
+        if lit && torch_overheated(mut w, p) {
+            let _ = power_schedule(mut w.power, p, next, TORCH_COOLDOWN)
+        }
+        power_neighbors(mut w, p, true)
+    }
+}
+
+priv fn update_pulse(mut w: World, mut peers: Vec<Peer>, p: Block, id: u16, due: bool) {
+    if !pulse_edited(w, p) { return }
+    if !pulse_seen(peers, p) {
+        pause_pulse(mut w, p)
+        return
+    }
+    if state_block(id) == REPEATER_BLOCK {
+        run_repeater(mut w, mut peers, p, id, due)
+    } else {
+        run_torch(mut w, mut peers, p, id, due)
+    }
+}

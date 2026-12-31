@@ -1,0 +1,123 @@
+namespace xb_server
+
+test "BAM batch2 turtles refill underwater while dolphins refill at the surface" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let water = srv.stage6.fluids.table.water_state_for_level(0u8)
+    assert water != 0u32
+    let column = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 24, 0)
+    let _ = column.set_block(4, 64, 4, water)
+    let shallow = srv.stage6.fluids.table.water_state_for_level(7u8)
+    assert shallow != 0u32
+    let _ = column.set_block(5, 64, 4, shallow)
+    srv.world.insert_chunk(move column)
+    let cases: Vec<(str, f64, bool, i32, i32)> = [
+        ("minecraft:turtle", 4.5, false, -19, -15),
+        ("minecraft:turtle", 4.5, true, 298, 300),
+        ("minecraft:turtle", 6.5, false, -12, -8),
+        ("minecraft:dolphin", 4.5, false, 10, 9),
+        ("minecraft:dolphin", 4.5, true, 10, 4800),
+        ("minecraft:dolphin", 5.5, false, 10, 4800),
+        ("minecraft:dolphin", 6.5, false, 10, 4800),
+        ("minecraft:dolphin", 6.5, false, 4801, 4801),
+    ]
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(lay) } {
+        let expected: Vec<(u32, i32, f32)> = []
+        for (species, x, no_ai, air, next_air) in cases {
+            let nbt = xb_nbt.NbtCompound.new()
+            nbt.put_int("Air", air)
+            nbt.put_bool("NoAI", no_ai)
+            let (_, failed, eid) = s7_summon_tree_at(mut srv, .Overworld, species, x, 64.0, 4.5,
+                .Some(nbt), 0u32)
+            assert !failed
+            let id = eid.cast_unsigned()
+            let .Some(hp) = srv.stage8.mobs.hp_of(id) else { assert false; return }
+            expected.push((id, next_air, hp))
+        }
+        s8_smp_tick(mut srv)
+        for (id, air, hp) in expected {
+            assert srv.stage8.mobs.air_supply.lookup(id) == .Some(air)
+            assert srv.stage8.mobs.hp_of(id) == .Some(hp)
+        }
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "BAM batch2 dolphin drowning threshold and signed air match Java" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let water = srv.stage6.fluids.table.water_state_for_level(0u8)
+    assert water != 0u32
+    let column = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 24, 0)
+    let _ = column.set_block(4, 64, 4, water)
+    srv.world.insert_chunk(move column)
+    let .Some(damage_registry) = srv.synced_registries.find_registry("minecraft:damage_type")
+        else { assert false; return }
+    srv.synced_registries.registries[damage_registry].entries.push(
+        xb_synced_reg.SyncedEntry { id: "minecraft:drown", nbt_bytes: .None })
+    let .Some(drown_id) = srv.synced_registries.entry_index("minecraft:damage_type", "minecraft:drown")
+        else { assert false; return }
+    assert drown_id != 0u32
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let cid = xb_net.client_connect(hub, "loopback")
+    let lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(lay) } {
+        let threshold_nbt = xb_nbt.NbtCompound.new()
+        threshold_nbt.put_int("Air", -18)
+        let (_, failed, eid) = s7_summon_tree_at(mut srv, .Overworld, "minecraft:dolphin",
+            4.5, 64.0, 4.5, .Some(threshold_nbt), 0u32)
+        assert !failed
+        let id = eid.cast_unsigned()
+        let .Some(hp) = srv.stage8.mobs.hp_of(id) else { assert false; return }
+        let edge_nbt = xb_nbt.NbtCompound.new()
+        edge_nbt.put_int("Air", std.i32.MIN)
+        let (_, edge_failed, edge_eid) = s7_summon_tree_at(mut srv, .Overworld, "minecraft:dolphin",
+            4.5, 64.0, 4.5, .Some(edge_nbt), 0u32)
+        assert !edge_failed
+        let edge = edge_eid.cast_unsigned()
+        assert srv.stage8.mobs.air_supply.lookup(edge) == .Some(std.i32.MIN)
+        let no_ai_nbt = xb_nbt.NbtCompound.new()
+        no_ai_nbt.put_int("Air", -25)
+        no_ai_nbt.put_bool("NoAI", true)
+        let (_, no_ai_failed, no_ai_eid) = s7_summon_tree_at(mut srv, .Overworld, "minecraft:dolphin",
+            4.5, 64.0, 4.5, .Some(no_ai_nbt), 0u32)
+        assert !no_ai_failed
+        let no_ai = no_ai_eid.cast_unsigned()
+
+        let viewer = Session.new(cid, "loopback")
+        viewer.phase = .Play
+        viewer.loaded = true
+        viewer.entity_id = 10000
+        srv.sessions.insert(cid.raw, move viewer)
+        let _ = srv.play_conns.insert(cid.raw)
+        tr_set_insert(mut srv, cid.raw, eid)
+        s8_smp_tick(mut srv)
+        assert srv.stage8.mobs.air_supply.lookup(id) == .Some(-19)
+        assert srv.stage8.mobs.hp_of(id) == .Some(hp)
+        assert srv.stage8.mobs.air_supply.lookup(edge) == .Some(std.i32.MAX)
+        assert srv.stage8.mobs.hp_of(edge) == .Some(hp)
+        assert srv.stage8.mobs.air_supply.lookup(no_ai) == .Some(4800)
+        assert srv.stage8.mobs.hp_of(no_ai) == .Some(hp - 2.0f32)
+        let prior = drain_s2c(hub, cid)
+        assert !has_packet_id(prior.view_of(), xb_proto.PLAY_CB_DAMAGE_EVENT)
+
+        srv.tick += 1
+        s8_smp_tick(mut srv)
+        assert srv.stage8.mobs.air_supply.lookup(id) == .Some(0)
+        assert srv.stage8.mobs.hp_of(id) == .Some(hp - 2.0f32)
+        assert srv.stage8.mobs.air_supply.lookup(no_ai) == .Some(4800)
+        assert srv.stage8.mobs.hp_of(no_ai) == .Some(hp - 2.0f32)
+        let sent = false
+        for frame in drain_s2c(hub, cid) {
+            let .Ok((pid, r)) = try read_pkt_id(frame.view_of()) else { assert false; continue }
+            if pid != xb_proto.PLAY_CB_DAMAGE_EVENT { continue }
+            let .Ok(hit) = try xb_proto.DamageEvent.decode(mut r) else { assert false; continue }
+            assert !sent && hit.entity_id == eid && hit.source_type == drown_id.cast_signed()
+            sent = true
+        }
+        assert sent
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

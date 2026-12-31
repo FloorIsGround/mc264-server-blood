@@ -1,0 +1,251 @@
+namespace xb_server
+
+priv fn pulse_hit(mut srv: ServerState, cid: xb_net.ConnId, x: i32, y: i32, z: i32)
+    needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let w = xb_proto.PacketWriter.new()
+    w.write_varint(xb_proto.PLAY_SB_USE_ITEM_ON)
+    xb_proto.UseItemOn {
+        hand: 0, sequence: srv.tick.to_i32() + 1,
+        block_hit: xb_proto.BlockHitResult {
+            pos: xb_math.BlockPos.new(x, y, z), direction: 1,
+            cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32,
+            inside: false, world_border_hit: false,
+        },
+    }.encode(mut w)
+    handle_frame(mut srv, cid, w.view_of())
+}
+
+priv fn pulse_add(mut srv: ServerState, cid: xb_net.ConnId, x: i32, z: i32, item: str, yaw: f32)
+    needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let .Some(s) = srv.sessions.remove(cid.raw) else { assert false; return }
+    s.yaw = yaw
+    srv.sessions.insert(cid.raw, move s)
+    dust_equip(mut srv, cid, item, 1)
+    pulse_hit(mut srv, cid, x, 159, z)
+    srv.tick += 1
+    step_stage6_tick(mut srv)
+}
+
+priv fn pulse_raw(srv: ServerState, x: i32, z: i32) -> u32 {
+    srv.world.get_block(xb_math.BlockPos.new(x, 160, z))
+}
+
+priv fn pulse_tick(mut srv: ServerState) needs { xb_net.NetTransport } {
+    srv.tick += 1
+    step_stage6_tick(mut srv)
+}
+
+priv fn pulse_break(mut srv: ServerState, cid: xb_net.ConnId, pos: xb_math.BlockPos)
+    needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let w = xb_proto.PacketWriter.new()
+    w.write_varint(xb_proto.PLAY_SB_PLAYER_ACTION)
+    xb_proto.PlayerAction {
+        action: xb_proto.PLAYER_ACTION_START_DESTROY_BLOCK, pos, direction: 1u8, sequence: srv.tick.to_i32() + 1,
+    }.encode(mut w)
+    handle_frame(mut srv, cid, w.view_of())
+    assert srv.world.get_block(pos) == 0
+}
+
+priv fn pulse_family(srv: ServerState) {
+    let .Some(reg) = srv.block_registry else { assert false; return }
+    let count: i32 = 0
+    for button in reg.blocks {
+        if !button.name.ends_with("_button") { continue }
+        let stone = uo_tag_has(srv, "minecraft:stone_buttons", button.id)
+        let wood = uo_tag_has(srv, "minecraft:wooden_buttons", button.id)
+        assert stone != wood
+        assert uo_button_ticks(uo_strip_mc(button.name)) == (if stone { 20u64 } else { 30u64 })
+        count += 1
+    }
+    assert count == 15
+}
+
+priv fn pulse_output(srv: ServerState, high: bool, lit: bool) {
+    assert s6_prop_bool(srv, pulse_raw(srv, -1, -2), "powered") == high
+    assert s6_prop_i32(srv, pulse_raw(srv, 0, -2), "power") == (if high { 15 } else { 0 })
+    assert s6_prop_bool(srv, pulse_raw(srv, 1, -2), "lit") == lit
+    assert s6_prop_bool(srv, pulse_raw(srv, 2, -2), "lit") == lit
+}
+
+priv fn pulse_buttons(srv: ServerState, t: i32) {
+    for side in [-1i32, 1] {
+        let ticks: i32 = if side < 0 { 20 } else { 30 }
+        assert s6_prop_bool(srv, pulse_raw(srv, 3 * side, 2), "powered") == (t < ticks)
+        assert s6_prop_i32(srv, pulse_raw(srv, 2 * side, 2), "power") == (if t < ticks { 15 } else { 0 })
+        assert s6_prop_bool(srv, pulse_raw(srv, side, 2), "lit") == (t < ticks + 4)
+    }
+}
+
+priv fn pulse_feedback(frames: [Vec<u8>]) {
+    let high: i32 = 0
+    let low: i32 = 0
+    let releases: i32 = 0
+    for frame in frames {
+        let .Ok((id, r)) = try read_pkt_id(frame.view_of()) else { assert false; return }
+        if id != xb_proto.PLAY_CB_SOUND { continue }
+        let .Ok(sound) = try xb_proto.SoundPacket.decode(mut r) else { assert false; return }
+        let name = sound.sound.name
+        if name == "minecraft:block.lever.click" {
+            assert sound.source == xb_proto.SOUND_SRC_BLOCKS && sound.volume == 0.3f32
+            if sound.pitch == 0.6f32 { high += 1 }
+            else { assert sound.pitch == 0.5f32; low += 1 }
+        }
+        if name.ends_with("_button.click_off") {
+            assert sound.z_fixed == 20 && sound.volume == 1.0f32 && sound.pitch == 1.0f32
+            if sound.x_fixed == -20 { assert name == "minecraft:block.stone_button.click_off" }
+            else { assert sound.x_fixed == 28 && name == "minecraft:block.wooden_button.click_off" }
+            releases += 1
+        }
+    }
+    assert high == 5 && low == 4 && releases == 2
+}
+
+priv fn pulse_scenario(mut srv: ServerState, cid: xb_net.ConnId)
+    needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let player = Session.new(cid, "loopback")
+    player.phase = .Play
+    player.loaded = true
+    player.name = "Builder"
+    player.x = 0.5
+    player.y = 160.0
+    player.z = 0.5
+    player.yaw = 180.0f32
+    player.pitch = 45.0f32
+    player.on_ground = true
+    player.vitals.gamemode = .Creative
+    srv.sessions.insert(cid.raw, move player)
+    let _ = srv.play_conns.insert(cid.raw)
+    for x in [-1i32, 0] {
+        for z in [-1i32, 0] {
+            let key = xb_math.ChunkPos.new(x, z)
+            srv.world.insert_chunk(xb_world_core.ChunkColumn.empty(key, -64, 24, 0))
+            srv.tickets.mark_loaded(key, false)
+        }
+    }
+    let .Some((_, stone)) = s7_resolve_block_spec(srv, "stone") else { assert false; return }
+    for x in 0..11i32 {
+        for z in 0..11i32 {
+            let _ = srv.world.set_block(xb_math.BlockPos.new(x - 5, 159, z - 5), stone)
+        }
+    }
+    let .Some((_, piston_state)) = s7_resolve_block_spec(srv, "piston[facing=west]") else { assert false; return }
+    let _ = srv.world.set_block(xb_math.BlockPos.new(-1, 160, 0), piston_state)
+    let .Some((_, sticky_state)) = s7_resolve_block_spec(srv, "sticky_piston[facing=east]") else { assert false; return }
+    let _ = srv.world.set_block(xb_math.BlockPos.new(1, 160, 0), sticky_state)
+    let .Some((_, observer_state)) = s7_resolve_block_spec(srv, "observer[facing=east]") else { assert false; return }
+    let _ = srv.world.set_block(xb_math.BlockPos.new(3, 160, -2), observer_state)
+    assert s6_live_ensure(mut srv)
+    pulse_add(mut srv, cid, 1, -2, "minecraft:redstone_lamp", 180.0f32)
+    pulse_add(mut srv, cid, -3, -3, "minecraft:copper_bulb", 180.0f32)
+    pulse_add(mut srv, cid, -3, -2, "minecraft:lever", 180.0f32)
+    pulse_add(mut srv, cid, -2, -2, "minecraft:redstone", 180.0f32)
+    pulse_add(mut srv, cid, -1, -2, "minecraft:repeater", -90.0f32)
+    pulse_add(mut srv, cid, 0, -2, "minecraft:redstone", 180.0f32)
+    pulse_add(mut srv, cid, 4, -2, "minecraft:note_block", 180.0f32)
+    pulse_add(mut srv, cid, 2, -2, "minecraft:redstone_lamp", 180.0f32)
+    pulse_add(mut srv, cid, -3, 2, "minecraft:stone_button", 180.0f32)
+    pulse_add(mut srv, cid, -2, 2, "minecraft:redstone", 180.0f32)
+    pulse_add(mut srv, cid, -1, 2, "minecraft:redstone_lamp", 180.0f32)
+    pulse_add(mut srv, cid, 3, 2, "minecraft:oak_button", 180.0f32)
+    pulse_add(mut srv, cid, 2, 2, "minecraft:redstone", 180.0f32)
+    pulse_add(mut srv, cid, 1, 2, "minecraft:redstone_lamp", 180.0f32)
+    pulse_add(mut srv, cid, 0, 4, "minecraft:redstone", 180.0f32)
+    pulse_add(mut srv, cid, -2, 0, "minecraft:stone", 180.0f32)
+    pulse_add(mut srv, cid, 2, 0, "minecraft:stone", 180.0f32)
+    pulse_add(mut srv, cid, 0, 0, "minecraft:lever", 180.0f32)
+    let .Some(s) = srv.sessions.remove(cid.raw) else { assert false; return }
+    xb_menu.clear_stack(mut s.inventory.slots[36])
+    srv.sessions.insert(cid.raw, move s)
+    for _ in 0..20 { pulse_tick(mut srv) }
+    for delay in 2..5i32 {
+        pulse_hit(mut srv, cid, -1, 160, -2)
+        assert s6_prop_i32(srv, pulse_raw(srv, -1, -2), "delay") == delay
+    }
+    for shape in ["none", "side"] {
+        pulse_hit(mut srv, cid, 0, 160, 4)
+        for direction in ["north", "east", "south", "west"] {
+            assert (s6_prop_value(srv, pulse_raw(srv, 0, 4), direction) ?? "") == shape
+        }
+    }
+    pulse_hit(mut srv, cid, -3, 160, -2)
+    pulse_hit(mut srv, cid, 0, 160, 0)
+    pulse_hit(mut srv, cid, 4, 160, -2)
+    for t in 1..=8i32 {
+        pulse_tick(mut srv)
+        assert s6_prop_bool(srv, pulse_raw(srv, 3, -2), "powered") == (t == 2 || t == 3)
+        pulse_output(srv, t == 8, t >= 2)
+    }
+    assert pulse_raw(srv, -3, 0) == stone && pulse_raw(srv, 3, 0) == stone
+    assert s6_prop_bool(srv, pulse_raw(srv, -3, -3), "lit")
+    pulse_hit(mut srv, cid, -3, 160, -2)
+    pulse_hit(mut srv, cid, 0, 160, 0)
+    pulse_hit(mut srv, cid, -3, 160, 2)
+    pulse_hit(mut srv, cid, 3, 160, 2)
+    for t in 1..=34i32 {
+        pulse_tick(mut srv)
+        pulse_output(srv, t < 8, t < 12)
+        pulse_buttons(srv, t)
+    }
+    assert pulse_raw(srv, -3, 0) == stone && pulse_raw(srv, -2, 0) == 0
+    assert pulse_raw(srv, 2, 0) == stone && pulse_raw(srv, 3, 0) == 0
+
+    // A single tick on the input still produces the full delayed pulse.
+    pulse_hit(mut srv, cid, -3, 160, -2)
+    pulse_tick(mut srv)
+    assert !s6_prop_bool(srv, pulse_raw(srv, -3, -3), "lit")
+    pulse_hit(mut srv, cid, -3, 160, -2)
+    for t in 2..=20i32 {
+        pulse_tick(mut srv)
+        pulse_output(srv, t >= 8 && t < 16, t >= 8 && t < 20)
+    }
+
+    // Obsidian stops one side. The opposite piston can still extend.
+    pulse_add(mut srv, cid, 3, 0, "minecraft:obsidian", 180.0f32)
+    let .Some(p) = srv.sessions.remove(cid.raw) else { assert false; return }
+    xb_menu.clear_stack(mut p.inventory.slots[36])
+    srv.sessions.insert(cid.raw, move p)
+    pulse_hit(mut srv, cid, 0, 160, 0)
+    for _ in 0..4 { pulse_tick(mut srv) }
+    assert s6_prop_bool(srv, pulse_raw(srv, -1, 0), "extended")
+    assert !s6_prop_bool(srv, pulse_raw(srv, 1, 0), "extended")
+    assert s6_state_name_is(srv, pulse_raw(srv, 3, 0), "minecraft:obsidian")
+    pulse_hit(mut srv, cid, 0, 160, 0)
+    for _ in 0..4 { pulse_tick(mut srv) }
+    pulse_break(mut srv, cid, xb_math.BlockPos.new(3, 160, 0))
+    pulse_hit(mut srv, cid, -3, 160, -2)
+    for _ in 0..8 { pulse_tick(mut srv) }
+    pulse_output(srv, true, true)
+    pulse_break(mut srv, cid, xb_math.BlockPos.new(-2, 159, -2))
+    for t in 1..=12i32 {
+        pulse_tick(mut srv)
+        assert pulse_raw(srv, -2, -2) == 0
+        pulse_output(srv, t < 8, t < 12)
+    }
+}
+
+test "779 repeaters, buttons, observer pulses and pistons cross loaded chunk edges" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let cfg = ServerConfig.default()
+        cfg.spawn_protection = 0
+        let srv = ServerState.new_live(move cfg, xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+            let cid = xb_net.client_connect(hub, "127.0.0.1:45000")
+            pulse_family(srv)
+            pulse_scenario(mut srv, cid)
+            let frames = drain_s2c(hub, cid)
+            pulse_feedback(frames.view_of())
+            wind_trigger(mut srv, xb_math.BlockPos.new(-3, 160, 2))
+            wind_trigger(mut srv, xb_math.BlockPos.new(3, 160, 2))
+            for t in 1..=34i32 {
+                pulse_tick(mut srv)
+                pulse_buttons(srv, t)
+            }
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}

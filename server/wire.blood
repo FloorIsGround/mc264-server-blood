@@ -1,0 +1,139 @@
+pub const BRAND: str = "Blood & Metal"
+pub const VERSION: str = "26.4.1"
+pub const PROTOCOL: u32 = 779
+
+pub fn put_var(mut b: std.bytes.Bytes, v: u32) {
+    let n = v
+    while n >= 128 {
+        b.push_byte(((n & 127) | 128).to_u8())
+        n = n >> 7
+    }
+    b.push_byte(n.to_u8())
+}
+
+pub fn put_text(mut b: std.bytes.Bytes, s: str) {
+    put_var(mut b, s.len().to_u32())
+    b.push_str(s)
+}
+
+pub fn frame(mut out: std.bytes.Bytes, body: std.bytes.Bytes) {
+    put_var(mut out, body.len().to_u32())
+    out.push_bytes(body)
+}
+
+pub fn packet(id: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(64)
+    put_var(mut b, id)
+    b
+}
+
+pub fn get_var(mut r: std.bytes.Reader) -> Option<u32> {
+    let n: u32 = 0
+    for i in 0..5 {
+        let .Some(c) = r.u8() else { return .None }
+        if i == 4 && c > 15 { return .None }
+        n |= (c.to_u32() & 127) << (7 * i).to_u32()
+        if c < 128 { return .Some(n) }
+    }
+    .None
+}
+
+pub fn get_text(mut r: std.bytes.Reader, limit: u64) -> Option<str> {
+    let .Some(n) = get_var(mut r) else { return .None }
+    if n.to_u64() > limit { return .None }
+    let .Some(bytes) = r.take(n.to_u64()) else { return .None }
+    let result = try std.text.from_utf8_slice(bytes)
+    result.ok()
+}
+
+// A frame length has at most three bytes. Zero means incomplete, and a
+// negative result marks an invalid prefix. Leave fragmented data in place.
+pub fn next_frame(src: [u8], mut header: u64) -> i32 {
+    let size: u32 = 0
+    for i in 0..3 {
+        if i >= src.len() { return 0 }
+        let byte = src[i]
+        size |= (byte.to_u32() & 127) << (7 * i).to_u32()
+        if byte < 128 {
+            if size == 0 || size > 65536 { return -1 }
+            header = i + 1
+            if size.to_u64() > src.len() - header { return 0 }
+            return size.to_i32()
+        }
+    }
+    -1
+}
+
+// Protocol 779 applies compression at the login acknowledgement boundary.
+// Keep movement and block changes on the direct, uncompressed path.
+pub const THRESHOLD: u32 = 512
+
+// Keep the hash tables and temporary zlib output on the worker that
+// created them. Only the compact framed result crosses the thread boundary.
+pub struct Compressor {
+    priv tables: std.compress.deflate.CompressScratch
+    priv bytes: Vec<u8>
+}
+
+pub fn new_compressor() -> Compressor {
+    Compressor { tables: std.compress.deflate.CompressScratch.new(), bytes: [] }
+}
+
+priv fn short_frame(mut out: std.bytes.Bytes, body: [u8]) {
+    put_var(mut out, body.len().to_u32() + 1)
+    out.push_byte(0)
+    out.push_bytes(body)
+}
+
+pub fn encode_frame(mut out: std.bytes.Bytes, body: [u8], mut encoder: Compressor) {
+    if body.len() < THRESHOLD.to_u64() {
+        short_frame(mut out, body)
+        return
+    }
+    encoder.bytes.clear()
+    let size = std.compress.deflate.deflate_zlib_level_with_scratch_into(body, 1,
+        mut encoder.tables, mut encoder.bytes)
+    put_var(mut out, (bind.varint_len(body.len()) + size).to_u32())
+    put_var(mut out, body.len().to_u32())
+    out.push_bytes(encoder.bytes)
+}
+
+pub fn session_frame(mut out: std.bytes.Bytes, body: [u8]) {
+    if body.len() < THRESHOLD.to_u64() {
+        short_frame(mut out, body)
+    } else {
+        let encoder = new_compressor()
+        encode_frame(mut out, body, mut encoder)
+    }
+}
+
+// Called on locally generated registry and chunk batches before caching.
+pub fn compress_batch(mut out: std.bytes.Bytes, frames: std.bytes.Bytes) {
+    let encoder = new_compressor()
+    encode_batch(mut out, frames, mut encoder)
+}
+
+pub fn encode_batch(mut out: std.bytes.Bytes, frames: std.bytes.Bytes, mut encoder: Compressor) {
+    let r = std.bytes.Reader.new(frames)
+    while !r.is_empty() {
+        let .Some(size) = get_var(mut r) else { assert false; return }
+        let .Some(body) = r.take(size.to_u64()) else { assert false; return }
+        encode_frame(mut out, body, mut encoder)
+    }
+}
+
+pub fn read_session_packet(src: [u8], mut scratch: Vec<u8>) -> Option<[u8]> from { src, scratch } {
+    let r = std.bytes.Reader.new(src)
+    let .Some(n) = get_var(mut r) else { return .None }
+    if n == 0 {
+        if r.remaining() == 0 || r.remaining() >= THRESHOLD.to_u64() { return .None }
+        return .Some(src[r.pos()..])
+    }
+    if n < THRESHOLD || n > 65536 { return .None }
+    scratch.clear()
+    let limits = std.compress.deflate.Options { max_out: n.to_u64(), max_blocks: 256 }
+    let .Ok(actual) = try std.compress.deflate.inflate_zlib_into(src[r.pos()..], limits, mut scratch)
+        else { return .None }
+    if actual != n.to_u64() { return .None }
+    .Some(scratch.view_of())
+}

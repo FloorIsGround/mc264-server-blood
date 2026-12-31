@@ -1,0 +1,116 @@
+/// Vanilla MC 26.4 hunger, saturation, exhaustion, and food item specifications.
+namespace xb_player
+
+pub const MAX_FOOD_LEVEL: i32 = 20
+pub const DEFAULT_SATURATION: f32 = 5.0
+pub const MAX_EXHAUSTION: f32 = 40.0
+pub const EXHAUSTION_STEP: f32 = 4.0
+pub const REGEN_EXHAUSTION_COST: f32 = 6.0
+pub const SPRINT_MIN_FOOD: i32 = 6
+
+/// Difficulty constants matching MC 26.4 wire IDs.
+pub const DIFFICULTY_PEACEFUL: u8 = 0
+pub const DIFFICULTY_EASY: u8 = 1
+pub const DIFFICULTY_NORMAL: u8 = 2
+pub const DIFFICULTY_HARD: u8 = 3
+
+/// Player hunger, saturation, and exhaustion state.
+@derive(Copy, Show)
+pub struct FoodStats {
+    pub food: i32,
+    pub saturation: f32,
+    pub exhaustion: f32,
+    pub tick_timer: u32,
+}
+
+/// Result of advancing `FoodStats` by one server tick.
+@derive(Copy, Show)
+pub struct FoodTickOutcome {
+    pub heal_amount: f32,
+    pub starve_damage: f32,
+    pub changed: bool,
+}
+
+/// Vanilla spawn food state: `food = 20`, `saturation = 5.0`, `exhaustion = 0.0`.
+pub fn FoodStats.new() -> FoodStats {
+    FoodStats {
+        food: MAX_FOOD_LEVEL,
+        saturation: DEFAULT_SATURATION,
+        exhaustion: 0.0f32,
+        tick_timer: 0u32,
+    }
+}
+
+/// Adds exhaustion clamped to `[0.0, 40.0]`. Negative or NaN inputs are ignored.
+pub fn add_exhaustion(mut f: FoodStats, amount: f32) {
+    if amount <= 0.0f32 || std.f32.is_nan(amount) {
+        return
+    }
+    f.exhaustion = xb_math.clamp_finite_f32(f.exhaustion + amount, 0.0f32, MAX_EXHAUSTION)
+}
+
+/// Applies eating a food item using exact vanilla formulas:
+/// `food = min(food + nutrition, 20)` and
+/// `saturation = min(saturation + nutrition * saturation_modifier * 2.0, food)`.
+pub fn eat(mut f: FoodStats, nutrition: i32, saturation_modifier: f32) {
+    let clamped_n = if nutrition < 0 { 0 } else { nutrition }
+    f.food = xb_math.clamp_i32(f.food + clamped_n, 0, MAX_FOOD_LEVEL)
+    let added = clamped_n.to_f32() * std.f32.max(0.0f32, saturation_modifier) * 2.0f32
+    f.saturation = xb_math.clamp_finite_f32(f.saturation + added, 0.0f32, f.food.to_f32())
+}
+
+/// True when the player has enough hunger (`> 6`) to sprint.
+pub fn can_sprint(f: FoodStats) -> bool {
+    f.food > SPRINT_MIN_FOOD
+}
+
+/// Advances hunger/saturation/exhaustion, natural regeneration, and starvation by one tick.
+pub fn tick_food(
+    mut f: FoodStats,
+    health: f32,
+    max_health: f32,
+    difficulty: u8,
+    natural_regen: bool,
+) -> FoodTickOutcome {
+    // At most one exhaustion payment is processed per tick. Exactly four
+    // remains available until more exhaustion is added, even on a full stomach.
+    let before_food = f.food
+    let before_sat = f.saturation
+    if f.exhaustion > EXHAUSTION_STEP {
+        f.exhaustion -= EXHAUSTION_STEP
+        if f.saturation > 0.0f32 {
+            f.saturation = std.f32.max(0.0f32, f.saturation - 1.0f32)
+        } else if difficulty != DIFFICULTY_PEACEFUL && f.food > 0 {
+            f.food -= 1
+        }
+    }
+
+    // Switching between recovery rates keeps the time already accrued.
+    // Saturated recovery pays for the fraction actually offered this tick.
+    let hungry = f.food <= 0
+    let recovering = natural_regen && health > 0.0f32 && health < max_health && f.food >= 18
+    let quick = recovering && f.food >= MAX_FOOD_LEVEL && f.saturation > 0.0f32
+    let interval = if quick { 10u32 } else { 80u32 }
+    let heal_amount = 0.0f32
+    let starve_damage = 0.0f32
+    if !hungry && !recovering {
+        f.tick_timer = 0
+    } else if f.tick_timer < interval - 1u32 {
+        f.tick_timer += 1u32
+    } else {
+        f.tick_timer = 0
+        if recovering {
+            let cost = if quick { std.f32.min(f.saturation, REGEN_EXHAUSTION_COST) } else { REGEN_EXHAUSTION_COST }
+            heal_amount = cost / REGEN_EXHAUSTION_COST
+            add_exhaustion(mut f, cost)
+        } else if health > 10.0f32 || difficulty == DIFFICULTY_HARD
+            || (difficulty == DIFFICULTY_NORMAL && health > 1.0f32) {
+            // The difficulty threshold decides whether to deal a whole point.
+            // Fractional health can end below that threshold.
+            starve_damage = 1.0f32
+        }
+    }
+
+    let changed = f.food != before_food || f.saturation != before_sat || heal_amount > 0.0f32 || starve_damage > 0.0f32
+    FoodTickOutcome { heal_amount, starve_damage, changed }
+}

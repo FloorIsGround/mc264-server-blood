@@ -1,0 +1,114 @@
+// The client receives the spawn and its required entity metadata together.
+// Zero residual velocity and the no-gravity flag leave integration to the server.
+priv fn add_body(mut out: std.bytes.Bytes, e: Body) {
+    let b = packet(1)
+    put_var(mut b, e.id)
+    put_uuid(mut b, std.Uuid { hi: 0x626c6f6f_6463_8000, lo: 0x80000000_00000000 | e.id.to_u64() })
+    put_var(mut b, entity_spec(e.kind).wire_id)
+    put_position(mut b, e.pose)
+    b.push_byte(0)
+    b.push_byte(angle(e.pose.pitch))
+    b.push_byte(angle(e.pose.yaw))
+    b.push_byte(angle(e.pose.yaw))
+    b.push_byte(0)
+    session_frame(mut out, b)
+
+    // Keep native buoyancy and steering on a locally controlled boat.
+    if e.kind == .Boat { return }
+    b.clear()
+    put_var(mut b, 102)
+    put_var(mut b, e.id)
+    b.push_bytes([5u8, 8, 1]) // no gravity
+    if e.hp > 0 { put_health(mut b, e.hp) }
+    match e.kind {
+        .Boat => ()
+        .Item => {
+            b.push_bytes([8u8, 7]) // item stack
+            put_stack(mut b, BlockStack { value: e.value, count: e.count })
+        }
+        .Orb => {
+            b.push_bytes([8u8, 1]) // integer value
+            put_var(mut b, e.value.to_u32())
+        }
+        .Sheep => b.push_bytes([18u8, 0, e.value.to_u8()])
+        .Cow => b.push_bytes([18u8, 23, e.value.to_u8(), 19, 24, 0])
+        .Pig => b.push_bytes([19u8, 28, e.value.to_u8(), 20, 29, 1])
+        .Rabbit => b.push_bytes([18u8, 1, e.value.to_u8()])
+        .Goat => b.push_bytes([18u8, 8, e.value.to_u8(), 19, 8, 1, 20, 8, 1])
+        .Chicken => b.push_bytes([18u8, 30, e.value.to_u8(), 19, 31, 0])
+    }
+    b.push_byte(255)
+    session_frame(mut out, b)
+}
+
+priv fn move_packet(mut out: std.bytes.Bytes, e: Body) {
+    let b = packet(129)
+    put_var(mut b, e.id)
+    put_pose(mut b, e.pose)
+    b.push_byte(if e.pose.ground { 1 } else { 0 })
+    session_frame(mut out, b)
+    if !(e.kind is .Item | .Orb | .Boat) {
+        b.clear()
+        put_var(mut b, 86)
+        put_var(mut b, e.id)
+        b.push_byte(angle(e.pose.yaw))
+        session_frame(mut out, b)
+    }
+}
+
+// A newly delivered chunk always gets current positions. Serialize once
+// per event, sharing framed bytes among all interested peers this tick.
+priv fn track_body(mut peers: Vec<Peer>, e: Body, sync: bool,
+                   mut added: std.bytes.Bytes, mut moved: std.bytes.Bytes) {
+    let col = pose_chunk(e.pose)
+    added.clear()
+    moved.clear()
+    for p in mut peers {
+        if p.phase != .Play { continue }
+        if !p.view.seen.contains(col) || p.out.len() > MAX_QUEUE - 32768 {
+            if p.visible.remove(e.id) { remove_entity(mut p.out, e.id) }
+        } else if p.visible.insert(e.id) {
+            if added.is_empty() { add_body(mut added, e) }
+            p.out.push_bytes(added)
+        } else if sync {
+            if moved.is_empty() { move_packet(mut moved, e) }
+            p.out.push_bytes(moved)
+        }
+    }
+}
+
+// A partial pickup leaves the same entity in the world. Update its
+// metadata without the take animation that would remove it on clients.
+priv fn update_drop(mut peers: Vec<Peer>, e: Body) {
+    let b = packet(102)
+    put_var(mut b, e.id)
+    b.push_bytes([8u8, 7])
+    put_stack(mut b, BlockStack { value: e.value, count: e.count })
+    b.push_byte(255)
+    for p in mut peers {
+        if p.phase == .Play && p.visible.contains(e.id) {
+            session_frame(mut p.out, b)
+        }
+    }
+}
+
+priv fn despawn_body(mut peers: Vec<Peer>, id: u32, collector: u32) {
+    despawn_stack(mut peers, id, collector, 1)
+}
+
+priv fn despawn_stack(mut peers: Vec<Peer>, id: u32, collector: u32, amount: u8) {
+    let b = packet(128)
+    if collector != 0 {
+        put_var(mut b, id)
+        put_var(mut b, collector)
+        put_var(mut b, amount.to_u32())
+    }
+    for p in mut peers {
+        if p.phase == .Play && p.visible.remove(id) {
+            if collector != 0 && (p.id == collector || p.visible.contains(collector)) {
+                session_frame(mut p.out, b)
+            }
+            remove_entity(mut p.out, id)
+        }
+    }
+}

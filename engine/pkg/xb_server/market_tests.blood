@@ -1,0 +1,89 @@
+namespace xb_server
+
+test "BAM market keeps negative reputation through disk and handoff and decays on game time" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let id = srv.stage8.mobs.spawn_villager(.Farmer,0.5,64.0,0.5)
+    let key = xb_proto.Uuid.offline_player("Customer").to_dashed_str()
+    let .Some(vd) = srv.stage8.mobs.villagers.remove(id) else { assert false; return }
+    xb_mobs.decay_trade_gossip(mut vd, 10)
+    xb_mobs.villager_hurt_by(mut vd,key)
+    assert xb_mobs.villager_trade_reputation(vd,key) == -25
+    assert xb_mobs.villager_trade_reputation(vd,"other") == 0
+    srv.stage8.mobs.villagers.insert(id,move vd)
+    let tag = xb_nbt.NbtCompound.new()
+    s7_fill_mob_compound(srv,id.cast_signed(),id,0,mut tag)
+    let disk = ServerState.minimal(ServerConfig.default())
+    let copy = disk.stage8.mobs.spawn_villager(.Farmer,0.5,64.0,0.5)
+    s7_apply_summon_nbt(mut disk,copy,tag)
+    let .Some(saved) = disk.stage8.mobs.villagers.get_view(copy) else { assert false; return }
+    assert xb_mobs.villager_trade_reputation(saved,key) == -25
+    let bytes = std.bytes.Bytes.new()
+    put_mobs(mut bytes,disk)?
+    let back = ServerState.minimal(ServerConfig.default())
+    let reader = hr_new(bytes.view_of())
+    read_mobs(mut reader,mut back,HOT_SNAPSHOT_SCHEMA)?
+    let .Some(after) = back.stage8.mobs.villagers.remove(copy) else { assert false; return }
+    xb_mobs.decay_trade_gossip(mut after,24009)
+    assert xb_mobs.villager_trade_reputation(after,key) == -25
+    xb_mobs.decay_trade_gossip(mut after,24010)
+    assert xb_mobs.villager_trade_reputation(after,key) == -5
+    xb_mobs.decay_trade_gossip(mut after,48010)
+    assert xb_mobs.villager_trade_reputation(after,key) == 0
+    for i in 0..12u64 { xb_mobs.villager_hurt_by(mut after,key) }
+    assert xb_mobs.villager_trade_reputation(after,key) == -200
+}
+
+test "BAM market menu releases the merchant and only payment stacks on disconnect" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let visitor = join_offline_player(mut srv,hub,"Buyer")
+        let menu = xb_menu.MerchantSession.new(1000)
+        menu.payment_a = xb_menu.ItemStack.new(1,10,64)
+        menu.payment_b = xb_menu.ItemStack.new(2,5,64)
+        menu.result = xb_menu.ItemStack.new(3,1,64)
+        srv.merchant_sessions.insert(visitor.raw,move menu)
+        assert merchant_busy(srv,1000)
+        remove_session(mut srv,visitor.raw)
+        assert !merchant_busy(srv,1000)
+        assert srv.ground_stacks.len() == 2
+        remove_session(mut srv,visitor.raw)
+        assert srv.ground_stacks.len() == 2
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "BAM market loads the 779 trade data and generates every profession and tier" {
+    // The two non-trading professions must work without any registry lookup.
+    let empty = ServerState.minimal(ServerConfig.default())
+    let seed = xb_rng.RandomSource.legacy(5)
+    assert trading_generate_level_offers(empty,.None,1,"minecraft:plains",mut seed).is_empty()
+    assert trading_generate_level_offers(empty,.Nitwit,1,"minecraft:plains",mut seed).is_empty()
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let data = xb_data.VanillaData.load(root)?
+        let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        stage7_load_vanilla_data(mut srv.stage7,root)
+        assert srv.stage7.trade_registry.trades.len() == 393
+        assert srv.stage7.trade_registry.sets.len() == 68
+        let rng = xb_rng.RandomSource.legacy(5)
+        for job in ["armorer","butcher","cartographer","cleric","farmer","fisherman","fletcher",
+                    "leatherworker","librarian","mason","shepherd","toolsmith","weaponsmith"] {
+            let profession = s7_villager_profession_from_name(job)
+            for level in 1u8..=5u8 {
+                let offers = trading_generate_level_offers(srv,profession,level,"minecraft:plains",mut rng)
+                assert !offers.is_empty()
+                for offer in offers {
+                    assert tr_item_id(srv,offer.buy_a_item) > 0 && offer.buy_a_count > 0
+                    assert offer.max_uses > 0 && !xb_menu.is_empty(trading_offer_result_stack(srv,offer))
+                    if offer.buy_b_count > 0 { assert tr_item_id(srv,offer.buy_b_item) > 0 }
+                }
+            }
+        }
+        assert trading_generate_level_offers(srv,.Nitwit,1,"minecraft:plains",mut rng).is_empty()
+        assert trading_generate_level_offers(srv,.None,1,"minecraft:plains",mut rng).is_empty()
+        assert !trading_generate_wandering_offers(srv,mut rng).is_empty()
+    }
+}

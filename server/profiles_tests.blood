@@ -1,0 +1,94 @@
+priv fn profile_peer(id: u32) -> Peer {
+    let p = new_peer(id, 0)
+    p.uuid = std.Uuid { hi: 87, lo: id.to_u64() }
+    p.phase = .Play
+    p.name = "Test$id"
+    p
+}
+
+test "saved player identity, orientation, selected slot, quantities and XP round trip" {
+    provide { std.sys.MemFs } {
+        let .Some(meta) = open_world("a", 9999) else { assert false; return }
+        let w = new_world(meta, "a", 2)
+        let first = profile_peer(5)
+        first.selected = 8
+        first.flying = true
+        first.pose = Pose { x: -1403.75, y: 262.25, z: 409.125, yaw: -78.25, pitch: 40.0 }
+        first.xp = 6500
+        set_inventory(mut first, 1, 0, 0)
+        set_inventory(mut first, 35, 1, 54)
+        remember_player(mut w, first)
+        let other = profile_peer(8)
+        remember_player(mut w, other)
+        assert w.profiles.players.len() == 2
+        flush_profiles(w)?
+        assert std.sys.Fs.read("a.d/players.bcp")?.len() == PROFILE_HEADER + PROFILE_BYTES * 2 + 4
+        let fresh = new_world(meta, "a", 2)
+        assert load_profiles(mut fresh)
+        let p = profile_peer(5)
+        p.name = "Renamed"
+        let .Some(pos) = returning_player(mut p, fresh) else { assert false; return }
+        assert p.selected == 8 && p.xp == 6500 && p.flying
+        assert pos.x == first.pose.x && pos.y == first.pose.y && pos.z == first.pose.z
+        assert pos.pitch == 40.0 && pos.yaw == -78.25
+        assert inventory_count(p, 1) == 0 && inventory_count(p, 35) == 54
+        assert inventory_item(p, 35) == 1
+        p.pose = pos
+        remember_player(mut fresh, p)
+        assert !fresh.profiles.dirty
+        let second = profile_peer(8)
+        assert returning_player(mut second, fresh).is_some()
+        assert second.xp == 0 && !second.flying && second.slots == HOTBAR && second.pack[26] == 0
+    }
+}
+
+test "player book rejects broken checksums, another world, invalid counts, bad poses and duplicates" {
+    let meta = WorldMeta { seed: 91, legacy: false }
+    let w = new_world(meta, "a", 2)
+    remember_player(mut w, profile_peer(1))
+    let good = encode_profiles(w.profiles, meta)
+    assert decode_profiles(good, meta).is_some()
+    assert decode_profiles(good, WorldMeta { seed: 3, legacy: false }).is_none()
+    assert decode_profiles(good, WorldMeta { seed: 91, legacy: true }).is_none()
+    for i in 0..good.len() { assert decode_profiles(good.view_of()[..i], meta).is_none() }
+    for i in 0..good.len() {
+        let bad = good.clone()
+        bad[i] ^= 1
+        assert decode_profiles(bad, meta).is_none()
+    }
+    let entry = w.profiles.players[0].clone()
+    w.profiles.players.push(move entry)
+    assert decode_profiles(encode_profiles(w.profiles, meta), meta).is_none()
+    let _ = w.profiles.players.pop()?
+    w.profiles.players[0].counts[0] = 65
+    assert decode_profiles(encode_profiles(w.profiles, meta), meta).is_none()
+    w.profiles.players[0].counts[0] = 1
+    w.profiles.players[0].pose.x = std.f64.from_bits(0x7ff8000000000000)
+    assert decode_profiles(encode_profiles(w.profiles, meta), meta).is_none()
+}
+
+test "profile saves coalesce while preserving the newest logout and retry after a failed write" {
+    provide { std.sys.SystemStdio } {
+        let w = new_world(WorldMeta { seed: 0, legacy: false }, "a", 2)
+        let jobs = std.sync.Channel.new<Work>(4)
+        defer std.sync.Channel.release(move jobs)
+        let p = profile_peer(1)
+        remember_player(mut w, p)
+        queue_profiles(mut w, jobs, 100)
+        assert w.pending == 1 && w.profiles.writing && !w.profiles.dirty
+        p.xp = 73
+        remember_player(mut w, p)
+        queue_profiles(mut w, jobs, 3000)
+        assert w.pending == 1 && w.profiles.dirty
+        finish_profiles(mut w.profiles, 3100, true)
+        assert w.profiles.dirty && !w.profiles.writing
+        queue_profiles(mut w, jobs, 3200)
+        finish_profiles(mut w.profiles, 3300, false)
+        queue_profiles(mut w, jobs, 3500)
+        assert w.profiles.dirty && w.profiles.players[0].xp == 73
+        queue_profiles(mut w, jobs, 5300)
+        assert w.profiles.writing && !w.profiles.dirty
+        finish_profiles(mut w.profiles, 5400, true)
+        assert !w.profiles.writing && !w.profiles.failed
+    }
+}

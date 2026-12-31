@@ -1,0 +1,59 @@
+/// Track start-to-start intervals. A busy network poll or delayed scheduler
+/// consumes real time even when the simulation step itself is very short.
+namespace xb_server
+
+priv struct BamCadence {
+    intervals: [u64; 64] = [0u64; 64],
+    next: u64 = 0,
+    count: u64 = 0,
+    total: u64 = 0,
+}
+
+priv fn bam_sample_interval(mut c: BamCadence, period: u64) {
+    if period == 0 { return }
+    c.total -= c.intervals[c.next]
+    c.intervals[c.next] = period
+    c.total += period
+    c.next = (c.next + 1) % 64
+    c.count = std.num.min(c.count + 1, 64u64)
+}
+
+priv fn bam_recent_rate(c: BamCadence) -> f64 {
+    if c.total == 0 { return 0.0 }
+    c.count.to_f64() * 1_000_000_000.0 / c.total.to_f64()
+}
+
+pub fn ServerState.record_tick_interval(mut srv: ServerState, elapsed_ns: u64) {
+    bam_sample_interval(mut srv.cadence,elapsed_ns)
+}
+
+priv fn bam_performance(srv: ServerState) -> str {
+    let (_, _, p95, _, samples) = srv.tick_time_stats()
+    let rate = s10_fmt_f64_1(bam_recent_rate(srv.cadence))
+    let p = s10_fmt_f64_1(p95)
+    let budget = srv.stage7.tick_ctrl.ms_per_tick()
+    let late = 0u64
+    for i in 0..samples {
+        if srv.mspt_ring[i] > budget { late += 1 }
+    }
+    let workers = if srv.config.chunk_workers == 0 { "auto" } else { "${srv.config.chunk_workers}" }
+    let view = srv.config.clamped_view_distance()
+    let sim = configured_simulation_distance(srv)
+    let writer = if srv.save_work.outstanding_seq.is_some() { "writing" } else { "idle" }
+    let live = if srv.cadence.count == 0 { "warming up" } else { "$rate TPS" }
+    "Blood & Metal | $live | p95 $p ms | $late/$samples over budget\nTerrain workers $workers | View $view | Simulation $sim | Saves ${srv.save_work.pending.len()} queued, $writer"
+}
+
+test "Blood & Metal measures intervals across idle time, stalls and wraparound" {
+    let c = BamCadence {}
+    assert bam_recent_rate(c) == 0.0
+    bam_sample_interval(mut c,0)
+    for _ in 0..63u64 { bam_sample_interval(mut c,50_000_000) }
+    assert c.count == 63 && bam_recent_rate(c) == 20.0
+    bam_sample_interval(mut c,850_000_000)
+    assert c.count == 64 && bam_recent_rate(c) == 16.0
+    for _ in 0..63u64 { bam_sample_interval(mut c,50_000_000) }
+    assert bam_recent_rate(c) == 16.0
+    bam_sample_interval(mut c,50_000_000)
+    assert c.count == 64 && bam_recent_rate(c) == 20.0
+}

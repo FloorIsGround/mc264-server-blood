@@ -1,0 +1,194 @@
+// This adapter is compiled only in the isolated numeric preview. It uses
+// BeichenMC's compact mathematical sampler with Blood & Metal's own states.
+priv struct NoiseRoute {
+    priv seed: u64
+    priv router: xb_worldgen_noise.NoiseRouter
+    priv plan: Option<xb_worldgen_noise.OverworldDensityPlan>
+    priv sampler: xb_worldgen_noise.MultiNoiseSampler
+    priv ids: Vec<u8>
+}
+
+priv fn noise_route(seed: u64) -> NoiseRoute {
+    let router = xb_worldgen_noise.NoiseRouter.overworld(seed.cast_signed())
+    let plan = router.overworld_density_plan()
+    let sampler = xb_worldgen_noise.MultiNoiseSampler.overworld()
+    let ids = Vec.with_capacity<u8>(sampler.entries.len())
+    for entry in sampler.entries {
+        let name = entry.name
+        assert name.starts_with("minecraft:")
+        let id = for i in 0..BIOME_NAMES.len() {
+            if BIOME_NAMES[i] == name[10..] { break i.to_u8() }
+        } else { 255u8 }
+        assert id != 255
+        ids.push(id)
+    }
+    NoiseRoute { seed, router: move router, plan, sampler: move sampler, ids: move ids }
+}
+
+@derive(Copy)
+priv struct NoiseClimate {
+    priv surface: u8 = PLAINS
+    priv deep: u8 = PLAINS
+    priv wet: i32 = 0
+}
+
+// Evaluate the climate terms once per 4x4 horizontal cell. Surface and
+// subsurface differ in depth. The lookup returns positions in the sampler,
+// which are unrelated to the order of Blood & Metal's biome registry.
+priv fn noise_climate(route: NoiseRoute, x: i32, z: i32) -> NoiseClimate {
+    let bx = x & -4
+    let bz = z & -4
+    let (t, h, c, e, d, w) = route.router.sample_climate_column(bx, 0, bz)
+    let point = xb_worldgen_noise.ClimatePoint {
+        temperature: xb_worldgen_noise.quantize_coord(t),
+        humidity: xb_worldgen_noise.quantize_coord(h),
+        continentalness: xb_worldgen_noise.quantize_coord(c),
+        erosion: xb_worldgen_noise.quantize_coord(e),
+        depth: 0,
+        weirdness: xb_worldgen_noise.quantize_coord(w),
+        offset: 0,
+    }
+    let front = route.sampler.find_surface_biome_index(point) ?? 0
+    point.depth = xb_worldgen_noise.quantize_coord(d)
+    let back = route.sampler.find_biome_index(point) ?? front
+    let surface = if site_distance(bx + 2, bz + 2, false) <= 0 { PLAINS } else { route.ids[front] }
+    NoiseClimate { surface, deep: route.ids[back], wet: (h * 4096.0).to_i32() }
+}
+
+// A 16x384x16 volume needs 5x49x5 shared corners at 4x8x4 spacing.
+// Adjacent columns evaluate the same world coordinates on the boundary.
+priv fn noise_grid(route: NoiseRoute, bx: i32, bz: i32, mut grid: [f64; 1225]) {
+    if route.plan is .Some(plan) {
+        plan.eval_grid(route.router, bx, bz, MIN_Y, 49, mut grid)
+        return
+    }
+    for x in 0..5 {
+        for z in 0..5 {
+            for y in 0..49 {
+                grid[(x * 5 + z) * 49 + y] = route.router.eval_final_density(
+                    bx + x.to_i32() * 4, MIN_Y + y.to_i32() * 8, bz + z.to_i32() * 4)
+            }
+        }
+    }
+}
+
+@inline
+priv fn noise_mix(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
+
+// Recover the highest solid to air transition and keep the vertical
+// profile around for carving. A zero crossing belongs to the air cell.
+priv fn noise_profile(grid: [f64], x: u64, z: u64, mut values: [f64; 49]) -> i32 {
+    let base = ((x / 4) * 5 + z / 4) * 49
+    let dx = (x % 4).to_f64() * 0.25
+    let dz = (z % 4).to_f64() * 0.25
+    let last: u64 = 0
+    for j in 0..49 {
+        let i = base + j
+        let a = noise_mix(grid[i], grid[i + 49], dz)
+        let b = noise_mix(grid[i + 245], grid[i + 294], dz)
+        values[j] = noise_mix(a, b, dx)
+        if values[j] > 0.0 { last = j }
+    }
+    if last == 48 { return MAX_Y }
+    if values[last] <= 0.0 { return MIN_Y }
+    let fraction = values[last] / (values[last] - values[last + 1])
+    MIN_Y + last.to_i32() * 8 + (fraction * 8.0).ceil().to_i32() - 1
+}
+
+priv fn noise_surface(route: NoiseRoute, x: i32, z: i32, raw: i32, climate: NoiseClimate) -> Surface {
+    let distance = site_distance(x, z, false)
+    if distance <= 0 {
+        return Surface { height: 64, biome: PLAINS, top: GRASS_BLOCK,
+            soil: DIRT, wet: 0, crag: 0, clear: true }
+    }
+    // The compact router centers the vertical gradient around Y=128.
+    // Shift it to the sea level of this world, retaining relief and caves.
+    let detail = field(route.seed ^ 0x2481725, x, z, 4)
+    let height = std.num.clamp(raw - 64 + detail / 1600, 18, 222)
+    let radius = std.num.clamp(20 + (height - 64).abs(), 32, 130)
+    if distance < radius { height = blend(64, height, slope(0, radius, distance)) }
+    let cover = if height <= SEA + 1 && climate.surface != BADLANDS { BEACH } else { climate.surface }
+    let (top, soil) = ground(cover, detail)
+    Surface { height, biome: climate.surface, top, soil, wet: climate.wet, crag: detail, clear: false }
+}
+
+// Rescale the same sampled profile between bedrock and the projected
+// surface. Leave several solid layers supporting the water and spawn.
+priv fn noise_cavities(mut cells: [u8], index: u64, s: Surface, raw: i32, values: [f64]) {
+    if s.clear || raw <= MIN_Y + 8 { return }
+    let span = (s.height - MIN_Y).to_u64()
+    let scale = (raw - MIN_Y).to_f64() / (span.to_f64() * 8.0)
+    for dy in 5..span - 4 {
+        let step = dy.to_f64() * scale
+        let j = step.to_u64()
+        if values[j] >= 0.0 && values[j + 1] >= 0.0 { continue }
+        if noise_mix(values[j], values[j + 1], step - j.to_f64()) < 0.0 {
+            cells[index + dy * 256] = if dy < 10 { LAVA } else { AIR }
+        }
+    }
+}
+
+// Keep each crown within its originating column. No query for a tree
+// root can accidentally invoke the regular world's surface sampler.
+priv fn noise_groves(mut cells: [u8], route: NoiseRoute, bx: i32, bz: i32, columns: [Surface]) {
+    let seed = scatter(route.seed ^ 0xa8e5261, bx, bz)
+    for i in 0..15 {
+        let h = scatter(seed, i.to_i32(), 19)
+        let dx = 3 + (h % 10).to_i32()
+        let dz = 3 + ((h >> 8) % 10).to_i32()
+        let x = bx + dx
+        let z = bz + dz
+        let s = columns[(dx + 16 * dz).to_u64()]
+        if s.height <= SEA || site_distance(x, z, false) < 5 ||
+           cells[local_cell(x, s.height + 1, z)] != AIR { continue }
+        let chance = if BIOME_NAMES[s.biome.to_u64()] == "jungle" { 184u64 } else { tree_chance(s.biome) }
+        if (h >> 20) & 255 >= chance { continue }
+        let plot = Plot { bx, bz, x, z, ground_y: s.height }
+        if s.biome is TAIGA | SNOWY_PLAINS {
+            pine(mut cells, plot, h)
+        } else if s.biome == SAVANNA && dx >= 5 && dx <= 10 && dz >= 5 && dz <= 10 {
+            acacia(mut cells, plot, h)
+        } else {
+            hardwood(mut cells, plot, h, (h & 28) == 0)
+        }
+    }
+}
+
+priv fn noise_landscape(route: NoiseRoute, cx: i32, cz: i32) -> Landscape {
+    let bx = cx * 16
+    let bz = cz * 16
+    let grid: [f64; 1225] = [0.0; 1225]
+    noise_grid(route, bx, bz, mut grid)
+    let climates: [NoiseClimate; 16] = [NoiseClimate {}; 16]
+    for q in 0..16 {
+        climates[q] = noise_climate(route, bx + (q & 3).to_i32() * 4, bz + (q >> 2).to_i32() * 4)
+    }
+    let cells = foundation()
+    let biomes = Vec.filled<u8>(BIOME_CELLS, PLAINS)
+    let columns = Vec.with_capacity<Surface>(256)
+    let values: [f64; 49] = [0.0; 49]
+    let summit = MIN_Y
+    for i in 0..256 {
+        let x = bx + (i & 15).to_i32()
+        let z = bz + (i >> 4).to_i32()
+        let raw = noise_profile(grid, i & 15, i >> 4, mut values)
+        let q = ((i & 15) >> 2) + ((i >> 6) << 2)
+        let s = noise_surface(route, x, z, raw, climates[q])
+        columns.push(s)
+        summit = std.num.max(summit, s.height)
+        rock_column(mut cells.view_of_mut(), route.seed, x, z, s)
+        noise_cavities(mut cells.view_of_mut(), i, s, raw, values)
+        if (i & 51) == 34 {
+            for y in 0..96 {
+                let level = MIN_Y + y.to_i32() * 4 + 2
+                biomes[y * 16 + q] = if level < 28 && level + 12 < s.height { climates[q].deep } else { s.biome }
+            }
+        }
+    }
+    deposits(mut cells.view_of_mut(), route.seed, bx, bz, summit)
+    noise_groves(mut cells.view_of_mut(), route, bx, bz, columns)
+    for i in 0..256 {
+        vegetation(mut cells.view_of_mut(), route.seed, bx + (i & 15).to_i32(), bz + (i >> 4).to_i32(), columns[i])
+    }
+    Landscape { cells: move cells, biomes: move biomes }
+}

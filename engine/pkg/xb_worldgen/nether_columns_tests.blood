@@ -1,0 +1,141 @@
+namespace xb_worldgen
+
+@overflow(wrap)
+priv fn column_patch_digest(r: Region3x3) -> u64 {
+    let hash = 14695981039346656037u64
+    for x in 0..48u64 {
+        for z in 0..48u64 {
+            for y in 1..127u64 {
+                let state = r.get_block(16 * r.center_cx + x.to_i32() - 16, y.to_i32(), 16 * r.center_cz + z.to_i32() - 16)
+                if state == r.resolver.blocks.netherrack || r.resolver.is_air(state) { continue }
+                hash = (hash ^ (x + z * 48 + y * 2304)) * 1099511628211u64
+                hash = (hash ^ state.to_u64()) * 1099511628211u64
+            }
+        }
+    }
+    hash
+}
+
+test "layered basalt columns and deltas match stepped and flat reference floors" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = std.sys.Env.var("XBEICHEN_VANILLA_DATA") ?? "vanilla-data"
+        if !std.sys.Fs.exists(std.path.join(root, "worldgen/worldgen/biome"))? { return }
+        let .Ok(registry) = try xb_data.BlockRegistry.load(root) else { assert false; return }
+        let resolver = BlockStateResolver.from_registry(move registry)
+        let names = xb_worldgen_noise.BiomeSource264.nether().climate_biomes()
+        let .Ok(pack) = try FeatureDataPack.load_for_biomes(root, resolver, names.view_of()) else { assert false; return }
+        let cases: [(i64, i32, i32, i32, i32, i32, u64); 12] = [
+            (1, 31, -33, 2, 0, 706, 5924198108267175929u64),
+            (-903298721, -32, 30, 2, 0, 704, 1183289953363738483u64),
+            (-873, 411, 652, 2, 0, 706, 17799105080058155515u64),
+            (1, 31, -33, 0, 1, 12, 14695981039346656037u64),
+            (1, 31, -33, 1, 1, 477, 15923688895737248615u64),
+            (1, 31, -33, 2, 1, 732, 2705784080679817112u64),
+            (91, 0, 0, 2, 1, 942, 8991247315466789734u64),
+            (-873, 411, 652, 1, 1, 326, 6712329476999226655u64),
+            (1, 31, -33, 1, 2, 391, 5515762967580670398u64),
+            (1, 31, -33, 2, 2, 763, 12266578333115405986u64),
+            (91, 0, 0, 1, 2, 259, 2097729705551774676u64),
+            (-873, 411, 652, 2, 2, 508, 12580284046006303285u64),
+        ]
+        for (seed, cx, cz, profile, idx, draws, expected) in cases {
+            let r = Region3x3.empty(cx, cz, .Nether, 0, move resolver.without_registry())
+            for x in (cx * 16 - 16)..(cx * 16 + 32) {
+                for z in (cz * 16 - 16)..(cz * 16 + 32) {
+                    for y in 0..128i32 {
+                        if y == 0 || y == 127 {
+                            let _ = r.set_block(x, y, z, resolver.blocks.bedrock)
+                        } else if profile == 0 || y >= 81 || (profile == 1 && y <= 49) ||
+                            (profile == 2 && (y <= 27 + ((x + z) & 15) || (y >= 56 && y <= 59))) {
+                            let _ = r.set_block(x, y, z, resolver.blocks.netherrack)
+                        }
+                    }
+                }
+            }
+            let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(0))
+            let decoration = rng.set_decoration_seed(seed, cx * 16, cz * 16)
+            rng.set_feature_seed(decoration, idx, 4)
+            let feature = pack.step_features[4][idx.to_u64()]
+            let p = xb_math.BlockPos.new(cx * 16, 0, cz * 16)
+            let _ = execute_placed_feature(pack, feature, mut r, p, mut rng, seed, false, 0)
+            assert rng.count == draws
+            assert column_patch_digest(r) == expected
+        }
+    }
+}
+
+test "stepped basalt checks lava levels, existing axes and the lower search limit" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = std.sys.Env.var("XBEICHEN_VANILLA_DATA") ?? "vanilla-data"
+        if !std.sys.Fs.exists(std.path.join(root, "worldgen/worldgen/biome"))? { return }
+        let .Ok(registry) = try xb_data.BlockRegistry.load(root) else { assert false; return }
+        let resolver = BlockStateResolver.from_registry(move registry)
+        let names = xb_worldgen_noise.BiomeSource264.nether().climate_biomes()
+        let .Ok(pack) = try FeatureDataPack.load_for_biomes(root, resolver, names.view_of()) else { assert false; return }
+        let props: Map<str, str> = Map.new()
+        props.insert("axis", "x")
+        let sideways = resolver.resolve_with_props("minecraft:basalt", props)
+        let (source, falling) = resolver.layer_fluids[1]
+        assert source < falling && sideways != resolver.blocks.basalt
+        let tested = false
+        for i in 0..pack.configured.len() {
+            let .SteppedColumns(cfg) = pack.configured[i].kind else { continue }
+            let r = Region3x3.empty(0, 0, .Nether, BIOME_BASALT_DELTAS, move resolver.without_registry())
+            let _ = r.set_block(2, 30, 2, resolver.blocks.netherrack)
+            let _ = r.set_block(2, 31, 2, source + 1)
+            let _ = r.set_block(2, 32, 2, falling)
+            let _ = r.set_block(2, 33, 2, source)
+            assert ft_basalt_column(mut r, xb_math.BlockPos.new(2, 31, 2), cfg, pack, 3, 1)
+            assert r.get_block(2, 31, 2) == cfg.block && r.get_block(2, 32, 2) == cfg.block
+            assert r.get_block(2, 33, 2) == source && r.is_air(2, 34, 2)
+
+            let _ = r.set_block(3, 30, 2, resolver.blocks.netherrack)
+            let _ = r.set_block(3, 32, 2, sideways)
+            let _ = r.set_block(3, 34, 2, resolver.blocks.blackstone)
+            assert ft_basalt_column(mut r, xb_math.BlockPos.new(3, 31, 2), cfg, pack, 4, 1)
+            assert r.get_block(3, 32, 2) == sideways && r.get_block(3, 33, 2) == cfg.block
+            assert r.get_block(3, 34, 2) == resolver.blocks.blackstone && r.is_air(3, 35, 2)
+
+            let _ = r.set_block(4, 0, 2, resolver.blocks.netherrack)
+            let above = xb_math.BlockPos.new(4, 2, 2)
+            assert !ft_basalt_column(mut r, above, cfg, pack, 1, 2)
+            let _ = r.set_block(4, 1, 2, resolver.blocks.netherrack)
+            assert ft_basalt_column(mut r, above, cfg, pack, 1, 2)
+            tested = true
+        }
+        assert tested
+    }
+}
+
+test "delta pools preserve fortress variants and all existing lava levels" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = std.sys.Env.var("XBEICHEN_VANILLA_DATA") ?? "vanilla-data"
+        if !std.sys.Fs.exists(std.path.join(root, "data/blocks.json"))? { return }
+        let .Ok(registry) = try xb_data.BlockRegistry.load(root) else { assert false; return }
+        let protected = ["bedrock", "nether_bricks", "nether_brick_fence", "nether_brick_stairs",
+                         "nether_wart", "chest", "spawner", "lava"]
+        let variants: Vec<u32> = []
+        for name in protected {
+            let .Some(b) = registry.block_by_name("minecraft:$name") else { assert false; return }
+            for id in b.min_state_id..=b.max_state_id { variants.push(id) }
+        }
+        let resolver = BlockStateResolver.from_registry(move registry)
+        let r = Region3x3.empty(0, 0, .Nether, BIOME_BASALT_DELTAS, move resolver.without_registry())
+        let lava = resolver.blocks.lava
+        for x in 0..3i32 {
+            for z in 0..3i32 {
+                let _ = r.set_block(x, 30, z, resolver.blocks.netherrack)
+                let _ = r.set_block(x, 31, z, resolver.blocks.netherrack)
+            }
+        }
+        for state in variants {
+            let _ = r.set_block(1, 31, 1, state)
+            assert !ft_delta_site(r, 1, 31, 1, lava)
+        }
+        for state in [resolver.blocks.basalt, resolver.blocks.blackstone, resolver.nether_wart_block,
+                      resolver.resolve("minecraft:magma_block"), resolver.resolve("minecraft:soul_sand")] {
+            let _ = r.set_block(1, 31, 1, state)
+            assert ft_delta_site(r, 1, 31, 1, lava)
+        }
+    }
+}

@@ -1,0 +1,104 @@
+namespace xb_server
+
+/// Read the local HarvestCheck output. Report counts separately so an
+/// incorrect tool requirement cannot hide a second error in tool speed.
+test "779 mining matrix compares Java hardness, harvest flags and every default tool" {
+    let empty = xb_blocks.ToolSpec.hand()
+    assert empty.kind == .Hand && empty.mining_speed.is_none()
+    provide { std.sys.Host } {
+        let .Some(path) = std.sys.Env.var("BAM_HARVEST_REFERENCE") else { return }
+        let .Some(root) = std.sys.Env.var("BAM_VANILLA_DATA") else { assert false; return }
+        let data = xb_data.VanillaData.load(root)?
+        let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let player = Session.new(xb_net.ConnId { raw: 31 }, "loopback")
+        player.vitals.gamemode = .Creative
+        let slot = xb_menu.selected_slot_index(player.inventory)
+        let bytes = std.sys.Fs.read(path)?
+        let input = xb_proto.PacketReader.new(bytes.view_of())
+        assert input.read_i32_be()? == 779
+        let count = input.read_i32_be()?
+        let tools = input.read_i32_be()?
+        assert count == 37840 && tools == 40
+        if std.sys.Env.var("BAM_EXPERIENCE_REFERENCE") is .Some(xp) {
+            let sample = std.sys.Fs.read(xp)?
+            let text = std.text.from_utf8_slice(sample.view_of())?
+            let labels: Set<str> = Set.new()
+            for line in text.lines() {
+                if line.is_empty() { continue }
+                let row = line.split("\t")
+                assert row.len() == 4 && !labels.contains(row[0])
+                let _ = labels.insert(row[0].clone())
+                let (low, high) = block_xp_range(strip_mc_prefix(row[0]))
+                assert row[1] == "$low" && row[2] == "$high"
+                if low == high { assert row[3] == "ConstantInt" } else { assert row[3] == "UniformInt" }
+            }
+            assert labels.len() == 23
+        }
+        let report = std.bytes.Bytes.new()
+        let mismatch = 0u64
+        let kinds: Set<str> = Set.new()
+        for id in 0u32..count.to_u32() {
+            let meta = srv.stage6.blocks.meta(id)
+            let hardness = input.read_f32_be()?
+            let required = input.read_bool()?
+            if meta.hardness != hardness || meta.requires_correct_tool != required {
+                mismatch += 1u64
+                let name = s6_block_name_for_state(srv, id)
+                if !kinds.contains(name) {
+                    report.push_str("state $id $name hardness ${meta.hardness}/$hardness requirement ${meta.requires_correct_tool}/$required\n")
+                    let _ = kinds.insert(name.clone())
+                }
+            }
+        }
+        let seen: Set<i32> = Set.new()
+        for _ in 0..tools.to_u64() {
+            let item = input.read_i32_be()?
+            assert item >= 0 && item < 1686 && !seen.contains(item)
+            let _ = seen.insert(item)
+            let name = if item == 0 { "empty" } else { item_name_by_id(srv, item.to_u32()) }
+            if item == 0 {
+                player.inventory.slots[slot] = xb_menu.ItemStack.empty()
+            } else {
+                let .Some(stack) = new_item_stack_by_name(srv, name, 1) else { assert false; return }
+                player.inventory.slots[slot] = move stack
+            }
+            let damage = input.read_i32_be()?
+            let creative = input.read_bool()?
+            let actual = creative_break_allowed(srv, player, "minecraft:stone")
+            let wear = held_mining_tool(srv, player, srv.stage6.blocks.ids.stone).damage_per_block.to_i32()
+            if damage != wear || creative != actual {
+                report.push_str("held $name wear $wear/$damage creative $actual/$creative\n")
+                mismatch += 1u64
+            }
+            let wrong_speed = 0u64
+            let wrong_harvest = 0u64
+            let checked = 0u64
+            let first = ""
+            for id in 0u32..count.to_u32() {
+                let speed = input.read_f32_be()?
+                let can = input.read_bool()?
+                let tool = held_mining_tool(srv, player, id)
+                let meta = srv.stage6.blocks.meta(id)
+                let raw = tool.mining_speed ?? 1.0f32
+                let harvest = tool.can_harvest(meta)
+                if raw != speed { wrong_speed += 1u64 }
+                if can != harvest { wrong_harvest += 1u64 }
+                if can != harvest || raw != speed {
+                    mismatch += 1u64
+                    if first.is_empty() { first = "$id ${s6_block_name_for_state(srv, id)} speed $raw/$speed harvest $harvest/$can" }
+                }
+                checked += 1u64
+            }
+            assert checked == count.to_u64()
+            if !first.is_empty() { report.push_str("pair $name speed $wrong_speed harvest $wrong_harvest first $first\n") }
+        }
+        assert input.is_empty() && seen.len() == tools.to_u64()
+        let pairs = count * tools
+        report.push_str("states $count tools $tools pairs $pairs mismatches $mismatch\n")
+        if std.sys.Env.var("BAM_HARVEST_REPORT") is .Some(target) {
+            assert !std.sys.Fs.exists(target)?
+            std.sys.Fs.write(target, std.bytes.Bytes.into_vec(move report))?
+        }
+        assert mismatch == 0
+    }
+}

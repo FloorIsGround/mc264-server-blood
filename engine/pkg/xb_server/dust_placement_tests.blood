@@ -1,0 +1,135 @@
+namespace xb_server
+
+priv fn dust_equip(mut srv: ServerState, cid: xb_net.ConnId, name: str, count: i32)
+    needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let .Some(items) = srv.item_registry else { assert false; return }
+    let .Some(id) = items.id_by_name(name) else { assert false; return }
+    let w = xb_proto.PacketWriter.new()
+    w.write_varint(xb_proto.PLAY_SB_SET_CREATIVE_MODE_SLOT)
+    xb_proto.SetCreativeModeSlot {
+        slot: 36, stack: xb_proto.WireItemStack.plain(count, id.to_i32()),
+    }.encode(mut w)
+    handle_frame(mut srv, cid, w.view_of())
+    let .Some(s) = srv.sessions.get_view(cid.raw) else { assert false; return }
+    assert s.inventory.slots[36].item_id == id && s.inventory.slots[36].count.to_i32() == count
+}
+
+priv fn dust_click(mut srv: ServerState, cid: xb_net.ConnId, x: i32, y: i32, z: i32)
+    needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let w = xb_proto.PacketWriter.new()
+    w.write_varint(xb_proto.PLAY_SB_USE_ITEM_ON)
+    xb_proto.UseItemOn {
+        hand: 0, sequence: srv.tick.to_i32() + 1,
+        block_hit: xb_proto.BlockHitResult {
+            pos: xb_math.BlockPos.new(x, y, z), direction: 1,
+            cursor_x: 0.5f32, cursor_y: 1.0f32, cursor_z: 0.5f32,
+            inside: false, world_border_hit: false,
+        },
+    }.encode(mut w)
+    handle_frame(mut srv, cid, w.view_of())
+    srv.tick += 1
+    step_stage6_tick(mut srv)
+}
+
+priv fn dust_check_wire(srv: ServerState, x: i32, power: str) {
+    let st = srv.world.get_block(xb_math.BlockPos.new(x, 65, -4))
+    assert s6_block_name_for_state(srv, st) == "minecraft:redstone_wire"
+    assert (s6_prop_value(srv, st, "power") ?? "") == power
+    assert (s6_prop_value(srv, st, "east") ?? "") == "side"
+    assert (s6_prop_value(srv, st, "west") ?? "") == "side"
+    assert (s6_prop_value(srv, st, "north") ?? "") == "none"
+    assert (s6_prop_value(srv, st, "south") ?? "") == "none"
+}
+
+test "dust resolves to a wire for placement and adjacent spawn protection without optional fixtures" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    assert wi_placeable_state(srv, "minecraft:redstone") == .Some(xb_redstone.sym_wire_id(0u8))
+    assert is_spawn_protected_adj_item(srv, "minecraft:redstone")
+    assert wi_placeable_state(srv, "minecraft:gold_ingot").is_none()
+}
+
+test "779 held dust forms a circuit over X=0, drains and consumes only on successful survival placement" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let .Some(grass) = data.blocks.default_state_id("minecraft:grass_block") else { assert false; return }
+        let cfg = ServerConfig.default()
+        cfg.world_dir = .None
+        cfg.spawn_protection = 0
+        let srv = ServerState.new_live(move cfg, xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let hub_lay = hub.share()
+        provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay), xb_plugins.HotLoader.Noop } {
+            let cid = xb_net.client_connect(hub, "127.0.0.1:45000")
+            let s = Session.new(cid, "loopback")
+            s.phase = .Play
+            s.loaded = true
+            s.name = "Builder"
+            s.vitals.gamemode = .Creative
+            s.x = 0.5
+            s.y = 65.0
+            s.z = -1.5
+            srv.sessions.insert(cid.raw, move s)
+            let _ = srv.play_conns.insert(cid.raw)
+            for cx in [-1i32, 0] {
+                srv.world.insert_chunk(xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(cx, -1), -64, 24, 0))
+            }
+            for x in 0..6 {
+                for z in 0..4 {
+                    let _ = srv.world.set_block(xb_math.BlockPos.new(x.to_i32() - 3, 64, z.to_i32() - 5), grass)
+                }
+            }
+
+            dust_equip(mut srv, cid, "minecraft:lever", 1)
+            dust_click(mut srv, cid, -2, 64, -4)
+            dust_equip(mut srv, cid, "minecraft:redstone", 1)
+            dust_click(mut srv, cid, -1, 64, -4)
+            dust_click(mut srv, cid, 0, 64, -4)
+            dust_check_wire(srv, -1, "0")
+            dust_check_wire(srv, 0, "0")
+            assert srv.sessions.get_view(cid.raw) is .Some(builder) && builder.inventory.slots[36].count == 1
+            dust_equip(mut srv, cid, "minecraft:redstone_lamp", 1)
+            dust_click(mut srv, cid, 1, 64, -4)
+            dust_equip(mut srv, cid, "minecraft:copper_bulb", 1)
+            dust_click(mut srv, cid, -2, 64, -5)
+            dust_equip(mut srv, cid, "minecraft:oak_fence_gate", 1)
+            dust_click(mut srv, cid, -3, 64, -4)
+            dust_click(mut srv, cid, -2, 65, -4)
+            dust_check_wire(srv, -1, "15")
+            dust_check_wire(srv, 0, "14")
+            let lamp = xb_math.BlockPos.new(1, 65, -4)
+            let gate = xb_math.BlockPos.new(-3, 65, -4)
+            let bulb = xb_math.BlockPos.new(-2, 65, -5)
+            assert s6_prop_bool(srv, srv.world.get_block(gate), "open")
+            assert s6_prop_bool(srv, srv.world.get_block(bulb), "powered")
+            assert s6_prop_bool(srv, srv.world.get_block(bulb), "lit")
+            assert s6_prop_bool(srv, srv.world.get_block(lamp), "lit")
+            dust_click(mut srv, cid, -2, 65, -4)
+            dust_check_wire(srv, -1, "0")
+            dust_check_wire(srv, 0, "0")
+            assert !s6_prop_bool(srv, srv.world.get_block(gate), "open")
+            assert !s6_prop_bool(srv, srv.world.get_block(bulb), "powered")
+            assert s6_prop_bool(srv, srv.world.get_block(bulb), "lit")
+            for _ in 0..4 {
+                srv.tick += 1
+                step_stage6_tick(mut srv)
+            }
+            assert !s6_prop_bool(srv, srv.world.get_block(lamp), "lit")
+
+            dust_equip(mut srv, cid, "minecraft:redstone", 2)
+            let .Some(player) = srv.sessions.remove(cid.raw) else { assert false; return }
+            player.vitals.gamemode = .Survival
+            srv.sessions.insert(cid.raw, move player)
+            dust_click(mut srv, cid, 1, 64, -2)
+            assert srv.sessions.get_view(cid.raw) is .Some(first) && first.inventory.slots[36].count == 1
+            dust_click(mut srv, cid, 1, 65, -2)
+            assert srv.sessions.get_view(cid.raw) is .Some(blocked) && blocked.inventory.slots[36].count == 1
+            dust_click(mut srv, cid, 2, 64, -2)
+            assert srv.sessions.get_view(cid.raw) is .Some(last) && xb_menu.is_empty(last.inventory.slots[36])
+            let frames = drain_s2c(hub, cid)
+            assert s5_count_pkt(frames.view_of(), xb_proto.PLAY_CB_BLOCK_CHANGED_ACK) == 11
+        }
+        std.sync.Shared.release_mutex(move hub_lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}

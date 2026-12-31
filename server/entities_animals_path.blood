@@ -1,0 +1,128 @@
+// Walk directly while the way is clear. Only a blocked walker requests
+// a search. Two searches per tick cover all 32 animals before any can
+// request a second search. Route cells are hints, rechecked during motion.
+priv const ROUTES_PER_TICK: u64 = 2
+priv const ROUTE_RETRY: u64 = ANIMAL_LIMIT / ROUTES_PER_TICK
+
+priv struct AnimalRoute {
+    priv steps: [Block; 8] = [Block { x: 0, y: 0, z: 0 }; 8]
+    priv left: u64 = 0
+    priv blocked: bool = false
+    priv retry: u64 = 0
+}
+
+@derive(Copy)
+priv struct Footprint {
+    priv foot: Block
+    priv parent: u64 = 0
+    priv depth: u64 = 0
+}
+
+priv fn dry_floor(id: u16) -> bool {
+    state_traits(id) & 768 == 512 && id != CACTUS.to_u16()
+}
+
+// Test a neighboring block center. One lookup covers both support and
+// clearance. Missing columns always stop the search, including at cliffs.
+priv fn route_step(w: World, p: Block, tall: bool, natural: bool) -> Option<Block> {
+    if !in_bounds(p) || p.y <= MIN_Y || p.y >= MAX_Y { return .None }
+    if natural && site_distance(p.x, p.z, w.meta.legacy) < 2 { return .None }
+    let .Some(col) = w.chunks.get_view(block_chunk(p)) else { return .None }
+    let idx = local_cell(p.x, p.y, p.z)
+    let feet = cell_value(col, idx)
+    if state_fluid(feet) != 0 || feet == CACTUS.to_u16() { return .None }
+    let step = state_traits(feet) & 512 != 0
+    if (tall || step) && state_traits(cell_value(col, idx + 256)) & 768 != 0 { return .None }
+    if step {
+        if tall && (p.y + 2 > MAX_Y || state_traits(cell_value(col, idx + 512)) & 768 != 0) { return .None }
+        return .Some(offset(p, 1))
+    }
+    let below = cell_value(col, idx - 256)
+    if dry_floor(below) { return .Some(p) }
+    if state_traits(below) & 768 != 0 || p.y <= MIN_Y + 1 || !dry_floor(cell_value(col, idx - 512)) {
+        return .None
+    }
+    .Some(offset(p, 0))
+}
+
+priv fn goal_distance(p: Block, goal: Pose) -> f64 {
+    let dx = p.x.to_f64() + 0.5 - goal.x
+    let dz = p.z.to_f64() + 0.5 - goal.z
+    dx * dx + dz * dz
+}
+
+// A nine-by-nine breadth-first search, at most eight moves from the
+// current cell. Each horizontal cell enters the queue at most once.
+// If the exact goal is outside this window, use the closest dry cell.
+priv fn detour(mut a: Animal, w: World, spec: EntitySpec) -> bool {
+    let pos = a.body.pose
+    let start = Block { x: pos.x.floor().to_i32(), y: pos.y.floor().to_i32(), z: pos.z.floor().to_i32() }
+    let nodes: [Footprint; 81] = [Footprint { foot: start }; 81]
+    let used: [bool; 81] = [false; 81]
+    used[40] = true
+    let count: u64 = 1
+    let cursor: u64 = 0
+    let best: u64 = 0
+    let distance = goal_distance(start, a.target)
+    while cursor < count && distance > 0.25 {
+        let node = nodes[cursor]
+        if node.depth == a.route.steps.len() { break }
+        for face in [2u32, 3, 4, 5] {
+            let near = offset(node.foot, face)
+            let x = near.x - start.x + 4
+            let z = near.z - start.z + 4
+            if x < 0 || z < 0 || x >= 9 || z >= 9 { continue }
+            let slot = (z * 9 + x).to_u64()
+            if used[slot] { continue }
+            let .Some(foot) = route_step(w, near, spec.height > 1.0, a.summoner.is_none()) else { continue }
+            used[slot] = true
+            nodes[count] = Footprint { foot, parent: cursor, depth: node.depth + 1 }
+            let d = goal_distance(foot, a.target)
+            if d < distance { best = count; distance = d }
+            count += 1
+        }
+        cursor += 1
+    }
+    a.route.left = 0
+    a.route.blocked = false
+    a.route.retry = w.age + ROUTE_RETRY
+    while best != 0 {
+        a.route.steps[a.route.left] = nodes[best].foot
+        a.route.left += 1
+        best = nodes[best].parent
+    }
+    a.route.left != 0
+}
+
+priv fn waypoint(mut a: Animal) -> Pose {
+    while a.route.left != 0 {
+        let cell = a.route.steps[a.route.left - 1]
+        let point = Pose { x: cell.x.to_f64() + 0.5, z: cell.z.to_f64() + 0.5 }
+        let dx = point.x - a.body.pose.x
+        let dz = point.z - a.body.pose.z
+        // Center wide bodies before a right-angle turn around a corner.
+        if dx * dx + dz * dz > 0.0016 { return point }
+        a.route.left -= 1
+    }
+    a.target
+}
+
+priv fn navigate(mut a: Animal, w: World, spec: EntitySpec, peers: Vec<Peer>, mut budget: u64) {
+    if w.age >= a.decision {
+        a.route.left = 0
+        a.route.blocked = false
+        choose_target(mut a, w.age)
+    }
+    if a.route.blocked {
+        if budget == 0 || w.age < a.route.retry { return }
+        budget -= 1
+        if !detour(mut a, w, spec) {
+            a.target = a.body.pose
+            a.decision = w.age + ROUTE_RETRY
+            return
+        }
+        a.decision = std.num.max(a.decision, w.age + 120)
+    }
+    steer(mut a, peers, spec.speed)
+    if a.body.vx != 0.0 || a.body.vz != 0.0 { walk(mut a, w, spec) }
+}

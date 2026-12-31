@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Build directly from the editable Blood workspace. Publish finished artifacts atomically.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+usage() { echo "Usage: scripts/build [arm64|amd64] [server|columns|aquifer|probe|pregen|seedmap]" >&2; exit 2; }
+[[ $# -le 2 ]] || usage
+arch=${1:-arm64}
+case "$arch" in
+    arm64) target=linux-arm64 ;;
+    amd64) target=linux-x64 ;;
+    *) usage ;;
+esac
+flags=()
+case ${2:-server} in
+    server|bam|bloody_arm_mc|xbeichen) app=bam; name=bam; flags+=(--export-rt) ;;
+    columns|bam_columns) app=bam_columns; name=bam-columns ;;
+    aquifer|bam_aquifer) app=bam_aquifer; name=bam-aquifer ;;
+    probe|xb_probe) app=xb_probe; name=bam-probe ;;
+    pregen|xb_pregen) app=xb_pregen; name=bam-pregen ;;
+    seedmap|xb_seedmap) app=xb_seedmap; name=bam-seedmap ;;
+    *) usage ;;
+esac
+out=${BAM_BUILD_DIR:-build}
+[[ $out == build || $out == build/* ]] && [[ $out != *..* ]] || { echo "Use a folder under build" >&2; exit 2; }
+mkdir -p "$out" .tools
+exec 8>"build/.$arch.lock"
+flock 8
+exec 9>.tools/work-check.lock
+flock 9
+cmp LICENSE engine/LICENSE
+cmp THIRD_PARTY_NOTICES engine/THIRD_PARTY_NOTICES
+scripts/blood --version | grep -F 'blood 0.0.26 '
+scripts/blood --frozen pkg fetch
+if [[ $arch == arm64 && ! -s .tools/trixie/sysroot/usr/include/openssl/ssl.h ]]; then
+    scripts/arm64-sysroot
+fi
+tmp=$(mktemp -d "$out/.compile.XXXXXXXX")
+trap 'rm -f -- "$tmp/program" "$tmp/source.sha256" "$tmp/LICENSE" "$tmp/NOTICE" "$tmp/THIRD_PARTY_NOTICES"; rmdir "$tmp" 2>/dev/null || :' EXIT
+manifest() {
+    find engine -type f \( -name '*.blood' -o -name '*.c' -o -name package.lock -o -name LICENSE -o -name THIRD_PARTY_NOTICES \) -print0 |
+        LC_ALL=C sort -z | xargs -0 sha256sum
+}
+manifest > "$tmp/source.sha256"
+scripts/blood --frozen build --release "${flags[@]}" --target "$target" "$app.main" -o "../$tmp/program"
+manifest | cmp - "$tmp/source.sha256" || { echo "Source changed during compilation" >&2; exit 1; }
+file "$tmp/program"
+case $arch in
+    arm64) file "$tmp/program" | grep -q 'ARM aarch64' ;;
+    amd64) file "$tmp/program" | grep -q 'x86-64' ;;
+esac
+cp LICENSE NOTICE THIRD_PARTY_NOTICES "$tmp/"
+mv -fT "$tmp/LICENSE" "$out/LICENSE"
+mv -fT "$tmp/NOTICE" "$out/NOTICE"
+mv -fT "$tmp/THIRD_PARTY_NOTICES" "$out/THIRD_PARTY_NOTICES"
+mv -fT "$tmp/source.sha256" "$out/$name-$arch.sources"
+mv -fT "$tmp/program" "$out/$name-$arch"
+sha256sum "$out/$name-$arch"
+# Existing benchmark scripts still look under the historical report folder.
+if [[ $out == build ]]; then
+    compatibility=$app
+    if [[ $app == bam ]]; then compatibility=xbeichen; fi
+    mkdir -p build/beichen
+    cp LICENSE NOTICE THIRD_PARTY_NOTICES build/beichen/
+    ln -sfnT "../$name-$arch" "build/beichen/$compatibility-$arch"
+fi

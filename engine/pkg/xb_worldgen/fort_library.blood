@@ -1,0 +1,100 @@
+/// Read only the oriented, fixed runs of the operator's own 26.4.1
+/// runtime. Placement, clipping, supports, chest rolls and caps are live.
+namespace xb_worldgen
+
+priv const FORT_SHAPES: str = "worldgen/fortress-pieces.json"
+
+@derive(Copy)
+priv struct FortRun {
+    offset: u16,
+    length: u8,
+    role: u8,
+    state: u32,
+}
+
+priv struct FortLibrary {
+    templates: Vec<Vec<FortRun>> = [],
+    step_index: i32 = 0,
+    fences: [u32; 16] = [0; 16],
+}
+
+priv fn fort_read(
+    path: str, reg: xb_data.BlockRegistry,
+) -> Vec<Vec<FortRun>> needs { std.sys.Fs } fails { xb_worldgen_noise.WorldgenDataError } {
+    let bytes = st_read_file_bytes(path, 1_048_576)?
+    let root = std.json.Cursor.new(bytes.view_of())
+    let out: Vec<Vec<FortRun>> = Vec.with_capacity(104)
+    let .Some(chest) = reg.block_by_name("minecraft:chest") else {
+        fail xb_worldgen_noise.WorldgenDataError.Parse("missing fortress chest")
+    }
+    let .Some(spawner) = reg.default_state_id("minecraft:spawner") else {
+        fail xb_worldgen_noise.WorldgenDataError.Parse("missing fortress spawner")
+    }
+    for key in 0..104u64 {
+        let kind = key / 8
+        if (key & 1) == 1 && kind != FORT_RIGHT && kind != FORT_LEFT {
+            out.push([])
+            continue
+        }
+        let .Some(input) = st_opt_cursor_field(root, "$key") else {
+            fail xb_worldgen_noise.WorldgenDataError.Parse("missing fortress shape $key")
+        }
+        let cursor = input
+        let rows: Vec<FortRun> = []
+        let last = -1i32
+        let markers = 0i32
+        loop () {
+            let next = try { cursor.next_elem()? } catch {
+                std.json.Bad { .. } => fail xb_worldgen_noise.WorldgenDataError.Parse("invalid fortress shape $key"),
+            }
+            let .Some(row) = next else { break }
+            let run = st_parse_i32_array(row)
+            if run.len() != 3 || run[0] < 0 || run[0] > 32767 || run[0] <= last ||
+                run[1] < 1 || run[1] > 32 || (run[0] & 31) + run[1] > 32 ||
+                run[2] < 0 || run[2].to_u64() >= reg.state_count() {
+                fail xb_worldgen_noise.WorldgenDataError.Parse("invalid run in fortress shape $key")
+            }
+            let state = run[2].to_u32()
+            let role = if state == spawner { 1u8 }
+                else if state >= chest.min_state_id && state <= chest.max_state_id { 2u8 }
+                else { 0u8 }
+            if role != 0 { markers += run[1] }
+            rows.push(FortRun { offset: run[0].to_u16(), length: run[1].to_u8(), role, state })
+            last = run[0] + run[1] - 1
+            continue()
+        }
+        let expected = if kind == FORT_THRONE || (key & 1) == 1 { 1 } else { 0 }
+        if rows.is_empty() || markers != expected {
+            fail xb_worldgen_noise.WorldgenDataError.Parse("invalid marker count in fortress shape $key")
+        }
+        out.push(move rows)
+    }
+    out
+}
+
+priv fn fort_library(
+    root: str, dim: DimensionKind, resolver: BlockStateResolver, pack: StructureDataPack,
+) -> FortLibrary needs { std.sys.Fs } fails { xb_worldgen_noise.WorldgenDataError } {
+    if dim != .Nether { return FortLibrary {} }
+    let .Some(reg) = resolver.registry else { return FortLibrary {} }
+    let path = std.path.join(root, FORT_SHAPES)
+    let exists = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => fail xb_worldgen_noise.WorldgenDataError.Io("cannot read $path"),
+    }
+    // Older data packs have no oriented table.
+    if !exists { return FortLibrary {} }
+    let number = 0i32
+    for entry in pack.structures {
+        if entry.step == "underground_decoration" && entry.id < "minecraft:fortress" { number += 1 }
+    }
+    let fences: [u32; 16] = [0; 16]
+    let names = ["north", "east", "south", "west"]
+    for k in 0..16u64 {
+        let props: Map<str, str> = Map.new()
+        for i in 0..4u64 {
+            props.insert(names[i].clone(), if (k & (1u64 << i)) == 0 { "false" } else { "true" })
+        }
+        fences[k] = resolver.resolve_with_props("minecraft:nether_brick_fence", props)
+    }
+    FortLibrary { templates: fort_read(path, reg)?, step_index: number, fences }
+}

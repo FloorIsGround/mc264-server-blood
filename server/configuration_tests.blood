@@ -1,0 +1,172 @@
+test "configuration accepts only a matching core pack" {
+    let reply = b"\x01\x09minecraft\x04core\x0626.4.1"
+    assert accepts_packs(reply)
+    assert !accepts_packs(b"\x00")
+    assert !accepts_packs(b"\x01\x09minecraft\x04core\x0626.4.0")
+    assert !accepts_packs(b"\x01\x09minecraft\x04core\x0626.4.1\x00")
+    for n in 0..reply.len() {
+        assert !accepts_packs(reply[0..n])
+    }
+
+    let offer = std.bytes.Bytes.new()
+    offer_packs(mut offer)
+    let r = std.bytes.Reader.new(offer)
+    assert get_var(mut r) == .Some(18 + BRAND.len().to_u32())
+    assert get_var(mut r) == .Some(1)
+    assert get_text(mut r, 32) == .Some("minecraft:brand")
+    assert get_text(mut r, 32) == .Some("Blood & Metal")
+    assert get_var(mut r) == .Some(20)
+    assert get_var(mut r) == .Some(13)
+    assert get_var(mut r) == .Some(1)
+    assert get_text(mut r, 32) == .Some("minecraft:vanilla")
+    assert get_var(mut r) == .Some(reply.len().to_u32() + 1)
+    assert get_var(mut r) == .Some(15)
+    assert accepts_packs(offer.view_of()[r.pos()..])
+}
+
+// Tag count and member ID upper bound for each protocol 779 registry.
+priv fn tag_limits(name: str) -> (u32, u32) {
+    match name {
+        "minecraft:banner_pattern" => (11, 43)
+        "minecraft:block" => (318, 1311)
+        "minecraft:block_sound_set" => (1, 138)
+        "minecraft:damage_type" => (38, 51)
+        "minecraft:dialog" => (2, 3)
+        "minecraft:enchantment" => (22, 43)
+        "minecraft:entity_type" => (53, 163)
+        "minecraft:fluid" => (11, 3)
+        "minecraft:game_event" => (5, 61)
+        "minecraft:instrument" => (3, 8)
+        "minecraft:item" => (241, 1686)
+        "minecraft:painting_variant" => (1, 51)
+        "minecraft:point_of_interest_type" => (3, 21)
+        "minecraft:potion" => (5, 48)
+        "minecraft:timeline" => (4, 4)
+        "minecraft:worldgen/biome" => (89, 68)
+        _ => (0, 0)
+    }
+}
+
+// The terrain metadata tool independently derives membership by testing
+// each local state. Compare every bit it knows to the full wire table.
+priv fn check_local_tag(key: str, members: Set<u32>, keys: [str], masks: [u64], blocks: bool)
+    -> u64 needs { std.r#test.Asserts } {
+    for j in 0..keys.len() {
+        if key != "minecraft:${keys[j]}" { continue }
+        for i in 0..masks.len() {
+            let id = if blocks { block_id(i.to_u8()) } else { i.to_u32() }
+            assert members.contains(id) == ((masks[i] & (1u64 << j)) != 0)
+        }
+        return 1
+    }
+    0
+}
+
+test "configuration sends only registry keys and terminates" {
+    let b = std.bytes.Bytes.new()
+    configure(mut b)
+    let r = std.bytes.Reader.new(b)
+    let tables = Set.new<str>()
+    let total: u64 = 0
+    for _ in 0..34 {
+        let size = get_var(mut r) ?? 0
+        let end = r.pos() + size.to_u64()
+        assert r.u8() == .Some(7)
+        let name = get_text(mut r, 64) ?? ""
+        assert name.starts_with("minecraft:")
+        assert tables.insert(name.clone())
+        let count = get_var(mut r) ?? 0
+        assert count > 0 && count < 256
+        total += count.to_u64()
+        let seen = Set.new<str>()
+        for id in 0..count.to_u64() {
+            let key = get_text(mut r, 128) ?? ""
+            assert key.starts_with("minecraft:")
+            if name == "minecraft:worldgen/biome" && id == PLAINS.to_u64() {
+                assert key == "minecraft:plains"
+            }
+            if id == 0 {
+                if name == "minecraft:worldgen/biome" {
+                    assert key == "minecraft:badlands"
+                }
+                if name == "minecraft:dimension_type" || name == "minecraft:world_clock" {
+                    assert key == "minecraft:overworld"
+                }
+            }
+            assert seen.insert(move key)
+            assert r.bool() == .Some(false)
+        }
+        assert r.pos() == end
+    }
+    assert total == 601
+    assert tables.contains("minecraft:worldgen/biome")
+    assert tables.contains("minecraft:dimension_type")
+    assert tables.contains("minecraft:world_clock")
+    let tag_size = get_var(mut r) ?? 0
+    let tag_end = r.pos() + tag_size.to_u64()
+    assert tag_end <= b.len()
+    // Pin the complete set of IDs and the public tag member order.
+    assert std.hash.crc32(b.view_range(r.pos(), tag_end)) == 0xeb4b6724
+    assert r.u8() == .Some(14)
+    assert get_var(mut r) == .Some(16)
+    let groups = Set.new<str>()
+    let total_tags: u64 = 0
+    let total_members: u64 = 0
+    let checked: u64 = 0
+    for _ in 0..16 {
+        let name = get_text(mut r, 64) ?? ""
+        assert groups.insert(name.clone())
+        let (tags, size) = tag_limits(name)
+        assert tags != 0 && get_var(mut r) == .Some(tags)
+        total_tags += tags.to_u64()
+        let keys = Set.new<str>()
+        for _ in 0..tags.to_u64() {
+            let key = get_text(mut r, 128) ?? ""
+            assert key.starts_with("minecraft:")
+            assert keys.insert(key.clone())
+            let count = get_var(mut r) ?? std.u32.MAX
+            assert count <= size
+            total_members += count.to_u64()
+            let members = Set.new<u32>()
+            for _ in 0..count.to_u64() {
+                let member = get_var(mut r) ?? std.u32.MAX
+                assert member < size && members.insert(member)
+            }
+            if name == "minecraft:timeline" {
+                assert count == if key == "minecraft:in_overworld" { 4 } else { 1 }
+                assert members.contains(3)
+            } else if name == "minecraft:block" {
+                checked += check_local_tag(key, members, BLOCK_TAGS, BLOCK_TAG_MASKS, true)
+                for i in 0..BLOCK_COUNT {
+                    let id = i.to_u8()
+                    let present = members.contains(block_id(id))
+                    match key {
+                        "minecraft:air" => assert present == (id == AIR)
+                        "minecraft:replaceable" => assert present == replaceable(id)
+                        "minecraft:leaves" => assert present == leaf(id)
+                        "minecraft:blocks_motion" => assert present == blocks_motion(id)
+                        "minecraft:blocks_motion_in_heightmap" =>
+                            assert (present || is_fluid(id)) == height_motion(id)
+                        "minecraft:blocks_motion_in_heightmap_no_leaves" =>
+                            assert (present || is_fluid(id)) == height_motion_no_leaves(id)
+                        _ => ()
+                    }
+                }
+            } else if name == "minecraft:fluid" {
+                checked += check_local_tag(key, members, FLUID_TAGS, FLUID_TAG_MASKS, false)
+                assert count == 1
+                assert members.contains(if key == "minecraft:lava" { 2 } else { 1 })
+            } else if name == "minecraft:worldgen/biome" {
+                checked += check_local_tag(key, members, BIOME_TAGS, BIOME_TAG_MASKS, false)
+                if key == "minecraft:is_forest" { assert members.contains(FOREST.to_u32()) }
+                if key == "minecraft:is_ocean" { assert members.contains(OCEAN.to_u32()) }
+            }
+        }
+    }
+    assert checked == BLOCK_TAGS.len() + FLUID_TAGS.len() + BIOME_TAGS.len()
+    assert total_tags == 807 && total_members == 20180
+    assert r.pos() == tag_end
+    assert get_var(mut r) == .Some(1)
+    assert r.u8() == .Some(3)
+    assert r.is_empty()
+}

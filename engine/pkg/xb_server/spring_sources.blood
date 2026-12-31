@@ -1,0 +1,90 @@
+/// Schedule only named open springs and saved updates. Never
+/// enumerate a section or wake an entire aquifer.
+namespace xb_server
+
+priv const S9_OPEN_SPRINGS: str = "beichen:open_springs"
+priv const S9_SPRING_LIMIT: u64 = 128
+
+priv struct S9DeferredTicks {
+    positions: Vec<xb_math.BlockPos>,
+    ticks: Vec<xb_blocks.LiveFluidTick> = [],
+    blocks: Vec<xb_blocks.LiveBlockTick> = [],
+}
+
+priv fn s9_record_springs(mut state: Stage6State, pos: xb_math.ChunkPos, move positions: Vec<xb_math.BlockPos>) {
+    if positions.is_empty() { return }
+    state.deferred_ticks.insert(pos.pack_long(), S9DeferredTicks { positions })
+}
+
+priv fn s9_spring_positions(pos: xb_math.ChunkPos, extra: xb_nbt.NbtCompound) -> Vec<xb_math.BlockPos> {
+    let .Some(.LongArray(cells)) = extra.get_view(S9_OPEN_SPRINGS) else { return [] }
+    if cells.is_empty() || cells.len() > S9_SPRING_LIMIT { return [] }
+    let positions: Vec<xb_math.BlockPos> = Vec.with_capacity(cells.len())
+    for cell in cells {
+        let p = xb_math.BlockPos.unpack_long(cell)
+        if p.chunk_pos() != pos || p.y < -64 || p.y >= 320 { return [] }
+        positions.push(p)
+    }
+    positions
+}
+
+// Wait for the first completed view, including the one-column border
+// around the simulated area. This keeps the initial terrain independent
+// of generation order and avoids spilling fluid into missing terrain.
+priv fn s9_ready_timers(srv: ServerState, cid: u64) -> Vec<i64> {
+    let player = if srv.active_dim == 0 { srv.streamer.get_player_view(cid) }
+        else { srv.stage10.dim_streamer.get_player_view(cid) }
+    let .Some(viewer) = player else { return [] }
+    if !viewer.pending_send.is_empty() { return [] }
+    let radius = std.num.min(configured_simulation_distance(srv), viewer.view_distance).to_i32()
+    let ready: Vec<i64> = []
+    for key in srv.stage6.deferred_ticks.keys_view() {
+        let pos = xb_math.ChunkPos.unpack_long(key)
+        if (pos.x - viewer.center.x).abs() > radius || (pos.z - viewer.center.z).abs() > radius { continue }
+        let complete = true
+        for i in 0..9i32 {
+            let near = xb_math.ChunkPos.new(pos.x + i % 3 - 1, pos.z + i / 3 - 1)
+            if !viewer.loaded.contains(near.pack_long()) { complete = false; break }
+        }
+        if complete { ready.push(key) }
+    }
+    ready.sort()
+    ready
+}
+
+priv fn s9_wake_visible_timers(mut srv: ServerState, cid: u64) {
+    if srv.stage6.deferred_ticks.is_empty() { return }
+    let ready = s9_ready_timers(srv, cid)
+    if ready.is_empty() || !s6_live_ensure(mut srv) { return }
+    let .Some(level) = std.mem.replace(mut srv.stage6.obu_level, .None) else { return }
+    xb_blocks.obu_live_sync_env(mut level, s6_live_dim_name(srv.active_dim), srv.tick.to_i64(),
+        srv.stage7.weather.raining, srv.stage7.weather.thundering)
+    let pending: Vec<xb_blocks.LiveFluidTick> = []
+    let blocks: Vec<xb_blocks.LiveBlockTick> = []
+    for key in ready {
+        let .Some(record) = srv.stage6.deferred_ticks.remove(key) else { continue }
+        for tick in record.ticks { pending.push(tick) }
+        for tick in move record.blocks {
+            if control_timer_name(tick.name) { resume_control_timer(mut srv, tick) }
+            else { blocks.push(move tick) }
+        }
+        for p in record.positions {
+            let state = srv.world.get_block(p)
+            let cell = srv.stage6.fluids.table.fluid_of(state)
+            if !cell.is_source() || cell.waterlogged { continue }
+            // Decoration, previous flow or an edit may have sealed the outlet.
+            let open = false
+            for side in [xb_math.Direction.West, .East, .North, .South, .Down] {
+                let other = srv.world.get_block(p.offset_dir(side, 1))
+                if srv.stage6.blocks.meta(other).is_air { open = true; break }
+            }
+            if !open { continue }
+            pending.push(xb_blocks.LiveFluidTick {
+                pos: p, kind: cell.kind, delay: srv.stage6.fluids.rules.tick_delay(cell.kind).to_i32(), priority: 0,
+            })
+        }
+    }
+    xb_blocks.live_restore_block_ticks(mut level, srv.stage6.blocks, blocks.view_of())
+    xb_blocks.live_restore_fluid_ticks(mut level, pending.view_of())
+    srv.stage6.obu_level = .Some(move level)
+}

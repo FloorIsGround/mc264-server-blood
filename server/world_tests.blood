@@ -1,0 +1,73 @@
+test "coordinate packing and chunk boundaries on both sides of zero" {
+    for x in [-29999983i32, -33, -32, -1, 0, 15, 16, 47, 29999983] {
+        let p = Block { x, y: -64, z: 1 - x }
+        assert unpack(pack(p)) == p
+        assert local_cell(x, -64, 1 - x) < 256
+        assert chunk_of(x, 0).x == x.to_i64().div_floor(16).to_i32()
+    }
+    assert chunk_of(-1, -16) == ChunkPos { x: -1, z: -1 }
+    assert chunk_of(-17, 16) == ChunkPos { x: -2, z: 1 }
+    assert local_cell(-1, MAX_Y, -1) == CHUNK_CELLS - 1
+    assert !in_bounds(Block { x: 0, y: -65, z: 0 })
+    assert !in_bounds(Block { x: 0, y: 320, z: 0 })
+}
+
+test "edits invalidate only their own column, and reverting removes the override" {
+    let meta = WorldMeta { seed: 34, legacy: true }
+    let w = new_world(meta, "", 2)
+    let pos = chunk_of(-1, 0)
+    let p = Block { x: -1, y: 65, z: 1 }
+    w.chunks.insert(pos, create_column(meta, pos, []))
+    w.chunks.insert(ORIGIN, create_column(meta, ORIGIN, []))
+    assert block_at(p, w) == AIR.to_u16()
+    assert set_block(mut w, p, 163)
+    assert !set_block(mut w, p, 163)
+    assert w.dirty == 1
+    assert w.chunks.values_view()[0].frame_bytes.is_empty()
+    assert !w.chunks.values_view()[1].frame_bytes.is_empty()
+    let edits = column_edits(w.chunks.values_view()[0])
+    assert edits.len() == 1
+    let updated = create_column(meta, pos, edits)
+    assert cell_value(updated, local_cell(-1, 65, 1)) == 163
+    assert set_block(mut w, p, 0)
+    assert column_edits(w.chunks.values_view()[0]).is_empty()
+}
+
+test "the starter hotbar uses stable, placeable materials" {
+    for i in HOTBAR { assert i > 0 && i.to_u64() < MATERIALS.len() }
+    for i in 0..MATERIALS.len() {
+        let (item, _, _) = MATERIALS[i]
+        assert item_state(item) == .Some(i.to_u16())
+    }
+    assert item_state(std.u32.MAX).is_none()
+}
+
+test "resident sections compact, expand, and accept the first edit in any order" {
+    let meta = WorldMeta { seed: 34, legacy: false }
+    let pos = ChunkPos { x: 4, z: 3 }
+    let c = create_column(meta, pos, [])
+    let original = generate(meta.seed, pos.x, pos.z, false)
+    assert c.layout.compact && c.data.cells.len() < CHUNK_CELLS
+    let rebuilt = expand_column(c.data.cells.clone(), c.layout)
+    assert std.bytes.eq(rebuilt, original.cells)
+    for cell in 0..CHUNK_CELLS { assert compact_get(c, cell) == original.cells[cell] }
+    let expected = original.cells.clone()
+    for level in [23u64, 4, 0, 21, 16, 14, 23] {
+        let index = level * 4096 + 250
+        compact_put(mut c, index, SPECIAL_CELL)
+        expected[index] = SPECIAL_CELL
+        assert compact_get(c, index) == SPECIAL_CELL
+        let unpacked = expand_column(c.data.cells.clone(), c.layout)
+        assert std.bytes.eq(unpacked, expected)
+    }
+}
+
+test "a fully uniform column needs no resident cell buffer" {
+    let cells = Vec.filled<u8>(CHUNK_CELLS, AIR)
+    for i in 0..4096 { cells[i] = BEDROCK }
+    let layout = compact_column(mut cells)
+    assert cells.is_empty() && layout.compact && layout.fill[0] == BEDROCK
+    let full = expand_column(move cells, layout)
+    assert full.len() == CHUNK_CELLS
+    for i in 0..CHUNK_CELLS { assert full[i] == if i < 4096 { BEDROCK } else { AIR } }
+}

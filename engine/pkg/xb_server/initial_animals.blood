@@ -1,0 +1,245 @@
+/// One-shot animal population for accepted terrain. Workers can prepare or
+/// discard a column without allocating entity IDs or changing simulation RNG.
+namespace xb_server
+
+@derive(Copy)
+priv struct InitialAnimal {
+    kind: xb_mobs.MobKind,
+    pos: xb_math.Vec3,
+    yaw: f32,
+    pack: u8,
+}
+
+priv fn herd_seed(seed: i64, cp: xb_math.ChunkPos) -> i64 {
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
+    rng.set_decoration_seed(seed, cp.x << 4, cp.z << 4)
+}
+
+priv fn herd_floor(srv: ServerState, kind: xb_mobs.MobKind, floor: u32) -> bool {
+    if srv.block_registry.is_none() { return floor == DEFAULT_GRASS_STATE_ID }
+    let tag = match kind {
+        .Fox => "minecraft:foxes_spawnable_on",
+        .Wolf => "minecraft:wolves_spawnable_on",
+        .Armadillo => "minecraft:armadillo_spawnable_on",
+        .Camel => "minecraft:camels_spawnable_on",
+        .Mooshroom => "minecraft:mooshrooms_spawnable_on",
+        .Rabbit => "minecraft:rabbits_spawnable_on",
+        .Parrot => "minecraft:parrots_spawnable_on",
+        .Frog => "minecraft:frogs_spawnable_on",
+        .Goat => "minecraft:goats_spawnable_on",
+        .Turtle => "minecraft:sand",
+        _ => "minecraft:animals_spawnable_on",
+    }
+    if srv.tags is .Some(tags) && srv.block_registry is .Some(blocks) {
+        let .Some(rec) = blocks.state_by_id(floor) else { return false }
+        if kind == .PolarBear && tags.tag_contains("minecraft:block",
+            "minecraft:polar_bears_spawnable_on_alternate", rec.block_id) { return true }
+        if tags.tag_ids("minecraft:block", tag).is_some() {
+            return tags.tag_contains("minecraft:block", tag, rec.block_id)
+        }
+    }
+    smp_state_block_name(srv, floor) == "minecraft:grass_block"
+}
+
+// Integer birth coordinates are inset by the species' float width at the
+// column edges. The complete body stays inside the column being accepted.
+priv fn herd_axis(chunk: i32, local: i32, width: f64) -> f64 {
+    let inset = width.to_f32().to_f64()
+    (chunk << 4).to_f64() + std.num.clamp(local.to_f64(), inset, 16.0 - inset)
+}
+
+priv enum HerdAttempt {
+    Retry
+    Obstructed
+    Spawn(xb_math.Vec3)
+}
+
+// Collision support and collision volume are different. Leaves, for
+// example, cannot support a spawn but still occupy the animal's body.
+priv fn herd_open(srv: ServerState, kind: xb_mobs.MobKind, state: u32) -> bool {
+    if state == 0 { return true }
+    if !ns_valid_empty_spawn_state(srv, kind, state) { return false }
+    if srv.block_registry is .Some(reg) {
+        let boxes = reg.shapes.boxes(state)
+        if boxes.len() == 1 {
+            let b = boxes[0]
+            if b.min_x <= 0.0 && b.min_y <= 0.0 && b.min_z <= 0.0
+                && b.max_x >= 1.0 && b.max_y >= 1.0 && b.max_z >= 1.0 { return false }
+        }
+    }
+    true
+}
+
+priv fn herd_occupied(srv: ServerState, col: xb_world_core.ChunkColumn, b: NsAabb) -> bool {
+    let .Some(reg) = srv.block_registry else { return ns_box_collides(srv, 0, b) || ns_box_has_liquid(srv, 0, b) }
+    let body = xb_math.Aabb.new(b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z)
+    for x in xb_math.floor_f64(b.min_x)..b.max_x.ceil().to_i32() {
+        for z in xb_math.floor_f64(b.min_z)..b.max_z.ceil().to_i32() {
+            for y in xb_math.floor_f64(b.min_y)..b.max_y.ceil().to_i32() {
+                let state = col.get_block((x & 15).to_u64(), y, (z & 15).to_u64())
+                if state == 0 { continue }
+                if ns_state_liquid(srv, state) { return true }
+                let shapes = reg.shapes.boxes(state)
+                if shapes.len() == 0 { continue }
+                let (dx, dz) = reg.shapes.offset_delta(state, x, z)
+                for shape in shapes {
+                    if s8_aabb_intersects(body, s8_blockbox_world(shape, x.to_f64() + dx, y.to_f64(), z.to_f64() + dz)) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn herd_position(
+    srv: ServerState, col: xb_world_core.ChunkColumn, kind: xb_mobs.MobKind,
+    lx: i32, lz: i32,
+) -> HerdAttempt {
+    let spec = xb_mobs.mob_spec(kind)
+    let y = col.motion_blocking_no_leaves.first_available(lx.to_u64(), lz.to_u64())
+    if y <= col.min_y || y + spec.height.ceil().to_i32() > col.max_y() { return .Retry }
+    let floor = col.get_block(lx.to_u64(), y - 1, lz.to_u64())
+    if srv.block_registry.is_some() && !ns_valid_spawn_block(srv, kind, floor) { return .Retry }
+    if !herd_open(srv, kind, col.get_block(lx.to_u64(), y, lz.to_u64()))
+        || !herd_open(srv, kind, col.get_block(lx.to_u64(), y + 1, lz.to_u64())) {
+        return .Retry
+    }
+    let x = herd_axis(col.pos.x, lx, spec.width)
+    let z = herd_axis(col.pos.z, lz, spec.width)
+    let box = ns_aabb(kind, x, y.to_f64(), z)
+    let pos = xb_math.BlockPos.new(xb_math.floor_f64(x), y, xb_math.floor_f64(z))
+    if herd_occupied(srv, col, box)
+        || !herd_floor(srv, kind, floor) || ns_raw_brightness(srv, 0, pos, 0) <= 8 {
+        return .Obstructed
+    }
+    // Residents are not yet live, so a second member can share this spot.
+    .Spawn(xb_math.Vec3.new(x, y.to_f64(), z))
+}
+
+priv fn herd_walk(mut rng: xb_rng.LegacyRandom, x: i32, z: i32, start_x: i32, start_z: i32) -> (i32, i32) {
+    // A step outside the owning column restarts at the group origin. A
+    // bounded retry keeps even pathological seeds cheap on the main thread.
+    for i in 0..32 {
+        let a = if i == 0 { x } else { start_x }
+        let b = if i == 0 { z } else { start_z }
+        let nx = a + rng.next_int_bounded(5) - rng.next_int_bounded(5)
+        let nz = b + rng.next_int_bounded(5) - rng.next_int_bounded(5)
+        if nx >= 0 && nx < 16 && nz >= 0 && nz < 16 { return (nx, nz) }
+    }
+    (start_x, start_z)
+}
+
+priv fn herd_plan(
+    srv: ServerState, col: xb_world_core.ChunkColumn, biome: xb_worldgen.BiomeFeatureData, seed: i64,
+) -> Vec<InitialAnimal> {
+    let plan: Vec<InitialAnimal> = []
+    let rng = xb_rng.LegacyRandom.new(seed)
+    let probability = biome.creature_spawn_probability
+    if !(rng.next_float() < probability) { return plan }
+    let choices: Vec<xb_mobs.SpawnerEntry> = []
+    for row in biome.spawners {
+        if row.category != .Creature || row.weight <= 0 || row.max_count < 1 { continue }
+        let .Some(kind) = xb_mobs.mob_kind_from_name(row.entity_type) else { continue }
+        if xb_mobs.mob_spec(kind).category != .Creature { continue }
+        let lo = std.num.clamp(row.min_count, 1, 8)
+        let hi = std.num.clamp(row.max_count, lo, 8)
+        choices.push(xb_mobs.SpawnerEntry { kind, weight: std.num.min(row.weight, 1000000), min_count: lo, max_count: hi })
+        if choices.len() == 64 { break }
+    }
+    // Bound work even for data packs with probability 1 or large groups.
+    for pack in 0..3u64 {
+        if pack > 0 && rng.next_float() >= probability { break }
+        let .Some(entry) = xb_mobs.pick_spawner_entry(choices.view_of(), 0, choices.len().to_u32(), mut rng)
+            else { break }
+        let members = ns_sample_count(entry, mut rng)
+        let start_x = rng.next_int_bounded(16)
+        let start_z = rng.next_int_bounded(16)
+        let x = start_x
+        let z = start_z
+        let blocked = false
+        for _ in 0i32..members {
+            for _ in 0..4 {
+                let spot = herd_position(srv, col, entry.kind, x, z)
+                // A missing floor advances the walk. A neighboring collision
+                // leaves the next attempt on the same blocked coordinates.
+                if spot is .Obstructed { blocked = true; break }
+                if spot is .Spawn(pos) {
+                    plan.push(InitialAnimal { kind: entry.kind, pos, yaw: rng.next_float() * 360.0f32, pack: pack.to_u8() })
+                    if plan.len() == 12 { return plan }
+                }
+                let (nx, nz) = herd_walk(mut rng, x, z, start_x, start_z)
+                x = nx
+                z = nz
+                if spot is .Spawn(_) { break }
+            }
+            if blocked { break }
+        }
+    }
+    plan
+}
+
+priv fn herd_for_column(srv: ServerState, owner: xb_math.ChunkPos, seed: i64) -> Vec<InitialAnimal> {
+    let .Some(gen) = srv.stage9.vanilla_gen else { return [] }
+    if gen.dim != .Overworld || gen.data.rs.disable_mob_generation { return [] }
+    let .Some(col) = srv.world.get_chunk_view(owner) else { return [] }
+    let origin = xb_math.BlockPos.new(owner.x << 4, col.max_y() - 1, owner.z << 4)
+    let name = ns_biome_name(srv, 0, origin)
+    let id = xb_worldgen.biome_id_from_name(name)
+    let .Some(biome) = gen.data.feature_pack.biome_data(id) else { return [] }
+    if biome.name != name { return [] }
+    herd_plan(srv, col, biome, seed)
+}
+
+// The layout uses the decoration RNG, while appearance and age consume the
+// region's own sequence. Neither may depend on player order or world ticks.
+priv fn herd_traits_rng(srv: ServerState, owner: xb_math.ChunkPos, fallback: i64) -> xb_rng.XoroshiroRandom {
+    if srv.stage9.vanilla_gen is .Some(gen) {
+        let source = gen.data.rs.positional.from_hash_of("minecraft:worldgen_region_random")
+        let factory = source.fork_positional()
+        if factory.at(owner.x << 4, 0, owner.z << 4) is .Xoroshiro(rng) { return rng }
+    }
+    xb_rng.XoroshiroRandom.new(fallback)
+}
+
+priv fn populate_initial_animals(mut srv: ServerState, owner: xb_math.ChunkPos) {
+    if srv.active_dim != 0 || !srv.stage7.gamerules.do_mob_spawning || srv.stage8.mobs.len() >= MAX_S8_MOBS
+        || entity_chunk_is_dirty(srv, 0, owner.pack_long()) || persistence_is_unreadable(srv, .Overworld, owner) { return }
+    let seed = herd_seed(srv.stage9.seed, owner)
+    let plan = herd_for_column(srv, owner, seed)
+    if plan.is_empty() { return }
+
+    let saved = srv.stage8.rng
+    let saved_natural = srv.stage8.nat_rng
+    srv.stage8.nat_rng = xb_rng.LegacyRandom.new(seed)
+    srv.stage8.rng = herd_traits_rng(srv, owner, seed)
+    s8_sync_next_id_in(mut srv)
+    let previous = 255u8
+    let group = SfGroup.new()
+    for animal in plan {
+        if srv.stage8.mobs.len() >= MAX_S8_MOBS { break }
+        if previous != animal.pack {
+            previous = animal.pack
+            group = SfGroup.new()
+        }
+        let x = animal.pos.x
+        let y = animal.pos.y
+        let z = animal.pos.z
+        let kind = animal.kind
+        let eid = srv.stage8.mobs.spawn_mob(kind, x, y, z)
+        ns_face_mob(mut srv, eid, animal.yaw)
+        group = s8_finalize_spawn_group(mut srv, eid, kind, 0, x, y, z, .ChunkGeneration, group)
+        s8_register_species_state(mut srv, eid, kind, 0, x, y, z)
+        srv.stage8.last_sent_pos.insert(eid, (x, y, z))
+        srv.stage8.pending_mob_first_tick.push((eid, srv.tick))
+    }
+    s8_sync_next_id_out(mut srv)
+    srv.stage8.rng = saved
+    srv.stage8.nat_rng = saved_natural
+    // Save the column too. Otherwise an unedited meadow can regenerate its
+    // original residents after players move, breed or kill them.
+    mark_entity_chunk_dirty(mut srv, 0, owner.pack_long())
+    stage6_mark_chunk_dirty(mut srv, owner)
+    tr_mark_all_scan_now(mut srv)
+}

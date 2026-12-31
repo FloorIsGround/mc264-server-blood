@@ -1,0 +1,307 @@
+namespace xb_server
+
+test "a pack plan is bounded and seeded independently of the simulation" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let cp = xb_math.ChunkPos.new(0, -1)
+    let .Some(col) = srv.world.get_chunk_view(cp) else { assert false; return }
+    let biome = xb_worldgen.BiomeFeatureData.empty(xb_worldgen.BIOME_PLAINS, "minecraft:plains")
+    biome.creature_spawn_probability = 1.0f32
+    biome.spawners.push(xb_worldgen.SpawnerData {
+        category: .Creature, entity_type: "minecraft:cow", weight: 1, min_count: 40, max_count: 80,
+    })
+    let seed = herd_seed(34, cp)
+    let a = herd_plan(srv, col, biome, seed)
+    let b = herd_plan(srv, col, biome, seed)
+    assert !a.is_empty() && a.len() <= 12 && a.len() == b.len()
+    for i in 0..a.len() {
+        let p = a[i].pos
+        assert a[i].kind == .Cow && xb_math.floor_f64(p.x) >> 4 == cp.x && xb_math.floor_f64(p.z) >> 4 == cp.z
+        assert p.x == b[i].pos.x && p.y == b[i].pos.y && p.z == b[i].pos.z && a[i].yaw == b[i].yaw
+    }
+    biome.creature_spawn_probability = 0.0f32
+    assert herd_plan(srv, col, biome, seed).is_empty()
+}
+
+priv fn population_viewer(
+    mut srv: ServerState, cid: xb_net.ConnId, dim: xb_survival.SurvivalDim, pos: xb_math.ChunkPos,
+) {
+    let session = Session.new(cid, "loopback")
+    session.phase = .Play
+    session.loaded = true
+    session.vitals.gamemode = .Survival
+    session.x = (pos.x * 16 + 8).to_f64()
+    session.y = 64.0
+    session.z = (pos.z * 16 + 8).to_f64()
+    session.entity_id = srv.next_entity_id
+    srv.next_entity_id += 1
+    srv.sessions.insert(cid.raw, move session)
+    let _ = srv.play_conns.insert(cid.raw)
+    let entered: Vec<xb_math.ChunkPos> = []
+    if dim == .Overworld {
+        srv.streamer.add_player(cid.raw, pos, 2, mut entered)
+    } else {
+        srv.stage10.player_dims.insert(cid.raw, dim)
+        srv.stage10.dim_streamer.add_player(cid.raw, pos, 2, mut entered)
+    }
+}
+
+priv fn population_check_adds(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    cid: xb_net.ConnId, expected: [u32],
+) {
+    let seen: Set<i32> = Set.new()
+    for frame in drain_s2c(hub, cid) {
+        let .Ok((pid, r)) = try read_pkt_id(frame.view_of()) else { assert false; return }
+        if pid != xb_proto.PLAY_CB_ADD_ENTITY { continue }
+        let .Ok(add) = try xb_proto.AddEntity.decode(mut r) else { assert false; return }
+        let found = false
+        for id in expected { if id == add.id.cast_unsigned() { found = true } }
+        assert found && !seen.contains(add.id)
+        let _ = seen.insert(add.id)
+    }
+    assert seen.len() == expected.len()
+}
+
+priv fn population_reload(mut srv: ServerState, owner: xb_math.ChunkPos) needs { std.sys.Fs, xb_net.NetTransport } {
+    persistence_suspend_chunk_entities(mut srv, 0, [owner.pack_long()])
+    assert persistence_save_entities(mut srv).is_ok()
+    let _ = srv.world.unload_chunk(owner)
+    srv.light.unload_chunk(owner)
+    stage6_unload_chunk(mut srv, owner)
+    let _ = ensure_chunk_loaded_internal(mut srv, owner)
+}
+
+priv fn population_session(
+    mut srv: ServerState, hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+) needs { std.sys.Fs, xb_net.NetTransport } {
+    let .Ok(store) = try xb_anvil.AnvilWorldStore.open("/population") else { assert false; return }
+    srv.anvil = .Some(move store)
+    let owner = xb_math.ChunkPos.new(0, -1)
+    let _ = ensure_chunk_loaded_internal(mut srv, owner)
+    assert srv.tickets.phase_of(owner) == .LoadedDirty
+    assert entity_chunk_is_dirty(srv, 0, owner.pack_long())
+    let ids: Vec<u32> = []
+    {
+        let rows = srv.stage8.mobs.hot.view_of()
+        for i in 0..srv.stage8.mobs.hot.len() {
+            let id = rows.entity_id[i]
+            if srv.stage8.mobs.kind_of(id) == .Some(.Cow) { ids.push(id) }
+        }
+    }
+    assert !ids.is_empty()
+    let count = srv.stage8.mobs.len()
+    populate_initial_animals(mut srv, owner)
+    assert srv.stage8.mobs.len() == count
+    let cid = xb_net.client_connect(hub, "127.0.0.1:46000")
+    population_viewer(mut srv, cid, .Overworld, owner)
+    send_existing_mobs_to_player(mut srv, cid, 8.0, -8.0)
+    population_check_adds(hub, cid, [])
+    srv.streamer.restore_loaded_keys(cid.raw, [owner.pack_long()])
+    tr_mark_scan_now(mut srv, cid.raw)
+    entity_tracking_tick(mut srv)
+    population_check_adds(hub, cid, ids.view_of())
+    tr_reconcile_all_now(mut srv)
+    population_check_adds(hub, cid, [])
+    assert flush_chunk_list_sync(mut srv, [owner]).is_ok()
+    population_reload(mut srv, owner)
+    assert srv.stage8.mobs.len() == count
+    let rows = srv.stage8.mobs.hot.view_of()
+    let remove: Vec<u32> = []
+    for i in 0..srv.stage8.mobs.hot.len() {
+        if srv.stage8.mobs.kind_of(rows.entity_id[i]) == .Some(.Cow) { remove.push(rows.entity_id[i]) }
+    }
+    assert remove.len() == ids.len()
+    for id in remove { s8_remove_entity_tree(mut srv, id) }
+    population_reload(mut srv, owner)
+    assert srv.stage8.mobs.len() == count - ids.len()
+}
+
+test "779 accepted fresh columns pair residents once and never repopulate saved terrain" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let .Ok(synced) = try xb_synced_reg.SyncedRegistries.load(root) else { assert false; return }
+        let config = ServerConfig.default()
+        config.vanilla_data_dir = .Some(root)
+        config.world_seed = 34
+        config.view_distance = 4
+        let srv = ServerState.new_live(move config, move synced, .Some(move data))
+        srv.stage9.enabled = true
+        srv.stage9.seed = 34
+        s9_load_vanilla_generator(mut srv)
+        ns_ensure_spawn_data(mut srv)
+        assert srv.stage9.vanilla_gen.is_some()
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay) } {
+            population_session(mut srv, hub)
+            population_wildlife(mut srv, hub)
+            population_fresh(mut srv, hub)
+            population_shapes(srv)
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+priv fn population_wildlife(
+    mut srv: ServerState, hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+) needs { xb_net.NetTransport } {
+    let center = xb_math.ChunkPos.new(0, 0)
+    let pos = xb_math.ChunkPos.new(2, 0)
+    let n = xb_net.client_connect(hub, "127.0.0.1:46001")
+    let e = xb_net.client_connect(hub, "127.0.0.1:46002")
+    population_viewer(mut srv, n, .Nether, center)
+    population_viewer(mut srv, e, .TheEnd, center)
+    let viewers: [xb_net.ConnId; 2] = [n, e]
+    let kinds: [str; 2] = ["minecraft:nether_wastes", "minecraft:the_end"]
+    let floors: [str; 2] = ["minecraft:netherrack", "minecraft:end_stone"]
+    let packs: Vec<Vec<u32>> = []
+    for i in 0..2u64 {
+        let code = (i + 1).to_u8()
+        let .Some(biome) = srv.synced_registries.entry_index("minecraft:worldgen/biome", kinds[i]) else { assert false; return }
+        let .Some(floor) = resolve_block_state_arg(srv, floors[i]) else { assert false; return }
+        let c = xb_world_core.ChunkColumn.empty(pos, 0, 16, biome)
+        c.sections[3] = xb_world_core.ChunkSection.uniform(floor, biome)
+        c.world_surface.set_uniform(64)
+        if code == 1 { srv.stage10.nether_world.insert_chunk(move c) }
+        else { srv.stage10.end_world.insert_chunk(move c) }
+        let snaps: [xb_mobs.PlayerSnapshot; 1] = [xb_mobs.PlayerSnapshot.new(i.to_u32() + 1, 8.0, 64.0, 8.0)]
+        ns_census(mut srv, code, snaps)
+        s8_sync_next_id_in(mut srv)
+        let rng = xb_rng.LegacyRandom.new(87)
+        let before = srv.stage8.mobs.len()
+        for _ in 0..8 {
+            ns_spawn_category_for_position(mut srv, mut rng, code, .Monster, pos, xb_math.BlockPos.new(40, 64, 8),
+                snaps, false)
+            if srv.stage8.mobs.len() > before { break }
+        }
+        s8_sync_next_id_out(mut srv)
+        let ids: Vec<u32> = []
+        let rows = srv.stage8.mobs.hot.view_of()
+        for row in before..srv.stage8.mobs.hot.len() {
+            let id = rows.entity_id[row]
+            assert s8_entity_dim_u8(srv, id.cast_signed()) == code
+            if code == 2 { assert srv.stage8.mobs.kind_of(id) == .Some(.Enderman) }
+            ids.push(id)
+        }
+        assert !ids.is_empty()
+        packs.push(move ids)
+    }
+    // Both worlds have the same X/Z. A pending view must not see either
+    // group. Once the column arrives, only its own residents are paired.
+    for cid in viewers {
+        population_check_adds(hub, cid, [])
+        srv.stage10.dim_streamer.restore_loaded_keys(cid.raw, [pos.pack_long()])
+    }
+    tr_reconcile_all_now(mut srv)
+    population_check_adds(hub, n, packs[0].view_of())
+    population_check_adds(hub, e, packs[1].view_of())
+    tr_reconcile_all_now(mut srv)
+    for cid in viewers { population_check_adds(hub, cid, []) }
+    let left: Vec<xb_math.ChunkPos> = []
+    srv.stage10.dim_streamer.remove_player(n.raw, mut left)
+    tr_reconcile_all_now(mut srv)
+    for id in packs[0] { assert !tr_is_tracked(srv, n.raw, id.cast_signed()) }
+    for id in packs[1] { assert tr_is_tracked(srv, e.raw, id.cast_signed()) }
+    let lost = drain_s2c(hub, n)
+    assert s5_count_pkt(lost.view_of(), xb_proto.PLAY_CB_REMOVE_ENTITIES) == packs[0].len()
+    assert drain_s2c(hub, e).is_empty()
+}
+
+test "population anchors use the full entity width at signed edges" {
+    let width = xb_mobs.mob_spec(.Pig).width
+    assert herd_axis(-7, 0, width) == -111.10000002384186
+    assert herd_axis(-7, 15, width) == -97.0
+    assert herd_axis(2, 13, width) == 45.0
+    assert herd_axis(3, 0, 1.5) == 49.5
+    assert herd_axis(3, 15, 1.5) == 62.5
+}
+
+// Before the first tick, saved Java 779 packs can share an exact location.
+// A save and a column suspension must preserve both records independently.
+priv fn population_piglets(srv: ServerState, owner: xb_math.ChunkPos) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    let hot = srv.stage8.mobs.hot.view_of()
+    let baby = false
+    let adult = false
+    let other = 0u32
+    for i in 0..srv.stage8.mobs.hot.len() {
+        let x = hot.x[i]
+        let z = hot.z[i]
+        if (xb_math.floor_f64(x) >> 4) != owner.x || (xb_math.floor_f64(z) >> 4) != owner.z { continue }
+        let id = hot.entity_id[i]
+        assert srv.stage8.mobs.kind_of(id) == .Some(.Pig)
+        let .Some(tag) = srv.stage8.mob_nbt_extra.get_view(id) else { assert false; continue }
+        assert tag.get_str("variant") == .Some("minecraft:temperate")
+        if x == -97.0 && z == 45.0 {
+            assert hot.y[i] == 73.0 && tag.get_str("sound_variant") == .Some("minecraft:big")
+            if hot.age_ticks[i] == -24000 {
+                assert !baby && hot.yaw[i] == 135.32837f32
+                baby = true
+            } else {
+                assert !adult && hot.age_ticks[i] == 0 && hot.yaw[i] == 139.64442f32
+                adult = true
+            }
+        } else {
+            assert z == 42.0 && hot.age_ticks[i] == 0
+            if x == -100.0 {
+                assert hot.y[i] == 72.0 && tag.get_str("sound_variant") == .Some("minecraft:classic")
+                other |= 1
+            } else {
+                assert x == -97.0 && hot.y[i] == 73.0 && tag.get_str("sound_variant") == .Some("minecraft:big")
+                other |= 2
+            }
+        }
+        ids.push(id)
+    }
+    assert ids.len() == 4 && baby && adult && other == 3
+    ids
+}
+
+priv fn population_fresh(
+    mut srv: ServerState, hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+) needs { std.sys.Fs, xb_net.NetTransport } {
+    srv.difficulty = 0
+    srv.stage8.difficulty = 0
+    let owner = xb_math.ChunkPos.new(-7, 2)
+    let _ = ensure_chunk_loaded_internal(mut srv, owner)
+    s8_despawn_hostiles_if_peaceful(mut srv)
+    let before = population_piglets(srv, owner)
+    let cid = xb_net.client_connect(hub, "127.0.0.1:46003")
+    population_viewer(mut srv, cid, .Overworld, owner)
+    let .Some(player) = srv.sessions.remove(cid.raw) else { assert false; return }
+    player.vitals.gamemode = .Creative
+    srv.sessions.insert(cid.raw, move player)
+    srv.streamer.restore_loaded_keys(cid.raw, [owner.pack_long()])
+    tr_reconcile_all_now(mut srv)
+    population_check_adds(hub, cid, before.view_of())
+    assert flush_chunk_list_sync(mut srv, [owner]).is_ok()
+    population_reload(mut srv, owner)
+    let after = population_piglets(srv, owner)
+    for id in after { for previous in before { assert id != previous } }
+    tr_reconcile_all_now(mut srv)
+    population_check_adds(hub, cid, after.view_of())
+
+    // Boundary retries at the first site leave enough space for two packs.
+    // A slope at the second site admits just one cow.
+    let edge = xb_math.ChunkPos.new(-7, -7)
+    let hill = xb_math.ChunkPos.new(-5, -7)
+    let _ = ensure_chunk_loaded_internal(mut srv, edge)
+    let _ = ensure_chunk_loaded_internal(mut srv, hill)
+    let pair = herd_for_column(srv, edge, herd_seed(34, edge))
+    assert pair.len() == 8 && pair[3].kind == .Pig && pair[4].kind == .Cow
+    assert pair[0].pos.x == -111.10000002384186 && pair[0].pos.z == -97.0
+    assert pair[7].pos.x == -105.0 && pair[7].pos.z == -107.0
+    let single = herd_for_column(srv, hill, herd_seed(34, hill))
+    assert single.len() == 1 && single[0].kind == .Cow && single[0].pos.x == -78.0
+}
+
+priv fn population_shapes(srv: ServerState) {
+    let .Some(leaves) = resolve_block_state_arg(srv, "minecraft:oak_leaves") else { assert false; return }
+    let col = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(-1, 1), -64, 24, 0)
+    let _ = col.set_block(15, 80, 0, leaves)
+    assert !herd_open(srv, .Cow, leaves)
+    assert herd_occupied(srv, col, ns_aabb(.Cow, -1.0, 79.0, 17.0))
+    assert !herd_occupied(srv, col, ns_aabb(.Chicken, -1.0, 79.0, 17.0))
+}

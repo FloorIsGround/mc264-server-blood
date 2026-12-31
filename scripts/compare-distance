@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+# Compare a fixed speed ladder in a fresh seed-34 world at every requested distance.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+if [[ $# -lt 4 || $1 == -* || ! $2 =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ || ! $3 =~ ^[a-zA-Z0-9_-]+$ ]]; then
+    echo 'Usage: scripts/compare-distance user@host bind-ip label [--trace] [--smooth-unload] distance [distance...]' >&2
+    exit 2
+fi
+host=$1
+ip=$2
+dir="build/beichen/distance-$3"
+shift 3
+options=(--arenas 8)
+seen=" "
+distances=()
+for value in "$@"; do
+    case "$value" in
+        --trace|--smooth-unload) options+=("$value") ;;
+        [3-9]|1[0-6])
+            if [[ $seen == *" $value "* ]]; then echo "Duplicate distance $value" >&2; exit 2; fi
+            seen+="$value "
+            distances+=("$value") ;;
+        *) echo 'Choose distances 3 through 16.' >&2; exit 2 ;;
+    esac
+done
+if (( ${#distances[@]} == 0 )); then echo 'Choose one or more distances.' >&2; exit 2; fi
+mkdir "$dir"
+exec 8>build/.arm64.lock
+flock 8
+sha256sum build/bam-arm64 > "$dir/release.sha256"
+scripts/box "$host" status
+paused=no
+resume() {
+    local rc=$?
+    trap - EXIT INT TERM HUP
+    set +e
+    if [[ $paused == yes ]]; then
+        sha256sum --quiet --check "$dir/release.sha256" &&
+            scripts/box "$host" start "$ip" || rc=1
+    fi
+    exit "$rc"
+}
+trap resume EXIT
+trap 'exit 130' INT TERM HUP
+scripts/box "$host" pause-current "$ip"
+paused=yes
+for distance in "${distances[@]}"; do
+    sha256sum --quiet --check "$dir/release.sha256"
+    # Allow the box to cool between runs. The per-process monitor also
+    # enforces a cutoff during the actual flight.
+    ssh -o BatchMode=yes -o ConnectTimeout=8 "$host" 'set -eu
+        for n in $(seq 1 60); do
+            t=$(cat /sys/class/thermal/thermal_zone*/temp 2>/dev/null | sort -nr | head -1)
+            if [ "${t:-0}" -le 65000 ]; then exit 0; fi
+            sleep 4
+        done
+        echo "TV box did not cool between runs" >&2
+        exit 1'
+    echo "Testing distance $distance"
+    log="$dir/$distance"
+    if ! nice -n 18 python3 -Bu tests/beichen_view.py "$host" "$distance" "$log.json" \
+        12 22 36 50 60 70 --seconds 12 "${options[@]}" >"$log.log" 2>&1; then
+        tail -n 14 "$log.log" >&2
+        exit 1
+    fi
+    cp build/beichen/console-full-vanilla.log "$log.console"
+    tail -n 1 "$log.log"
+done
+python3 -B tests/beichen_view_report.py "$dir/report.csv" "$dir"/*.json

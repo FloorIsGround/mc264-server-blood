@@ -1,0 +1,83 @@
+/// Named loot draws and the random command share Java's world-scoped sequences.
+namespace xb_server
+
+priv fn restore_world_sequences(mut srv: ServerState, root: str) needs { std.sys.Fs } {
+    let .Some(data) = xb_anvil.read_saved_data(root, "data/minecraft/random_sequences.dat") else { return }
+    srv.extra.rand_salt = data.get_int("salt") ?? 0
+    srv.extra.rand_inc_world = data.get_bool("include_world_seed") ?? true
+    srv.extra.rand_inc_id = data.get_bool("include_sequence_id") ?? true
+    let .Some(saved) = data.get_compound("sequences") else { return }
+    for key in saved.keys_view() {
+        let .Some(row) = saved.get_compound(key) else { continue }
+        let .Some(words) = row.get_long_array("source") else { continue }
+        if words.len() != 2 { continue }
+        let source = xb_rng.XoroshiroRandom.from_seed128(xb_rng.Seed128.new(words[0], words[1]))
+        srv.stage8.loot_rng.sequences.insert(key.clone(), .Xoroshiro(move source))
+    }
+}
+
+priv fn save_world_sequences(srv: ServerState, directory: str) -> Result<(), str> needs { std.sys.Fs } {
+    let path = std.path.join(directory, "random_sequences.dat")
+    let names = srv.stage8.loot_rng.sequences.keys_view()
+    if names.is_empty() && srv.extra.rand_salt == 0 && srv.extra.rand_inc_world && srv.extra.rand_inc_id
+        && !(std.sys.Fs.exists(path) ?? true) { return .Ok(()) }
+    let data = xb_nbt.NbtCompound.new()
+    data.put_int("salt", srv.extra.rand_salt)
+    data.put_bool("include_world_seed", srv.extra.rand_inc_world)
+    data.put_bool("include_sequence_id", srv.extra.rand_inc_id)
+    let previous = match xb_anvil.read_saved_data_file(path) {
+        .Some(old) => old.get_compound("sequences") ?? xb_nbt.NbtCompound.new(),
+        .None => xb_nbt.NbtCompound.new(),
+    }
+    let saved = xb_nbt.NbtCompound.new()
+    // Retain unfamiliar records while allowing a reset to remove known streams.
+    for key in previous.keys_view() {
+        let known = match previous.get_compound(key) {
+            .Some(row) => match row.get_long_array("source") {
+                .Some(words) => words.len() == 2,
+                .None => false,
+            },
+            .None => false,
+        }
+        if !known && previous.get_cloned(key) is .Some(tag) { saved.insert(key.clone(), move tag) }
+    }
+    let values = srv.stage8.loot_rng.sequences.values_view()
+    for i in 0..names.len() {
+        if values[i] is .Xoroshiro(source) {
+            let row = previous.get_compound(names[i]) ?? xb_nbt.NbtCompound.new()
+            row.put_long_array("source", [source.rng.seed_lo, source.rng.seed_hi])
+            saved.put_compound(names[i].clone(), move row)
+        }
+    }
+    data.put_compound("sequences", move saved)
+    xb_anvil.write_saved_data_file_merged(path, data, PB_DATA_VERSION) catch {
+        err => return .Err("failed to write random_sequences.dat: ${std.text.show(err)}"),
+    }
+    .Ok(())
+}
+
+test "BAM named draws continue across a cold save including cleared sequences" {
+    provide { std.sys.MemFs } {
+        let root = "/sequence-world"
+        let dir = std.path.join(root, "data/minecraft")
+        let first = ServerState.minimal(ServerConfig.default())
+        let next = ServerState.minimal(ServerConfig.default())
+        let key = "minecraft:entities/enderman"
+        first.extra.rand_salt = 19
+        first.extra.rand_inc_world = false
+        let _ = extra_rand_sample(mut first, key, 100000)
+        let _ = extra_rand_sample(mut first, "minecraft:entities/blaze", 100000)
+        assert save_world_sequences(first, dir).is_ok()
+        restore_world_sequences(mut next, root)
+        assert next.extra.rand_salt == 19 && !next.extra.rand_inc_world && next.extra.rand_inc_id
+        assert next.stage8.loot_rng.sequences.len() == 2
+        for _ in 0..12u64 {
+            assert extra_rand_sample(mut first, key, 100000) == extra_rand_sample(mut next, key, 100000)
+        }
+        next.stage8.loot_rng.sequences.clear()
+        assert save_world_sequences(next, dir).is_ok()
+        let empty = ServerState.minimal(ServerConfig.default())
+        restore_world_sequences(mut empty, root)
+        assert empty.stage8.loot_rng.sequences.is_empty()
+    }
+}

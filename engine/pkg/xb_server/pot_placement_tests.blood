@@ -1,0 +1,136 @@
+namespace xb_server
+
+// Creative packets length-prefix each added component value. This exercises
+// the server's normal decoder, inventory stack, placement and block-entity hook.
+priv fn pot_test_equip(
+    mut srv: ServerState, cid: xb_net.ConnId, block: str, count: i32,
+) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let .Some(item) = new_item_stack_by_name(srv, block, 1) else { assert false; return }
+    let pot = block == "minecraft:decorated_pot"
+    let slot: i32 = if pot { 0 } else { 26 }
+    let .Ok(tag) = try xb_nbt.parse_snbt_compound("{slot:$slot,item:{id:'minecraft:apple',count:$count}}")
+        else { assert false; return }
+    let entries = xb_nbt.NbtList.new()
+    entries.push(.Compound(move tag))
+    item.components.put_list("minecraft:container", move entries)
+    if pot {
+        let .Ok(parts) = try xb_nbt.parse_snbt_compound("{front:{id:'minecraft:archer_pottery_sherd'}}")
+            else { assert false; return }
+        item.components.put_compound("minecraft:pot_decorations", move parts)
+    }
+    let wire = to_wire_item_stack(srv, item)
+    assert wire.added.len() == (if pot { 2u64 } else { 1u64 })
+    let w = xb_proto.PacketWriter.new()
+    w.write_varint(xb_proto.PLAY_SB_SET_CREATIVE_MODE_SLOT)
+    w.write_i16_be(36)
+    w.write_varint(wire.count)
+    w.write_varint(wire.item_id)
+    w.write_varint(wire.added.len().to_i32())
+    w.write_varint(0)
+    for field in wire.added {
+        w.write_varint(field.id)
+        w.write_varint(field.len.to_i32())
+        w.write_bytes(wire.payload.view_of()[field.offset..field.offset + field.len])
+    }
+    handle_frame(mut srv, cid, w.view_of())
+}
+
+priv fn pot_test_player(mut srv: ServerState, cid: xb_net.ConnId, name: str, n: u8, creative: bool) {
+    let .Some(s) = srv.sessions.remove(cid.raw) else { assert false; return }
+    s.vitals.gamemode = if creative { .Creative } else { .Survival }
+    if n == 0 {
+        xb_menu.clear_stack(mut s.inventory.slots[36])
+    } else {
+        let .Some(stack) = new_item_stack_by_name(srv, name, n) else { assert false; return }
+        s.inventory.slots[36] = move stack
+    }
+    srv.sessions.insert(cid.raw, move s)
+}
+
+priv fn pot_test_counts(srv: ServerState, cid: xb_net.ConnId, pos: xb_math.BlockPos, inside: u8, hand: u8) {
+    let .Some(.DecoratedPot(pot)) = srv.stage6.block_entities.get_view(pos) else { assert false; return }
+    assert pot.sherds[3] == "minecraft:archer_pottery_sherd"
+    assert item_name_by_id(srv, pot.item.item_id) == "minecraft:apple"
+    assert pot.item.count == inside
+    let .Some(player) = srv.sessions.get_view(cid.raw) else { assert false; return }
+    assert player.inventory.slots[36].count == hand
+}
+
+test "779 component-bearing chests and pots preserve contents, sherds and one-item transfers" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let .Some(grass) = data.blocks.default_state_id("minecraft:grass_block") else { assert false; return }
+        let cfg = ServerConfig.default()
+        cfg.spawn_protection = 0
+        let srv = ServerState.new_live(move cfg, xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+            let cid = xb_net.client_connect(hub, "127.0.0.1:45000")
+            let s = Session.new(cid, "loopback")
+            s.phase = .Play
+            s.loaded = true
+            s.name = "Builder"
+            s.x = 8.5
+            s.y = 65.0
+            s.z = 11.5
+            s.vitals.gamemode = .Creative
+            srv.sessions.insert(cid.raw, move s)
+            let _ = srv.play_conns.insert(cid.raw)
+            let pos = xb_math.BlockPos.new(8, 65, 8)
+            let owner = pos.chunk_pos()
+            let col = xb_world_core.ChunkColumn.empty(owner, -64, 24, 0)
+            let _ = col.set_block(8, 64, 8, grass)
+            let _ = col.set_block(7, 64, 8, grass)
+            srv.world.insert_chunk(move col)
+            srv.tickets.mark_loaded(owner, false)
+            pot_test_equip(mut srv, cid, "minecraft:chest", 3)
+            dust_click(mut srv, cid, 7, 64, 8)
+            let .Some(.Chest(chest)) = srv.stage6.block_entities.get_view(pos.offset(-1, 0, 0)) else { assert false; return }
+            assert chest.slots[26].count == 3 && xb_menu.is_empty(chest.slots[0])
+            assert item_name_by_id(srv, chest.slots[26].item_id) == "minecraft:apple"
+            pot_test_equip(mut srv, cid, "minecraft:decorated_pot", 62)
+            dust_click(mut srv, cid, 8, 64, 8)
+            pot_test_counts(srv, cid, pos, 62, 1)
+            assert flush_chunk_list_sync(mut srv, [owner]).is_ok()
+            pot_test_player(mut srv, cid, "minecraft:apple", 2, false)
+            dust_click(mut srv, cid, 8, 65, 8)
+            pot_test_counts(srv, cid, pos, 63, 1)
+            assert srv.tickets.phase_of(owner) == .LoadedDirty
+            pot_test_player(mut srv, cid, "minecraft:diamond", 2, false)
+            dust_click(mut srv, cid, 8, 65, 8)
+            pot_test_counts(srv, cid, pos, 63, 2)
+            pot_test_player(mut srv, cid, "", 0, false)
+            dust_click(mut srv, cid, 8, 65, 8)
+            pot_test_counts(srv, cid, pos, 63, 0)
+            pot_test_player(mut srv, cid, "minecraft:apple", 2, true)
+            dust_click(mut srv, cid, 8, 65, 8)
+            pot_test_counts(srv, cid, pos, 64, 2)
+            pot_test_player(mut srv, cid, "minecraft:apple", 2, false)
+            dust_click(mut srv, cid, 8, 65, 8)
+            pot_test_counts(srv, cid, pos, 64, 2)
+            let exported = stage6_export_chunk_block_entities(srv, owner, [])
+            assert exported.len() == 2
+            stage6_unload_chunk(mut srv, owner)
+            let leftovers = stage6_import_chunk_block_entities(mut srv, .Overworld, owner, exported.view_of())
+            assert leftovers.is_empty()
+            pot_test_counts(srv, cid, pos, 64, 2)
+            let entries = s6_chunk_block_entity_wires(srv, owner)
+            assert entries.len() == 2 && entries[1].type_id == s6_be_type_id_for_registry("minecraft:decorated_pot")
+            let .Ok(tag) = try xb_nbt.decode_network(entries[1].nbt_bytes.view_of()) else { assert false; return }
+            let .Some(item) = tag.get_compound("item") else { assert false; return }
+            assert item.get_str("id") == .Some("minecraft:apple") && item.get_int("count") == .Some(64)
+            let .Some(parts) = tag.get_compound("sherds") else { assert false; return }
+            for key in ["back", "left", "right", "front"] {
+                let .Some(side) = parts.get_compound(key) else { assert false; return }
+                let expected = if key == "front" { "minecraft:archer_pottery_sherd" } else { "minecraft:brick" }
+                assert side.get_str("id") == .Some(expected)
+            }
+            let frames = drain_s2c(hub, cid)
+            assert s5_count_pkt(frames.view_of(), xb_proto.PLAY_CB_BLOCK_CHANGED_ACK) == 7
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}

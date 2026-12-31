@@ -1,0 +1,149 @@
+namespace xb_world_sim
+
+// Independently observed row widths from the 779 stream tests. Check
+// membership for every cell, including the corners excluded at radius 4+.
+priv fn observed_rows(radius: u8, widths: [i32]) {
+    let center = xb_math.ChunkPos.new(-19, 23)
+    let st = ChunkStreamer.new()
+    let entered: Vec<xb_math.ChunkPos> = []
+    st.add_player(1, center, radius, mut entered)
+    let seen = Set.new<i64>()
+    for p in entered { assert seen.insert(p.pack_long()) }
+    assert st.peek_pending_send(1) == .Some(center)
+    assert widths.len() == radius.to_u64() + 2
+    let extent = radius.to_i32() + 2
+    let count: u64 = 0
+    for z in (-extent)..=extent {
+        let row = z.abs().to_u64()
+        let width = if row < widths.len() { widths[row] } else { 0 }
+        for x in (-extent)..=extent {
+            let pos = xb_math.ChunkPos.new(center.x + x, center.z + z)
+            let expected = 2 * x.abs() < width
+            assert seen.contains(pos.pack_long()) == expected
+            assert stream_contains(center, radius, pos) == expected
+            if expected { count += 1 }
+        }
+    }
+    assert entered.len() == count
+}
+
+test "view rows match protocol 779 for every distance from two through sixteen" {
+    observed_rows(2, [7, 7, 7, 7])
+    observed_rows(3, [9, 9, 9, 9, 9])
+    observed_rows(4, [11, 11, 11, 11, 11, 9])
+    observed_rows(5, [13, 13, 13, 13, 13, 11, 9])
+    observed_rows(6, [15, 15, 15, 15, 15, 15, 13, 11])
+    observed_rows(7, [17, 17, 17, 17, 17, 17, 15, 13, 11])
+    observed_rows(8, [19, 19, 19, 19, 19, 19, 17, 17, 15, 11])
+    observed_rows(9, [21, 21, 21, 21, 21, 21, 21, 19, 17, 15, 13])
+    observed_rows(10, [23, 23, 23, 23, 23, 23, 23, 21, 19, 19, 15, 13])
+    observed_rows(11, [25, 25, 25, 25, 25, 25, 25, 23, 23, 21, 19, 17, 13])
+    observed_rows(12, [27, 27, 27, 27, 27, 27, 27, 25, 25, 23, 21, 19, 17, 13])
+    observed_rows(13, [29, 29, 29, 29, 29, 29, 29, 27, 27, 25, 25, 23, 21, 17, 13])
+    observed_rows(14, [31, 31, 31, 31, 31, 31, 31, 31, 29, 29, 27, 25, 23, 21, 19, 15])
+    observed_rows(15, [33, 33, 33, 33, 33, 33, 33, 33, 31, 31, 29, 27, 27, 25, 21, 19, 15])
+    observed_rows(16, [35, 35, 35, 35, 35, 35, 35, 35, 33, 33, 31, 31, 29, 27, 25, 23, 19, 15])
+}
+
+test "deferred clean unloads recheck tickets and new edits on the next tick" {
+    let mgr = ChunkTicketManager.new()
+    let dirty: Vec<xb_math.ChunkPos> = []
+    let ready: Vec<xb_math.ChunkPos> = []
+    for i in 0i32..12 { mgr.mark_loaded(xb_math.ChunkPos.new(i, -2), false) }
+    mgr.tick_unload_candidates(1, 0, mut dirty, mut ready)
+    assert ready.len() == 12
+    for i in 0..8 { assert mgr.complete_unload(ready[i]) }
+    let held = ready[8]
+    let edited = ready[9]
+    let _ = mgr.add_ticket(held, .PlayerView, .None)
+    mgr.mark_dirty(edited)
+    ready.clear()
+    mgr.tick_unload_candidates(2, 0, mut dirty, mut ready)
+    assert ready.len() == 2 && dirty.len() == 1 && dirty[0] == edited
+    assert !mgr.complete_unload(held) && !mgr.complete_unload(edited)
+    for p in ready { assert mgr.complete_unload(p) }
+    assert mgr.loaded_count() == 2
+}
+
+priv fn check_window_tickets(st: ChunkStreamer, mgr: ChunkTicketManager, expected: u64) {
+    let .Some(viewer) = st.get_player_view(1) else { assert false; return }
+    let seen = Set.new<i64>()
+    for key in viewer.loaded.items_view() {
+        let p = xb_math.ChunkPos.unpack_long(key)
+        assert stream_contains(viewer.center, viewer.view_distance, p)
+        assert seen.insert(key)
+        assert mgr.ticket_count(p) == 1u64
+    }
+    for p in viewer.pending_send {
+        assert stream_contains(viewer.center, viewer.view_distance, p)
+        assert seen.insert(p.pack_long())
+        assert mgr.ticket_count(p) == 1u64
+    }
+    assert seen.len() == expected && mgr.total_tickets() == expected
+}
+
+priv fn exchange_tickets(mut mgr: ChunkTicketManager, mut entered: Vec<xb_math.ChunkPos>,
+    mut sent: Vec<xb_math.ChunkPos>, mut pending: Vec<xb_math.ChunkPos>) {
+    for p in sent { assert mgr.remove_ticket(p, .PlayerView) }
+    for p in pending { assert mgr.remove_ticket(p, .PlayerView) }
+    for p in entered { let _ = mgr.add_ticket(p, .PlayerView, .None) }
+    entered.clear()
+    sent.clear()
+    pending.clear()
+}
+
+test "partial delivery and radius changes retain overlap, release stale tickets and reschedule center first" {
+    let st = ChunkStreamer.new()
+    let mgr = ChunkTicketManager.new()
+    let origin = xb_math.ChunkPos.new(0, 0)
+    let entered: Vec<xb_math.ChunkPos> = []
+    let loaded: Vec<xb_math.ChunkPos> = []
+    let pending: Vec<xb_math.ChunkPos> = []
+    let batch: Vec<xb_math.ChunkPos> = []
+    st.add_player(1, origin, 4, mut entered)
+    exchange_tickets(mut mgr, mut entered, mut loaded, mut pending)
+    st.pop_send_batch(1, 9, mut batch)
+    assert batch[0] == origin
+    let far = xb_math.ChunkPos.new(-500, -500)
+    st.restore_loaded_keys(1, [xb_math.ChunkPos.new(4, 4).pack_long(),
+        xb_math.ChunkPos.new(-4, 0).pack_long(), far.pack_long()])
+    assert !st.has_chunk_loaded(1, far)
+    check_window_tickets(st, mgr, 117)
+    assert st.update_player_window_split(1, origin, .Some(2), mut entered, mut loaded, mut pending)
+    assert entered.is_empty() && loaded.len() == 2 && pending.len() == 66
+    exchange_tickets(mut mgr, mut entered, mut loaded, mut pending)
+    check_window_tickets(st, mgr, 49)
+    assert st.pending_send_len(1) == 40
+    assert !st.update_player_window_split(1, origin, .Some(2), mut entered, mut loaded, mut pending)
+    let step = xb_math.ChunkPos.new(-1, 1)
+    assert st.update_player_center_split(1, step, mut entered, mut loaded, mut pending)
+    assert entered.len() == 13 && loaded.is_empty() && pending.len() == 13
+    exchange_tickets(mut mgr, mut entered, mut loaded, mut pending)
+    check_window_tickets(st, mgr, 49)
+    assert st.update_player_window_split(1, step, .Some(4), mut entered, mut loaded, mut pending)
+    assert entered.len() == 68 && loaded.is_empty() && pending.is_empty()
+    exchange_tickets(mut mgr, mut entered, mut loaded, mut pending)
+    check_window_tickets(st, mgr, 117)
+    assert st.update_player_window_split(1, far, .Some(2), mut entered, mut loaded, mut pending)
+    assert entered.len() == 49 && loaded.len() == 9 && pending.len() == 108
+    exchange_tickets(mut mgr, mut entered, mut loaded, mut pending)
+    assert st.peek_pending_send(1) == .Some(far)
+    check_window_tickets(st, mgr, 49)
+    st.remove_player(1, mut pending)
+    exchange_tickets(mut mgr, mut entered, mut loaded, mut pending)
+    assert mgr.total_tickets() == 0 && st.player_count() == 0
+}
+
+test "view predicate clips extremes and the maximum configured radius keeps its outer strip" {
+    let center = xb_math.ChunkPos.new(std.i32.MIN, std.i32.MAX)
+    assert !stream_contains(center, 16, xb_math.ChunkPos.new(std.i32.MAX, std.i32.MIN))
+    let st = ChunkStreamer.new()
+    let entered: Vec<xb_math.ChunkPos> = []
+    st.add_player(1, center, 2, mut entered)
+    assert entered.len() == 16 && entered[0] == center
+    for p in entered { assert stream_contains(center, 2, p) }
+    let zero = xb_math.ChunkPos.new(0, 0)
+    assert stream_contains(zero, 16, xb_math.ChunkPos.new(-17, 0))
+    assert !stream_contains(zero, 16, xb_math.ChunkPos.new(18, 0))
+    assert !stream_contains(zero, 16, xb_math.ChunkPos.new(17, 17))
+}

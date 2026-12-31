@@ -1,0 +1,73 @@
+/// Each stronghold has a fixed unsnapped origin and an independent biome
+/// search. Only resolve nearby origins. Cache the plan per world, so ring
+/// initialization does not require hundreds of thousands of climate queries.
+namespace xb_worldgen
+
+priv struct StrongholdRings {
+    queries: Vec<RingQuery> = [],
+    lo: u64 = 0,
+    hi: u64 = 0,
+    step: i32 = 0,
+}
+
+priv fn stronghold_rings(
+    pack: StructureDataPack, dim: DimensionKind, seed: i64,
+) -> StrongholdRings {
+    if dim != .Overworld { return StrongholdRings {} }
+    let .Some(group) = pack.get_structure_set("minecraft:strongholds") else { return StrongholdRings {} }
+    let .ConcentricRings(cr) = group.placement else { return StrongholdRings {} }
+    if cr.count != 128 || cr.distance != 32 || cr.spread != 3 { return StrongholdRings {} }
+    let (lo,hi) = st_build_biome_mask(cr.preferred_biomes)
+    let step = 0i32
+    for entry in pack.structures {
+        if entry.step == "surface_structures" && entry.id < "minecraft:stronghold" { step += 1 }
+    }
+    StrongholdRings { queries: ring_queries(cr,seed), lo, hi, step }
+}
+
+priv fn stronghold_origin(
+    data: VanillaPipelineData, q: RingQuery, lo: u64, hi: u64,
+) -> xb_math.ChunkPos {
+    let source = data.biome_source.clone()
+    resolve_ring(q,lo,hi,|x:i32,y:i32,z:i32| -> u32 {
+        let target = data.rs.sample_climate_quarts(x,y,z)
+        biome_id_from_name(source.get_noise_biome_name_target(target))
+    })
+}
+
+priv fn sh_crop(
+    plan: StrongholdPlan, cx: i32, cz: i32, margin: i32, mut parts: Vec<StrongholdPiece>,
+) {
+    if (plan.pos.x-cx).abs() > 8 || (plan.pos.z-cz).abs() > 8 ||
+       !plan.bounds.is_close_to_chunk(cx,cz,margin) { return }
+    for p in plan.parts {
+        if p.box.is_close_to_chunk(cx,cz,margin) { parts.push(p) }
+    }
+}
+
+priv fn stronghold_near(
+    data: VanillaPipelineData, cache: view std.sync.Mutex<TerrainMemo>,
+    cx: i32, cz: i32, margin: i32,
+) -> Vec<StrongholdPiece> {
+    let parts: Vec<StrongholdPiece> = []
+    // The horizontal biome search can shift the start seven chunks.
+    // Structure references cover at most eight more in either direction.
+    for query in data.rings.queries {
+        if (query.pos.x-cx).abs() > 15 || (query.pos.z-cz).abs() > 15 { continue }
+        let key = query.pos.pack_long()
+        let hit = cache.with { mut m =>
+            if m.strongholds.get_view(key) is .Some(plan) {
+                sh_crop(plan,cx,cz,margin,mut parts)
+                true
+            } else { false }
+        }
+        if hit { continue }
+        let pos = stronghold_origin(data,query,data.rings.lo,data.rings.hi)
+        let plan = stronghold_plan(data.structure_state.level_seed,pos,data.rs.min_y,data.rs.sea_level)
+        sh_crop(plan,cx,cz,margin,mut parts)
+        cache.with { mut m =>
+            if !m.strongholds.contains(key) { m.strongholds.insert(key, plan.clone()) }
+        }
+    }
+    parts
+}

@@ -1,0 +1,106 @@
+/// The wire and save palettes in 26.4.1 can differ within a single quart.
+namespace xb_server
+
+priv fn current_biome(world: xb_world_core.WorldMap, p: xb_math.BlockPos) -> u32 {
+    let .Some(col) = world.get_chunk_view(p.chunk_pos()) else { return 0 }
+    let .Some(si) = col.section_index(p.y) else { return 0 }
+    let i = ((p.y & 15) << 8) | ((p.z & 15) << 4) | (p.x & 15)
+    col.sections[si].biomes.get_cell(i.to_u64())
+}
+
+// Decode and repack each affected section once, even for dense fills.
+priv fn fill_biome_cells(
+    mut col: xb_world_core.ChunkColumn, lo: xb_math.BlockPos, hi: xb_math.BlockPos,
+    target: u32, allowed: [u32],
+) -> u64 {
+    let x0 = col.pos.x << 4
+    let z0 = col.pos.z << 4
+    let low_x = std.num.max(lo.x, x0) - x0
+    let low_z = std.num.max(lo.z, z0) - z0
+    let high_x = std.num.min(hi.x - x0, 15)
+    let high_z = std.num.min(hi.z - z0, 15)
+    if low_x > high_x || low_z > high_z { return 0 }
+    let changed = 0u64
+    for si in 0..col.sections.len() {
+        let y0 = col.min_y + si.to_i32() * 16
+        if hi.y < y0 || lo.y > y0 + 15 { continue }
+        let low = std.num.max(lo.y, y0) - y0
+        let high = std.num.min(hi.y, y0 + 15) - y0
+        let count = changed
+        let cells: [u32; 4096] = [0u32; 4096]
+        for i in 0..4096u64 { cells[i] = col.sections[si].biomes.get_cell(i) }
+        for y in low..=high {
+            for z in low_z..=high_z {
+                for x in low_x..=high_x {
+                    let i = ((y << 8) | (z << 4) | x).to_u64()
+                    let before = cells[i]
+                    if before == target { continue }
+                    let pass = allowed.is_empty()
+                    for accepted in allowed {
+                        if before == accepted { pass = true; break }
+                    }
+                    if !pass { continue }
+                    cells[i] = target
+                    changed += 1
+                }
+            }
+        }
+        if changed != count {
+            col.sections[si].biomes = xb_world_core.BiomePalette.from_cells(cells)
+            col.dirty = true
+        }
+    }
+    changed
+}
+
+priv fn fill_visible_biomes(
+    mut srv: ServerState, lo: xb_math.BlockPos, hi: xb_math.BlockPos, target: u32, allowed: [u32],
+) -> Option<u64> needs { xb_net.NetTransport } {
+    // Validate the whole box before the first edit. A command must not
+    // force synchronous generation or partly mutate an unloaded area.
+    for cz in (lo.z >> 4)..=(hi.z >> 4) {
+        for cx in (lo.x >> 4)..=(hi.x >> 4) {
+            if !srv.world.contains_chunk(xb_math.ChunkPos.new(cx, cz)) { return .None }
+        }
+    }
+    let changes: Vec<xb_math.ChunkPos> = []
+    let count = 0u64
+    for cz in (lo.z >> 4)..=(hi.z >> 4) {
+        for cx in (lo.x >> 4)..=(hi.x >> 4) {
+            let cp = xb_math.ChunkPos.new(cx, cz)
+            let .Some(col) = srv.world.chunks.remove(cp.pack_long()) else { continue }
+            let n = fill_biome_cells(mut col, lo, hi, target, allowed)
+            srv.world.insert_chunk(move col)
+            if n != 0 {
+                changes.push(cp)
+                count += n
+                stage6_mark_chunk_dirty(mut srv, cp)
+            }
+        }
+    }
+    if changes.is_empty() { return .Some(0) }
+    let players = snapshot_play_conns(srv)
+    for id in players {
+        let visible: Vec<xb_math.ChunkPos> = []
+        let viewers: Vec<u64> = []
+        for pos in changes {
+            viewers.clear()
+            active_block_viewers(srv, pos, mut viewers)
+            if viewers.contains(id) { visible.push(pos) }
+        }
+        if visible.is_empty() { continue }
+        srv.writer.clear()
+        srv.writer.write_varint(visible.len().to_i32())
+        let buf = std.bytes.Bytes.new()
+        for pos in visible {
+            srv.writer.write_i64_be(pos.pack_long())
+            buf.clear()
+            if srv.world.get_chunk_view(pos) is .Some(col) {
+                for section in col.sections { section.biomes.encode_wire(mut buf) }
+            }
+            srv.writer.write_byte_array(buf.view_of())
+        }
+        let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: id }, xb_proto.PLAY_CB_CHUNKS_BIOMES)
+    }
+    .Some(count)
+}

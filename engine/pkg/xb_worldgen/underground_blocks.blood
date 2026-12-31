@@ -1,0 +1,169 @@
+/// A worker keeps only the intersecting rows for ordinary pieces.
+/// Archaeology shuffles the complete template before chunk clipping.
+namespace xb_worldgen
+
+priv struct UndergroundWork {
+    location: u32 = 0,
+    step: i32,
+    index: i32,
+    slices: Vec<VillageSlice> = [],
+    labels: Vec<str>,
+    protected_tag: u32,
+    waterlog: bool,
+}
+
+priv fn underground_archaeology(
+    seed: i64, piece: VillagePiece, mut pixels: Vec<VillagePixel>, tags: BlockTagTable,
+    opts: [i32], gravel: u32,
+) {
+    if gravel == 0 || (opts[2] == 0 && opts[3] == 0) { return }
+    let .Some(eligible) = tags.find_tag("minecraft:trail_ruins_replaceable") else { return }
+    let source = xb_rng.LegacyRandom.new(seed)
+    let p = piece.origin
+    let rng = xb_rng.WorldgenRandom.new(source.fork_positional().at(p.x, p.y, p.z))
+    let order = bast_order(mut rng, pixels.len())
+    for role in 2u64..4u64 {
+        let remaining = opts[role]
+        if remaining == 0 { continue }
+        for i in order {
+            if !tags.contains_id(eligible, pixels[i].state) { continue }
+            pixels[i].state = gravel
+            pixels[i].brush = role.to_u8()
+            remaining -= 1
+            if remaining == 0 { break }
+        }
+    }
+}
+
+priv fn underground_slices(
+    data: VanillaPipelineData, mut scratch: VanillaChunkScratch, cache: view std.sync.Mutex<TerrainMemo>,
+    cx: i32, cz: i32,
+) -> Vec<UndergroundWork> {
+    let works: Vec<UndergroundWork> = []
+    if data.underground.variants.is_empty() { return works }
+    let plans: Vec<VillagePlan> = []
+    underground_near(data, mut scratch, cache, cx, cz, 0, mut plans)
+    if plans.is_empty() { return works }
+    let lib = data.underground
+    let tags = data.feature_pack.tags
+    let rot_tag = tags.find_tag("minecraft:ancient_city_replaceable") ?? 0xffffffffu32
+    let protect = tags.find_tag("minecraft:features_cannot_replace") ?? 0xffffffffu32
+    let gravel = data.resolver.resolve("minecraft:suspicious_gravel")
+    let ox = cx*16
+    let oz = cz*16
+    for plan in plans {
+        let spec = lib.variants[plan.variant]
+        let waterlog = match data.structure_pack.get_structure(spec.id) {
+            .Some(def) => def.liquid_settings == .ApplyWaterlogging,
+            .None => true,
+        }
+        let work = UndergroundWork {
+            waterlog,
+            location: match spec.id {
+                "minecraft:trial_chambers" => xb_world_core.FOUND_TRIAL,
+                "minecraft:ancient_city" => xb_world_core.FOUND_ANCIENT_CITY,
+                _ => 0u32,
+            },
+            index: spec.step_index, step: spec.step, labels: lib.labels.clone(),
+            protected_tag: if spec.adaptation == .Bury { 0xffffffffu32 } else { protect },
+        }
+        for part in plan.parts {
+            if !part.box.is_close_to_chunk(cx, cz, 0) { continue }
+            let slice = VillageSlice { piece: part }
+            let name = lib.shapes[part.id].name
+            if name.starts_with("minecraft:") {
+                slice.feature = data.feature_pack.placed_id_to_idx.get_cloned(name)
+                work.slices.push(move slice)
+                continue
+            }
+            let opts = lib.options[part.rules]
+            let capped = opts[2] > 0 || opts[3] > 0
+            let pixels: Vec<VillagePixel> = []
+            if capped {
+                // Every trail element fits in a 16-wide local window.
+                village_clip(lib, part, part.box.min_x, part.box.min_z, mut pixels)
+            } else { village_clip(lib, part, ox, oz, mut pixels) }
+            let turn = part.rot.to_index().to_u64()
+            let rules = lib.processors[part.rules]
+            if !rules.is_empty() {
+                for i in 0..pixels.len() {
+                    pixels[i].state = village_rule(rules.view_of(), pixels[i], -1, turn)
+                }
+            }
+            if capped {
+                underground_archaeology(data.structure_state.level_seed, part, mut pixels, tags, opts.view_of(), gravel)
+            }
+            if !capped && opts[0] == -1 {
+                slice.cells = move pixels
+            } else {
+                for cell in pixels {
+                    let p = cell.at
+                    if p.x >> 4 != cx || p.z >> 4 != cz { continue }
+                    if opts[0] != -1 && tags.contains_id(rot_tag, cell.raw.to_u32()) {
+                        let random = xb_rng.LegacyRandom.new(xb_rng.block_seed(p.x, p.y, p.z))
+                        if random.next_float() > std.f32.from_bits(opts[0].cast_unsigned()) { continue }
+                    }
+                    slice.cells.push(cell)
+                }
+            }
+            work.slices.push(move slice)
+        }
+        works.push(move work)
+    }
+    works
+}
+
+// Template data can contain a loot table reference in the configuration
+// of a vault. Only the placed container type determines a seed draw,
+// including draws for empty barrels, hoppers and decorated pots.
+priv fn underground_loot_draw(ranges: [(u32, u32)], state: u32) -> bool {
+    for (first, last) in ranges {
+        if state >= first && state <= last { return true }
+    }
+    false
+}
+
+priv fn draw_underground(
+    mut r: Region3x3, pack: FeatureDataPack, work: UndergroundWork, decoration: i64, seed: i64,
+) {
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(0))
+    rng.set_feature_seed(decoration, work.index, work.step)
+    for slice in work.slices {
+        mark_location_piece(mut r,work.location,slice.piece.box)
+        if slice.feature is .Some(id) {
+            let _ = execute_placed_feature(pack, id, mut r, slice.piece.origin, mut rng, seed, false, 0)
+            continue
+        }
+        let dry: Vec<ScatterPixel> = []
+        let sources: Vec<i64> = []
+        for cell in slice.cells {
+            let p = cell.at
+            let original = sc_read(r,p)
+            if work.protected_tag != 0xffffffffu32 &&
+                pack.tags.contains_id(work.protected_tag, original) { continue }
+            let state = cell.state
+            if work.waterlog && state.to_u64() < pack.scattered.wet.len() {
+                if scatter_wet(r,state) { sources.push(p.pack_long()) }
+                let wet = pack.scattered.wet[state.to_u64()]
+                if wet != state {
+                    if scatter_wet(r, original) { state = wet }
+                    else { dry.push(ScatterPixel { p, state, label: 0, filled: wet }) }
+                }
+            }
+            let _ = r.set_block(p.x, p.y, p.z, state)
+            if cell.brush != 0 {
+                let table = if cell.brush == 2 { "minecraft:archaeology/trail_ruins_common" }
+                    else { "minecraft:archaeology/trail_ruins_rare" }
+                let local = xb_rng.LegacyRandom.new(xb_rng.block_seed(p.x, p.y, p.z))
+                r.dungeon_markers.push(.Loot(p, state, local.next_long(), table.clone()))
+            } else if cell.label != 0 {
+                let record = work.labels[cell.label]
+                let value = if underground_loot_draw(pack.loot_containers.view_of(), cell.state) {
+                    rng.next_long()
+                } else { 0i64 }
+                r.dungeon_markers.push(.Template(p, state, value, record.clone()))
+            }
+        }
+        if !dry.is_empty() { fill_neighbor_water(mut r,dry.view_of(),false,sources.view_of()) }
+    }
+}

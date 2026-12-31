@@ -1,0 +1,81 @@
+namespace xb_worldgen
+
+priv fn chamber_state(r: BlockStateResolver, profile: i32, x: i32, y: i32, z: i32) -> u32 {
+    let floor = if profile == 4 { 27 } else if profile == 5 { 18 + (x & 7) } else { 20 }
+    let roof = if profile == 5 { 33 + (z & 7) } else { 36 }
+    if y <= floor || y >= roof {
+        if profile == 2 && y >= roof { r.blocks.dirt } else { r.blocks.stone }
+    } else if (profile == 3 && y < 32) || (profile == 1 && y < 24) {
+        r.blocks.water
+    } else { r.blocks.air }
+}
+
+@overflow(wrap)
+priv fn drip_digest(r: Region3x3, profile: i32) -> u64 {
+    let hash = 14695981039346656037u64
+    for i in 0..23u64 {
+        for j in 0..23u64 {
+            let x = r.center_cx * 16 + i.to_i32() - 11
+            let z = r.center_cz * 16 + j.to_i32() - 11
+            for y in 0..68u64 {
+                let state = r.get_block(x, y.to_i32(), z)
+                if state == chamber_state(r.resolver, profile, x, y.to_i32(), z) { continue }
+                hash = (hash ^ (i + 23 * j + 529 * y)) * 1099511628211u64
+                hash = (hash ^ state.to_u64()) * 1099511628211u64
+            }
+        }
+    }
+    hash
+}
+
+test "dripstone clusters and single spikes retain wetness, taper and substrate rules" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = std.sys.Env.var("XBEICHEN_VANILLA_DATA") ?? "vanilla-data"
+        if !std.sys.Fs.exists(std.path.join(root, "worldgen/worldgen/biome"))? { return }
+        let .Ok(blocks) = try xb_data.BlockRegistry.load(root) else { assert false; return }
+        let resolver = BlockStateResolver.from_registry(move blocks)
+        let names = xb_worldgen_noise.BiomeSource264.overworld().climate_biomes()
+        let .Ok(pack) = try FeatureDataPack.load_for_biomes(root, resolver, names.view_of()) else { assert false; return }
+        let cases: [(i64, i32, i32, i32, i32, i32, u64); 18] = [
+            (0, 0, 0, 0, 8, 676, 4244228852277082092u64),
+            (0, 0, 0, 1, 8, 676, 439528840434906016u64),
+            (0, 0, 0, 3, 8, 676, 16586040100199542341u64),
+            (0, 0, 0, 4, 8, 683, 14311630875151143662u64),
+            (0, 0, 0, 5, 8, 676, 16524643507880666748u64),
+            (0, 0, 0, 0, 9, 16, 12659419186321268840u64),
+            (0, 0, 0, 1, 9, 16, 13477545222234063505u64),
+            (0, 0, 0, 2, 9, 16, 12659419186321268840u64),
+            (34, 6, -8, 0, 8, 424, 12166403804810449839u64),
+            (34, 6, -8, 5, 8, 430, 15994392291497651756u64),
+            (34, 6, -8, 1, 9, 14, 2869945492178321199u64),
+            (34, 10, -8, 4, 9, 21, 10500070415675888960u64),
+            (34, -1, 2, 3, 8, 1294, 391226878583775411u64),
+            (-7394, 1154, -217, 4, 8, 1683, 6542452613593414809u64),
+            (-247895, -212, -537, 4, 8, 494, 7944676913252713610u64),
+            (-247895, -212, -537, 5, 9, 14, 15695892857116384092u64),
+            (4444, 13, -14, 3, 8, 658, 3908670726838150705u64),
+            (4444, 13, -14, 5, 9, 15, 5308503257975546929u64),
+        ]
+        for (seed, cx, cz, profile, index, draws, expected) in cases {
+            let r = Region3x3.empty(cx, cz, .Overworld, BIOME_DRIPSTONE_CAVES, move resolver.without_registry())
+            for i in (-11i32)..12i32 {
+                for j in (-11i32)..12i32 {
+                    let x = cx * 16 + i
+                    let z = cz * 16 + j
+                    for y in 0..68i32 {
+                        let state = chamber_state(resolver, profile, x, y, z)
+                        if state != resolver.blocks.air { let _ = r.set_block(x, y, z, state) }
+                    }
+                }
+            }
+            let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(0))
+            let decoration = rng.set_decoration_seed(seed, cx * 16, cz * 16)
+            rng.set_feature_seed(decoration, index, 7)
+            let f = pack.step_features[7][index.to_u64()]
+            let origin = xb_math.BlockPos.new(cx * 16, 30, cz * 16)
+            let _ = execute_configured_feature(pack, pack.placed[f.to_u64()].feature_idx, mut r, origin, mut rng, seed, 0)
+            assert rng.count == draws
+            assert drip_digest(r, profile) == expected
+        }
+    }
+}

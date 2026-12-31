@@ -1,0 +1,217 @@
+priv fn meadow(mut w: World, home: ChunkPos) {
+    let cells = Vec.filled<u8>(CHUNK_CELLS, AIR)
+    let base = local_cell(0, 64, 0)
+    for i in 0..256 { cells[base + i] = GRASS_BLOCK }
+    let col = Column {
+        pos: home, data: Landscape { cells: move cells, biomes: Vec.filled<u8>(BIOME_CELLS, MEADOW) },
+        frame_bytes: std.bytes.Bytes.new(), correction: std.bytes.Bytes.new(),
+        faces: LightFaces {}, changes: Map.new(),
+    }
+    w.chunks.insert(home, move col)
+}
+
+test "natural candidates require delivery, grass, separation and a home" {
+    let w = entity_world()
+    let peers: Vec<Peer> = [entity_peer(1), entity_peer(2)]
+    let home = ChunkPos { x: 6, z: 3 }
+    let .Some(site) = candidate(w.meta.seed, home) else { assert false; return }
+    assert site.kind == .Sheep && site.x == 102 && site.z == 57
+    meadow(mut w, home)
+    w.age = 30
+    peers[0].view.center = ChunkPos { x: 5, z: 5 }
+    tick_entities(mut w, mut peers)
+    assert w.entities.animals.is_empty()
+    let _ = peers[0].view.seen.insert(home)
+    peers[0].pose = Pose { x: 103.0, z: 57.0 }
+    tick_entities(mut w, mut peers)
+    assert w.entities.animals.is_empty()
+    peers[0].pose = Pose { x: 80.0, z: 80.0 }
+    let floor = Block { x: site.x, y: 64, z: site.z }
+    assert set_block(mut w, floor, STONE.to_u16())
+    tick_entities(mut w, mut peers)
+    assert w.entities.animals.is_empty()
+    assert set_block(mut w, floor, GRASS_BLOCK.to_u16())
+    tick_entities(mut w, mut peers)
+    assert w.entities.animals.len() == 1
+    let id = w.entities.animals[0].body.id
+    let start = w.entities.animals[0].body.pose
+    assert peers[0].visible.contains(id) && !peers[1].visible.contains(id)
+    let _ = peers[1].view.seen.insert(home)
+    for age in 31..=65 {
+        w.age = age
+        tick_entities(mut w, mut peers)
+    }
+    assert w.entities.animals.len() == 1 && peers[1].visible.contains(id)
+    let finish = w.entities.animals[0].body.pose
+    assert finish.y == 65.0 && finish.ground
+    assert (start.x - finish.x).abs() + (start.z - finish.z).abs() > 0.5
+    let _ = peers[0].view.seen.remove(home)
+    tick_entities(mut w, mut peers)
+    assert !peers[0].visible.contains(id) && peers[1].visible.contains(id)
+    let _ = w.chunks.remove(home)
+    tick_entities(mut w, mut peers)
+    assert w.entities.animals.is_empty() && !peers[1].visible.contains(id)
+}
+
+test "one-block steps are passable, cliffs and tall walls turn the walker" {
+    let w = entity_world()
+    let site = Candidate { kind: .Cow, x: 4, z: 4, salt: 12 }
+    assert spawn_animal(mut w, site, .Some(Summoner { uuid: std.Uuid.nil() }))
+    let .Ok(mutant) = try w.entities.animals.pop() else { assert false; return }
+    let a = move mutant
+    let spec = entity_spec(.Cow)
+    a.body.vx = 0.09
+    assert set_block(mut w, Block { x: 5, y: 65, z: 4 }, 1)
+    walk(mut a, w, spec)
+    assert move_body(mut a.body, w, spec)
+    assert a.body.pose.ground && a.body.pose.y == 66.0
+    a.body.pose = a.anchor
+    a.body.vx = 0.09
+    assert set_block(mut w, Block { x: 5, y: 66, z: 4 }, 1)
+    walk(mut a, w, spec)
+    assert a.body.vx == 0.0 && a.body.pose.y == 65.0
+    a.body.vx = -0.09
+    a.body.pose.x = 4.05
+    assert set_block(mut w, Block { x: 3, y: 64, z: 4 }, 0)
+    walk(mut a, w, spec)
+    assert a.body.vx == 0.0
+}
+
+test "manual summons respect a per-profile limit and sleep without observers" {
+    let w = entity_world()
+    let peers: Vec<Peer> = [entity_peer(19)]
+    peers[0].pose = Pose { x: 8.5, z: 8.5 }
+    for text in ["summon sheep", "summon cow", "summon pig", "summon chicken", "summon cow"] {
+        assert entity_command(mut w, mut peers[0], text)
+    }
+    tick_entities(mut w, mut peers)
+    assert w.entities.animals.len() == 4 && peers[0].visible.len() == 4
+    let _ = peers[0].view.seen.remove(ORIGIN)
+    tick_entities(mut w, mut peers)
+    assert w.entities.animals.len() == 4 && peers[0].visible.is_empty()
+    let pos = w.entities.animals[0].body.pose
+    let id = w.entities.animals[0].body.id
+    w.age += 100
+    tick_entities(mut w, mut peers)
+    assert w.entities.animals[0].body.pose.x == pos.x && w.entities.animals[0].body.pose.z == pos.z
+    let returning = entity_peer(21)
+    returning.pose = Pose { x: 2.5, z: 2.5 }
+    peers[0] = move returning
+    assert entity_command(mut w, mut peers[0], "summon pig")
+    tick_entities(mut w, mut peers)
+    assert w.entities.animals.len() == 4 && peers[0].visible.len() == 4
+    assert peers[0].visible.contains(id)
+    peers[0].uuid = std.Uuid { hi: 2, lo: 1 }
+    assert entity_command(mut w, mut peers[0], "summon pig")
+    assert w.entities.animals.len() == 5
+}
+
+test "a blocked cow finds a dry route around a wall and reaches the other side" {
+    let w = entity_world()
+    let peers: Vec<Peer> = [entity_peer(2)]
+    let c = Candidate { kind: .Cow, x: 4, z: 4, salt: 9 }
+    assert spawn_animal(mut w, c, .Some(summon_profile(peers[0])))
+    for y in [65i32, 66] {
+        assert set_block(mut w, Block { x: 5, y, z: 4 }, 1)
+    }
+    assert set_block(mut w, Block { x: 5, y: 64, z: 3 }, WATER.to_u16())
+    w.entities.animals[0].body.pose.yaw = -90.0
+    w.entities.animals[0].target = Pose { x: 6.5, z: 4.5 }
+    w.entities.animals[0].decision = 100
+    let around = false
+    let reached = false
+    for age in 1..=119 {
+        w.age = age
+        tick_entities(mut w, mut peers)
+        let e: view Body = w.entities.animals[0].body
+        assert e.pose.ground && e.pose.y == 65.0
+        assert !intersects(e.pose, entity_spec(.Cow), w, true)
+        if e.pose.z > 5.4 && e.pose.x > 5.4 { around = true }
+        if (e.pose.x - 6.5).abs() < 0.1 && (e.pose.z - 4.5).abs() < 0.1 { reached = true; break }
+    }
+    assert around && reached
+}
+
+test "path probes reject missing, wet, unsupported and low-clearance cells" {
+    let w = entity_world()
+    let at = Block { x: 2, y: 65, z: 3 }
+    assert route_step(w, at, true, false) == .Some(at)
+    assert route_step(w, at, true, true).is_none()
+    assert route_step(w, Block { x: -1, y: 65, z: 3 }, true, false).is_none()
+    assert w.chunks.len() == 1 && w.loading.is_empty()
+    assert set_block(mut w, at, 1)
+    assert route_step(w, at, true, false) == .Some(offset(at, 1))
+    assert set_block(mut w, offset(offset(at, 1), 1), 1)
+    assert route_step(w, at, true, false).is_none()
+    assert route_step(w, at, false, false).is_some()
+    assert set_block(mut w, at, LAVA.to_u16())
+    assert route_step(w, at, false, false).is_none()
+    assert set_block(mut w, at, AIR.to_u16())
+    assert set_block(mut w, offset(at, 0), AIR.to_u16())
+    assert route_step(w, at, false, false).is_none()
+    assert set_block(mut w, offset(offset(at, 0), 0), STONE.to_u16())
+    assert route_step(w, at, false, false) == .Some(offset(at, 0))
+    assert set_block(mut w, offset(at, 0), WATER.to_u16())
+    assert route_step(w, at, false, false).is_none()
+    for y in [MIN_Y, MIN_Y + 1, MAX_Y - 1, MAX_Y] {
+        assert route_step(w, Block { x: 0, y, z: 0 }, true, false).is_none()
+    }
+}
+
+test "budget, cooldown and newly placed obstacles bound repeated detours" {
+    let w = entity_world()
+    let peers: Vec<Peer> = []
+    let profile = Summoner { uuid: std.Uuid { hi: 1, lo: 2 } }
+    let c = Candidate { kind: .Goat, x: 4, z: 4, salt: 4 }
+    assert spawn_animal(mut w, c, .Some(profile))
+    let .Ok(animal) = try w.entities.animals.pop() else { assert false; return }
+    let a = move animal
+    let spec = entity_spec(.Goat)
+    a.decision = 90
+    a.target = Pose { x: 8.5, z: 4.5 }
+    a.route.blocked = true
+    let budget: u64 = 0
+    navigate(mut a, w, spec, peers, mut budget)
+    assert a.route.blocked && a.route.left == 0 && budget == 0
+    budget = ROUTES_PER_TICK
+    a.body.pose.yaw = -90.0
+    navigate(mut a, w, spec, peers, mut budget)
+    assert a.route.left == 4 && budget == ROUTES_PER_TICK - 1
+    for y in [65i32, 66] { assert set_block(mut w, Block { x: 5, y, z: 4 }, 1) }
+    a.body.vx = 0.09
+    walk(mut a, w, spec)
+    assert a.route.blocked && a.route.left == 0 && a.body.vx == 0.0
+    w.age = ROUTE_RETRY - 1
+    navigate(mut a, w, spec, peers, mut budget)
+    assert budget == ROUTES_PER_TICK - 1 && a.route.blocked
+    w.age += 1
+    navigate(mut a, w, spec, peers, mut budget)
+    assert budget == 0 && a.route.left == 6 && !a.route.blocked
+    strike(mut a, Pose {}, w.age)
+    assert a.route.left == 0 && !a.route.blocked
+}
+
+test "the loaded biome and surface select rabbits and goats in their habitats" {
+    let w = entity_world()
+    let c = Candidate { kind: .Cow, x: 6, z: 3, salt: 9 }
+    assert habitat(c, MEADOW, GRASS_BLOCK.to_u16()) == .Some(.Goat)
+    assert habitat(c, MEADOW, STONE.to_u16()).is_none()
+    assert habitat(c, DESERT, SAND.to_u16()) == .Some(.Rabbit)
+    assert habitat(c, DESERT, GRAVEL.to_u16()).is_none()
+    assert habitat(c, JAGGED_PEAKS, STONE.to_u16()) == .Some(.Goat)
+    assert habitat(c, SNOWY_PLAINS, SNOW_BLOCK.to_u16()) == .Some(.Rabbit)
+    let sand = ChunkPos { x: 1, z: 3 }
+    meadow(mut w, sand)
+    let c1 = Candidate { kind: .Pig, x: 21, z: 50, salt: 53 }
+    let sand_block = Block { x: c1.x, y: 64, z: c1.z }
+    assert set_block(mut w, sand_block, SAND.to_u16())
+    let desert = w.chunks.values_view_mut()
+    for col in mut desert { col.data.biomes = Vec.filled<u8>(BIOME_CELLS, DESERT) }
+    assert spawn_animal(mut w, c1, .None)
+    assert w.entities.animals[0].body.kind == .Rabbit && w.entities.animals[0].body.value == 4
+    let peaks = w.chunks.values_view_mut()
+    for col in mut peaks { col.data.biomes = Vec.filled<u8>(BIOME_CELLS, FROZEN_PEAKS) }
+    assert spawn_animal(mut w, c, .None)
+    assert w.entities.animals[1].body.kind == .Goat && w.entities.animals[1].body.hp == 10
+    assert encode_animals(w).len() == ANIMAL_HEADER + 4
+}

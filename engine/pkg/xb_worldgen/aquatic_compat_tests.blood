@@ -1,0 +1,121 @@
+namespace xb_worldgen
+
+test "submerged double plants need a floor and two water cells" {
+    let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    resolver.tall_seagrass = 501
+    resolver.tall_seagrass_upper = 502
+    let r = Region3x3.empty(-1, 0, .Overworld, BIOME_PLAINS, move resolver.without_registry())
+    let arena = StateProviderArena.new()
+    let provider = arena.push_simple(501)
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(42))
+    let p = xb_math.BlockPos.new(-1, 60, 3)
+    let _ = r.set_block(-1, 59, 3, resolver.blocks.stone)
+    let _ = r.set_block(-1, 60, 3, resolver.blocks.water)
+    assert !place_simple_block_feature(mut r, p, provider, arena, mut rng)
+    assert r.is_water(-1, 60, 3)
+    let _ = r.set_block(-1, 61, 3, resolver.blocks.water)
+    let _ = r.set_block(-1, 59, 3, resolver.magma_block)
+    assert !place_simple_block_feature(mut r, p, provider, arena, mut rng)
+    let _ = r.set_block(-1, 59, 3, resolver.blocks.stone)
+    assert place_simple_block_feature(mut r, p, provider, arena, mut rng)
+    assert r.get_block(-1, 60, 3) == 501
+    assert r.get_block(-1, 61, 3) == 502
+    assert r.get_heightmap(.OceanFloorWg, -1, 3) == 60
+    assert r.get_heightmap(.MotionBlocking, -1, 3) == 62
+    assert !place_simple_block_feature(mut r, p, provider, arena, mut rng)
+}
+
+test "short columns retain the end selected by the feature" {
+    let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    resolver.kelp_plant = 600
+    resolver.kelp_range = (601, 604)
+    let r = Region3x3.empty(0, 0, .Overworld, BIOME_PLAINS, move resolver.without_registry())
+    let ints = IntProviderArena.new()
+    let states = StateProviderArena.new()
+    let tests = BlockPredicateArena.new()
+    let tags = BlockTagTable.empty()
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(-1))
+    tests.states.push(resolver.blocks.water)
+    let column = BlockColumnConfigDef {
+        dir_y: 1, prioritize_tip: true, allowed_pred_idx: tests.push_node(.MatchingBlocks(0, 0, 0, 0, 1)),
+        layers: [
+            BlockColumnLayer { height_ip: ints.push_const(8), provider_idx: states.push_simple(600) },
+            BlockColumnLayer { height_ip: ints.push_const(1), provider_idx: states.push_simple(604) },
+        ],
+    }
+    for x in 0..2i32 {
+        let _ = r.set_block(x, 54, 0, resolver.blocks.stone)
+        for y in 55..59i32 { let _ = r.set_block(x, y, 0, resolver.blocks.water) }
+        column.prioritize_tip = x == 0
+        let p = xb_math.BlockPos.new(x, 55, 0)
+        assert place_block_column_feature(mut r, p, column, ints, states, tests, tags, mut rng)
+        assert r.get_block(x, 55, 0) == 600
+        assert r.get_block(x, 56, 0) == 600
+        assert r.get_block(x, 57, 0) == (if x == 0 { 604u32 } else { 600u32 })
+        assert r.is_water(x, 58, 0)
+        assert r.is_air(x, 59, 0)
+        assert r.get_heightmap(.OceanFloorWg, x, 0) == 55
+    }
+}
+
+@overflow(wrap)
+priv fn aquatic_digest(r: Region3x3) -> u64 {
+    let hash = 14695981039346656037u64
+    for i in 0..32u64 {
+        for j in 0..32u64 {
+            for y in 47..63u64 {
+                let state = r.get_block(16 * r.center_cx + i.to_i32() - 8, y.to_i32(), 16 * r.center_cz + j.to_i32() - 8)
+                if state == r.resolver.blocks.stone || state == r.resolver.blocks.water || state == r.resolver.blocks.air { continue }
+                hash = (hash ^ (i + 32 * j + 1024 * (y - 47))) * 1099511628211u64
+                hash = (hash ^ state.to_u64()) * 1099511628211u64
+            }
+        }
+    }
+    hash
+}
+
+// Reference feature streams on a flat floor and submerged terraces.
+// Only the tested modifier chain runs, with its outer biome filter bypassed.
+test "aquatic feature streams preserve patch offsets, probabilities and tip states" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = std.sys.Env.var("XBEICHEN_VANILLA_DATA") ?? "vanilla-data"
+        if !std.sys.Fs.exists(std.path.join(root, "worldgen/worldgen/biome"))? { return }
+        let .Ok(blocks) = try xb_data.BlockRegistry.load(root) else { assert false; return }
+        let resolver = BlockStateResolver.from_registry(move blocks)
+        let names = xb_worldgen_noise.BiomeSource264.overworld().climate_biomes()
+        let .Ok(pack) = try FeatureDataPack.load_for_biomes(root, resolver, names.view_of()) else { assert false; return }
+        let cases: [(i64, i32, i32, i32, i32, i32, u64); 11] = [
+            (0, 0, 0, 0, 93, 337, 3478235948589578137u64),
+            (0, 0, 0, 1, 106, 224, 7743245028680861854u64),
+            (34, 10, -8, 0, 108, 130, 17664500486232537661u64),
+            (34, 10, -8, 1, 108, 111, 2662648792729981145u64),
+            (-3214, -56, 39, 0, 93, 336, 8138253304899403976u64),
+            (9177, 813, 21, 1, 106, 223, 5110569957284083950u64),
+            (9177, 813, 21, 1, 108, 170, 3734705166056945370u64),
+            (-7394, 1154, -217, 0, 108, 330, 12985631591255191521u64),
+            (1, 1, -1, 1, 108, 161, 1195803173828944818u64),
+            (42, -4, -8, 1, 100, 546, 2860995546550196491u64),
+            (5555, -11, 14, 0, 102, 549, 7840330314167806673u64),
+        ]
+        for (seed, cx, cz, profile, index, draws, expected) in cases {
+            let r = Region3x3.empty(cx, cz, .Overworld, BIOME_PLAINS, move resolver.without_registry())
+            for i in 0..32i32 {
+                for j in 0..32i32 {
+                    let x = cx * 16 + i - 8
+                    let z = cz * 16 + j - 8
+                    let y = if profile == 0 { 47 } else { 62 - ((x + z * 7) & 7) }
+                    let _ = r.set_block(x, y, z, resolver.blocks.stone)
+                    for h in (y + 1)..63i32 { let _ = r.set_block(x, h, z, resolver.blocks.water) }
+                }
+            }
+            let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(0))
+            let decoration = rng.set_decoration_seed(seed, cx * 16, cz * 16)
+            rng.set_feature_seed(decoration, index, 9)
+            let idx = pack.step_features[9][index.to_u64()]
+            let origin = xb_math.BlockPos.new(cx * 16, -64, cz * 16)
+            assert execute_placed_feature(pack, idx, mut r, origin, mut rng, seed, false, 0)
+            assert rng.count == draws
+            assert aquatic_digest(r) == expected
+        }
+    }
+}

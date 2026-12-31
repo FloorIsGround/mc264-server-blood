@@ -1,0 +1,157 @@
+// Single-seat, session-owned watercraft. Boat motion never queues a load.
+// Only an accepted rider position can advance a player's normal view.
+priv struct Boat {
+    priv body: Body
+    priv water_y: i32
+    priv trip: u32
+    priv attached: bool = false
+    priv allowance: f64 = 1.8
+    priv attempts: u8 = 0
+    priv corrected: bool = false
+}
+
+priv fn passengers(mut out: std.bytes.Bytes, vehicle: u32, rider: u32) {
+    let b = packet(110)
+    put_var(mut b, vehicle)
+    b.push_byte(if rider == 0 { 0 } else { 1 })
+    if rider != 0 { put_var(mut b, rider) }
+    session_frame(mut out, b)
+}
+
+priv fn leave_boat(mut p: Peer) {
+    if p.riding == 0 { return }
+    passengers(mut p.out, p.riding, 0)
+    p.riding = 0
+    p.moved = true
+}
+
+priv fn sit_in_boat(mut p: Peer, pos: Pose) {
+    p.pose.x = pos.x
+    p.pose.y = pos.y + 0.15
+    p.pose.z = pos.z
+    p.pose.ground = false
+    // Watchers follow the parent vehicle through the passenger list.
+    p.moved = false
+}
+
+priv fn summon_boat(mut w: World, mut p: Peer) {
+    if p.phase != .Play || p.waiting || p.travel.is_some() || p.load_until > w.age { return }
+    for b in w.entities.boats {
+        if b.body.owner == p.id {
+            message(mut p.out, "You already have a boat. Punch it while empty to remove it.")
+            return
+        }
+    }
+    if full_pool(w.entities) || w.entities.boats.len() >= PLAYER_LIMIT.to_u64() {
+        message(mut p.out, "No boat slots available.")
+        return
+    }
+    let .Some(pos) = launch_site(w, p) else {
+        message(mut p.out, "Stand beside open water or use /wild deep_ocean first.")
+        return
+    }
+    let id = allocate_id(mut w.entities)
+    let body = Body {
+        id, owner: p.id, born: w.age, kind: .Boat, value: 0, pose: pos,
+        vx: 0.0, vy: 0.0, vz: 0.0,
+    }
+    w.entities.boats.push(Boat { body: move body, water_y: pos.y.floor().to_i32(), trip: p.teleport })
+    message(mut p.out, "Use your boat to board. Steer with movement keys and sneak to leave.")
+}
+
+priv fn interact_boat(mut p: Peer, mut w: World, target: u32, attack: bool) -> bool {
+    for i in 0..w.entities.boats.len() {
+        let b: view Boat = w.entities.boats[i]
+        if b.body.id != target { continue }
+        if p.phase != .Play || p.waiting || p.travel.is_some() || p.load_until > w.age ||
+            !b.body.alive || b.body.owner != p.id || b.trip != p.teleport || p.riding != 0 ||
+            !p.visible.contains(target) || w.age < p.next_entity_action || !can_touch(p, b.body, w) {
+            return true
+        }
+        if attack {
+            w.entities.boats[i].body.alive = false
+        } else {
+            if p.crouch || !water_clear(w, p, b.body.pose, b.water_y) { return true }
+            p.riding = target
+            sit_in_boat(mut p, b.body.pose)
+            passengers(mut p.out, target, p.id)
+        }
+        p.next_entity_action = w.age + 5
+        return true
+    }
+    false
+}
+
+priv fn dismount_boat(mut p: Peer, mut w: World) {
+    let id = p.riding
+    leave_boat(mut p)
+    if p.waiting || p.travel.is_some() { return }
+    for i in 0..w.entities.boats.len() {
+        let b: view Boat = w.entities.boats[i]
+        if b.body.id != id || b.body.owner != p.id { continue }
+        let exit = boat_exit(w, p, b.water_y)
+        if exit is .Some(pos) {
+            teleport_exact(mut p, pos)
+            w.entities.boats[i].trip = p.teleport
+        } else { spawn(mut p, w) }
+        return
+    }
+}
+
+// The owner receives attachment changes synchronously, before a travel
+// packet or correction. Watchers are attached only after both spawns.
+priv fn show_boat(mut peers: Vec<Peer>, b: Boat, seated: bool) {
+    let id = b.body.id
+    let key = pose_chunk(b.body.pose)
+    for p in mut peers {
+        if p.phase != .Play { continue }
+        let owner = p.id == b.body.owner
+        let watching = owner || p.out.len() < MAX_QUEUE - 32768 &&
+            p.view.seen.contains(key) && (!seated || p.visible.contains(b.body.owner))
+        if !watching {
+            if p.visible.remove(id) { remove_entity(mut p.out, id) }
+            continue
+        }
+        let fresh = p.visible.insert(id)
+        if fresh { add_body(mut p.out, b.body) }
+        else if b.body.pending && !owner { move_packet(mut p.out, b.body) }
+        if !owner && (fresh && seated || !fresh && seated != b.attached) {
+            passengers(mut p.out, id, if seated { b.body.owner } else { 0 })
+        }
+    }
+}
+
+priv fn tick_boats(mut w: World, mut peers: Vec<Peer>) {
+    if w.entities.boats.is_empty() { return }
+    let boats = std.mem.replace(mut w.entities.boats, [])
+    for b in mut boats {
+        let owner: Option<u64> = for i in 0..peers.len() {
+            if peers[i].phase == .Play && peers[i].id == b.body.owner { break Option.Some(i) }
+        } else { .None }
+        if owner is .Some(i) {
+            let valid = b.body.alive && peers[i].teleport == b.trip && peers[i].travel.is_none() &&
+                water_clear(w, peers[i], b.body.pose, b.water_y)
+            if valid {
+                let seated = peers[i].riding == b.body.id
+                show_boat(mut peers, b, seated)
+                b.attached = seated
+                b.body.pending = false
+                b.allowance = std.num.min(1.8, b.allowance + 0.6)
+                b.attempts = 0
+                b.corrected = false
+                continue
+            }
+            if peers[i].riding == b.body.id {
+                leave_boat(mut peers[i])
+                if peers[i].travel.is_none() && !peers[i].waiting {
+                    if boat_exit(w, peers[i], b.water_y) is .Some(pos) { teleport_exact(mut peers[i], pos) }
+                    else { spawn(mut peers[i], w) }
+                }
+            }
+        }
+        despawn_body(mut peers, b.body.id, 0)
+        b.body.alive = false
+    }
+    boats.retain { b => b.body.alive }
+    w.entities.boats = move boats
+}

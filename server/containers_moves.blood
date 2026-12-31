@@ -1,0 +1,190 @@
+// The screen orders its slots as container, pack, hotbar. Player
+// inventory packets order the same 36 slots as hotbar, pack.
+priv fn inventory_index(index: u64, size: u64) -> u64 {
+    let local = index - size
+    if local < 27 { local + 9 } else { local - 27 }
+}
+
+priv fn menu_stack(p: Peer, index: u64) -> BlockStack {
+    let size = menu_size(p.menu)
+    if index < 27 { p.menu.contents[index] }
+    else if index < size { p.menu.extra[index - 27] }
+    else { player_stack(p, inventory_index(index, size)) }
+}
+
+priv fn take_from(mut s: BlockStack, count: u8) {
+    s.count -= count
+    if s.count == 0 { s.value = 0 }
+}
+
+// Merge first, then use an empty slot. A full destination can take a
+// partial stack, leaving the rest at the original source.
+priv fn quick_move(mut rows: [BlockStack], total: u64, source: u64) {
+    let s = rows[source]
+    if s.count == 0 { return }
+    let limit = stack_limit(s.value)
+    let split = total - 36
+    let size: u64 = if source < split { 36 } else { split }
+    let free: Option<u64> = .None
+    for i in 0..size {
+        let dest = if source < split { total - 1 - i } else { i }
+        let old = rows[dest]
+        if old.count == 0 && free.is_none() { free = .Some(dest) }
+        if old.value != s.value || old.count >= limit { continue }
+        let amount = std.num.min(s.count, limit - old.count)
+        rows[dest].count += amount
+        take_from(mut s, amount)
+        if s.count == 0 { break }
+    }
+    if s.count > 0 && free is .Some(dest) {
+        rows[dest] = s
+        s = BlockStack {}
+    }
+    rows[source] = s
+}
+
+// A reservation always points to a real slot, including after a split
+// or a swap. Disconnects never need to manufacture a destination.
+priv fn menu_pick(mut rows: [BlockStack], total: u64, click: MenuClick, mut picked: u64, mut held: u8) {
+    let dest = click.slot
+    let target = rows[dest]
+    if picked == NO_PICK {
+        if target.count == 0 { return }
+        picked = dest
+        held = if click.button == 0 { target.count } else { (target.count + 1) / 2 }
+        return
+    }
+    if picked == dest {
+        held = if click.button == 1 { held - 1 } else { 0 }
+        if held == 0 { picked = NO_PICK }
+        return
+    }
+    let s = rows[picked]
+    if target.count == 0 || target.value == s.value {
+        let room = stack_limit(s.value) - target.count
+        let amount = std.num.min(room, if click.button == 0 { held } else { 1 })
+        if amount == 0 { return }
+        rows[dest] = BlockStack { value: s.value, count: target.count + amount }
+        take_from(mut rows[picked], amount)
+        held -= amount
+        if held == 0 { picked = NO_PICK }
+        return
+    }
+    // A split leaves part of the original stack in its source slot.
+    // Keep a displaced item in an empty player slot until placed.
+    let reserve = picked
+    if held < s.count {
+        reserve = for i in total - 36..total { if rows[i].count == 0 { break i } } else { NO_PICK }
+        if reserve == NO_PICK { return }
+    }
+    rows[dest] = BlockStack { value: s.value, count: held }
+    take_from(mut rows[picked], held)
+    rows[reserve] = target
+    picked = reserve
+    held = target.count
+}
+
+// Work on a 63- or 90-slot snapshot. A failed storage commit leaves both
+// inventories and the reservation unchanged.
+priv fn move_menu_item(mut p: Peer, mut w: World, click: MenuClick) -> bool {
+    let picked = p.menu.picked
+    let held = p.menu.held
+    if picked != NO_PICK && click.mode != 0 { return false }
+    let size = menu_size(p.menu)
+    let total = size + 36
+    let rows: [BlockStack; 90] = [BlockStack {}; 90]
+    for i in 0..total { rows[i] = menu_stack(p, i) }
+    if click.mode == 0 {
+        menu_pick(mut rows, total, click, mut picked, mut held)
+    } else if click.mode == 1 {
+        quick_move(mut rows, total, click.slot)
+    } else {
+        let dest = size + 27 + click.button.to_u64()
+        let old = rows[click.slot]
+        rows[click.slot] = rows[dest]
+        rows[dest] = old
+    }
+    let contents = p.menu.contents
+    let nested = shulker(p.menu.block)
+    for i in 0..27 {
+        if rows[i] == contents[i] { continue }
+        if nested && shulker(rows[i].value) { return false }
+        contents[i] = rows[i]
+    }
+    let extra = p.menu.extra
+    for i in 27..size { extra[i - 27] = rows[i] }
+    let changed = contents != p.menu.contents || extra != p.menu.extra
+    if changed && !store_menu(mut w, p.menu, contents, extra) {
+        message(mut p.out, "Cannot store that item. No change was made.")
+        return false
+    }
+    p.menu.contents = contents
+    p.menu.extra = extra
+    p.menu.picked = picked
+    p.menu.held = held
+    for i in size..total {
+        if rows[i] != menu_stack(p, i) {
+            set_inventory(mut p, inventory_index(i, size), rows[i].value, rows[i].count)
+        }
+    }
+    changed
+}
+
+priv fn sync_viewers(mut peers: Vec<Peer>, i: u64) {
+    let at = peers[i].menu.anchor
+    let contents = peers[i].menu.contents
+    let extra = peers[i].menu.extra
+    for j in 0..peers.len() {
+        if j == i || !viewing(peers[j], at) { continue }
+        // Another viewer may have moved this exact source. A fresh
+        // revision makes that viewer's in-flight placement harmless.
+        let held = peers[j].menu.picked
+        if held < 27 && peers[j].menu.contents[held] != contents[held] ||
+            held >= 27 && held < menu_size(peers[j].menu) && peers[j].menu.extra[held - 27] != extra[held - 27] ||
+            inventory_changed(peers[j]) { release_pick(mut peers[j]) }
+        peers[j].menu.contents = contents
+        peers[j].menu.extra = extra
+        menu_sync(mut peers[j])
+    }
+}
+
+pub fn container_packet(mut peers: Vec<Peer>, i: u64, mut w: World, id: u32, mut r: std.bytes.Reader) -> bool {
+    let .Some(window) = get_var(mut r) else { return false }
+    if !check_menu(mut peers, i, w) { return true }
+    if id == 19 {
+        if !r.is_empty() { return false }
+        if window == peers[i].menu.id {
+            menu_close(mut peers[i], false)
+            leave_container(mut peers, i)
+        }
+        return true
+    }
+    if peers[i].menu.actions >= MENU_BUDGET {
+        menu_close(mut peers[i], true)
+        leave_container(mut peers, i)
+        return true
+    }
+    peers[i].menu.actions += 1
+    let .Some(current) = load_container(w, peers[i].menu.anchor) else {
+        menu_close(mut peers[i], true)
+        leave_container(mut peers, i)
+        return true
+    }
+    let .Some(extra) = read_pair(w, peers[i].menu) else {
+        menu_close(mut peers[i], true)
+        leave_container(mut peers, i)
+        return true
+    }
+    let stale = current != peers[i].menu.contents || extra != peers[i].menu.extra || inventory_changed(peers[i])
+    if stale {
+        release_pick(mut peers[i])
+        peers[i].menu.contents = current
+        peers[i].menu.extra = extra
+    } else if id == 18 && window == peers[i].menu.id && get_var(mut r) == .Some(peers[i].menu.revision) {
+        if menu_click(mut r, menu_size(peers[i].menu) + 36) is .Some(click) {
+            if move_menu_item(mut peers[i], mut w, click) { sync_viewers(mut peers, i) }
+        }
+    }
+    menu_sync(mut peers[i])
+    true
+}

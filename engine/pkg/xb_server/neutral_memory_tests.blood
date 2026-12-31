@@ -1,0 +1,89 @@
+namespace xb_server
+
+test "779 anger keeps the subject through disk and handoff and clears legacy tags" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let id = srv.stage8.mobs.spawn_mob(.Wolf, 1.0, 65.0, 1.0)
+    let uuid = xb_proto.Uuid.new(11u64, 92u64)
+    srv.stage7.world_time.world_age = 4600
+    let tag = xb_nbt.NbtCompound.new()
+    tag.put_int("AngerTime", 80)
+    pb_put_uuid_named(mut tag, "AngryAt", uuid)
+    load_neutral_anger(mut srv, id, .Wolf, tag)
+    save_neutral_anger(mut tag, srv, id, .Wolf)
+    assert tag.get_long("anger_end_time") == .Some(4680i64)
+    assert pb_uuid_from_ints(tag.get_int_array("angry_at")) == .Some(uuid)
+    assert !tag.contains("AngerTime") && !tag.contains("AngryAt")
+    let bytes = std.bytes.Bytes.new()
+    put_neutral_anger(mut bytes, srv.stage8)
+    srv.stage8.angry.clear()
+    let reader = hr_new(bytes.view_of())
+    read_neutral_anger(mut reader, mut srv.stage8) catch { _ => { assert false; return } }
+    let .Some(memory) = srv.stage8.angry.lookup(id) else { assert false; return }
+    assert memory.subject == .Some(uuid) && memory.until == 4680
+    srv.stage7.world_time.world_age = 4680
+    tick_neutral_anger(mut srv, [], [], [])
+    assert !srv.stage8.angry.contains(id)
+    save_neutral_anger(mut tag, srv, id, .Wolf)
+    assert !tag.contains("angry_at") && tag.get_long("anger_end_time") == .Some(-1i64)
+}
+
+test "779 anger forgiveness only affects the dead player within the correct world and box" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let s = Session.new(xb_net.ConnId { raw: 1u64 }, "one")
+    s.uuid = xb_proto.Uuid.new(42u64, 27u64)
+    s.x = 0.5
+    s.y = 64.0
+    s.z = 0.5
+    let near = srv.stage8.mobs.spawn_mob(.Wolf, 1.0, 64.0, 1.0)
+    let away = srv.stage8.mobs.spawn_mob(.Wolf, 1.0, 64.0, 1.0)
+    let far = srv.stage8.mobs.spawn_mob(.Wolf, 41.0, 64.0, 1.0)
+    let high = srv.stage8.mobs.spawn_mob(.IronGolem, 1.0, 78.0, 1.0)
+    let other = srv.stage8.mobs.spawn_mob(.Wolf, 1.0, 64.0, 1.0)
+    let wild = srv.stage8.mobs.spawn_mob(.ZombifiedPiglin, 1.0, 64.0, 1.0)
+    s8_set_entity_dim_u8(mut srv, away.cast_signed(), 1u8)
+    for id in [near, away, far, high] {
+        srv.stage8.angry.insert(id, NeutralAnger { until: 400, subject: .Some(s.uuid) })
+    }
+    srv.stage8.angry.insert(other, NeutralAnger { until: 400, subject: .Some(xb_proto.Uuid.new(1u64, 2u64)) })
+    srv.stage8.angry.insert(wild, NeutralAnger { until: 400, subject: .None })
+    srv.stage7.gamerules.forgive_dead_players = false
+    forgive_nearby(mut srv, s)
+    assert srv.stage8.angry.len() == 6
+    srv.stage7.gamerules.forgive_dead_players = true
+    forgive_nearby(mut srv, s)
+    assert srv.stage8.angry.len() == 5 && !srv.stage8.angry.contains(near)
+    s8_cleanup_entity_state(mut srv, away.cast_signed())
+    assert !srv.stage8.angry.contains(away)
+}
+
+test "779 anger resolves a reconnect by identity and rejects stale player ids" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    srv.stage8.difficulty = 2u8
+    let uid = xb_proto.Uuid.new(99u64, 2u64)
+    let id = srv.stage8.mobs.spawn_mob(.Wolf, 0.0, 64.0, 1.0)
+    let .Some(row) = srv.stage8.mobs.row_of(id) else { assert false; return }
+    let p = Session.new(xb_net.ConnId { raw: 1u64 }, "traveler")
+    p.entity_id = 98
+    p.uuid = uid
+    p.vitals.gamemode = .Survival
+    srv.sessions.insert(1u64, move p)
+    let _ = srv.play_conns.insert(1u64)
+    srv.stage8.angry.insert(id, NeutralAnger { until: 400, subject: .Some(uid) })
+    let present = [xb_mobs.PlayerSnapshot.new(98u32, 1.0, 64.0, 1.0)]
+    set_anger_target(mut srv, id, 98u32, 400u16)
+    tick_neutral_anger(mut srv, present, [], [])
+    assert srv.stage8.mobs.hot.view_of().target_entity_id[row] == 98u32
+    let .Some(old) = srv.sessions.remove(1u64) else { assert false; return }
+    old.uuid = xb_proto.Uuid.new(21u64, 71u64)
+    srv.sessions.insert(1u64, move old)
+    tick_neutral_anger(mut srv, present, [], [])
+    assert srv.stage8.mobs.hot.view_of().target_entity_id[row] == 0u32
+    assert remembered_player(srv, uid).is_none()
+    let back = Session.new(xb_net.ConnId { raw: 7u64 }, "return")
+    back.entity_id = 105
+    back.uuid = uid
+    back.vitals.gamemode = .Survival
+    srv.sessions.insert(7u64, move back)
+    let _ = srv.play_conns.insert(7u64)
+    assert remembered_player(srv, uid) == .Some((105u32, false))
+}

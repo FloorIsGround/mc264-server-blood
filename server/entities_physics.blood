@@ -1,0 +1,95 @@
+// All speed limits are below one block per tick. Resolve axes separately
+// so a small body slides along solid faces and cannot skip a solid cell.
+priv fn intersects(p: Pose, spec: EntitySpec, w: World, horizontal: bool) -> bool {
+    let low_x = (p.x - spec.width * 0.5).floor().to_i32()
+    let low_z = (p.z - spec.width * 0.5).floor().to_i32()
+    let high_x = (p.x + spec.width * 0.5).ceil().to_i32()
+    let high_z = (p.z + spec.width * 0.5).ceil().to_i32()
+    let low_y = p.y.floor().to_i32()
+    let high_y = (p.y + spec.height).ceil().to_i32()
+    let x = low_x
+    while x < high_x {
+        let z = low_z
+        while z < high_z {
+            if horizontal && (x < -BORDER || x >= BORDER || z < -BORDER || z >= BORDER) { return true }
+            let .Some(c) = w.chunks.get_view(chunk_of(x, z)) else {
+                // Missing neighbors stop sideways movement. Do not use them
+                // as a floor, since that would push the body upwards.
+                if horizontal { return true }
+                z += 1
+                continue
+            }
+            let y = std.num.max(MIN_Y, low_y)
+            while y < high_y && y <= MAX_Y {
+                let id = cell_value(c, local_cell(x, y, z))
+                if (state_traits(id) & 512) != 0 { return true }
+                y += 1
+            }
+            z += 1
+        }
+        x += 1
+    }
+    false
+}
+
+priv fn pull_towards(mut e: Body, p: Pose) {
+    let dx = p.x - e.pose.x
+    let dy = p.y + 0.6 - e.pose.y
+    let dz = p.z - e.pose.z
+    let distance = std.num.max(0.1, (dx * dx + dy * dy + dz * dz).sqrt())
+    let force = 0.085 / distance
+    e.vx = std.num.clamp(e.vx * 0.84 + force * dx, -0.38, 0.38)
+    e.vy = std.num.clamp(e.vy * 0.84 + force * dy, -0.38, 0.38)
+    e.vz = std.num.clamp(e.vz * 0.84 + force * dz, -0.38, 0.38)
+}
+
+priv fn move_body(mut e: Body, w: World, spec: EntitySpec) -> bool {
+    let before = e.pose
+    let cell = Block {
+        x: before.x.floor().to_i32(), y: before.y.floor().to_i32(), z: before.z.floor().to_i32(),
+    }
+    let liquid = state_fluid(block_at(cell, w))
+    if liquid == 2 { return false }
+    let fluid = liquid == 1
+    if fluid {
+        e.vy = std.num.min(0.08, e.vy * 0.72 + 0.024)
+    } else {
+        e.vy = std.num.max(-0.72, e.vy - spec.gravity)
+    }
+    let next = before
+    next.y += e.vy
+    next.ground = false
+    if intersects(next, spec, w, false) {
+        if e.vy < 0.0 {
+            next.y = next.y.floor() + 1.0
+            next.ground = true
+        } else {
+            next.y = before.y
+        }
+        e.vy = 0.0
+    }
+    let drag = if fluid { 0.8 } else if next.ground { 0.58 } else { 0.98 }
+    if e.vx != 0.0 {
+        next.x += e.vx
+        if intersects(next, spec, w, true) {
+            next.x = before.x
+            e.vx *= -0.28
+        }
+        e.vx *= drag
+        if e.vx.abs() < 0.002 { e.vx = 0.0 }
+    }
+    if e.vz != 0.0 {
+        next.z += e.vz
+        if intersects(next, spec, w, true) {
+            next.z = before.z
+            e.vz *= -0.28
+        }
+        e.vz *= drag
+        if e.vz.abs() < 0.002 { e.vz = 0.0 }
+    }
+    if before.x != next.x || before.y != next.y || before.z != next.z || before.ground != next.ground {
+        e.pending = true
+    }
+    e.pose = next
+    next.y >= MIN_Y.to_f64() - 1.0
+}

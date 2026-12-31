@@ -1,0 +1,307 @@
+priv fn movement(mut p: Peer, w: World, id: u32, mut r: std.bytes.Reader) -> bool {
+    let pos = p.pose
+    if id == 30 || id == 31 {
+        if p.sent_position { return false }
+        p.sent_position = true
+        let .Some(x) = r.u64_be() else { return false }
+        let .Some(y) = r.u64_be() else { return false }
+        let .Some(z) = r.u64_be() else { return false }
+        pos.x = std.f64.from_bits(x)
+        pos.y = std.f64.from_bits(y)
+        pos.z = std.f64.from_bits(z)
+        if !pos.x.is_finite() || !pos.y.is_finite() || !pos.z.is_finite() { return false }
+    }
+    if id == 31 || id == 32 {
+        let .Some(yaw) = r.u32_be() else { return false }
+        let .Some(pitch) = r.u32_be() else { return false }
+        pos.yaw = std.f32.from_bits(yaw)
+        pos.pitch = std.f32.from_bits(pitch)
+        if !pos.yaw.is_finite() || !pos.pitch.is_finite() || pos.yaw.abs() > 10000000.0 || pos.pitch.abs() > 90.1 { return false }
+    }
+    let .Some(flags) = r.u8() else { return false }
+    if !r.is_empty() { return false }
+    if p.waiting || p.travel.is_some() { return true }
+    if p.riding != 0 {
+        p.pose.yaw = pos.yaw
+        p.pose.pitch = pos.pitch
+        return true
+    }
+    pos.ground = (flags & 1) != 0
+    if pos.y < -96.0 || pos.y > 1024.0 || pos.x.abs() >= BORDER.to_f64() || pos.z.abs() >= BORDER.to_f64() {
+        spawn(mut p, w)
+    } else {
+        p.pose = pos
+        p.moved = true
+    }
+    true
+}
+
+priv fn acknowledge(mut out: std.bytes.Bytes, seq: u32) {
+    let b = packet(5)
+    put_var(mut b, seq)
+    session_frame(mut out, b)
+}
+
+priv fn close_enough(p: Pose, target: Block) -> bool {
+    let dx = target.x.to_f64() + 0.5 - p.x
+    let dy = target.y.to_f64() + 0.5 - p.y - 1.62
+    let dz = target.z.to_f64() + 0.5 - p.z
+    dx * dx + dy * dy + dz * dz <= 49.0
+}
+
+priv fn occupied(peers: Vec<Peer>, target: Block) -> bool {
+    for p in peers {
+        if p.phase != .Play { continue }
+        let x = p.pose.x - target.x.to_f64()
+        let y = p.pose.y - target.y.to_f64()
+        let z = p.pose.z - target.z.to_f64()
+        if x > -0.3 && x < 1.3 && z > -0.3 && z < 1.3 && y > -1.8 && y < 1.0 { return true }
+    }
+    false
+}
+
+priv fn interact(mut peers: Vec<Peer>, i: u64, mut w: World, id: u32, mut r: std.bytes.Reader) -> bool {
+    let .Some(action) = get_var(mut r) else { return false }
+    let .Some(pos) = r.u64_be() else { return false }
+    let .Some(face) = r.u8() else { return false }
+    let clicked = unpack(pos)
+    let target = clicked
+    let place = id == 66
+    let hit_y: f32 = 0.5
+    if place {
+        if action > 1 || face > 5 || r.skip(4).is_none() { return false }
+        let .Some(fraction) = r.u32_be() else { return false }
+        hit_y = std.f32.from_bits(fraction)
+        if !hit_y.is_finite() || r.skip(6).is_none() { return false }
+        if (state_traits(block_at(clicked, w)) & 2048) == 0 { target = offset(clicked, face.to_u32()) }
+    }
+    let .Some(seq) = get_var(mut r) else { return false }
+    if !r.is_empty() { return false }
+    if place && open_container(mut peers, i, w, clicked, action) {
+        acknowledge(mut peers[i].out, seq)
+        return true
+    }
+    if place && action == 0 && use_sign(mut peers, i, w, clicked, false) {
+        acknowledge(mut peers[i].out, seq)
+        return true
+    }
+    if !place && action == 8 {
+        swap_hands(mut peers[i])
+        acknowledge(mut peers[i].out, seq)
+        return true
+    }
+    if !place && (action == 4 || action == 5) {
+        drop_selected_amount(mut w, mut peers[i], action == 4)
+        acknowledge(mut peers[i].out, seq)
+        return true
+    }
+    if place || action == 0 || action == 3 {
+        let click = block_at(clicked, w)
+        let value = after_break(click)
+        let attached = true
+        if place {
+            let held = if action == 1 { peers[i].offhand.value } else { peers[i].slots[peers[i].selected] }
+            let toggle: Option<u16> = if peers[i].crouch && held != 0 { .None } else { toggle_state(click) }
+            if toggle is .Some(next) {
+                value = next
+                target = clicked
+            } else if slab_merge(click, held, face.to_u32(), hit_y) is .Some(merged) {
+                target = clicked
+                value = merged
+                attached = !occupied(peers, target)
+            } else {
+                let at = block_at(target, w)
+                value = placement_state(held, face.to_u32(), peers[i].pose.yaw, peers[i].pose.pitch,
+                    hit_y, state_fluid(at) == 1)
+                if chest_kind(value) {
+                    let forced: Option<Block> = if peers[i].crouch { .Some(clicked) } else { .None }
+                    value = planned_chest(w, peers[i], target, value, forced)
+                }
+                attached = value != 0 && (state_traits(click) & 16384) == 0 &&
+                    (state_traits(at) & 2048) != 0 &&
+                    ((state_traits(value) & 512) == 0 || !occupied(peers, target))
+            }
+        }
+        let key = block_chunk(target)
+        let valid = !peers[i].waiting && peers[i].travel.is_none() && peers[i].edits < 8 &&
+            peers[i].view.seen.contains(key) && close_enough(peers[i].pose, target) && attached
+        if valid && user_change(mut peers, i, mut w, target, value, place) {
+            peers[i].swing = if place { action.to_u8() + 1 } else { 1 }
+            peers[i].edits += 1
+            if place { let _ = use_sign(mut peers, i, w, target, true) }
+        } else if in_bounds(target) {
+            send_block(mut peers[i].out, pack(target), block_at(target, w))
+            if valid && edit_limit(w, target) && peers[i].edits == 0 {
+                message(mut peers[i].out, "Edit storage is full. No change was made.")
+                peers[i].edits += 1
+            }
+        }
+    }
+    acknowledge(mut peers[i].out, seq)
+    true
+}
+
+priv fn parse_destination(text: str) -> Option<Block> {
+    let fields = text.split(" ")
+    if fields.len() != 3 && fields.len() != 4 { return .None }
+    let x = std.num.parse_i64(fields[1]) ?? std.i64.MAX
+    let z = std.num.parse_i64(fields[fields.len() - 1]) ?? std.i64.MAX
+    if x < -29999983 || x > 29999983 || z < -29999983 || z > 29999983 { return .None }
+    let height = MAX_Y + 1
+    if fields.len() == 4 {
+        let y = std.num.parse_i64(fields[2]) ?? std.i64.MAX
+        if y < MIN_Y.to_i64() || y > MAX_Y.to_i64() { return .None }
+        height = y.to_i32()
+    }
+    .Some(Block { x: x.to_i32(), y: height, z: z.to_i32() })
+}
+
+priv fn command(mut p: Peer, mut w: World, text: str) {
+    if entity_command(mut w, mut p, text) { return }
+    if text.starts_with("give ") {
+        give_block(mut p, text)
+    } else if text == "stats" {
+        let stats = report_ticks(w, p.latency)
+        message(mut p.out, stats)
+    } else if text == "chunks" {
+        let v: view View = p.view
+        let detail = "Center ${v.center.x},${v.center.z} | radius ${v.radius} | visible ${v.seen.len()} | waiting ${v.missing.len()} | unloaded ${v.unloaded}"
+        message(mut p.out, detail)
+        message(mut p.out, "Server resident ${w.chunks.len()} | jobs ${w.pending} | evicted ${w.evicted} | dirty ${w.dirty} | saved ${w.saves}")
+    } else if text == "seed" {
+        message(mut p.out, "Seed ${w.meta.seed}")
+    } else if text == "palette" {
+        for i in 0..9 { set_inventory(mut p, i, HOTBAR[i], 1) }
+        send_hotbar(mut p.out, HOTBAR)
+    } else if text == "spawn" && !p.waiting {
+        spawn(mut p, w)
+    } else if text == "biome" || text == "locate" || text.starts_with("locate ") || text.starts_with("wild ") {
+        biome_command(mut p, w, text)
+    } else if text == "wild" && !p.waiting {
+        // A dry location outside the legacy deck with space to look around.
+        p.scenic = true
+        p.travel = .Some(Block { x: 56, y: MAX_Y + 1, z: 77 })
+    } else if text.starts_with("tp ") && !p.waiting {
+        if parse_destination(text) is .Some(b) {
+            p.scenic = false
+            p.travel = .Some(b)
+        } else { message(mut p.out, "Use /tp X Z for the surface, or /tp X Y Z.") }
+    } else {
+        message(mut p.out, "/spawn | /wild [BIOME] | /biome | /locate biome | /tp X [Y] Z | /time | /seed | /chunks | /stats | /list | /palette | /give | /setblock | /drop | /orb | /entities | /summon")
+    }
+}
+
+priv fn chat(mut peers: Vec<Peer>, i: u64, mut w: World, id: u32, mut r: std.bytes.Reader, now: u64) -> bool {
+    let .Some(text) = get_text(mut r, 1024) else { return false }
+    if now < peers[i].next_chat { return true }
+    peers[i].next_chat = now + 400
+    if id == 9 {
+        for c in text.chars() { if c < 32 || c == 127 || c == 167 { return false } }
+        let data = std.bytes.Bytes.new()
+        message(mut data, "<${peers[i].name}> $text")
+        broadcast(mut peers, 0, data)
+    } else if text == "list" {
+        let n = count_online(peers)
+        message(mut peers[i].out, "$n of $PLAYER_LIMIT players online.")
+    } else if text.starts_with("time ") {
+        time_command(mut peers, i, mut w, text)
+    } else if text.starts_with("setblock ") {
+        setblock_command(mut peers, i, mut w, text)
+    } else {
+        command(mut peers[i], mut w, text)
+    }
+    true
+}
+
+pub fn play(mut peers: Vec<Peer>, i: u64, mut w: World, id: u32, mut r: std.bytes.Reader, now: u64) -> bool {
+    // A position acknowledgement does not mean the client has finished
+    // loading the world. Keep accepting settings and batch feedback.
+    if peers[i].menu.active && (id == 36 || id == 57) { return true }
+    if w.age < peers[i].load_until && (id >= 30 && id <= 33 || id == 36 || id == 41 || id == 66 || id == 67) {
+        return true
+    }
+    match id {
+        0 => {
+            let .Some(n) = get_var(mut r) else { return false }
+            // In protocol 779 the reply echoes coordinates and rotation.
+            // The server issued this position and remains authoritative.
+            if n != peers[i].teleport || !peers[i].waiting { return false }
+            let pos = peers[i].pose
+            if r.u64_be() != .Some(pos.x.to_bits()) || r.u64_be() != .Some(pos.y.to_bits()) ||
+                r.u64_be() != .Some(pos.z.to_bits()) || r.skip(8).is_none() || !r.is_empty() { return false }
+            peers[i].waiting = false
+        }
+        1 | 26 => return interact_entity(mut peers, i, mut w, id, mut r)
+        7 | 9 => return chat(mut peers, i, mut w, id, mut r, now)
+        11 => return batch_feedback(mut peers[i].view, mut r)
+        13 => {
+            if !r.is_empty() { return false }
+            peers[i].sent_position = false
+        }
+        14 => return client_settings(mut peers[i].view, mut r)
+        18 | 19 => return container_packet(mut peers, i, mut w, id, mut r)
+        28 => {
+            let .Some(v) = r.u64_be() else { return false }
+            if !r.is_empty() || v == 0 || v != peers[i].ping { return false }
+            peers[i].latency = .Some(now - v)
+            peers[i].ping = 0
+            peers[i].next_ping = now + 10000
+            peers[i].deadline = now + 40000
+        }
+        30 | 31 | 32 | 33 => return movement(mut peers[i], w, id, mut r)
+        34 | 35 => return boat_packet(mut peers[i], mut w, id, mut r)
+        36 => {
+            let .Some(pos) = r.u64_be() else { return false }
+            let target = unpack(pos)
+            let value = block_at(target, w)
+            if state_item(value) != 0 && close_enough(peers[i].pose, target) {
+                let slot = peers[i].selected
+                let held = item_state(state_item(value)) ?? value
+                if inventory_item(peers[i], slot) != held { set_inventory(mut peers[i], slot, held, 1) }
+                send_inventory_slot(mut peers[i], slot)
+            }
+        }
+        42 => return sprint_command(mut peers[i], mut r)
+        46 => {
+            if !r.is_empty() { return false }
+            if !peers[i].waiting { peers[i].swing = 1 }
+        }
+        43 => {
+            let .Some(buttons) = r.u8() else { return false }
+            if !r.is_empty() { return false }
+            peers[i].crouch = (buttons & 32) != 0
+            if peers[i].crouch && peers[i].riding != 0 { dismount_boat(mut peers[i], mut w) }
+        }
+        44 => {
+            if !r.is_empty() { return false }
+            peers[i].load_until = 0
+        }
+        54 => {
+            let .Some(slot) = r.u16_be() else { return false }
+            if slot >= 9 || !r.is_empty() { return false }
+            peers[i].selected = slot.to_u64()
+        }
+        62 => return sign_update(mut peers, i, mut w, mut r)
+        57 => return creative_slot(mut w, mut peers[i], mut r, now)
+        38 => {
+            let .Some(v) = r.u64_be() else { return false }
+            let b = packet(64)
+            b.push_u64_be(v)
+            session_frame(mut peers[i].out, b)
+        }
+        40 => {
+            let .Some(flags) = r.u8() else { return false }
+            if !r.is_empty() { return false }
+            peers[i].flying = (flags & 2) != 0
+        }
+        41 | 66 => return interact(mut peers, i, mut w, id, mut r)
+        67 => {
+            if get_var(mut r).is_none() { return false }
+            let .Some(seq) = get_var(mut r) else { return false }
+            if r.remaining() != 8 { return false }
+            acknowledge(mut peers[i].out, seq)
+        }
+        _ => return id <= 68
+    }
+    true
+}

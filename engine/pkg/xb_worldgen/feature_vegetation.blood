@@ -1,0 +1,1015 @@
+/// Vegetation, aquatic, coral, ice, desert well, bonus chest, block column,
+/// mushroom, root system, and configured-feature dispatch for MC 26.4.1.
+/// Pure package (`caps: []`).
+namespace xb_worldgen
+
+priv fn ft_vg_set_if_air(mut r: Region3x3, x: i32, y: i32, z: i32, state: u32) -> bool {
+    if r.is_air(x, y, z) {
+        r.set_block(x, y, z, state)
+    } else {
+        false
+    }
+}
+
+priv fn ft_vg_set_if_water(mut r: Region3x3, x: i32, y: i32, z: i32, state: u32) -> bool {
+    if r.is_water(x, y, z) {
+        r.set_block(x, y, z, state)
+    } else {
+        false
+    }
+}
+
+// Water lilies can rest on a submerged plant or a waterlogged block.
+// Seagrass needs a sturdy upper face even on submerged wrecks.
+priv fn aquatic_support(reg:xb_data.BlockRegistry,resolver:BlockStateResolver,tags:BlockTagTable) -> Vec<u8> {
+    let dripleaf=tags.find_tag("minecraft:supports_small_dripleaf") ?? std.u32.MAX
+    let pad=tags.find_tag("minecraft:supports_lily_pad") ?? std.u32.MAX
+    let excluded=tags.find_tag("minecraft:cannot_support_seagrass") ?? std.u32.MAX
+    let rule=Vec.filled<u8>(reg.state_count(),0)
+    for i in 0..reg.states.len() {
+        let id=i.to_u32()
+        let s=reg.states[i]
+        let source=id==resolver.blocks.water || (s.has_fluid && !resolver.is_liquid_block(id))
+        if tags.contains_id(dripleaf,id) { rule[i] |= 4 }
+        if source { rule[i] |= 8 }
+        if source || id==resolver.blocks.ice || tags.contains_id(pad,id) { rule[i] |= 1 }
+        let faces=if s.sturdy_full<64 { s.sturdy_full } else { tags.faces[i] }
+        if (faces & 2)!=0 && id!=resolver.magma_block && !tags.contains_id(excluded,id) { rule[i] |= 2 }
+    }
+    rule
+}
+
+pub fn place_simple_block_feature(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    provider_idx: u32,
+    state_arena: StateProviderArena,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    if !r.is_in_bounds(origin.x, origin.y, origin.z) {
+        return false
+    }
+    let st = state_arena.get_state(provider_idx, mut rng, origin.x, origin.y, origin.z)
+    let cur = r.get_block(origin.x, origin.y, origin.z)
+    if st != 0 && st == r.resolver.snow {
+        let ground = r.get_block(origin.x, origin.y-1, origin.z)
+        if !snow_allowed(state_arena, r, ground) { return false }
+        return r.set_block(origin.x, origin.y, origin.z, st)
+    }
+    if st!=0 && (st==r.resolver.tuff || (state_arena.potent!=0 && st>=state_arena.potent && st<state_arena.potent+5)) {
+        let _=r.set_block(origin.x,origin.y,origin.z,st)
+        return true
+    }
+    // The second member of a sculk sequence has already passed its
+    // sturdy-face predicate. It can replace the first member's sculk.
+    // Reef placement already checked both the substrate and the
+    // water above. A new branch can replace a previously placed fan.
+    if st != 0 && (st == state_arena.catalyst || st == r.resolver.blocks.basalt ||
+        st == r.resolver.tube_coral_block || st == r.resolver.fire_coral_block ||
+        st == r.resolver.bubble_coral_block || st == r.resolver.brain_coral_block || st == r.resolver.horn_coral_block) {
+        return r.set_block(origin.x, origin.y, origin.z, st)
+    }
+    if !state_arena.pale_carpet.is_empty() && st == state_arena.pale_carpet[0] {
+        spread_moss_carpet(mut r,origin,state_arena,mut rng)
+        return true
+    }
+    if r.dim == .Nether {
+        for plant in state_arena.nether_plants {
+            if st != plant.state { continue }
+            if !r.resolver.is_air(cur) { return false }
+            let below = r.get_block(origin.x, origin.y - 1, origin.z)
+            for ground in plant.soils {
+                if below == ground { return r.set_block(origin.x, origin.y, origin.z, st) }
+            }
+            return false
+        }
+    }
+    for (lower, upper) in state_arena.dripleaf_pair {
+        if st != lower { continue }
+        let floor = r.get_block(origin.x, origin.y - 1, origin.z)
+        let rules = state_arena.aquatic_support.view_of()
+        if !rules.is_empty() && (ground_rule(rules, floor) & 4) == 0 {
+            if (ground_rule(rules, cur) & 8) == 0 ||
+                (ground_rule(state_arena.flora.view_of(), floor) & 1) == 0 { return false }
+        }
+        if !r.is_air(origin.x, origin.y + 1, origin.z) { return false }
+        let _ = r.set_block(origin.x, origin.y+1, origin.z, upper)
+        return r.set_block(origin.x, origin.y, origin.z, st)
+    }
+    if st != 0 && (st == r.resolver.seagrass || st == r.resolver.tall_seagrass) {
+        let floor = r.get_block(origin.x, origin.y - 1, origin.z)
+        let supported = if floor.to_u64()<state_arena.aquatic_support.len() {
+            (state_arena.aquatic_support[floor.to_u64()] & 2)!=0
+        } else { floor!=r.resolver.magma_block && r.is_solid_state(floor) }
+        if cur != r.resolver.blocks.water || !supported { return false }
+        if st == r.resolver.tall_seagrass {
+            let upper = r.resolver.tall_seagrass_upper
+            if upper == 0 || !r.is_water(origin.x, origin.y + 1, origin.z) { return false }
+            let _ = r.set_block(origin.x, origin.y + 1, origin.z, upper)
+        }
+        return r.set_block(origin.x, origin.y, origin.z, st)
+    }
+    if r.is_replaceable_state(cur) && !r.is_cannot_replace_state(cur) {
+        let plant = ft_ground_plant(r.resolver, st)
+        let below = r.get_block(origin.x, origin.y - 1, origin.z)
+        if st == r.resolver.lily_pad {
+            let supported = if below.to_u64()<state_arena.aquatic_support.len() {
+                (state_arena.aquatic_support[below.to_u64()] & 1)!=0
+            } else { below==r.resolver.blocks.water || below==r.resolver.blocks.ice }
+            if !r.resolver.is_air(cur) || !supported { return false }
+        } else if st == r.resolver.brown_mushroom || st == r.resolver.red_mushroom {
+            let supported = if below.to_u64() < state_arena.center_faces.len() {
+                (state_arena.center_faces[below.to_u64()] & 2) != 0
+            } else { r.is_solid_state(below) }
+            if !supported || !r.resolver.is_air(cur) { return false }
+        } else if plant.is_some() || state_arena.plant_field(provider_idx) ||
+            st == r.resolver.short_grass || st == r.resolver.tall_grass || st == r.resolver.bush ||
+            st == r.resolver.fern || st == r.resolver.dandelion || st == r.resolver.poppy {
+            let sand = below == r.resolver.blocks.sand || below == r.resolver.blocks.red_sand
+            let dry = plant is .Some(profile) && profile.dry
+            // A random patch checks its origin before spreading. Test every
+            // sampled destination too, after consuming the provider draw.
+            let rules = state_arena.flora.view_of()
+            let rule = ground_rule(rules, st)
+            if rule & GROUND_PLANT != 0 {
+                if rule & GROUND_UPPER != 0 || !ground_supported(rules, rule, below) { return false }
+            } else if !(dry && sand) && below != r.resolver.blocks.grass_block && below != r.resolver.blocks.dirt &&
+                below != r.resolver.coarse_dirt && below != r.resolver.podzol && below != r.resolver.moss_block &&
+                below != r.resolver.mycelium && below != r.resolver.rooted_dirt && below != r.resolver.mud { return false }
+            let upper = if st == r.resolver.tall_grass { r.resolver.tall_grass_upper }
+                else if plant is .Some(profile) { profile.upper }
+                else { 0u32 }
+            if upper != 0 {
+                if origin.y + 1 >= r.max_y { return false }
+                let above = r.get_block(origin.x, origin.y + 1, origin.z)
+                // An upper half may replace a dry, replaceable plant
+                // such as lichen, but never a waterlogged neighbor.
+                if !r.resolver.is_air(above) && (above.to_u64() >= r.resolver.tree_categories.len() ||
+                    (r.resolver.tree_categories[above.to_u64()] & 72) != 64) { return false }
+                let _ = r.set_block(origin.x, origin.y + 1, origin.z, upper)
+            }
+        }
+        r.set_block(origin.x, origin.y, origin.z, st)
+    } else {
+        false
+    }
+}
+
+priv fn place_block_blob_feature(
+    pack: FeatureDataPack, predicate: u32,
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    state_id: u32,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let wy = origin.y
+    while wy > r.min_y + 3 && !pack.pred_arena.test(predicate,r,pack.tags,origin.x,wy-1,origin.z) {
+        wy -= 1
+    }
+    if wy <= r.min_y + 3 {
+        return false
+    }
+    let cur_x = origin.x
+    let cur_z = origin.z
+    let cur_y = wy
+    for _ in 0..3 {
+        let rx = rng.next_int_bounded(2)
+        let ry = rng.next_int_bounded(2)
+        let rz = rng.next_int_bounded(2)
+        let avg = (rx + ry + rz).to_f32() * 0.333f32 + 0.5f32
+        let avg_sq = avg * avg
+        loop (dx: i32 = -rx) {
+            if dx > rx { break }
+            loop (dy: i32 = -ry) {
+                if dy > ry { break }
+                loop (dz: i32 = -rz) {
+                    if dz > rz { break }
+                    if (dx * dx + dy * dy + dz * dz).to_f32() <= avg_sq {
+                        let _ = r.set_block(cur_x+dx,cur_y+dy,cur_z+dz,state_id)
+                    }
+                    continue(dz + 1)
+                }
+                continue(dy + 1)
+            }
+            continue(dx + 1)
+        }
+        cur_x += rng.next_int_bounded(2)-1
+        cur_y -= rng.next_int_bounded(2)
+        cur_z += rng.next_int_bounded(2)-1
+    }
+    true
+}
+
+pub fn place_block_pile_feature(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    provider_idx: u32,
+    state_arena: StateProviderArena,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let rx = 2 + rng.next_int_bounded(2)
+    let rz = 2 + rng.next_int_bounded(2)
+    let placed = false
+    loop (dx: i32 = -rx) {
+        if dx > rx { break }
+        loop (dz: i32 = -rz) {
+            if dz > rz { break }
+            let wx = origin.x + dx
+            let wz = origin.z + dz
+            if dx * dx + dz * dz <= rng.next_int_bounded(10) + 1 {
+                if r.is_air(wx, origin.y, wz) && r.is_solid_state(r.get_block(wx, origin.y - 1, wz)) {
+                    let st = state_arena.get_state(provider_idx, mut rng, wx, origin.y, wz)
+                    if r.set_block(wx, origin.y, wz, st) {
+                        placed = true
+                    }
+                }
+            }
+            continue(dz + 1)
+        }
+        continue(dx + 1)
+    }
+    placed
+}
+
+pub fn place_block_column_feature(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    config: BlockColumnConfigDef,
+    int_arena: IntProviderArena,
+    state_arena: StateProviderArena,
+    pred_arena: BlockPredicateArena,
+    tags: BlockTagTable,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let dy: i32 = if config.dir_y >= 0 { 1 } else { -1 }
+    // Draw all layer lengths before drawing any block states. A clipped
+    // column may have to shed its base layers to preserve its growing tip.
+    let heights: Vec<i32> = Vec.with_capacity(config.layers.len())
+    let requested = 0i32
+    for layer in config.layers {
+        let h = std.num.clamp(int_arena.sample(layer.height_ip, mut rng), 0, r.height)
+        heights.push(h)
+        requested += h
+    }
+    // The sampled height determines success. A solid neighbor can
+    // clip a nonempty column to zero without drawing any block states.
+    if requested == 0 { return false }
+    let room = 0i32
+    while room < requested {
+        // The origin is supplied by the placement chain. The space
+        // check looks one cell ahead along the growth direction.
+        let y = origin.y + dy * (room + 1)
+        if y < r.min_y || y >= r.max_y || !pred_arena.test(config.allowed_pred_idx, r, tags, origin.x, y, origin.z) { break }
+        room += 1
+    }
+    let skip = if config.prioritize_tip { requested - room } else { 0 }
+    let cur_y = origin.y
+    for li in 0..config.layers.len() {
+        if room == 0 { break }
+        let removed = std.num.min(heights[li], skip)
+        skip -= removed
+        let h = std.num.min(heights[li] - removed, room)
+        room -= h
+        for _ in 0..h.to_u64() {
+            let st = state_arena.get_state(config.layers[li].provider_idx, mut rng, origin.x, cur_y, origin.z)
+            let _ = r.set_block(origin.x, cur_y, origin.z, st)
+            cur_y += dy
+        }
+    }
+    true
+}
+
+// Per-face cap states use the supplied block registry. Bits in the
+// lookup key are north, south, west, east and up, respectively.
+priv fn mushroom_caps(resolver: BlockStateResolver, red: bool) -> [u32;32] {
+    let block = if red { "minecraft:red_mushroom_block" } else { "minecraft:brown_mushroom_block" }
+    let states: [u32;32] = [0;32]
+    let props: Map<str,str> = Map.new()
+    props.insert("down","false")
+    let directions = ["north","south","west","east","up"]
+    for bits in 0..32u64 {
+        for face in 0..5u64 {
+            props.insert(directions[face].clone(),if bits & (1u64 << face) == 0 { "false" } else { "true" })
+        }
+        states[bits] = resolver.resolve_with_props(block,props)
+    }
+    states
+}
+
+priv fn mushroom_cell(mut r: Region3x3, tags: BlockTagTable, allowed: u32, p: xb_math.BlockPos, state: u32) {
+    let old = r.get_block(p.x,p.y,p.z)
+    if r.resolver.is_air(old) || tags.contains_id(allowed,old) {
+        let _ = r.set_block(p.x,p.y,p.z,state)
+    }
+}
+
+priv fn place_huge_mushroom_feature(
+    mut r: Region3x3, origin: xb_math.BlockPos, config: HugeMushroomConfigDef,
+    pack: FeatureDataPack, mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let h = rng.next_int_bounded(3)+4
+    if rng.next_int_bounded(12) == 0 { h *= 2 }
+    if origin.y <= r.min_y || origin.y+h+1 >= r.max_y { return false }
+    if !pack.pred_arena.test(config.substrate,r,pack.tags,origin.x,origin.y-1,origin.z) { return false }
+    let radius = std.num.clamp(config.foliage_radius,1,4)
+    // Brown caps require a free upper box. Red caps grow up a free
+    // center and leave individual obstructions in their flared skirt.
+    for y in 0i32..=h {
+        let gap = if !config.is_red && y > 3 { radius } else { 0i32 }
+        for x in (-gap)..=gap {
+            for z in (-gap)..=gap {
+                let s = r.get_block(origin.x+x,origin.y+y,origin.z+z)
+                if !r.resolver.is_air(s) && !r.is_leaf_state(s) { return false }
+            }
+        }
+    }
+    let allowed = pack.tags.find_tag("minecraft:replaceable_by_mushrooms") ?? 0xffffffffu32
+    let lower = if config.is_red { h-3 } else { h }
+    for y in lower..=h {
+        let rim = if config.is_red && y == h { radius-1 } else { radius }
+        for x in (-rim)..=rim {
+            for z in (-rim)..=rim {
+                let side_x = x.abs() == rim
+                let side_z = z.abs() == rim
+                let a = 0i32
+                let b = 0i32
+                if config.is_red {
+                    if y < h && side_x == side_z { continue }
+                    a = radius-2
+                    b = radius-2
+                } else {
+                    if side_x && side_z { continue }
+                    a = if side_z { radius-2 } else { radius-1 }
+                    b = if side_x { radius-2 } else { radius-1 }
+                }
+                let bits = if y >= h-1 { 16u64 } else { 0u64 }
+                if z < -b { bits |= 1 }
+                if z > b { bits |= 2 }
+                if x < -a { bits |= 4 }
+                if x > a { bits |= 8 }
+                mushroom_cell(mut r,pack.tags,allowed,origin.offset(x,y,z),config.faces[bits])
+            }
+        }
+    }
+    for dy in 0i32..h {
+        let stem = pack.state_arena.get_state(config.stem_provider_idx,mut rng,origin.x,origin.y,origin.z)
+        mushroom_cell(mut r,pack.tags,allowed,origin.offset(0,dy,0),stem)
+    }
+    true
+}
+
+pub fn place_kelp_feature(mut r: Region3x3, origin: xb_math.BlockPos, mut rng: xb_rng.WorldgenRandom) -> bool {
+    let wy = r.get_heightmap(.OceanFloorWg, origin.x, origin.z)
+    if !r.is_water(origin.x, wy, origin.z) {
+        return false
+    }
+    let h = 1 + rng.next_int_bounded(10)
+    let kelp = r.resolver.kelp
+    for dy in 0..h.to_u64() {
+        if r.is_water(origin.x, wy + dy.to_i32(), origin.z) && r.is_water(origin.x, wy + dy.to_i32() + 1, origin.z) {
+            let _ = r.set_block(origin.x, wy + dy.to_i32(), origin.z, kelp)
+        } else {
+            break
+        }
+    }
+    true
+}
+
+pub fn place_seagrass_feature(mut r: Region3x3, origin: xb_math.BlockPos, _prob: f32, mut rng: xb_rng.WorldgenRandom) -> bool {
+    let ox = rng.next_int_bounded(8) - rng.next_int_bounded(8)
+    let oz = rng.next_int_bounded(8) - rng.next_int_bounded(8)
+    let wx = origin.x + ox
+    let wz = origin.z + oz
+    let wy = r.get_heightmap(.OceanFloorWg, wx, wz)
+    ft_vg_set_if_water(mut r, wx, wy, wz, r.resolver.seagrass)
+}
+
+pub fn place_sea_pickle_feature(mut r: Region3x3, origin: xb_math.BlockPos, count_ip: u32, int_arena: IntProviderArena, mut rng: xb_rng.WorldgenRandom) -> bool {
+    let pickle = r.resolver.sea_pickle
+    let n = xb_math.clamp_i32(int_arena.sample(count_ip, mut rng), 1, 16)
+    let placed = false
+    for _ in 0..n.to_u64() {
+        let wx = origin.x + rng.next_int_bounded(8) - rng.next_int_bounded(8)
+        let wz = origin.z + rng.next_int_bounded(8) - rng.next_int_bounded(8)
+        let wy = r.get_heightmap(.OceanFloorWg, wx, wz)
+        if ft_vg_set_if_water(mut r, wx, wy, wz, pickle) {
+            placed = true
+        }
+    }
+    placed
+}
+
+pub fn place_coral_feature(mut r: Region3x3, origin: xb_math.BlockPos, kind: i32, mut rng: xb_rng.WorldgenRandom) -> bool {
+    if !r.is_water(origin.x, origin.y, origin.z) {
+        return false
+    }
+    let coral_ids = [
+        r.resolver.tube_coral_block,
+        r.resolver.brain_coral_block,
+        r.resolver.bubble_coral_block,
+        r.resolver.fire_coral_block,
+        r.resolver.horn_coral_block,
+    ]
+    let coral = coral_ids[rng.next_int_bounded(5).to_u64()]
+    let _ = ft_vg_set_if_water(mut r, origin.x, origin.y, origin.z, coral)
+    if kind == 0 {
+        // Coral tree
+        let h = 1 + rng.next_int_bounded(3)
+        for dy in 1..=h.to_u64() {
+            let _ = ft_vg_set_if_water(mut r, origin.x, origin.y + dy.to_i32(), origin.z, coral)
+        }
+        let top_y = origin.y + h
+        let arms = 2 + rng.next_int_bounded(3)
+        for ai in 0..arms.to_u64() {
+            let d = (ai.to_i32() + rng.next_int_bounded(4)) % 4
+            let (dx, dz): (i32, i32) = match d { 0 => (1, 0), 1 => (-1, 0), 2 => (0, 1), _ => (0, -1) }
+            let alen = 2 + rng.next_int_bounded(3)
+            for s in 1..=alen.to_u64() {
+                let _ = ft_vg_set_if_water(mut r, origin.x + dx * s.to_i32(), top_y + (s.to_i32() / 2), origin.z + dz * s.to_i32(), coral)
+            }
+        }
+    } else if kind == 1 {
+        // Coral mushroom
+        let w = 2 + rng.next_int_bounded(2)
+        loop (dx: i32 = -w) {
+            if dx > w { break }
+            loop (dz: i32 = -w) {
+                if dz > w { break }
+                if dx * dx + dz * dz <= w * w {
+                    let _ = ft_vg_set_if_water(mut r, origin.x + dx, origin.y + 2, origin.z + dz, coral)
+                }
+                continue(dz + 1)
+            }
+            continue(dx + 1)
+        }
+    } else {
+        // Coral claw
+        for ai in 0..3 {
+            let (dx, dz): (i32, i32) = match ai { 0 => (1, 0), 1 => (-1, 0), _ => (0, 1) }
+            let _ = ft_vg_set_if_water(mut r, origin.x + dx, origin.y + 1, origin.z + dz, coral)
+            let _ = ft_vg_set_if_water(mut r, origin.x + dx * 2, origin.y + 2, origin.z + dz * 2, coral)
+        }
+    }
+    true
+}
+
+pub fn place_spike_feature(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    state_id: u32,
+    can_place_on: u32,
+    can_replace: u32,
+    pred_arena: BlockPredicateArena,
+    tags: BlockTagTable,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let wy = origin.y
+    while r.is_air(origin.x, wy, origin.z) && wy > r.min_y + 2 {
+        wy -= 1
+    }
+    if !pred_arena.test(can_place_on, r, tags, origin.x, wy, origin.z) {
+        return false
+    }
+    wy += rng.next_int_bounded(4)
+    let height = rng.next_int_bounded(4) + 7
+    let width = height / 4 + rng.next_int_bounded(2)
+    if width > 1 && rng.next_int_bounded(60) == 0 {
+        wy += 10 + rng.next_int_bounded(30)
+    }
+    loop (y_off: i32 = 0) {
+        if y_off >= height { break }
+        let scale = (1.0f32 - y_off.to_f32() / height.to_f32()) * width.to_f32()
+        let nw = xb_math.ceil_f64(scale.to_f64())
+        loop (xo: i32 = -nw) {
+            if xo > nw { break }
+            loop (zo: i32 = -nw) {
+                if zo > nw { break }
+                let dx = (if xo < 0 { -xo } else { xo }).to_f32() - 0.25f32
+                let dz = (if zo < 0 { -zo } else { zo }).to_f32() - 0.25f32
+                if (xo == 0 && zo == 0) || (dx * dx + dz * dz <= scale * scale) {
+                    if (xo.abs() == nw || zo.abs() == nw) && rng.next_float() > 0.75f32 {
+                        continue(zo+1)
+                    }
+                    if r.is_air(origin.x + xo, wy + y_off, origin.z + zo)
+                        || pred_arena.test(can_replace, r, tags, origin.x + xo, wy + y_off, origin.z + zo) {
+                        let _ = r.set_block(origin.x + xo, wy + y_off, origin.z + zo, state_id)
+                    }
+                    if y_off != 0 && nw > 1 {
+                        if r.is_air(origin.x + xo, wy - y_off, origin.z + zo)
+                            || pred_arena.test(can_replace, r, tags, origin.x + xo, wy - y_off, origin.z + zo) {
+                            let _ = r.set_block(origin.x + xo, wy - y_off, origin.z + zo, state_id)
+                        }
+                    }
+                }
+                continue(zo + 1)
+            }
+            continue(xo + 1)
+        }
+        continue(y_off + 1)
+    }
+    let span = std.num.clamp(width-1,0,1)
+    for dx in (-span)..=span {
+        for dz in (-span)..=span {
+            let length = if dx.abs() == 1 && dz.abs() == 1 { rng.next_int_bounded(5) } else { 50i32 }
+            let x = origin.x+dx
+            let z = origin.z+dz
+            let y = wy-1
+            while y > 50 {
+                let st = r.get_block(x,y,z)
+                if !r.resolver.is_air(st) && !pred_arena.test(can_replace,r,tags,x,y,z) && st != state_id { break }
+                let _ = r.set_block(x,y,z,state_id)
+                y -= 1
+                length -= 1
+                if length <= 0 {
+                    y -= 1 + rng.next_int_bounded(5)
+                    length = rng.next_int_bounded(5)
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn ice_neighbor(r: Region3x3, x: i32, y: i32, z: i32, state: u32, below: bool) -> bool {
+    r.get_block(x, y + 1, z) == state || (below && r.get_block(x, y - 1, z) == state) ||
+        r.get_block(x - 1, y, z) == state || r.get_block(x + 1, y, z) == state ||
+        r.get_block(x, y, z - 1) == state || r.get_block(x, y, z + 1) == state
+}
+
+pub fn place_blue_ice_feature(mut r: Region3x3, origin: xb_math.BlockPos, mut rng: xb_rng.WorldgenRandom) -> bool {
+    // Blue ice grows from an iceberg face. A detached patch in open
+    // ocean can trigger thousands of water reactions on a single update.
+    if origin.y >= r.dim.sea_level() { return false }
+    if !r.is_water(origin.x, origin.y, origin.z) && !r.is_water(origin.x, origin.y - 1, origin.z) { return false }
+    let packed = r.resolver.blocks.packed_ice
+    if !ice_neighbor(r, origin.x, origin.y, origin.z, packed, false) { return false }
+    let blue = r.resolver.blue_ice
+    let _ = r.set_block(origin.x, origin.y, origin.z, blue)
+    for _ in 0..200 {
+        let dy = rng.next_int_bounded(5) - rng.next_int_bounded(6)
+        let radius = if dy < 2 { 3 + dy / 2 } else { 3 }
+        if radius < 1 { continue }
+        let x = origin.x + rng.next_int_bounded(radius) - rng.next_int_bounded(radius)
+        let z = origin.z + rng.next_int_bounded(radius) - rng.next_int_bounded(radius)
+        let y = origin.y + dy
+        let st = r.get_block(x, y, z)
+        if (st == r.resolver.blocks.water || st == packed || st == r.resolver.blocks.ice || r.resolver.is_air(st)) &&
+            ice_neighbor(r, x, y, z, blue, true) {
+            let _ = r.set_block(x, y, z, blue)
+        }
+    }
+    true
+}
+
+pub fn place_desert_well_feature(mut r: Region3x3, origin: xb_math.BlockPos) -> bool {
+    let sandstone = r.resolver.blocks.sandstone
+    let water = r.resolver.blocks.water
+    let air = r.resolver.blocks.air
+    let wy = origin.y
+    loop (dz: i32 = -2) {
+        if dz > 2 { break }
+        loop (dx: i32 = -2) {
+            if dx > 2 { break }
+            let adx = if dx < 0 { -dx } else { dx }
+            let adz = if dz < 0 { -dz } else { dz }
+            let _ = r.set_block(origin.x + dx, wy - 1, origin.z + dz, sandstone)
+            if adx <= 1 && adz <= 1 {
+                let _ = r.set_block(origin.x + dx, wy, origin.z + dz, if adx == 0 || adz == 0 { water } else { sandstone })
+            } else {
+                let _ = r.set_block(origin.x + dx, wy, origin.z + dz, sandstone)
+            }
+            if adx == 1 && adz == 1 {
+                let _ = r.set_block(origin.x + dx, wy + 1, origin.z + dz, sandstone)
+                let _ = r.set_block(origin.x + dx, wy + 2, origin.z + dz, sandstone)
+                let _ = r.set_block(origin.x + dx, wy + 3, origin.z + dz, sandstone)
+            } else if adx <= 1 && adz <= 1 {
+                let _ = r.set_block(origin.x + dx, wy + 3, origin.z + dz, sandstone)
+            } else {
+                let _ = r.set_block(origin.x + dx, wy + 1, origin.z + dz, air)
+            }
+            continue(dx + 1)
+        }
+        continue(dz + 1)
+    }
+    true
+}
+
+pub fn place_bonus_chest_feature(mut r: Region3x3, origin: xb_math.BlockPos) -> bool {
+    if !r.is_solid_state(r.get_block(origin.x, origin.y - 1, origin.z)) {
+        return false
+    }
+    let _ = r.set_block(origin.x, origin.y, origin.z, r.resolver.blocks.chest)
+    let torch = r.resolver.torch
+    let _ = ft_vg_set_if_air(mut r, origin.x + 1, origin.y, origin.z, torch)
+    let _ = ft_vg_set_if_air(mut r, origin.x - 1, origin.y, origin.z, torch)
+    let _ = ft_vg_set_if_air(mut r, origin.x, origin.y, origin.z + 1, torch)
+    let _ = ft_vg_set_if_air(mut r, origin.x, origin.y, origin.z - 1, torch)
+    true
+}
+
+priv fn place_vines_feature(
+    mut r: Region3x3, p: xb_math.BlockPos, tags: BlockTagTable, states: [u32;5],
+) -> bool {
+    if !r.is_air(p.x,p.y,p.z) { return false }
+    // Skip down. The first supporting face in direction order wins.
+    let offsets = [(0i32,1i32,0i32),(0,0,-1),(0,0,1),(-1,0,0),(1,0,0)]
+    for i in 0..5u64 {
+        let (dx,dy,dz) = offsets[i]
+        let state = r.get_block(p.x+dx,p.y+dy,p.z+dz)
+        if multiface_contact(tags,r,state,(i.to_u8()+1) ^ 1) {
+            return r.set_block(p.x,p.y,p.z,states[i])
+        }
+    }
+    false
+}
+
+
+// ---------------------------------------------------------------------------
+// Recursive Feature & Placed Feature Dispatcher (depth-bounded)
+// ---------------------------------------------------------------------------
+
+/// Executes a single placed feature (placement chain + configured feature).
+pub fn execute_placed_feature(
+    pack: FeatureDataPack,
+    placed_idx: u32,
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    mut rng: xb_rng.WorldgenRandom,
+    seed: i64,
+    biome_id_match: bool,
+    depth: i32,
+) -> bool {
+    if depth > 12 || placed_idx.to_u64() >= pack.placed.len() {
+        return false
+    }
+    let positions: Vec<xb_math.BlockPos> = []
+    let current: Vec<xb_math.BlockPos> = []
+    let next_buf: Vec<xb_math.BlockPos> = []
+    execute_placed_feature_scratch(
+        pack,
+        placed_idx,
+        mut r,
+        origin,
+        mut rng,
+        seed,
+        biome_id_match,
+        depth,
+        mut positions,
+        mut current,
+        mut next_buf,
+    )
+}
+
+/// Zero-alloc variant of `execute_placed_feature` reusing caller-owned scratch vectors.
+pub fn execute_placed_feature_scratch(
+    pack: FeatureDataPack,
+    placed_idx: u32,
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    mut rng: xb_rng.WorldgenRandom,
+    seed: i64,
+    biome_id_match: bool,
+    depth: i32,
+    mut positions: Vec<xb_math.BlockPos>,
+    mut current: Vec<xb_math.BlockPos>,
+    mut next_buf: Vec<xb_math.BlockPos>,
+) -> bool {
+    if depth > 12 || placed_idx.to_u64() >= pack.placed.len() {
+        return false
+    }
+    let pf = pack.placed[placed_idx.to_u64()]
+    let biome_mode: BiomePlacementFilter = if depth == 0 && biome_id_match {
+        .CheckPerPosition
+    } else {
+        .AllowRegion
+    }
+    // Each outer draw must run its feature before the next origin
+    // consumes the same random stream.
+    let anchor = origin
+    let repeats: u64 = 1
+    let start: u64 = 0
+    if pf.modifiers.len() > 1 && pf.feature_idx.to_u64() < pack.configured.len() {
+        // A count branches the rest of the placement chain per origin,
+        // including filters and random height draws for non-tree features.
+        if pf.modifiers[0] is .InSquare && pf.modifiers[1] is .Count(provider) {
+            // Patch origins are sampled once, unlike a Count followed
+            // by InSquare which chooses an independent site each time.
+            let dx = rng.next_int_bounded(16)
+            let dz = rng.next_int_bounded(16)
+            anchor = xb_math.BlockPos.new(origin.x + dx, origin.y, origin.z + dz)
+            repeats = std.num.clamp(pack.int_arena.sample(provider, mut rng), 0, 256).to_u64()
+            start = 2
+        } else if pf.modifiers[0] is .NoiseBasedCount(ratio, factor, offset) {
+            let noise = pack.int_arena.biome_info.sample(origin.x.to_f64() / factor, origin.z.to_f64() / factor)
+            repeats = std.num.clamp(xb_math.ceil_f64((noise + offset) * ratio), 0, 256).to_u64()
+            start = 1
+        } else if pf.modifiers[0] is .Count(provider) {
+            let n = pack.int_arena.sample(provider, mut rng)
+            repeats = std.num.clamp(n, 0, 256).to_u64()
+            start = 1
+        } else if pf.modifiers[0] is .NoiseThresholdCount(level, below, above) {
+            let noise = pack.int_arena.biome_info.sample(origin.x.to_f64() / 200.0, origin.z.to_f64() / 200.0)
+            repeats = std.num.clamp(if noise < level { below } else { above }, 0, 64).to_u64()
+            start = 1
+        }
+    }
+    // A patch may draw a random flower after each valid offset. Its
+    // inner count must run in order and later trials see earlier plants.
+    let end = pf.modifiers.len()
+    // Nested placements finish one site before choosing the next one.
+    // This applies to both a vine search and a second small End island.
+    let nested: Option<u32> = .None
+    let cuboid=false
+    for j in start..end {
+        if pf.modifiers[j] is .Cuboid(_,_,_,_) {
+            end=j+1
+            cuboid=true
+            break
+        }
+    }
+    if pf.feature_idx.to_u64() < pack.configured.len() &&
+        ((pack.configured[pf.feature_idx.to_u64()].kind is .BlockColumn(_)) ||
+         // A projected cluster samples the height and the plant count
+         // at each offset before randomizing the next offset.
+         (end>=5 && pf.modifiers[end-5] is .Count(_) && pf.modifiers[end-3] is .Heightmap(_)) ||
+         (r.dim == .TheEnd && pack.configured[pf.feature_idx.to_u64()].kind is .EndIsland)) {
+        for j in start..end {
+            if pf.modifiers[j] is .Count(ip) {
+                nested = .Some(ip)
+                end = j
+                break
+            }
+        }
+    }
+    let offsets: Option<(u32, u32, u32, u32)> = .None
+    if end >= start + 3 && pf.feature_idx.to_u64() < pack.configured.len() &&
+        pack.configured[pf.feature_idx.to_u64()].kind is .SimpleRandomSelector(_) &&
+        pf.modifiers[end - 3] is .Count(n) && pf.modifiers[end - 2] is .RandomOffset(x, y, z) &&
+        pf.modifiers[end - 1] is .Biome {
+        offsets = .Some((n, x, y, z))
+        end -= 3
+    }
+    let patch: Option<(u32, u32, u32, u32, u32, u32)> = .None
+    if end >= start + 3 && pf.feature_idx.to_u64() < pack.configured.len() {
+        if pack.configured[pf.feature_idx.to_u64()].kind is .SimpleBlock(state) &&
+            pf.modifiers[end - 3] is .Count(n) && pf.modifiers[end - 2] is .RandomOffset(x, y, z) &&
+            pf.modifiers[end - 1] is .BlockPredicateFilter(test_idx) {
+            patch = .Some((state, n, x, y, z, test_idx))
+            end -= 3
+        }
+    }
+    let any = false
+    for _ in 0..repeats {
+        eval_placement_chain_biome_aware(
+            pf.modifiers.view_of()[start..end],
+            pack.fixed_positions,
+            pack.int_arena,
+            pack.height_arena,
+            pack.pred_arena,
+            pack.tags,
+            pack.biome_slot_lut,
+            pack.biome_feature_mask,
+            biome_mode,
+            r,
+            mut rng,
+            anchor,
+            placed_idx,
+            seed,
+            mut current,
+            mut next_buf,
+            mut positions,
+        )
+        for i in 0..positions.len() {
+            let pos = positions[i]
+            if cuboid {
+                // A cuboid emits a stream. Each position rolls its
+                // chance, checks the water and decorates immediately.
+                let rows:Vec<xb_math.BlockPos> = []
+                let a:Vec<xb_math.BlockPos> = []
+                let b:Vec<xb_math.BlockPos> = []
+                eval_placement_chain_biome_aware(
+                    pf.modifiers.view_of()[end..],pack.fixed_positions,pack.int_arena,pack.height_arena,
+                    pack.pred_arena,pack.tags,pack.biome_slot_lut,pack.biome_feature_mask,biome_mode,r,
+                    mut rng,pos,placed_idx,seed,mut a,mut b,mut rows)
+                for q in rows {
+                    if execute_configured_feature(pack,pf.feature_idx,mut r,q,mut rng,seed,depth+1) { any=true }
+                }
+            } else if nested is .Some(provider) {
+                let count = std.num.clamp(pack.int_arena.sample(provider, mut rng), 0, 256)
+                let rows: Vec<xb_math.BlockPos> = []
+                let a: Vec<xb_math.BlockPos> = []
+                let b: Vec<xb_math.BlockPos> = []
+                for _ in 0..count {
+                    eval_placement_chain_biome_aware(
+                        pf.modifiers.view_of()[(end + 1)..pf.modifiers.len()], pack.fixed_positions,
+                        pack.int_arena, pack.height_arena, pack.pred_arena, pack.tags,
+                        pack.biome_slot_lut, pack.biome_feature_mask, biome_mode, r, mut rng,
+                        pos, placed_idx, seed, mut a, mut b, mut rows,
+                    )
+                    for q in rows {
+                        if execute_configured_feature(pack, pf.feature_idx, mut r, q, mut rng, seed, depth + 1) { any = true }
+                    }
+                }
+            } else if offsets is .Some((n, x, y, z)) {
+                // Finish each chosen spike before advancing the outer position stream.
+                let count = std.num.clamp(pack.int_arena.sample(n, mut rng), 0, 256)
+                for _ in 0..count.to_u64() {
+                    let px = pos.x + cluster_offset(mut r, pack.int_arena, x, mut rng)
+                    let py = pos.y + cluster_offset(mut r, pack.int_arena, y, mut rng)
+                    let pz = pos.z + cluster_offset(mut r, pack.int_arena, z, mut rng)
+                    if r.chunk_slot(px, pz) < 0 { continue }
+                    if biome_mode is .CheckPerPosition && !pack.biome_has_feature(r.feature_biome(px, py, pz), placed_idx) { continue }
+                    let q = xb_math.BlockPos.new(px, py, pz)
+                    if execute_configured_feature(pack, pf.feature_idx, mut r, q, mut rng, seed, depth + 1) { any = true }
+                }
+            } else if patch is .Some((state, n, x, y, z, test_idx)) {
+                let count = std.num.clamp(pack.int_arena.sample(n, mut rng), 0, 256)
+                for _ in 0..count.to_u64() {
+                    let px = pos.x + pack.int_arena.sample(x, mut rng)
+                    let py = pos.y + pack.int_arena.sample(y, mut rng)
+                    let pz = pos.z + pack.int_arena.sample(z, mut rng)
+                    if pack.pred_arena.test(test_idx, r, pack.tags, px, py, pz) {
+                        let candidate = xb_math.BlockPos.new(px, py, pz)
+                        if place_simple_block_feature(mut r, candidate, state, pack.state_arena, mut rng) { any = true }
+                    }
+                }
+            } else if execute_configured_feature(pack, pf.feature_idx, mut r, pos, mut rng, seed, depth + 1) {
+                any = true
+            }
+        }
+    }
+    any
+}
+
+/// Dispatches any MC 26.4.1 `ConfiguredFeatureKind` with a recursion depth guard.
+pub fn execute_configured_feature(
+    pack: FeatureDataPack,
+    feat_idx: u32,
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    mut rng: xb_rng.WorldgenRandom,
+    seed: i64,
+    depth: i32,
+) -> bool {
+    if depth > 12 || feat_idx.to_u64() >= pack.configured.len() {
+        return false
+    }
+    let cf = pack.configured[feat_idx.to_u64()]
+    if r.inspect {
+        let tag = match cf.kind {
+            .Bamboo(_) => 1u16,
+            .RandomSelector(_, _) => 2u16,
+            .Tree(_) => 3u16,
+            .SimpleBlock(_) => 4u16,
+            .Icicles(_) | .DripstoneCluster(_) | .SpeleothemCluster(_) => 5u16,
+            .Dripstone(_) => 6u16,
+            .MultifaceGrowth(_) => 7u16,
+            .SculkPatch(_) => 8u16,
+            .VegetationPatch(cfg) => if cfg.waterlogged { 10u16 } else { 9u16 },
+            .BlockColumn(_) => 11u16,
+            .SimpleRandomSelector(_) => 12u16,
+            .Iceberg(_) => 13u16,
+            .Ore(_) => 14u16,
+            .Sequence(_) => 15u16,
+            .DeltaFeature(_,_,_,_) => 16u16,
+            .SteppedColumns(_) => 17u16,
+            .FallenTree(_) => 18u16,
+            _ => 0u16,
+        }
+        if tag != 0 { inspect_plant(mut r, origin, rng.count, tag) }
+    }
+    match cf.kind {
+        .NoOp => false,
+        .Ore(config) => place_ore_feature(mut r, origin, config, pack.rule_arena, pack.tags, mut rng),
+        .ScatteredOre(config) => place_scattered_ore_feature(mut r, origin, config, pack.rule_arena, pack.tags, mut rng),
+        .Tree(config) => place_tree_feature(mut r, origin, config, pack.int_arena, pack.state_arena, mut rng),
+        .FallenTree(config) => place_fallen_tree_feature(mut r, origin, config, pack.int_arena, pack.state_arena, mut rng),
+        .Disk(config) => place_disk_feature(mut r, origin, config, pack.int_arena, pack.state_arena, pack.pred_arena, pack.tags, mut rng),
+        .Lake(config) => lake_with_rules(mut r, origin, config, pack, mut rng),
+        .Spring(config) => place_spring_feature(mut r, origin, config),
+        .Geode(config) => ft_geode_seeded(mut r, origin, config, seed, pack.tags, mut rng),
+        .Dripstone(cfg) => drip_single(mut r, origin, cfg, pack.tags, mut rng),
+        .DripstoneCluster(cfg) => place_drip_cluster(mut r, origin, cfg, pack, mut rng),
+        .Icicles(cfg) => place_icicles(mut r, origin, cfg, pack.int_arena, mut rng),
+        .SpeleothemCluster(config) => place_speleothem_cluster_feature(mut r, origin, config, pack.int_arena, mut rng),
+        .LargeSpeleothem(config) => pillar_place(mut r,origin,config,pack.tags,mut rng),
+        .SculkPatch(c) => place_sculk_patch_feature(mut r, origin, c, pack.tags, mut rng),
+        .Fossil(limit,frames,veins,diamond) => buried_fossil(mut r,pack,origin,frames.view_of(),veins.view_of(),diamond,limit,mut rng),
+        .MonsterRoom => dungeon_with_rules(mut r,origin,pack.tags,mut rng),
+        .VegetationPatch(config) => place_vegetation_patch_feature(mut r, origin, config, pack, mut rng, seed, depth),
+        .MultifaceGrowth(cfg) => place_growth_with_faces(mut r,origin,cfg,mut rng,pack.state_arena.support_faces.view_of()),
+        .GlowstoneBlob => place_glowstone_blob_feature(mut r, origin, mut rng),
+        .SteppedColumns(cfg) => place_stepped_columns(mut r, origin, cfg, pack, mut rng),
+        .BasaltColumns(reach, height) => place_basalt_columns_feature(mut r, origin, reach, height, pack.int_arena, mut rng),
+        .Pillar(cfg) => single_pillar(pack,mut r,origin,cfg,mut rng,seed,depth),
+        .ProjectedSquare(cfg) => projected_square(pack,mut r,origin,cfg,mut rng),
+        .BasaltPillar => place_basalt_pillar_feature(mut r, origin, mut rng),
+        .DeltaFeature(contents, rim, sz, rsz) => place_delta_feature(mut r, origin, contents, rim, sz, rsz, pack.int_arena, mut rng),
+        .ReplaceBlobs(tgt, st, rad) => place_netherrack_replace_blobs_feature(mut r, origin, tgt, st, rad, pack.int_arena, mut rng),
+        .TwistingVines(sw, sh, mh) => place_twisting_vines_feature(mut r, origin, sw, sh, mh, mut rng),
+        .WeepingVines => place_weeping_vines_feature(mut r, origin, mut rng),
+        .HugeFungus(config) => place_huge_fungus_feature(mut r, origin, config, mut rng),
+        .EndSpike(spikes) => end_spikes(mut r,origin,spikes,seed,pack.end_fixtures,mut rng),
+        .EndIsland => place_end_island_feature(mut r, origin, mut rng),
+        .EndGateway(_exact, _ex, _ey, _ez) => place_end_gateway_feature(mut r, origin),
+        .EndPlatform => place_end_platform_feature(mut r, origin),
+        .EndPodium(active) => end_fountain(mut r,origin,active,pack.end_fixtures),
+        .VoidStartPlatform => place_void_start_platform_feature(mut r, origin),
+        .ChorusPlant => place_chorus_plant_feature(mut r, origin, mut rng),
+        .FreezeTopLayer => place_freeze_top_layer_feature(mut r, origin, pack),
+        .SimpleBlock(sp) => place_simple_block_feature(mut r, origin, sp, pack.state_arena, mut rng),
+        .RandomPatch(tries, xz_s, y_s, sub_pid) => {
+            let any = false
+            let t = xb_math.clamp_i32(tries, 1, 64)
+            let sub_pos: Vec<xb_math.BlockPos> = Vec.with_capacity(8)
+            let sub_cur: Vec<xb_math.BlockPos> = Vec.with_capacity(8)
+            let sub_next: Vec<xb_math.BlockPos> = Vec.with_capacity(8)
+            for _ in 0..t.to_u64() {
+                let wx = origin.x + rng.next_int_bounded(xz_s + 1) - rng.next_int_bounded(xz_s + 1)
+                let wy = origin.y + rng.next_int_bounded(y_s + 1) - rng.next_int_bounded(y_s + 1)
+                let wz = origin.z + rng.next_int_bounded(xz_s + 1) - rng.next_int_bounded(xz_s + 1)
+                if execute_placed_feature_scratch(
+                    pack, sub_pid, mut r, xb_math.BlockPos.new(wx, wy, wz), mut rng, seed, true, depth + 1,
+                    mut sub_pos, mut sub_cur, mut sub_next,
+                ) {
+                    any = true
+                }
+            }
+            any
+        },
+        .RandomSelector(entries, def_pid) => {
+            for i in 0..entries.len() {
+                if rng.next_float() < entries[i].weight_or_chance {
+                    return execute_placed_feature(pack, entries[i].placed_idx, mut r, origin, mut rng, seed, true, depth + 1)
+                }
+            }
+            execute_placed_feature(pack, def_pid, mut r, origin, mut rng, seed, true, depth + 1)
+        },
+        .SimpleRandomSelector(items) => {
+            if items.is_empty() {
+                false
+            } else {
+                let pick = rng.next_int_bounded(items.len().to_i32()).to_u64()
+                execute_placed_feature(pack, items[pick], mut r, origin, mut rng, seed, true, depth + 1)
+            }
+        },
+        .WeightedRandomSelector(entries) => {
+            let total = 0i64
+            for i in 0..entries.len() {
+                total += entries[i].weight_or_chance.to_i64()
+            }
+            if total <= 0 || total > 2147483647 { return false }
+            let pick = rng.next_int_bounded(total.to_i32()).to_i64()
+            let acc = 0i64
+            for i in 0..entries.len() {
+                acc += entries[i].weight_or_chance.to_i64()
+                if pick < acc {
+                    return execute_placed_feature(pack, entries[i].placed_idx, mut r, origin, mut rng, seed, true, depth + 1)
+                }
+            }
+            false
+        },
+        .RandomBooleanSelector(ft, ff) => {
+            let sub = if rng.next_bool() { ft } else { ff }
+            execute_placed_feature(pack, sub, mut r, origin, mut rng, seed, true, depth + 1)
+        },
+        .Sequence(items) | .Overlay(items) => {
+            let any = false
+            let sub_pos: Vec<xb_math.BlockPos> = Vec.with_capacity(8)
+            let sub_cur: Vec<xb_math.BlockPos> = Vec.with_capacity(8)
+            let sub_next: Vec<xb_math.BlockPos> = Vec.with_capacity(8)
+            for i in 0..items.len() {
+                if execute_placed_feature_scratch(
+                    pack, items[i], mut r, origin, mut rng, seed, true, depth + 1,
+                    mut sub_pos, mut sub_cur, mut sub_next,
+                ) {
+                    any = true
+                } else if cf.kind is .Sequence(_) { return false }
+            }
+            any
+        },
+        .BlockBlob(st, support) => place_block_blob_feature(pack, support, mut r, origin, st, mut rng),
+        .BlockPile(sp) => place_block_pile_feature(mut r, origin, sp, pack.state_arena, mut rng),
+        .BlockColumn(config) => place_block_column_feature(mut r, origin, config, pack.int_arena, pack.state_arena, pack.pred_arena, pack.tags, mut rng),
+        .HugeMushroom(config) => place_huge_mushroom_feature(mut r, origin, config, pack, mut rng),
+        .Bamboo(prob) => bamboo_plant(mut r, origin, pack.bamboo, prob, mut rng),
+        .Kelp => place_kelp_feature(mut r, origin, mut rng),
+        .Seagrass(prob) => place_seagrass_feature(mut r, origin, prob, mut rng),
+        .SeaPickle(count_ip) => place_sea_pickle_feature(mut r, origin, count_ip, pack.int_arena, mut rng),
+        .Reef(idx,claw) => reef_grow(pack,mut r,origin,idx,claw,mut rng,seed,depth),
+        .CoralTree => place_coral_feature(mut r, origin, 0, mut rng),
+        .CoralMushroom => place_coral_feature(mut r, origin, 1, mut rng),
+        .CoralClaw => place_coral_feature(mut r, origin, 2, mut rng),
+        .Iceberg(st) => place_iceberg_feature(mut r, origin, st, mut rng),
+        .Spike(st, cpo, cr) => place_spike_feature(mut r, origin, st, cpo, cr, pack.pred_arena, pack.tags, mut rng),
+        .BlueIce => place_blue_ice_feature(mut r, origin, mut rng),
+        .DesertWell => place_desert_well_feature(mut r, origin),
+        .Stamp(rows) => feature_stamp(mut r,pack,origin,rows.view_of(),mut rng),
+        .BonusChest => place_bonus_chest_feature(mut r, origin),
+        .Vines(states) => place_vines_feature(mut r, origin, pack.tags, states),
+        .RootSystem(cfg) => root_system(mut r,origin,cfg,pack,mut rng,seed,depth),
+        .UnderwaterMagma(fsr, prad, prob) => magma_with_faces(mut r, origin, fsr, prad, prob, pack.tags.occlusion.view_of(), mut rng),
+        .Crevasse(config) => place_crevasse_feature(mut r,origin,config,pack,mut rng),
+        .RandomNeighborSpread(cfg) => place_neighbor_growth(mut r, origin, cfg, pack, mut rng),
+    }
+}

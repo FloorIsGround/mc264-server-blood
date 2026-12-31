@@ -1,0 +1,90 @@
+namespace xb_server
+
+test "779 herd deserialization clears only impossible motion components" {
+    let motion = xb_nbt.NbtCompound.new()
+    pb_put_vec3(mut motion, "Motion", 264.0, -0.78, -162.32)
+    pb_put_vec3(mut motion, "Pos", 264.0, -0.78, -162.32)
+    assert pb_read_vec3(motion, "Motion") == .Some((0.0, -0.78, 0.0))
+    assert pb_read_vec3(motion, "Pos") == .Some((264.0, -0.78, -162.32))
+    assert loaded_motion(10.0) == 10.0 && loaded_motion(-10.0) == -10.0
+    assert loaded_motion(10.001) == 0.0 && loaded_motion(-10.001) == 0.0
+    assert damage_type_name_for_kind(.Cramming) == "minecraft:cramming"
+    assert xb_combat.DamageKind.Cramming.bypasses_armor()
+    assert !xb_combat.DamageKind.Cramming.bypasses_magic()
+}
+
+test "779 herd single push after movement and no hidden impulse while frozen" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(layer) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        let cid = join_offline_player(mut srv, hub, "HerdProbe")
+        let _ = drain_s2c(hub, cid)
+        s8_sync_next_id_in(mut srv)
+        let a = srv.stage8.mobs.spawn_mob(.Pig, 6.5, -60.0, 6.5)
+        let b = srv.stage8.mobs.spawn_mob(.Pig, 6.75, -60.0, 6.5)
+        s8_sync_next_id_out(mut srv)
+        let .Some(i) = srv.stage8.mobs.row_of(a) else { assert false; return }
+        let .Some(j) = srv.stage8.mobs.row_of(b) else { assert false; return }
+        entity_pushing_tick(mut srv)
+        {
+            let v = srv.stage8.mobs.hot.view_of_mut()
+            assert (v.vx[i] + 0.05000000074505806).abs() < 1.0e-9
+            assert v.vx[j] == -v.vx[i] && v.vz[i] == 0.0
+            v.vx[i] = 0.0
+            v.vx[j] = 0.0
+        }
+        let _ = srv.stage7.entity_no_ai.insert(a.cast_signed())
+        let _ = srv.stage7.entity_no_ai.insert(b.cast_signed())
+        for _ in 0..32 {
+            srv.tick += 1
+            step_stage8_tick(mut srv)
+        }
+        let v = srv.stage8.mobs.hot.view_of()
+        assert v.vx[i] == 0.0 && v.vx[j] == 0.0
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "779 herd damage respects the rule and stops as the pile thins" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(layer) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage7.gamerules.do_mob_spawning = false
+        let cid = join_offline_player(mut srv, hub, "HerdProbe")
+        let _ = drain_s2c(hub, cid)
+        s8_sync_next_id_in(mut srv)
+        let pigs: Vec<u32> = []
+        for _ in 0..36 {
+            let eid = srv.stage8.mobs.spawn_mob(.Pig, 6.5, -60.0, 6.5)
+            pigs.push(eid)
+            let _ = srv.stage7.entity_no_ai.insert(eid.cast_signed())
+        }
+        s8_sync_next_id_out(mut srv)
+        srv.stage7.gamerules.max_entity_cramming = 0
+        for _ in 0..24 { srv.tick += 1; step_stage8_tick(mut srv) }
+        {
+            let v = srv.stage8.mobs.hot.view_of()
+            for id in pigs.view_of() {
+                let .Some(i) = srv.stage8.mobs.row_of(id) else { assert false; return }
+                assert v.hp[i] == 10.0f32 && v.vx[i] == 0.0 && v.vz[i] == 0.0
+            }
+        }
+        srv.stage7.gamerules.max_entity_cramming = 24
+        for _ in 0..48 { srv.tick += 1; step_stage8_tick(mut srv) }
+        let survivors = 0u64
+        let v = srv.stage8.mobs.hot.view_of()
+        for id in pigs.view_of() {
+            let .Some(i) = srv.stage8.mobs.row_of(id) else { continue }
+            survivors += 1
+            assert v.hp[i] == 4.0f32 || v.hp[i] == 10.0f32
+            assert v.vx[i] == 0.0 && v.vz[i] == 0.0
+        }
+        assert survivors == 24
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}

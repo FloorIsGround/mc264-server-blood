@@ -1,0 +1,186 @@
+namespace xb_net
+
+/// Existing socket tests exercise a plaintext connection. Their provider
+/// refuses online negotiation and avoids granting native access to test code.
+priv layer TestWire: SessionWire {
+    fn session_start(_name: [u8], _address: [u8], mut _hello: [u8]) -> u64 { 0 }
+    fn session_key(_token: u64, _peer: [u8], _proof: [u8]) -> i32 { 0 }
+    fn session_result(_token: u64, mut _json: [u8]) -> i32 { -2 }
+    fn session_stream(token: u64, outgoing: u8, mut bytes: [u8]) -> i32 {
+        if token != 72 { return 0 }
+        for i in 0..bytes.len() {
+            let expected = if outgoing == 1 { 65u8 } else { 66u8 }
+            if bytes[i] != expected { return 0 }
+            bytes[i] = expected + 1
+        }
+        1
+    }
+    fn session_release(_token: u64) -> i32 { 0 }
+}
+
+test "779 session wire touches new bytes once and keeps partial writes sealed" {
+    provide { TestWire } {
+        let c = new_live_connection(0, "fixture")
+        c.cipher = 72
+        c.outbox.push_str("AAA")
+        assert protect_outbox(mut c) && c.sealed == 3
+        assert protect_outbox(mut c) && c.outbox.to_str()? == "BBB"
+        c.outbox.consume(1)
+        c.sealed -= 1
+        c.outbox.push_str("AAAA")
+        assert protect_outbox(mut c) && c.outbox.to_str()? == "BBBBBB"
+        c.inbox.push_str("BBB")
+        assert receive_stream(mut c, 0) && c.inbox.to_str()? == "CCC"
+        c.inbox.push_str("BB")
+        assert receive_stream(mut c, 3) && c.inbox.to_str()? == "CCCCC"
+        c.cipher = 1
+        c.outbox.push_str("A")
+        assert !protect_outbox(mut c)
+    }
+}
+
+test "live reactor compressed frame cache hits match uncached encoding and respect bounds" {
+    provide { std.sys.Poll.Live, std.sys.Net.Live, TestWire } {
+        let reactor_res: Result<LiveReactor, NetError> = try {
+            .Ok(LiveReactor.bind(NetConfig.default(0))?)
+        } catch {
+            e => .Err(e),
+        }
+        let .Ok(reactor) = reactor_res else {
+            assert false
+            return
+        }
+        let payload: Vec<u8> = Vec.with_capacity(4096)
+        for i in 0..4096u64 {
+            payload.push((i % 7u64).to_u8())
+        }
+        let k_opt = compute_frame_cache_key(256, payload.view_of())
+        let .Some(key) = k_opt else {
+            reactor.close()
+            assert false
+            return
+        }
+        let scratch = std.compress.deflate.CompressScratch.new()
+        let comp_buf: Vec<u8> = Vec.with_capacity(512)
+        let expected = std.bytes.Bytes.with_capacity(512)
+        let enc_ok = (try encode_mc_frame(payload.view_of(), 256, DEFAULT_MAX_FRAME_BYTES, mut scratch, mut comp_buf, mut expected)) is .Ok(_)
+        assert enc_ok
+        cache_wire_frame(mut reactor, key, expected.view_of())
+        assert reactor.frame_cache.len() == 1
+        assert reactor.frame_cache_bytes == expected.len()
+        if reactor.frame_cache.get_view(key) is .Some(cached) {
+            assert cached.len() == expected.len()
+            let ev = expected.view_of()
+            for j in 0..cached.len() {
+                assert cached[j] == ev[j]
+            }
+        } else {
+            reactor.close()
+            assert false
+            return
+        }
+        // Duplicate insert must not double-count
+        cache_wire_frame(mut reactor, key, expected.view_of())
+        assert reactor.frame_cache.len() == 1
+        assert reactor.frame_cache_bytes == expected.len()
+
+        // Eviction bounds hold when inserting > FRAME_CACHE_MAX_ENTRIES entries
+        for idx in 1u64..=(FRAME_CACHE_MAX_ENTRIES + 16u64) {
+            let ek = FrameCacheKey { threshold: 256, payload_len: 2048u64, h1: idx, h2: idx + 1000u64 }
+            let dummy: Vec<u8> = Vec.with_capacity(16)
+            for _ in 0..16u64 { dummy.push(1u8) }
+            cache_wire_frame(mut reactor, ek, dummy.view_of())
+        }
+        assert reactor.frame_cache.len() <= FRAME_CACHE_MAX_ENTRIES
+        assert !reactor.frame_cache.contains(key)
+        reactor.close()
+        assert reactor.frame_cache.is_empty()
+        assert reactor.frame_cache_bytes == 0u64
+    }
+}
+
+test "live reactor yields after uncompressed frame before decoding pipelined compressed frame" {
+    provide { std.sys.Poll.Live, std.sys.Net.Live, TestWire } {
+        let reactor_res: Result<LiveReactor, NetError> = try {
+            .Ok(LiveReactor.bind(NetConfig.default(0))?)
+        } catch {
+            e => .Err(e),
+        }
+        let .Ok(reactor) = reactor_res else {
+            assert false
+            return
+        }
+        let port = reactor.local_port()
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(DEFAULT_BIND_IP), port)
+        let client_res: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Net.connect(addr, .None)?)
+        } catch {
+            e => .Err(e),
+        }
+        let .Ok(client_fd) = client_res else {
+            reactor.close()
+            assert false
+            return
+        }
+        let events: Vec<NetEvent> = Vec.new()
+        let _ = (try reactor.poll_events(.Some(100_000_000u64), mut events))
+        let conn_id_opt: Option<ConnId> = .None
+        for i in 0..events.len() {
+            if events[i] is .Connected { id, peer: _ } {
+                conn_id_opt = .Some(id)
+            }
+        }
+        let .Some(conn_id) = conn_id_opt else {
+            std.sys.Net.close_quiet(move client_fd)
+            reactor.close()
+            assert false
+            return
+        }
+
+        // Send uncompressed LoginAcknowledged (frame len=1, pkt_id=3) followed immediately
+        // by compressed-framed ClientInformation (threshold=256: len=16, data_len=0, pkt_id=0, lang="en_us", vd=6).
+        let wire: Vec<u8> = [
+            0x01u8, 0x03u8,
+            0x10u8, 0x00u8, 0x00u8, 0x05u8, 0x65u8, 0x6eu8, 0x5fu8, 0x75u8, 0x73u8,
+            0x06u8, 0x00u8, 0x01u8, 0x7fu8, 0x01u8, 0x00u8, 0x01u8, 0x00u8,
+        ]
+        let tx = std.bytes.Bytes.new()
+        tx.push_bytes(wire.view_of())
+        let sent = (try std.sys.Net.send_from(client_fd, tx, 0u64)) is .Ok(n) && n == wire.len()
+        assert sent
+
+        // First poll MUST deliver only LoginAcknowledged (pkt_id=3), leaving ClientInformation buffered.
+        events.clear()
+        let _ = (try reactor.poll_events(.Some(100_000_000u64), mut events))
+        let frames_1: Vec<Vec<u8>> = Vec.new()
+        for ev in move events {
+            if ev is .Frame { id: _, payload } {
+                frames_1.push(move payload)
+            }
+        }
+        assert frames_1.len() == 1
+        assert frames_1[0].len() == 1 && frames_1[0][0] == 0x03u8
+
+        // Server enables compression right after LoginAcknowledged.
+        let comp_ok = (try reactor.set_compression(conn_id, 256)) is .Ok(_)
+        assert comp_ok
+
+        // Second poll MUST decode ClientInformation with threshold=256 so lang len=5 and vd=6 remain intact!
+        let events2: Vec<NetEvent> = Vec.new()
+        let _ = (try reactor.poll_events(.Some(100_000_000u64), mut events2))
+        let frames_2: Vec<Vec<u8>> = Vec.new()
+        for ev in move events2 {
+            if ev is .Frame { id: _, payload } {
+                frames_2.push(move payload)
+            }
+        }
+        assert frames_2.len() == 1
+        assert frames_2[0].len() == 15
+        assert frames_2[0][0] == 0x00u8
+        assert frames_2[0][1] == 0x05u8
+        assert frames_2[0][7] == 0x06u8
+
+        std.sys.Net.close_quiet(move client_fd)
+        reactor.close()
+    }
+}

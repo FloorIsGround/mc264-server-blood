@@ -1,0 +1,214 @@
+namespace xb_server
+
+priv fn channel_state(srv: ServerState, spec: str) -> u32 {
+    let .Some((_, state)) = s7_resolve_block_spec(srv, spec) else { assert false; return 0 }
+    state
+}
+
+priv fn channel_floor(mut srv: ServerState, nether: bool) {
+    for cx in [-1i32, 0] {
+        for cz in [-1i32, 0] {
+            let pos = xb_math.ChunkPos.new(cx, cz)
+            if nether {
+                srv.world.insert_chunk(xb_world_core.ChunkColumn.empty(pos, 0, 16, 0))
+            } else {
+                srv.world.insert_chunk(xb_world_core.ChunkColumn.empty(pos, -64, 24, 0))
+            }
+            srv.tickets.mark_loaded(pos, false)
+        }
+    }
+    let stone = channel_state(srv, "stone")
+    for x in 0..14i32 {
+        for y in 155..160i32 {
+            for z in 0..14i32 {
+                let _ = srv.world.set_block(xb_math.BlockPos.new(x - 6, y, z - 7), stone)
+            }
+        }
+    }
+    assert s6_live_ensure(mut srv)
+}
+
+priv fn channel_held(srv: ServerState, cid: xb_net.ConnId, expect: str) {
+    let .Some(s) = srv.sessions.get_view(cid.raw) else { assert false; return }
+    let stack = s.inventory.slots[36]
+    assert stack.count == 1 && item_name_by_id(srv, stack.item_id) == expect
+}
+
+priv fn channel_confirmation(frames: [Vec<u8>], pos: xb_math.BlockPos, target: u32, changed: bool) {
+    let confirmed = false
+    let ack = false
+    for frame in frames {
+        let .Ok((id, r)) = try read_pkt_id(frame.view_of()) else { assert false; return }
+        if id == xb_proto.PLAY_CB_BLOCK_UPDATE {
+            let .Ok(packet) = try xb_proto.BlockUpdate.decode(mut r) else { assert false; return }
+            if packet.pos == pos {
+                assert !ack && packet.state_id == target
+                confirmed = true
+            }
+        }
+        if id == xb_proto.PLAY_CB_BLOCK_CHANGED_ACK {
+            assert !ack && (confirmed || !changed)
+            ack = true
+        }
+    }
+    assert ack
+}
+
+priv fn channel_buckets(
+    mut srv: ServerState, cid: xb_net.ConnId, nether: bool, hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+)
+    needs { std.sys.Fs, xb_net.NetTransport } {
+    let slab = xb_math.BlockPos.new(0, 159, -2)
+    let water = xb_math.BlockPos.new(0, 159, 2)
+    let lava = xb_math.BlockPos.new(-2, 159, 0)
+    let dry = channel_state(srv, "oak_slab")
+    let wet = channel_state(srv, "oak_slab[waterlogged=true]")
+    let _ = srv.world.set_block(slab, dry)
+    let _ = srv.world.set_block(water, 0)
+    let _ = srv.world.set_block(lava, 0)
+    assert wet != dry && wi_bucket_wet_state(srv, dry) == .Some(wet)
+    assert wi_bucket_wet_state(srv, channel_state(srv, "oak_slab[type=double]")).is_none()
+    let .Some(wet_fire) = wi_bucket_wet_state(srv, channel_state(srv, "campfire")) else { assert false; return }
+    assert !s6_prop_bool(srv, wet_fire, "lit") && s6_prop_bool(srv, wet_fire, "waterlogged")
+    for i in 0..3i32 {
+        let item = if i == 2 { "minecraft:lava_bucket" } else { "minecraft:water_bucket" }
+        let yaw = if i == 0 { 180.0f32 } else if i == 1 { 0.0f32 } else { 90.0f32 }
+        let pos = if i == 0 { slab } else if i == 1 { water } else { lava }
+        let before = srv.world.get_block(pos)
+        let after = if i == 2 {
+            channel_state(srv, "lava")
+        } else if nether {
+            before
+        } else if i == 0 {
+            wet
+        } else {
+            channel_state(srv, "water")
+        }
+        let .Some(player) = srv.sessions.remove(cid.raw) else { assert false; return }
+        let .Some(held) = new_item_stack_by_name(srv, item, 1) else { assert false; return }
+        player.inventory.slots[36] = move held
+        srv.sessions.insert(cid.raw, move player)
+        handle_use_item_vanilla(mut srv, cid.raw, 0, i * 2 + 1, yaw, 45.6f32)
+        channel_confirmation(drain_s2c(hub, cid).view_of(), pos, after, before != after)
+        assert srv.world.get_block(pos) == after
+        assert srv.world.get_block(pos.offset(0, 1, 0)) == 0
+        channel_held(srv, cid, "minecraft:bucket")
+        handle_use_item_vanilla(mut srv, cid.raw, 0, i * 2 + 2, yaw, 41.3f32)
+        channel_confirmation(drain_s2c(hub, cid).view_of(), pos, before, before != after)
+        assert srv.world.get_block(pos) == before
+        channel_held(srv, cid, if nether && i != 2 { "minecraft:bucket" } else { item })
+    }
+}
+
+priv fn channel_add(mut srv: ServerState, x: i32, y: i32, z: i32, spec: str)
+    needs { std.sys.Fs, xb_net.NetTransport } {
+    let pos = xb_math.BlockPos.new(x, y, z)
+    let state = channel_state(srv, spec)
+    s6_place_and_broadcast(mut srv, pos, state)
+    wi_apply_neighbor_shape_updates(mut srv, pos)
+}
+
+priv fn channel_setup(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTransport } {
+    for i in 0..9i32 { let _ = srv.world.set_block(xb_math.BlockPos.new(-4 + i, 159, -6), 0) }
+    for i in 0..4i32 { let _ = srv.world.set_block(xb_math.BlockPos.new(6, 159 - i, -6), 0) }
+    for x in [-3i32, 1] { let _ = srv.world.set_block(xb_math.BlockPos.new(x, 159, -4), 0) }
+    channel_add(mut srv, 2, 158, 4, "soul_soil")
+    channel_add(mut srv, 3, 159, 4, "blue_ice")
+    channel_add(mut srv, -4, 159, -6, "lava")
+    channel_add(mut srv, 6, 159, -6, "lava")
+    channel_add(mut srv, -4, 159, -4, "water")
+    channel_add(mut srv, -2, 159, -4, "water")
+    channel_add(mut srv, 0, 159, -4, "lava")
+    channel_add(mut srv, 2, 159, -4, "lava")
+    channel_add(mut srv, 4, 158, -4, "water")
+    channel_add(mut srv, 4, 159, -4, "lava")
+    channel_add(mut srv, -4, 159, 4, "lava")
+    channel_add(mut srv, -3, 159, 4, "water")
+    channel_add(mut srv, -1, 159, 4, "lava[level=3]")
+    channel_add(mut srv, 0, 159, 4, "water")
+    channel_add(mut srv, 2, 159, 4, "lava")
+}
+
+priv fn channel_ticks(mut srv: ServerState, nether: bool) needs { xb_net.NetTransport } {
+    let delay: i32 = if nether { 10 } else { 30 }
+    let drop: i32 = if nether { 1 } else { 2 }
+    let end: i32 = if nether { 80 } else { 120 }
+    let water = channel_state(srv, "water")
+    let lava = channel_state(srv, "lava")
+    let stone = channel_state(srv, "stone")
+    let fall = channel_state(srv, "lava[level=8]")
+    let obsidian = channel_state(srv, "obsidian")
+    let cobble = channel_state(srv, "cobblestone")
+    let basalt = channel_state(srv, "basalt")
+    for tick in 0..(end + 1) {
+        if tick > 0 {
+            srv.tick += 1
+            step_stage6_tick(mut srv)
+        }
+        for i in 0..9i32 {
+            let id = srv.world.get_block(xb_math.BlockPos.new(-4 + i, 159, -6))
+            if i * drop > 7 || i * delay > tick {
+                assert id == 0
+            } else {
+                assert s6_state_name_is(srv, id, "minecraft:lava")
+                assert s6_prop_i32(srv, id, "level") == i * drop
+            }
+        }
+        for i in 0..4i32 {
+            let id = srv.world.get_block(xb_math.BlockPos.new(6, 159 - i, -6))
+            assert id == (if i == 0 { lava } else if i * delay > tick { 0 } else { fall })
+        }
+        assert srv.world.get_block(xb_math.BlockPos.new(-3, 159, -4)) == (if tick < 5 { 0 } else { water })
+        let mid = srv.world.get_block(xb_math.BlockPos.new(1, 159, -4))
+        assert mid == srv.world.get_block(xb_math.BlockPos.new(-3, 159, -6))
+        assert srv.world.get_block(xb_math.BlockPos.new(4, 158, -4)) == (if tick < delay { water } else { stone })
+        assert srv.world.get_block(xb_math.BlockPos.new(-4, 159, 4)) == obsidian
+        assert srv.world.get_block(xb_math.BlockPos.new(-1, 159, 4)) == cobble
+        assert srv.world.get_block(xb_math.BlockPos.new(2, 159, 4)) == basalt
+    }
+}
+
+test "779 survival buckets and timed liquid channels across X zero in both dimensions" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let cfg = ServerConfig.default()
+        cfg.world_dir = .None
+        cfg.spawn_protection = 0
+        let srv = ServerState.new_live(move cfg, xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let hub_lay = hub.share()
+        provide { std.sys.MemFs, xb_net.NetTransport.Loopback(hub_lay) } {
+            let cid = xb_net.client_connect(hub, "127.0.0.1:45000")
+            let player = Session.new(cid, "loopback")
+            player.phase = .Play
+            player.loaded = true
+            player.name = "Builder"
+            player.x = 0.5
+            player.y = 160.0
+            player.z = 0.5
+            player.vitals.gamemode = .Survival
+            srv.sessions.insert(cid.raw, move player)
+            let _ = srv.play_conns.insert(cid.raw)
+            for nether in [false, true] {
+                if nether { assert dim_enter(mut srv, .Nether) }
+                channel_floor(mut srv, nether)
+                channel_buckets(mut srv, cid, nether, hub)
+                channel_setup(mut srv)
+                if nether {
+                    assert srv.stage6.block_updates_pending
+                    dim_leave(mut srv)
+                    let now = srv.tick
+                    step_other_dimensions(mut srv, false)
+                    assert srv.tick == now && dim_enter(mut srv, .Nether)
+                    assert !srv.stage6.block_updates_pending
+                    assert srv.world.dirty_tracker.pending_change_count() == 0
+                }
+                channel_ticks(mut srv, nether)
+                dim_leave(mut srv)
+            }
+        }
+        std.sync.Shared.release_mutex(move hub_lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}

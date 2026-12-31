@@ -1,0 +1,180 @@
+/// Gravity from scheduled block updates participates in the same entity
+/// lifecycle as a summoned falling block, including tracking and saves.
+namespace xb_server
+
+priv fn gravity_spawn(mut srv: ServerState, pos: xb_math.BlockPos, state: u32) {
+    let x = pos.x.to_f64() + 0.5
+    let y = pos.y.to_f64()
+    let z = pos.z.to_f64() + 0.5
+    for body in srv.stage7.falling_blocks {
+        if body.alive && body.fall_ticks == 0 && body.pos_x == x && body.pos_y == y && body.pos_z == z
+            && (srv.stage8.entity_dims.lookup(body.entity_id) ?? 0u8) == srv.active_dim { return }
+    }
+    let eid = srv.next_entity_id
+    srv.next_entity_id += 1
+    if srv.active_dim != 0 { srv.stage8.entity_dims.insert(eid, srv.active_dim) }
+    srv.stage7.falling_blocks.push(S7FallingBlock {
+        entity_id: eid, pos_x: x, pos_y: y, pos_z: z,
+        vel_x: 0.0, vel_y: 0.0, vel_z: 0.0, state_id: state,
+        start_y: y, fall_ticks: 0,
+        hurt_entities: xb_blocks.falling_block_hurts_entities(srv.stage6.blocks.meta(state).kind),
+        alive: true,
+    })
+    mark_entity_chunk_dirty(mut srv, srv.active_dim, pos.chunk_pos().pack_long())
+    tr_mark_all_scan_now(mut srv)
+}
+
+priv fn gravity_vertical(srv: ServerState, fb: S7FallingBlock) -> bool {
+    fb.vel_x == 0.0 && fb.vel_z == 0.0 && srv.stage6.blocks.meta(fb.state_id).falls_by_gravity
+}
+
+priv fn gravity_remove(mut srv: ServerState, fb: S7FallingBlock) needs { xb_net.NetTransport } {
+    let eid = fb.entity_id
+    let dim = srv.stage8.entity_dims.lookup(eid) ?? 0u8
+    let owner = xb_math.ChunkPos.new(xb_math.floor_f64(fb.pos_x) >> 4, xb_math.floor_f64(fb.pos_z) >> 4)
+    mark_entity_chunk_dirty(mut srv, dim, owner.pack_long())
+    tr_remove_entity(mut srv, eid)
+    let _ = srv.stage8.last_sent_pos.remove(eid.cast_unsigned())
+    let _ = srv.stage8.entity_dims.remove(eid)
+    let _ = srv.stage8.mob_nbt_extra.remove(eid.cast_unsigned())
+    let _ = srv.stage7.extra_summon_nbt.remove(eid.cast_unsigned())
+    let _ = srv.stage7.entity_tags.remove(eid)
+    let _ = srv.stage7.entity_no_ai.remove(eid)
+    let _ = srv.stage7.entity_invulnerable.remove(eid)
+}
+
+// Vertical bodies use the existing gravity solver, including powder
+// hardening and anvil impact. Horizontal summons keep their swept path.
+priv fn gravity_step_active(mut srv: ServerState) needs { xb_net.NetTransport } {
+    let n = srv.stage7.falling_blocks.len()
+    for i in 0..n {
+        let fb = srv.stage7.falling_blocks[i].clone()
+        if !fb.alive || !gravity_vertical(srv, fb)
+            || (srv.stage8.entity_dims.lookup(fb.entity_id) ?? 0u8) != srv.active_dim { continue }
+        let pos = xb_math.BlockPos.new(xb_math.floor_f64(fb.pos_x), xb_math.floor_f64(fb.pos_y), xb_math.floor_f64(fb.pos_z))
+        if !srv.world.contains_chunk(pos.chunk_pos()) { continue }
+        let body = xb_blocks.FallingBlockEntity {
+            pos_x: fb.pos_x, pos_y: fb.pos_y, pos_z: fb.pos_z, vy: fb.vel_y,
+            state_id: fb.state_id, start_y: fb.start_y, fall_ticks: fb.fall_ticks,
+            hurt_entities: fb.hurt_entities, alive: true,
+        }
+        if body.fall_ticks >= 600 || (body.fall_ticks >= 100 && (pos.y < srv.light.min_y() || pos.y >= srv.light.max_y())) {
+            stage6_spawn_falling_drop(mut srv, pos, body.state_id)
+            body.alive = false
+        } else {
+            gravity_advance(mut srv, mut body, true, fb.entity_id)
+        }
+        fb.pos_y = body.pos_y
+        fb.vel_y = body.vy
+        fb.fall_ticks = body.fall_ticks
+        fb.alive = body.alive
+        if !fb.alive {
+            gravity_remove(mut srv, fb)
+        } else if fb.fall_ticks % 4 == 2 && !srv.play_conns.is_empty() {
+            let id = fb.entity_id.cast_unsigned()
+            let current = (fb.pos_x, fb.pos_y, fb.pos_z)
+            let old = srv.stage8.last_sent_pos.lookup(id)
+            send_entity_motion_all(mut srv, fb.entity_id, fb.vel_x, fb.vel_y, fb.vel_z)
+            s8_send_move(mut srv, fb.entity_id, .None, current,
+                0.0f32, 0.0f32, false, old, .Some((0u8, 0u8, false)))
+            srv.stage8.last_sent_pos.insert(id, current)
+        }
+        srv.stage7.falling_blocks[i] = move fb
+    }
+}
+
+priv fn gravity_send_add(mut srv: ServerState, conn: xb_net.ConnId, cand: TrCandidate)
+    needs { xb_net.NetTransport } {
+    if cand.aux >= srv.stage7.falling_blocks.len() { return }
+    let fb = srv.stage7.falling_blocks[cand.aux].clone()
+    if !fb.alive || fb.entity_id != cand.eid { return }
+    let uuid = entity_uuid(srv, cand.eid.cast_unsigned())
+    let initial = gravity_vertical(srv, fb) && fb.fall_ticks == 1
+    srv.writer.clear()
+    xb_proto.AddEntity {
+        id: cand.eid, uuid, entity_type: cand.type_id, data: fb.state_id.cast_signed(),
+        x: fb.pos_x, y: if initial { fb.start_y } else { fb.pos_y }, z: fb.pos_z,
+        vx: fb.vel_x, vy: if initial { 0.0 } else { fb.vel_y }, vz: fb.vel_z,
+        x_rot: 0, y_rot: 0, y_head_rot: 0,
+    }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, conn, xb_proto.PLAY_CB_ADD_ENTITY)
+    if initial {
+        // DATA_START_POS uses the 779 BlockPos serializer. Restored
+        // entities have no fresh falling-block origin to announce.
+        let data = xb_proto.EntityDataBuilder.new()
+        data.w.write_u8(8)
+        data.w.write_varint(10)
+        data.w.write_position(xb_math.BlockPos.new(xb_math.floor_f64(fb.pos_x),
+            xb_math.floor_f64(fb.start_y), xb_math.floor_f64(fb.pos_z)))
+        srv.writer.clear()
+        data.finish(cand.eid).encode(mut srv.writer)
+        let _ = send_packet_from_writer(mut srv, conn, xb_proto.PLAY_CB_SET_ENTITY_DATA)
+        srv.writer.clear()
+        xb_proto.SetEntityMotion { id: cand.eid, vx: fb.vel_x, vy: fb.vel_y, vz: fb.vel_z }.encode(mut srv.writer)
+        let _ = send_packet_from_writer(mut srv, conn, xb_proto.PLAY_CB_SET_ENTITY_MOTION)
+    }
+    let id = fb.entity_id.cast_unsigned()
+    let paired = (fb.pos_x, if initial { fb.start_y } else { fb.pos_y }, fb.pos_z)
+    if srv.stage8.last_sent_pos.lookup(id) is .Some(previous) && previous != paired {
+        // A new viewer arrived between movement updates. The next sync
+        // must be absolute so all viewers share one delta origin again.
+        let _ = srv.stage8.last_sent_pos.remove(id)
+    } else {
+        srv.stage8.last_sent_pos.insert(id, paired)
+    }
+}
+
+priv fn gravity_advance(mut srv: ServerState, mut fb: xb_blocks.FallingBlockEntity, live: bool, eid: i32)
+    needs { xb_net.NetTransport } {
+    let (res, old_state) = xb_blocks.step_falling_block_with_old(mut fb, mut srv.world, srv.stage6.blocks)
+    match res {
+        .Airborne => {},
+        .Landed { pos, state_id, anvil_damage } => {
+            stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+            stage6_update_light_for_change(mut srv, pos, old_state, state_id)
+            if live {
+                s6_live_on_block_mutated(mut srv, pos, old_state, state_id)
+            } else {
+                if srv.stage6.use_real_registry_ids {
+                    srv.stage6.fluids.notify_neighbors(srv.world, pos, srv.tick)
+                }
+                srv.stage6.redstone.notify_block_changed(mut srv.world, pos, srv.tick)
+            }
+            if anvil_damage > 0 && xb_blocks.falling_block_hurts_entities(srv.stage6.blocks.meta(state_id).kind) {
+                stage6_anvil_crush_damage(mut srv, pos, anvil_damage, eid)
+            }
+            stage6_emit_dirty_batches_as_block_updates(mut srv)
+        },
+        .BrokenToDrop { pos, state_id } => {
+            stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+            stage6_spawn_falling_drop(mut srv, pos, state_id)
+        },
+    }
+}
+
+// Accept the legacy Name/Properties form as well as the registry codec.
+priv fn gravity_read_state(srv: ServerState, tag: view xb_nbt.NbtTag) -> Option<u32> {
+    if tag is .String(name) {
+        if s7_resolve_block_spec(srv, name) is .Some((_, state)) { return .Some(state) }
+        return .None
+    }
+    let .Compound(block) = tag else { return .None }
+    let name = block.get_str("id") ?? (block.get_str("Name") ?? "")
+    let props = block.get_compound("properties") ?? (block.get_compound("Properties") ?? xb_nbt.NbtCompound.new())
+    let values: Map<str, str> = Map.new()
+    for key in props.keys_view() {
+        let .Some(value) = props.get_str(key) else { return .None }
+        values.insert(key.clone(), move value)
+    }
+    if srv.block_registry is .Some(reg) { return reg.state_from_name_and_props(name, values) }
+    if s7_resolve_block_spec(srv, name) is .Some((_, state)) { return .Some(state) }
+    .None
+}
+
+priv fn gravity_valid_motion(x: f64, y: f64, z: f64, mx: f64, my: f64, mz: f64) -> bool {
+    for value in [x, y, z, mx, my, mz] {
+        if !std.f64.is_finite(value) { return false }
+    }
+    x.abs() <= 30000000.0 && z.abs() <= 30000000.0 && y.abs() <= 20000000.0
+        && mx.abs() <= 10.0 && my.abs() <= 10.0 && mz.abs() <= 10.0
+}

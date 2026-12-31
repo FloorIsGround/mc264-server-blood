@@ -1,0 +1,109 @@
+test "block registry covers every wire state and block" {
+    for i in 0..STATE_COUNT {
+        let id = i.to_u16()
+        assert local_state(raw_state(id)) == .Some(id)
+        assert state_block(id).to_u64() < BLOCK_NAMES.len()
+    }
+    for i in 0..BLOCK_NAMES.len() {
+        let .Some(id) = default_state(i.to_u32()) else { assert false; return }
+        assert state_block(id) == i.to_u32()
+        assert state_name(id) == BLOCK_NAMES[i]
+        assert named_state(BLOCK_NAMES[i]) == .Some(id)
+    }
+    assert local_state(STATE_COUNT.to_u32()).is_none()
+    assert default_state(BLOCK_NAMES.len().to_u32()).is_none()
+}
+
+test "properties select exact axis and preserve other fields" {
+    let .Some(y) = named_state("oak_log") else { assert false; return }
+    assert state_property(y, "axis") == .Some("y")
+    assert named_state("minecraft:oak_log[axis=x]") == with_property(y, "axis", "x")
+    assert named_state("nonexistent").is_none()
+    assert named_state("oak_log[axis=q]").is_none()
+    assert named_state("oak_log[axis=x,axis=y]").is_none()
+    assert state_fluid(180) == 1 && state_fluid(210) == 2
+    assert state_item(1) == 1 && item_state(1) == .Some(1)
+}
+
+test "wall and facing placement preserves fluid and orientation" {
+    let torch = named_state("torch") ?? 0
+    assert placement_state(torch, 5, 0.0, 0.0, 0.0, false) == (named_state("wall_torch[facing=east]") ?? 0)
+    let log = named_state("oak_log") ?? 0
+    assert placement_state(log, 5, 0.0, 0.0, 0.0, false) == (named_state("oak_log[axis=x]") ?? 0)
+    let slab = named_state("stone_slab") ?? 0
+    let top = placement_state(slab, 4, 90.0, 0.0, 0.75, true)
+    assert named_state("stone_slab[type=top,waterlogged=true]") == .Some(top)
+    assert state_fluid(top) == 1
+    let lever = named_state("lever") ?? 0
+    assert toggle_state(lever) == named_state("lever[powered=true]")
+}
+
+test "item and wall forms map back to their original stack" {
+    let seen: u64 = 0
+    let dual: u64 = 0
+    assert item_state(0) == .Some(0)
+    assert item_state(ITEM_STATES.len().to_u32()).is_none()
+    for i in 1..ITEM_STATES.len() {
+        let .Some(id) = item_state(i.to_u32()) else { continue }
+        assert state_item(id) == i.to_u32()
+        seen += 1
+        if WALL_STATES[state_block(id).to_u64()] == 0 { continue }
+        dual += 1
+        for face in 2..6 {
+            let wall = placement_state(id, face.to_u32(), 0.0, 0.0, 0.25, false)
+            assert state_block(wall) != state_block(id)
+            assert state_property(wall, "facing") == .Some(DIRECTION_KEYS[face].clone())
+            assert state_item(wall) == i.to_u32()
+        }
+    }
+    assert seen == 1166 && dual == 63
+}
+
+test "placement uses player yaw, pitch, hit height, water and clicked face" {
+    let stair = item_state(state_item(named_state("oak_stairs") ?? 0)) ?? 0
+    let state = placement_state(stair, 4, -90.0, 0.0, 0.9, true)
+    assert named_state("oak_stairs[facing=east,half=top,waterlogged=true]") == .Some(state)
+    let observer = named_state("observer") ?? 0
+    let down = placement_state(observer, 2, 360.0, 80.0, 0.5, false)
+    assert state_property(down, "facing") == .Some("down")
+    let piston = named_state("sticky_piston") ?? 0
+    let up = placement_state(piston, 2, -360.0, 80.0, 0.5, false)
+    assert state_property(up, "facing") == .Some("up")
+    let lever = named_state("lever") ?? 0
+    let floor = placement_state(lever, 1, 0.0, 0.0, 1.0, false)
+    assert raw_state(floor) == 8442
+    assert raw_state(toggle_state(floor) ?? 0) == 8441
+    let lantern = named_state("lantern") ?? 0
+    let hanging = placement_state(lantern, 0, 0.0, 0.0, 0.0, false)
+    assert state_property(hanging, "hanging") == .Some("true")
+    assert state_traits(hanging) & 255 == 240
+    let sign = named_state("oak_sign") ?? 0
+    assert state_property(placement_state(sign, 1, 90.0, 0.0, 0.0, true), "rotation") == .Some("12")
+}
+
+test "single-block interactions preserve unrelated state and cycle" {
+    let .Some(door) = named_state("oak_door[half=upper,hinge=right]") else { assert false; return }
+    let opened = toggle_state(door) ?? 0
+    assert state_property(opened, "open") == .Some("true")
+    assert state_property(opened, "half") == .Some("upper")
+    assert state_property(opened, "hinge") == .Some("right")
+    assert toggle_state(opened) == .Some(door)
+    assert toggle_state(named_state("iron_door") ?? 0).is_none()
+    assert toggle_state(named_state("iron_trapdoor") ?? 0).is_none()
+    assert toggle_state(named_state("repeater[delay=4]") ?? 0) == named_state("repeater[delay=1]")
+    assert toggle_state(named_state("comparator") ?? 0) == named_state("comparator[mode=subtract]")
+    assert toggle_state(named_state("note_block[note=24]") ?? 0) == named_state("note_block[note=0]")
+    assert toggle_state(named_state("daylight_detector") ?? 0) == named_state("daylight_detector[inverted=true]")
+}
+
+test "technical air and invalid state labels are unambiguous" {
+    for name in ["air", "cave_air", "void_air"] {
+        let .Some(id) = named_state(name) else { assert false; return }
+        assert state_traits(id) & 16384 != 0
+        assert state_item(id) == 0
+    }
+    for bad in ["", "minecraft:", "other:stone", "oak_log[]", "oak_log[axis=x,]",
+                "oak_log[axis=]", "oak_log[axis=x", "stone[axis=x]", "oak_log[,axis=y]"] {
+        assert named_state(bad).is_none()
+    }
+}

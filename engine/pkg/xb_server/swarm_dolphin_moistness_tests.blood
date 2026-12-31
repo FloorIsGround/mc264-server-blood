@@ -1,0 +1,50 @@
+namespace xb_server
+
+test "BAM swarm dolphin Moistness follows live ticks through summon, query and reload" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let column = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 24, 0)
+    srv.world.insert_chunk(move column)
+    let nbt = xb_nbt.NbtCompound.new()
+    nbt.put_double("Moistness", 2.9)
+    let .Ok(selector) = try xb_commands.parse_selector_str("@e[type=minecraft:dolphin,limit=1]")
+        else { assert false; return }
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(lay) } {
+        let (_, failed, dolphin) = s7_summon_tree_at(mut srv, .Overworld, "minecraft:dolphin",
+            2.5, 64.0, 4.5, .Some(nbt), 0u32)
+        assert !failed
+        let ctx = make_rcon_ctx(srv)
+        let before = exec_s7_data_get_entity(mut srv, selector, .Some("Moistness"), .None, ctx)
+        assert before.ends_with(": 2")
+        s8_smp_tick(mut srv)
+        let after = exec_s7_data_get_entity(mut srv, selector, .Some("Moistness"), .None, ctx)
+        assert after.ends_with(": 1")
+        let .Some(saved) = pb_live_entity_nbt(srv, dolphin) else { assert false; return }
+        assert saved.get_int("Moistness") == .Some(1)
+
+        let loaded_srv = ServerState.minimal(ServerConfig.default())
+        let .Some(loaded) = pb_load_entity_compound(mut loaded_srv, "minecraft:dolphin", saved, 0u8)
+            else { assert false; return }
+        let .Some(state) = loaded_srv.stage8.ambient_store.dolphins.lookup(loaded.cast_unsigned())
+            else { assert false; return }
+        assert state.moisture == 1
+
+        let malformed = xb_nbt.NbtCompound.new()
+        malformed.put_str("Moistness", "2")
+        let (_, control_failed, control) = s7_summon_tree_at(mut srv, .Overworld, "minecraft:dolphin",
+            4.5, 64.0, 4.5, .Some(malformed), 0u32)
+        assert !control_failed
+        let control_nbt = s7_data_entity_compound(srv, control)
+        assert control_nbt.get_int("Moistness") == .Some(xb_mobs.DOLPHIN_MAX_MOISTURE)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "BAM swarm dry dolphin Moistness wraps at the signed integer boundary" {
+    let dolphin = xb_mobs.DolphinState.new()
+    dolphin.moisture = std.i32.MIN
+    assert !xb_mobs.dolphin_tick(mut dolphin, false)
+    assert dolphin.moisture == std.i32.MAX
+}

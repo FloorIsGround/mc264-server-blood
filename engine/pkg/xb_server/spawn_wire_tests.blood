@@ -1,0 +1,212 @@
+/// Use XBEICHEN_VANILLA_DATA for the released registry and optionally set
+/// XBEICHEN_ENTITY_TRACE to write configuration and synthetic play packets
+/// for the reference Java decoder. The test never binds a socket.
+namespace xb_server
+
+priv fn spawn_probe_tag(name: str) -> str {
+    match name {
+        "minecraft:cow" => "{Age:-500,CustomName:{text:'Clover'},Glowing:1b,Silent:1b,NoGravity:1b}",
+        "minecraft:pig" => "{Age:-600,variant:'minecraft:warm'}",
+        "minecraft:chicken" => "{Age:-300,variant:'minecraft:cold'}",
+        "minecraft:sheep" => "{Color:5b,Sheared:1b,Age:-100,CustomName:'Moss'}",
+        "minecraft:wolf" => "{CollarColor:4b,Age:-80,variant:'minecraft:woods'}",
+        "minecraft:zombie" => "{IsBaby:1b,NoAI:1b,Invisible:1b,equipment:{mainhand:{id:'minecraft:iron_sword',count:1}}}",
+        "minecraft:villager" => "{VillagerData:{type:'minecraft:desert',profession:'minecraft:farmer',level:2}}",
+        "minecraft:armor_stand" => "{Invisible:1b,Small:1b,ShowArms:1b,NoBasePlate:1b,Pose:{Head:[10f,20f,30f]},equipment:{head:{id:'minecraft:iron_helmet',count:1}}}",
+        "minecraft:item_frame" | "minecraft:glow_item_frame" => "{Item:{id:'minecraft:apple',count:1},ItemRotation:3b,Facing:4b}",
+        "minecraft:item" => "{Item:{id:'minecraft:apple',count:3}}",
+        "minecraft:experience_orb" => "{Value:42s}",
+        "minecraft:block_display" => "{block_state:'minecraft:gold_block',transformation:{translation:[1f,2f,3f],scale:[0.5f,1f,2f]}}",
+        "minecraft:text_display" => "{text:{text:'Probe'},billboard:'center',background:100,shadow:1b,line_width:150}",
+        "minecraft:item_display" => "{item:{id:'minecraft:diamond',count:2},item_display:'fixed'}",
+        "minecraft:interaction" => "{width:2.0f,height:1.5f,response:1b}",
+        "minecraft:tnt" => "{fuse:21s}",
+        "minecraft:slime" | "minecraft:magma_cube" => "{Size:3,NoAI:1b}",
+        "minecraft:creeper" => "{powered:1b}",
+        "minecraft:oak_boat" => "{CustomName:'Ferry',CustomNameVisible:1b}",
+        "minecraft:arrow" => "{crit:1b,PierceLevel:2b}",
+        _ => "{}",
+    }
+}
+
+// Check semantic values in the intentionally non-default fixtures as well as
+// asking the release decoder to validate every class/serializer combination.
+priv fn spawn_probe_fields(srv: ServerState, name: str, raw: [u8]) fails { xb_proto.ProtoError } {
+    let r = xb_proto.PacketReader.new(raw)
+    let values: [i32; 32] = [-1i32; 32]
+    let label = ""
+    let item = ""
+    let count = 0i32
+    while !r.is_empty() {
+        let i = r.read_u8()?.to_u64()
+        assert i < values.len()
+        let ser = r.read_varint()?
+        if ser == xb_proto.META_SER_BYTE || ser == xb_proto.META_SER_BOOLEAN {
+            values[i] = r.read_u8()?.to_i32()
+        } else if ser == xb_proto.META_SER_OPTIONAL_COMPONENT {
+            if r.read_bool()? {
+                let .String(text) = r.read_nbt_network_tag()? else { assert false; return }
+                label = text
+            }
+        } else if ser == xb_proto.META_SER_COMPONENT {
+            let _ = r.read_nbt_network_tag()?
+        } else if ser == xb_proto.META_SER_ITEM_STACK {
+            let stack = xb_proto.WireItemStack.decode(mut r)?
+            item = item_name_by_id(srv, stack.item_id.cast_unsigned())
+            count = stack.count
+        } else if ser == xb_proto.META_SER_FLOAT {
+            values[i] = r.read_f32_be()?.to_i32()
+        } else if ser == xb_proto.META_SER_LONG {
+            let _ = r.read_varlong()?
+        } else if ser == xb_proto.META_SER_VECTOR3 || ser == 9 {
+            let _ = r.read_bytes(12)?
+        } else if ser == 13 {
+            if r.read_bool()? { let _ = r.read_uuid()? }
+        } else if ser == 18 {
+            let _ = r.read_varint()?
+            let _ = r.read_varint()?
+            values[i] = r.read_varint()?
+        } else {
+            values[i] = r.read_varint()?
+        }
+    }
+    match name {
+        "minecraft:cow" => {
+            assert values[0] == 64 && label == "Clover" && values[3] != 1
+            assert values[4] == 1 && values[5] == 1 && values[16] == 1
+        },
+        "minecraft:pig" | "minecraft:chicken" => { assert values[16] == 1 },
+        "minecraft:sheep" => { assert label == "Moss" && values[3] != 1 && values[16] == 1 && values[18] == 21 },
+        "minecraft:wolf" => { assert values[16] == 1 && values[21] == 4 },
+        "minecraft:zombie" => { assert values[0] == 32 && values[15] == 1 && values[16] == 1 },
+        "minecraft:villager" => { assert values[19] == 2 },
+        "minecraft:armor_stand" => { assert values[0] == 32 && values[15] == 13 },
+        "minecraft:item_frame" | "minecraft:glow_item_frame" => { assert item == "minecraft:apple" && values[10] == 3 },
+        "minecraft:item" => { assert item == "minecraft:apple" && count == 3 },
+        "minecraft:experience_orb" => { assert values[8] == 42 },
+        "minecraft:block_display" => { assert s6_state_name_is(srv, values[23].cast_unsigned(), "minecraft:gold_block") },
+        "minecraft:text_display" => { assert values[15] == 3 && values[24] == 150 && values[25] == 100 && values[27] == 1 },
+        "minecraft:item_display" => { assert item == "minecraft:diamond" && count == 2 && values[24] == 8 },
+        "minecraft:interaction" => { assert values[8] == 2 && values[10] == 1 },
+        "minecraft:tnt" => { assert values[8] == 21 },
+        "minecraft:slime" | "minecraft:magma_cube" => { assert values[15] == 1 && values[18] == 4 },
+        "minecraft:creeper" => { assert values[17] == 1 },
+        "minecraft:oak_boat" => { assert label == "Ferry" && values[3] == 1 && values[9] < 0 },
+        "minecraft:arrow" => { assert values[8] == 1 && values[9] == 2 },
+        _ => { assert false },
+    }
+}
+
+priv fn spawn_candidate(srv: ServerState, eid: i32) -> Option<TrCandidate> {
+    for key in srv.stage8.tracking.used_keys {
+        let .Some(bucket) = srv.stage8.tracking.buckets.get_view(key) else { continue }
+        for c in bucket { if c.eid == eid { return .Some(c) } }
+    }
+    .None
+}
+
+priv fn spawn_probes(
+    mut srv: ServerState,
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    probes: [(str, i32)],
+    mut trace: std.bytes.Bytes,
+) needs { xb_net.NetTransport, std.sys.Stdio } {
+    let cid = xb_net.client_connect(hub, "127.0.0.1:45000")
+    let s = Session.new(cid, "loopback")
+    s.client_has_core_pack = true
+    assert send_configuration_registries_and_finish(mut srv, mut s)
+    for frame in drain_s2c(hub, cid) {
+        trace.push_str("configuration ${metadata_hex(frame.view_of())}\n")
+    }
+    let ids: Vec<i32> = []
+    for pair in probes {
+        let name = pair.0
+        let .Ok(tag) = try xb_nbt.parse_snbt_compound(spawn_probe_tag(name)) else { assert false; return }
+        let (message, failed, eid) = s7_summon_root_at(mut srv, .Overworld, name, 3.5, 63.0, 3.5, .Some(move tag))
+        if failed || eid < 0 { std.sys.Stdio.eprintln("Failed spawn $name: $message") }
+        assert !failed && eid > 0
+        ids.push(eid)
+    }
+    tr_build_index(mut srv)
+    for i in 0..ids.len() {
+        let eid = ids[i]
+        let (name, expected) = probes[i]
+        let .Some(candidate) = spawn_candidate(srv, eid) else {
+            std.sys.Stdio.eprintln("No pairing candidate for $name")
+            assert false
+            return
+        }
+        tr_send_add(mut srv, cid.raw, candidate)
+        let frames = drain_s2c(hub, cid)
+        let adds: u64 = 0
+        let needs_fields = spawn_probe_tag(name) != "{}"
+        let checked = false
+        let equipped = false
+        for frame in frames {
+            trace.push_str("play ${metadata_hex(frame.view_of())}\n")
+            let .Ok((pid, r)) = try read_pkt_id(frame.view_of()) else { assert false; return }
+            if pid == xb_proto.PLAY_CB_ADD_ENTITY {
+                let .Ok(add) = try xb_proto.AddEntity.decode(mut r) else { assert false; return }
+                assert add.id == eid && r.is_empty()
+                if add.entity_type != expected { std.sys.Stdio.eprintln("$name sent ${add.entity_type}, expected $expected") }
+                assert add.entity_type == expected
+                adds += 1
+            } else if pid == xb_proto.PLAY_CB_SET_ENTITY_DATA && needs_fields {
+                let .Ok(pkt) = try xb_proto.SetEntityData.decode(mut r) else { assert false; return }
+                assert pkt.entity_id == eid
+                let result = try spawn_probe_fields(srv, name, pkt.raw_entries.view_of())
+                assert result.is_ok()
+                checked = true
+            } else if pid == xb_proto.PLAY_CB_SET_EQUIPMENT {
+                let .Ok(eq) = try xb_proto.SetEquipment.decode(mut r) else { assert false; return }
+                assert eq.entity_id == eid && r.is_empty()
+                if name == "minecraft:armor_stand" {
+                    assert eq.entries.len() == 1 && eq.entries[0].slot == xb_proto.EQUIP_HEAD
+                    assert item_name_by_id(srv, eq.entries[0].stack.item_id.cast_unsigned()) == "minecraft:iron_helmet"
+                    equipped = true
+                }
+            }
+        }
+        assert adds == 1 && (!needs_fields || checked)
+        if name == "minecraft:armor_stand" { assert equipped }
+        if name == "minecraft:spectral_arrow" {
+            let .Some(saved) = pb_live_entity_nbt(srv, eid) else { assert false; return }
+            assert saved.get_str("id") == .Some(name.clone())
+            let .Some(stack) = saved.get_compound("item") else { assert false; return }
+            assert stack.get_str("id") == .Some(name.clone())
+        }
+    }
+    std.sys.Stdio.eprintln("SPAWNS ${ids.len()}")
+}
+
+test "779 typed summon and initial tracking packet probe" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let .Ok(synced) = try xb_synced_reg.SyncedRegistries.load(root) else { assert false; return }
+        let probes: Vec<(str, i32)> = []
+        for record in data.entities.entities {
+            let name = record.name
+            if record.can_summon && name != "minecraft:marker" &&
+                (xb_mobs.mob_kind_from_name(name).is_some() || s8_extra_kind_from_name(name).is_some()
+                    || name.ends_with("_boat") || name.ends_with("_raft") || name.ends_with("_minecart")
+                    || name == "minecraft:item" || name == "minecraft:experience_orb") {
+                probes.push((name.clone(), record.id.cast_signed()))
+            }
+        }
+        assert probes.len() == 158
+        let srv = ServerState.new_live(ServerConfig.default(), move synced, .Some(move data))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        let trace = std.bytes.Bytes.new()
+        provide { xb_net.NetTransport.Loopback(lay) } {
+            spawn_probes(mut srv, hub, probes.view_of(), mut trace)
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+        if std.sys.Env.var("XBEICHEN_ENTITY_TRACE") is .Some(path) {
+            let result = try std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move trace))
+            assert result.is_ok()
+        }
+    }
+}

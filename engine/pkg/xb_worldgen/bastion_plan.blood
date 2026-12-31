@@ -1,0 +1,138 @@
+/// Rigid jigsaw placement with one reusable free space for each interior.
+/// Every template in the supplied bastion pools has zero priority, so
+/// insertion order is the tie breaker and a FIFO is sufficient.
+namespace xb_worldgen
+
+@derive(Copy)
+priv struct BastionPiece {
+    id: u64,
+    rules: u64,
+    rot: Rotation,
+    origin: xb_math.BlockPos,
+    box: BoundingBox,
+    depth: i32,
+    room: u64,
+}
+
+priv struct BastionPlan {
+    parts: Vec<BastionPiece>,
+    box: BoundingBox,
+}
+
+priv fn bast_order(mut rng: xb_rng.WorldgenRandom, count: u64) -> Vec<u64> {
+    let seq = Vec.with_capacity<u64>(count)
+    for i in 0..count { seq.push(i) }
+    let n = count
+    while n > 1 {
+        let j = rng.next_int_bounded(n.to_i32()).to_u64()
+        n -= 1
+        let tmp = seq[n]
+        seq[n] = seq[j]
+        seq[j] = tmp
+    }
+    seq
+}
+
+priv fn bast_transform(base: xb_math.BlockPos, r: Rotation, p: xb_math.BlockPos) -> xb_math.BlockPos {
+    let (x, y, z) = r.rotate_pos(p.x, p.y, p.z)
+    base.offset(x, y, z)
+}
+
+priv fn bast_piece(lib: BastionLibrary, code: i32, rotation: Rotation, base: xb_math.BlockPos,
+    depth: i32, room: u64,
+) -> BastionPiece {
+    let id = (code & 65535).to_u64()
+    let far = bast_transform(base, rotation, lib.shapes[id].extent)
+    BastionPiece {
+        id, rules: (code >> 16).to_u64(), rot: rotation, origin: base,
+        box: BoundingBox.new(base.x, base.y, base.z, far.x, far.y, far.z), depth, room,
+    }
+}
+
+priv fn bast_start(lib: BastionLibrary, mut rng: xb_rng.WorldgenRandom, at: xb_math.ChunkPos) -> BastionPiece {
+    let turn = Rotation.random(mut rng)
+    let pool = lib.pools[lib.root]
+    let code = pool[rng.next_int_bounded(pool.len().to_i32()).to_u64()]
+    let origin = xb_math.BlockPos.new(at.x << 4, lib.height - 1, at.z << 4)
+    bast_piece(lib, code, turn, origin, 0, 0)
+}
+
+// The reference divides the sum as a signed integer. A right shift
+// would pick the wrong block at odd negative midpoints.
+priv fn bast_center(piece: BastionPiece) -> xb_math.BlockPos {
+    let b = piece.box
+    xb_math.BlockPos.new((b.min_x + b.max_x) / 2, b.min_y + 1, (b.min_z + b.max_z) / 2)
+}
+
+priv fn bast_available(parts: [BastionPiece], probe: BastionPiece, limits: BoundingBox) -> bool {
+    let b = probe.box
+    if !limits.is_inside(b.min_x, b.min_y, b.min_z) || !limits.is_inside(b.max_x, b.max_y, b.max_z) {
+        return false
+    }
+    for p in parts {
+        if p.room == probe.room && b.intersects(p.box) { return false }
+    }
+    true
+}
+
+priv fn bast_child(
+    lib: BastionLibrary, mut rng: xb_rng.WorldgenRandom, parts: [BastionPiece], bounds: BoundingBox,
+    parent_index: u64, src: BastionJoint,
+) -> Option<BastionPiece> {
+    if src.pool == 0 { return .None }
+    let parent = parts[parent_index]
+    let front = parent.rot.rotate_dir(src.front)
+    let top = parent.rot.rotate_dir(src.top)
+    let port = bast_transform(parent.origin, parent.rot, src.at)
+    let dest = port.offset(front.step_x(), front.step_y(), front.step_z())
+    let inside = parent.box.is_inside(dest.x, dest.y, dest.z)
+    let room = if inside { parent_index + 1 } else { parent.room }
+    let limits = if room == 0 { bounds } else { parts[room-1].box }
+    let pool = lib.pools[src.pool]
+    let candidates = bast_order(mut rng, pool.len())
+    for i in candidates {
+        let code = pool[i]
+        let shape = (code & 65535).to_u64()
+        let turns = bast_order(mut rng, 4)
+        for t in turns {
+            let rot = Rotation.from_index(t.to_i32())
+            let indices = bast_order(mut rng, lib.shapes[shape].joints.len())
+            for j in indices {
+                let other = lib.shapes[shape].joints[j]
+                if other.name != src.target || rot.rotate_dir(other.front) != front.opposite() ||
+                    (!src.loose && rot.rotate_dir(other.top) != top) { continue }
+                let (u, v, w) = rot.rotate_pos(other.at.x, other.at.y, other.at.z)
+                let base = dest.offset(-u, -v, -w)
+                let piece = bast_piece(lib, code, rot, base, parent.depth + 1, room)
+                if bast_available(parts, piece, limits) { return .Some(piece) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn bast_plan(lib: BastionLibrary, seed: i64, pos: xb_math.ChunkPos) -> BastionPlan {
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
+    rng.set_large_feature_seed(seed, pos.x, pos.z)
+    let root = bast_start(lib, mut rng, pos)
+    let mid = bast_center(root)
+    let r = lib.radius
+    let limits = BoundingBox.new(mid.x - r, 0, mid.z - r, mid.x + r, std.num.min(255, mid.y + r), mid.z + r)
+    let plan = BastionPlan { parts: [root], box: root.box }
+    let i = 0u64
+    while i < plan.parts.len() {
+        let parent = plan.parts[i]
+        let order = bast_order(mut rng, lib.shapes[parent.id].joints.len())
+        if parent.depth < lib.depth {
+            for slot in order {
+                let joint = lib.shapes[parent.id].joints[slot]
+                if bast_child(lib, mut rng, plan.parts.view_of(), limits, i, joint) is .Some(child) {
+                    plan.parts.push(child)
+                    plan.box = plan.box.encapsulate(child.box)
+                }
+            }
+        }
+        i += 1
+    }
+    plan
+}

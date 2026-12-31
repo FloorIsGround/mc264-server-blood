@@ -1,0 +1,82 @@
+/// One look-up per candidate in range. Empty entries preserve biome
+/// rejections. All workers can compute the same plan outside the lock.
+namespace xb_worldgen
+
+priv const UNDERGROUND_LIMIT: u64 = 48
+
+priv fn underground_near(
+    data: VanillaPipelineData, mut scratch: VanillaChunkScratch, cache: view std.sync.Mutex<TerrainMemo>,
+    cx: i32, cz: i32, margin: i32, mut out: Vec<VillagePlan>,
+) {
+    let state = data.structure_state
+    let lib = data.underground
+    for family in 0..lib.variants.len() {
+        let .Some(idx) = state.set_index_by_id.get_cloned(lib.variants[family].group) else { continue }
+        let .RandomSpread(grid) = state.sets[idx].placement else { continue }
+        if grid.spacing <= 0 { continue }
+        for gx in st_floor_div_i32(cx-8,grid.spacing)..=st_floor_div_i32(cx+8,grid.spacing) {
+            for gz in st_floor_div_i32(cz-8,grid.spacing)..=st_floor_div_i32(cz+8,grid.spacing) {
+                let pos = grid.potential_chunk_in_grid(state.level_seed, gx, gz)
+                if (pos.x-cx).abs() > 8 || (pos.z-cz).abs() > 8 { continue }
+                // 28 bits per signed chunk coordinate cover the full block range.
+                let key = (pos.x.to_i64() & 0xfffffff) | ((pos.z.to_i64() & 0xfffffff) << 28) |
+                    (family.to_i64() << 56)
+                let found = cache.with { mut m =>
+                    if m.underground.get_view(key) is .Some(old) {
+                        if old is .Some(plan) && plan.box.is_close_to_chunk(cx, cz, margin) {
+                            out.push(plan.clone())
+                        }
+                        true
+                    } else { false }
+                }
+                if found { continue }
+                let next = underground_plan(lib, data, mut scratch, pos, family)
+                cache.with { mut m =>
+                    if !m.underground.contains(key) {
+                        if m.underground.len() >= UNDERGROUND_LIMIT {
+                            if m.underground_keys.pop_front() is .Some(prior) { let _ = m.underground.remove(prior) }
+                        }
+                        m.underground_keys.push_back(key)
+                        m.underground.insert(key, next.clone())
+                    }
+                }
+                if next is .Some(plan) && plan.box.is_close_to_chunk(cx, cz, margin) { out.push(move plan) }
+            }
+        }
+    }
+}
+
+// Accumulate only the affected volume for each piece. For city walls
+// the vertical distance to the box controls the kernel, while the sign
+// of its strength follows the shared foundation at the junction.
+priv fn underground_force(
+    kernel: Vec<f32>, mut offsets: Vec<f32>, ox: i32, oz: i32, lo: i32, height: i32,
+    b: BoundingBox, ground: i32, kind: TerrainAdaptation,
+) {
+    let base = if kind == .Encapsulate { b.min_y } else { ground }
+    let ceiling = if kind == .Bury { base } else { b.max_y }
+    let x0 = std.num.max(ox, b.min_x-11)
+    let x1 = std.num.min(ox+15, b.max_x+11)
+    let z0 = std.num.max(oz, b.min_z-11)
+    let z1 = std.num.min(oz+15, b.max_z+11)
+    let y0 = std.num.max(lo, base-11)
+    let y1 = std.num.min(lo+height, ceiling+12)
+    if x1 < x0 || z1 < z0 || y1 <= y0 { return }
+    for x in x0..=x1 {
+        let dx = std.num.max(0, std.num.max(b.min_x-x,x-b.max_x))
+        for z in z0..=z1 {
+            let dz = std.num.max(0, std.num.max(b.min_z-z,z-b.max_z))
+            let first = ((x-ox)*16 + z-oz) * height
+            for y in y0..y1 {
+                let dy = std.num.max(0, std.num.max(base-y,y-ceiling))
+                let strength = match kind {
+                    .Encapsulate => get_bury_contribution(dx.to_f32()*0.5f32,dy.to_f32()*0.5f32,dz.to_f32()*0.5f32)*0.8f32,
+                    .Bury => get_bury_contribution(dx.to_f32(),dy.to_f32()*0.5f32,dz.to_f32()),
+                    .BeardBox => get_beard_contribution_k(kernel, dx, dy, dz, y-ground)*0.8f32,
+                    _ => 0.0f32,
+                }
+                offsets[(first + y-lo).to_u64()] += strength
+            }
+        }
+    }
+}

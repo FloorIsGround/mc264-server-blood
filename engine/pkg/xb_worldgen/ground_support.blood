@@ -1,0 +1,95 @@
+namespace xb_worldgen
+
+// One byte per state in the shared pack. Low bits identify support tags,
+// the next three bits identify which tag this plant needs. High bits mark
+// paired stems. Resolve by registry name, including non-default soil states.
+priv const GROUND_PLANT: u8 = 56
+priv const GROUND_LOWER: u8 = 64
+priv const GROUND_UPPER: u8 = 128
+
+priv fn ground_support_rules(resolver: BlockStateResolver, tags: BlockTagTable) -> Vec<u8> {
+    let .Some(reg) = resolver.registry else { return [] }
+    let .Some(veg) = tags.find_tag("minecraft:supports_vegetation") else { return [] }
+    let .Some(dry) = tags.find_tag("minecraft:supports_dry_vegetation") else { return [] }
+    let .Some(rose) = tags.find_tag("minecraft:supports_wither_rose") else { return [] }
+    let out = Vec.filled<u8>(reg.state_count(), 0)
+    let wither = reg.default_state_id("minecraft:wither_rose") ?? 0
+    for i in 0..reg.block_count() {
+        let .Some(b) = reg.block_by_id(i.to_u32()) else { continue }
+        let id = b.default_state_id
+        let bits: u8 = 0
+        if tags.contains_id(veg, id) { bits |= 1 }
+        if tags.contains_id(dry, id) { bits |= 2 }
+        if tags.contains_id(rose, id) { bits |= 4 }
+        if ft_ground_plant(resolver, id) is .Some(plant) {
+            bits |= if id == wither { 32u8 } else if plant.dry { 16u8 } else { 8u8 }
+            if plant.upper != 0 {
+                // Only repair a pair when the registry confirms both states.
+                if plant.first != plant.upper || plant.last != plant.upper + 1 || id != plant.last { continue }
+                out[plant.first.to_u64()] = bits | GROUND_UPPER
+                out[plant.last.to_u64()] = bits | GROUND_LOWER
+                continue
+            }
+        }
+        if bits != 0 {
+            for state in b.min_state_id..=b.max_state_id { out[state.to_u64()] = bits }
+        }
+    }
+    out
+}
+
+@inline(always)
+priv fn ground_rule(rules: [u8], state: u32) -> u8 {
+    if state.to_u64() < rules.len() { rules[state.to_u64()] } else { 0u8 }
+}
+
+priv fn ground_supported(rules: [u8], rule: u8, below: u32) -> bool {
+    (ground_rule(rules, below) & ((rule & GROUND_PLANT) >> 3)) != 0
+}
+
+priv fn has_ground_plants(rules: [u8], p: xb_world_core.BlockPalette) -> bool {
+    let n = p.palette_len()
+    if n == 0 { return true }
+    for i in 0..n {
+        if ground_rule(rules, p.palette_entry(i) ?? 0) & GROUND_PLANT != 0 { return true }
+    }
+    false
+}
+
+priv fn prune_ground_plants(data: VanillaPipelineData, mut col: xb_world_core.ChunkColumn) -> bool {
+    let rules = data.feature_pack.state_arena.flora.view_of()
+    if rules.is_empty() { return false }
+    let changed = false
+    // Traverse bottom-up, including across section boundaries. Removing an
+    // unsupported lower half must also remove the matching upper half.
+    for si in 0..col.sections.len() {
+        if !has_ground_plants(rules, col.sections[si].blocks) { continue }
+        for i in 0..4096u64 {
+            let state = col.sections[si].blocks.get_at(i)
+            let rule = ground_rule(rules, state)
+            if rule & GROUND_PLANT == 0 { continue }
+            let x = i & 15
+            let z = (i >> 4) & 15
+            let y = col.min_y + (si * 16 + (i >> 8)).to_i32()
+            let below = col.get_block(x, y - 1, z)
+            if rule & GROUND_UPPER != 0 {
+                if below == state + 1 { continue }
+            } else if ground_supported(rules, rule, below) &&
+                (rule & GROUND_LOWER == 0 || col.get_block(x, y + 1, z) == state - 1) {
+                continue
+            }
+            let _ = col.sections[si].blocks.set(x, (i >> 8) & 15, z, 0)
+            changed = true
+        }
+    }
+    changed
+}
+
+// Legacy columns may also contain stale heightmaps and block light.
+// Call before publishing the column. The caller discards light on change.
+pub fn repair_ground_plants(data: VanillaPipelineData, mut col: xb_world_core.ChunkColumn) -> bool {
+    if data.state_masks.is_empty() || !prune_ground_plants(data, mut col) { return false }
+    let _ = xb_world_core.finish_registered_column(mut col, data.state_masks.view_of())
+    col.dirty = true
+    true
+}

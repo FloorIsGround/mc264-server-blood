@@ -1,0 +1,171 @@
+namespace xb_server
+
+priv fn fluid_test_tick(mut srv: ServerState, count: u64) needs { xb_net.NetTransport } {
+    for _ in 0..count {
+        srv.tick += 1
+        step_stage6_tick(mut srv)
+    }
+}
+
+priv fn fluid_test_window(mut streamer: xb_world_sim.ChunkStreamer, owner: xb_math.ChunkPos) {
+    let entered: Vec<xb_math.ChunkPos> = []
+    streamer.add_player(1, owner, 2, mut entered)
+    let sent: Vec<xb_math.ChunkPos> = []
+    while streamer.pending_send_len(1) > 0 {
+        streamer.pop_send_batch(1, 64, mut sent)
+    }
+}
+
+priv fn fluid_snapshot_check(srv: ServerState, p: xb_math.BlockPos, wait_ticks: i32) {
+    let .Some(level) = srv.stage6.obu_level else { assert false; return }
+    let rows = xb_blocks.live_fluid_snapshot(level, p.chunk_pos().pack_long(), srv.tick.to_i64())
+    let matched: u64 = 0
+    for row in rows {
+        if row.pos != p { continue }
+        assert row.kind == .Lava && row.delay == wait_ticks && row.priority == 0
+        matched += 1
+    }
+    assert matched == 1
+}
+
+priv fn fluid_test_dimension(mut srv: ServerState, nether: bool) needs { std.sys.Fs, xb_net.NetTransport } {
+    let source = xb_math.BlockPos.new(-12, 56, -5)
+    let one = source.offset(0, -1, 0)
+    let two = source.offset(0, -2, 0)
+    let owner = source.chunk_pos()
+    let key = owner.pack_long()
+    if nether {
+        assert dim_enter(mut srv, .Nether)
+        fluid_test_window(mut srv.stage10.dim_streamer, owner)
+    } else {
+        fluid_test_window(mut srv.streamer, owner)
+        srv.tickets.mark_loaded(owner, false)
+        let _ = srv.tickets.add_ticket(owner, .PlayerView, .None)
+    }
+    for slot in 0..9i32 {
+        let pos = xb_math.ChunkPos.new(owner.x + slot % 3 - 1, owner.z + slot / 3 - 1)
+        if nether {
+            srv.world.insert_chunk(xb_world_core.ChunkColumn.empty(pos, 0, 16, 0))
+        } else {
+            srv.world.insert_chunk(xb_world_core.ChunkColumn.empty(pos, -64, 24, 0))
+        }
+    }
+    let stone = srv.stage6.fluids.table.stone_state
+    let lava = srv.stage6.fluids.table.lava_state_for_level(0)
+    let falling = srv.stage6.fluids.table.lava_state_for_level(8)
+    for x in 0..3i32 {
+        for y in 0..5i32 {
+            for z in 0..3i32 {
+                let _ = srv.world.set_block(source.offset(x - 1, 1 - y, z - 1), stone)
+            }
+        }
+    }
+    let _ = srv.world.set_block(source, lava)
+    let _ = srv.world.set_block(one, 0)
+    let _ = srv.world.set_block(two, 0)
+    s9_record_springs(mut srv.stage6, owner, [source])
+    s9_wake_visible_timers(mut srv, 1)
+    let period: i32 = if nether { 10 } else { 30 }
+    fluid_test_tick(mut srv, period.to_u64() + 2)
+    assert srv.world.get_block(one) == falling && srv.world.get_block(two) == 0
+    fluid_snapshot_check(srv, one, period - 2)
+    let store = std.mem.replace(mut srv.anvil, .None)
+    let dim = if nether { xb_survival.SurvivalDim.Nether } else { xb_survival.SurvivalDim.Overworld }
+    persistence_stash_chunk_memory(mut srv, dim, owner)
+    stage6_unload_chunk(mut srv, owner)
+    assert !srv.world.contains_chunk(owner)
+    let (restored, _) = persistence_restore_chunk_memory(mut srv, dim, owner)
+    assert restored
+    srv.anvil = move store
+    srv.tick += 1000
+    s9_wake_visible_timers(mut srv, 1)
+    fluid_snapshot_check(srv, one, period - 2)
+    if nether {
+        dim_leave(mut srv)
+        assert persistence_save_dimension_chunks(mut srv).is_ok()
+        assert dim_enter(mut srv, .Nether)
+    } else {
+        let .Some(snapshot) = snapshot_save_chunk_input(srv, owner) else { assert false; return }
+        assert !snapshot.extra_root.contains(S9_OPEN_SPRINGS)
+        let .Some(.List(entries)) = snapshot.extra_root.get_view("fluid_ticks") else { assert false; return }
+        assert !entries.is_empty()
+        assert flush_chunk_list_sync(mut srv, [owner]).is_ok()
+        assert srv.tickets.phase_of(owner) == .LoadedClean
+    }
+    // One tick with no block mutation still changes the remaining delay.
+    fluid_test_tick(mut srv, 1)
+    assert srv.world.chunks.get_view(key) is .Some(col) && col.dirty
+    if nether {
+        dim_leave(mut srv)
+        dim_unload_chunks(mut srv, .Nether, [key])
+        assert !dim_has_chunk(srv, 1, owner)
+        assert persistence_load_dim_chunk(mut srv, .Nether, owner)
+        assert dim_enter(mut srv, .Nether)
+    } else {
+        assert srv.tickets.phase_of(owner) == .LoadedDirty
+        assert flush_chunk_list_sync(mut srv, [owner]).is_ok()
+        mine_reload(mut srv, owner)
+    }
+    assert srv.stage6.deferred_ticks.get_view(key) is .Some(entry) && entry.positions.is_empty() && !entry.ticks.is_empty()
+    srv.tick += 1000
+    s9_wake_visible_timers(mut srv, 1)
+    s9_wake_visible_timers(mut srv, 1)
+    fluid_snapshot_check(srv, one, period - 3)
+    fluid_test_tick(mut srv, period.to_u64() - 4)
+    assert srv.world.get_block(two) == 0
+    fluid_test_tick(mut srv, 1)
+    assert srv.world.get_block(two) == falling
+    dim_leave(mut srv)
+}
+
+priv fn fluid_fixture_validation(mut srv: ServerState) {
+    let p = xb_math.BlockPos.new(-22, 1, -29)
+    let owner = p.chunk_pos()
+    let tick = xb_blocks.LiveFluidTick { pos: p, kind: .Lava, delay: -2, priority: -1 }
+    let valid = fluid_tick_encode(tick)
+    let foreign = fluid_tick_encode(xb_blocks.LiveFluidTick { pos: p.offset(16, 0, 0), kind: .Water, delay: 5, priority: 0 })
+    let malformed = fluid_tick_encode(xb_blocks.LiveFluidTick { pos: p, kind: .Water, delay: 1, priority: 4 })
+    let unknown = xb_nbt.NbtCompound.new()
+    unknown.put_str("i", "test:other")
+    let src = xb_nbt.NbtCompound.new()
+    let list = xb_nbt.NbtList.new()
+    list.push(xb_nbt.clone_tag(valid))
+    list.push(move valid)
+    list.push(move foreign)
+    list.push(move malformed)
+    list.push(.Compound(move unknown))
+    src.put_list("fluid_ticks", move list)
+    s9_restore_timers(mut srv.stage6, owner, src, false)
+    let .Some(deferred) = srv.stage6.deferred_ticks.remove(owner.pack_long()) else { assert false; return }
+    assert deferred.ticks.len() == 2
+    let child = xb_blocks.obu_live_level_new(0, "minecraft:overworld", false, false, 0)
+    xb_blocks.live_restore_fluid_ticks(mut child, deferred.ticks.view_of())
+    let rows = xb_blocks.live_fluid_snapshot(child, owner.pack_long(), 0)
+    assert rows.len() == 1 && rows[0].delay == -2 && rows[0].priority == -1 && rows[0].pos == p
+    assert xb_blocks.live_fluid_owners(child).len() == 1
+    xb_blocks.obu_live_purge_chunk(mut child, owner)
+    assert xb_blocks.live_fluid_owners(child).is_empty()
+    s9_save_fluids(srv, owner.pack_long(), mut src)
+    assert src.get_view("fluid_ticks") is .Some(.List(remaining)) && remaining.len() == 3
+}
+
+test "779 fluid schedules preserve remaining time on memory and Anvil boundaries" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let cfg = ServerConfig.default()
+        cfg.world_dir = .None
+        let srv = ServerState.new_live(move cfg, xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay) } {
+            let .Ok(store) = try xb_anvil.AnvilWorldStore.open("/timers") else { assert false; return }
+            srv.anvil = .Some(move store)
+            fluid_fixture_validation(mut srv)
+            fluid_test_dimension(mut srv, false)
+            fluid_test_dimension(mut srv, true)
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}

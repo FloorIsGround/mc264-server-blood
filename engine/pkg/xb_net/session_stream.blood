@@ -1,0 +1,74 @@
+namespace xb_net
+
+/// Direct login runs only on the socket transport. Handles belong to a single
+/// connection and never enter a save, handoff blob or shared chunk frame.
+pub enum ProfileReply {
+    Pending
+    Rejected
+    Unavailable
+    Ready(Vec<u8>)
+}
+
+priv fn session_start(mut r: LiveReactor, id: ConnId, player: str, address: str) -> Option<Vec<u8>>
+    needs { SessionWire } {
+    if !r.conns.contains(id.raw) || r.security.contains(id.raw) { return .None }
+    let name: [u8] = player
+    let ip: [u8] = address
+    let buffer = std.bytes.Bytes.zeroed(52)
+    let token = SessionWire.session_start(name, ip, mut buffer.slice_mut(0, 52))
+    if token == 0 { return .None }
+    r.security.insert(id.raw, token)
+    .Some(std.bytes.Bytes.into_vec(move buffer))
+}
+
+priv fn session_profile(r: LiveReactor, id: ConnId) -> ProfileReply needs { SessionWire } {
+    let .Some(token) = r.security.lookup(id.raw) else { return .Unavailable }
+    let empty = std.bytes.Bytes.new()
+    let len = SessionWire.session_result(token, mut empty.slice_mut(0, 0))
+    if len == 0 { return .Pending }
+    if len == -1 { return .Rejected }
+    if len < 0 || len > 65536 { return .Unavailable }
+    let size = len.to_u64()
+    let data = std.bytes.Bytes.zeroed(size)
+    if SessionWire.session_result(token, mut data.slice_mut(0, size)) != len { return .Unavailable }
+    .Ready(std.bytes.Bytes.into_vec(move data))
+}
+
+priv fn release_stream(mut r: LiveReactor, raw: u64) needs { SessionWire } {
+    if r.security.remove(raw) is .Some(token) {
+        let _ = SessionWire.session_release(token)
+    }
+}
+
+priv fn receive_stream(mut c: LiveConn, start: u64) -> bool needs { SessionWire } {
+    if c.cipher == 0 { return true }
+    let end = c.inbox.len()
+    if start >= end { return start == end }
+    SessionWire.session_stream(c.cipher, 0u8, mut c.inbox.slice_mut(start, end)) == 1
+}
+
+priv fn begin_stream(mut r: LiveReactor, id: ConnId) -> bool needs { SessionWire } {
+    let .Some(token) = r.security.lookup(id.raw) else { return false }
+    let .Some(c) = r.conns.remove(id.raw) else { return false }
+    let ready = !c.closing && c.cipher == 0 && c.outbox.is_empty() && c.pending_jobs == 0 && c.threshold < 0
+    if ready { c.cipher = token }
+    // A single TCP read can contain the plaintext confirmation and the
+    // first encrypted prefix. The decoder stopped at the confirmation.
+    let ok = ready && receive_stream(mut c, 0)
+    r.conns.insert(id.raw, move c)
+    ok
+}
+
+/// Encrypt after compression and caching. A short write leaves ciphertext in
+/// the queue. Only bytes appended since the previous attempt need processing.
+priv fn protect_outbox(mut c: LiveConn) -> bool needs { SessionWire } {
+    let size = c.outbox.len()
+    if c.sealed > size { return false }
+    if c.sealed == size { return true }
+    let at = c.sealed
+    if SessionWire.session_stream(c.cipher, 1u8, mut c.outbox.slice_mut(at, size)) != 1 { return false }
+    c.sealed = size
+    true
+}
+
+pub fn LiveReactor.has_private_streams(r: LiveReactor) -> bool { !r.security.is_empty() }

@@ -1,0 +1,169 @@
+namespace xb_server
+
+/// Decoded once per server. Client locale never becomes a filesystem path.
+pub struct JoinPolicy {
+    pub accepts_transfers: bool = false
+    pub server_session: xb_proto.Uuid = xb_proto.Uuid.nil()
+    pub legacy_778: bool = false
+    pub bind_address: bool = false
+    pub require_signed_chat: bool = false
+    pub status_enabled: bool = true
+    pub hide_players: bool = false
+    pub contact: str = ""
+    pub report: str = ""
+    pub conduct: Vec<(str, str)> = []
+    pub pack: Option<JoinPack> = .None
+}
+
+pub struct JoinPack {
+    pub id: xb_proto.Uuid
+    pub url: str
+    pub hash: str
+    pub required: bool
+    pub prompt: Option<xb_proto.TextComponent>
+}
+
+priv fn join_message(value: view std.json.Value, depth: u32) -> Option<xb_proto.TextComponent> {
+    if depth >= 32 { return .None }
+    if value.as_str() is .Some(t) { return .Some(xb_proto.TextComponent.plain(t)) }
+    if value is .List { items } {
+        if items.len() == 0 { return .None }
+        let .Some(first) = join_message(items[0], depth + 1) else { return .None }
+        for i in 1u64..items.len() {
+            let .Some(piece) = join_message(items[i], depth + 1) else { return .None }
+            first.extra.push(move piece)
+        }
+        return .Some(move first)
+    }
+    let msg = xb_proto.TextComponent.plain("")
+    if value.get_view("text") is .Some(t) && t.as_str() is .Some(text) {
+        msg.text = text.clone()
+    } else if value.get_view("translate") is .Some(t) && t.as_str() is .Some(key) {
+        msg.translate = .Some(key.clone())
+        if value.get_view("with") is .Some(.List { items }) {
+            for i in 0..items.len() {
+                let .Some(arg) = join_message(items[i], depth + 1) else { return .None }
+                msg.translate_with.push(move arg)
+            }
+        }
+    } else {
+        return .None
+    }
+    if value.get_view("color") is .Some(c) { msg.color = c.as_str() }
+    if value.get_view("bold") is .Some(b) { msg.bold = b.as_bool() }
+    if value.get_view("italic") is .Some(i) { msg.italic = i.as_bool() }
+    if value.get_view("extra") is .Some(.List { items }) {
+        for i in 0..items.len() {
+            let .Some(child) = join_message(items[i], depth + 1) else { return .None }
+            msg.extra.push(move child)
+        }
+    }
+    .Some(move msg)
+}
+
+priv fn join_prompt(raw: str) -> Option<xb_proto.TextComponent> {
+    if raw.is_empty() || raw.len() > 32767 { return .None }
+    let parsed = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return .None }
+    join_message(parsed, 0)
+}
+
+priv fn join_pack(opts: xb_config.JoinOptions) -> Option<JoinPack> {
+    if opts.resource_url.is_empty() || xb_proto.utf16_unit_count(opts.resource_url) > 32767 { return .None }
+    let id = if opts.resource_id.is_empty() {
+        let raw: [u8] = opts.resource_url
+        xb_proto.Uuid.name_based(raw)
+    } else {
+        let .Some(parsed) = parse_uuid_any(opts.resource_id) else { return .None }
+        parsed
+    }
+    let hash = if opts.resource_sha1.is_empty() { opts.resource_hash.clone() } else { opts.resource_sha1.clone() }
+    if xb_proto.utf16_unit_count(hash) > 40 { return .None }
+    .Some(JoinPack { id, hash: move hash, url: opts.resource_url.clone(), required: opts.resource_required,
+        prompt: join_prompt(opts.resource_prompt) })
+}
+
+/// Files.readAllLines followed by a single LF between lines, then removal of legacy formatting.
+priv fn conduct_lines(input: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(input.len())
+    let i = 0u64
+    while i < input.len() {
+        let c = input.byte(i)
+        i += 1
+        if c == '\n' || c == '\r' {
+            if c == '\r' && i < input.len() && input.byte(i) == '\n' { i += 1 }
+            if i < input.len() { out.push_byte('\n') }
+        } else if c == 194u8 && i + 1 < input.len() && input.byte(i) == 167u8 {
+            let code = ascii_lower_byte(input.byte(i + 1))
+            if (code >= '0' && code <= '9') || (code >= 'a' && code <= 'f')
+                || (code >= 'k' && code <= 'o') || code == 'r' {
+                i += 2
+            } else {
+                out.push_byte(c)
+            }
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.into_str_lossy()
+}
+
+priv fn read_conduct(folder: str) -> Result<Vec<(str, str)>, str> needs { std.sys.Fs } {
+    let dir = std.path.join(folder, "codeofconduct")
+    let st = std.sys.Fs.stat_os(std.path.OsPath.from_str(dir)) catch {
+        std.sys.IoError { .. } => return .Err("Missing codeofconduct directory")
+    }
+    if !(st.kind is .Dir) { return .Err("codeofconduct requires a real directory") }
+    let files = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return .Err("Cannot list codeofconduct directory")
+    }
+    let choices: Vec<(str, str)> = []
+    let names = Set.new<str>()
+    let total = 0u64
+    for i in 0..files.len() {
+        let name = files[i].name
+        if !name.ends_with(".txt") { continue }
+        if !(files[i].kind is .File) || choices.len() >= 512 { return .Err("Invalid codeofconduct entry") }
+        let key = ac_lower(name[0..name.len() - 4])
+        if !names.insert(key.clone()) { return .Err("Duplicate codeofconduct locale") }
+        let bytes = std.sys.Fs.read_regular_bounded_nofollow(std.path.join(dir, name), 131072) catch {
+            std.sys.IoError { .. } => return .Err("Cannot read codeofconduct entry")
+        }
+        total += bytes.len()
+        if total > 8388608 { return .Err("Combined codeofconduct entries exceed 8 MiB") }
+        let raw = bytes.into_str() catch {
+            std.Malformed { .. } => return .Err("codeofconduct entries must be UTF-8")
+        }
+        let message = conduct_lines(raw)
+        if xb_proto.utf16_unit_count(message) > 32767 { return .Err("Code of conduct is too long") }
+        choices.push((move key, move message))
+    }
+    .Ok(move choices)
+}
+
+priv fn join_policy(dir: str, opts: xb_config.JoinOptions) -> Result<JoinPolicy, str> needs { std.sys.Fs } {
+    let policy = JoinPolicy { accepts_transfers: opts.accepts_transfers, pack: join_pack(opts),
+        legacy_778: opts.legacy_778, status_enabled: opts.status_enabled,
+        bind_address: opts.bind_address, require_signed_chat: opts.require_signed_chat,
+        hide_players: opts.hide_players, contact: opts.contact.clone() }
+    if opts.enable_code_of_conduct { policy.conduct = read_conduct(dir)? }
+    let link = opts.bug_report_link
+    if (link.starts_with("https://") || link.starts_with("http://")) && xb_proto.utf16_unit_count(link) <= 32767 {
+        let first = if link.starts_with("https://") { 8u64 } else { 7u64 }
+        if first < link.len() && link.byte(first) != '/' {
+            let valid = for i in first..link.len() {
+                if link.byte(i) <= 32u8 || link.byte(i) == 127u8 || link.byte(i) == 92u8 { break false }
+            } else { true }
+            if valid { policy.report = link.clone() }
+        }
+    }
+    .Ok(move policy)
+}
+
+priv fn conduct_choice(options: Vec<(str, str)>, locale: str) -> u64 {
+    let fallback = 0u64
+    for i in 0..options.len() {
+        if options[i].0 == locale { return i }
+        if options[i].0 == "en_us" { fallback = i }
+    }
+    fallback
+}

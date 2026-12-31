@@ -1,0 +1,80 @@
+namespace xb_worldgen
+
+/// Stock feature templates are small enough to fit the same 3x3
+/// write region as trees. Unlike a structure piece, the owner must
+/// deliver edits and sealed loot across any chunk borders it spans.
+pub struct FeatureShape {
+    name:str,
+    weight:i32,
+}
+
+priv fn feature_shapes(c:std.json.Cursor) -> Vec<FeatureShape> {
+    let shapes:Vec<FeatureShape> = []
+    let .Some(list)=st_opt_cursor_field(c,"templates") else { return shapes }
+    loop () {
+        let .Some(row)=(try { list.next_elem()? } catch { std.json.Bad { .. } => .None }) else { break }
+        let .Some(entry)=st_opt_cursor_field(row,"data") else { break }
+        let .Some(key)=st_opt_str_field(entry,"id") else { break }
+        let n=st_opt_i64_field(row,"weight") ?? 1
+        if n<1 || n>65535 || shapes.len()>=128 { break }
+        shapes.push(FeatureShape { name:strip_mc_prefix(key),weight:n.to_i32() })
+        continue()
+    }
+    shapes
+}
+
+priv fn feature_stamp(
+    mut r:Region3x3,pack:FeatureDataPack,p:xb_math.BlockPos,options:[FeatureShape],
+    mut rng:xb_rng.WorldgenRandom,
+) -> bool {
+    if options.is_empty() { return false }
+    let lib=pack.scattered
+    let total=0i32
+    for entry in options { total+=entry.weight }
+    let pick=rng.next_int_bounded(total)
+    for entry in options {
+        if pick>=entry.weight { pick-=entry.weight; continue }
+        let .Some(id)=lib.by_name.get_cloned(entry.name) else { return false }
+        let turn=Rotation.random(mut rng)
+        let shape=lib.shapes[id]
+        let (dx,_,dz)=turn.rotate_pos(-((shape.extent.x+1)/2),0,-((shape.extent.z+1)/2))
+        let part=scatter_part(lib,id,p.offset(dx,0,dz),turn,0,0,0)
+        // All 779 wells and springs have one palette. Its draw is
+        // still part of the enclosing feature's stream.
+        if shape.palettes.len()!=1 { return false }
+        let _=rng.next_int_bounded(1)
+        let signs:Vec<ScatterPixel> = []
+        let rows=scatter_pixels(r,lib,part,p.y,true,mut signs)
+        for pixel in rows {
+            let q=pixel.p
+            let _=r.set_block(q.x,q.y,q.z,pixel.state)
+            if pixel.state==lib.sand && entry.name=="desert_well/suspicious_sand" {
+                let local=xb_rng.LegacyRandom.new(xb_rng.block_seed(q.x,q.y,q.z))
+                r.dungeon_markers.push(.Loot(q,lib.sand,local.next_long(),"minecraft:archaeology/desert_well"))
+            }
+        }
+        fill_template_water(mut r,rows.view_of(),true)
+        template_edges(mut r,pack,rows.view_of(),true)
+        return true
+    }
+    false
+}
+
+priv fn sample_relative(c:std.json.Cursor,mut pack:FeatureDataPack) -> PlacementModifier {
+    let first=pack.fixed_positions.len().to_u32()
+    if st_opt_cursor_field(c,"placements") is .Some(source) {
+        let choices=source
+        loop () {
+            let .Some(elem)=(try { choices.next_elem()? } catch { std.json.Bad { .. } => .None }) else { break }
+            let .Some(kind)=st_opt_str_field(elem,"type") else { break }
+            if strip_mc_prefix(kind)!="offset" { break }
+            let x=st_opt_i64_field(elem,"x") ?? 0
+            let y=st_opt_i64_field(elem,"y") ?? 0
+            let z=st_opt_i64_field(elem,"z") ?? 0
+            if x< -16 || x>16 || z< -16 || z>16 || y< -384 || y>384 { break }
+            pack.fixed_positions.push(xb_math.BlockPos.new(x.to_i32(),y.to_i32(),z.to_i32()))
+            continue()
+        }
+    }
+    .RelativeChoice(first,pack.fixed_positions.len().to_u32()-first)
+}

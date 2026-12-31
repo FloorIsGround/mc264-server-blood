@@ -1,0 +1,110 @@
+namespace xb_server
+
+/// No gameplay state is installed before confirmed authentication. The
+/// proposed UUID in Hello is never consulted by the direct online flow.
+priv fn request_session(mut srv: ServerState, mut s: Session, player: str) -> bool needs { xb_net.NetTransport } {
+    if s.protocol_version != xb_proto.PROTOCOL_VERSION || !xb_proto.valid_player_name(player) {
+        return join_refuse(mut srv, s.conn_id, s.phase, "multiplayer.disconnect.unverified_username")
+    }
+    let address = if srv.config.joining.bind_address { ac_peer_ip(s.peer) } else { "" }
+    if srv.config.joining.bind_address && address.is_empty() { return false }
+    let .Some(hello) = xb_net.NetTransport.begin_online(s.conn_id, player, address) else {
+        return join_refuse(mut srv, s.conn_id, s.phase, "multiplayer.disconnect.authservers_down")
+    }
+    if hello.len() != 52 { return false }
+    s.name = player.clone()
+    s.phase = .LoginAwaitKey
+    let data = hello.view_of()
+    srv.writer.clear()
+    srv.writer.write_bytes(data[0..8])
+    srv.writer.write_str("server")
+    srv.writer.write_byte_array(data[8..52])
+    srv.writer.write_bool(true)
+    send_packet_from_writer(mut srv, s.conn_id, xb_proto.LOGIN_CB_KEY)
+}
+
+priv fn submit_session(mut srv: ServerState, mut s: Session, mut input: xb_proto.PacketReader) -> bool
+    needs { xb_net.NetTransport } {
+    let .Ok(size) = try input.read_varint() else { return false }
+    if size != 44 || input.remaining() != 76 { return false }
+    let reply = input.read_remaining()
+    if !xb_net.NetTransport.submit_key(s.conn_id, reply[0..44], reply[44..76]) { return false }
+    s.phase = .LoginVerifying
+    srv.profile_queue.push(s.conn_id.raw)
+    true
+}
+
+priv fn profile_text(row: view std.json.Value, key: str, limit: u64) -> Option<str> {
+    let .Some(v) = row.get_view(key) else { return .None }
+    let .Some(s) = v.as_str() else { return .None }
+    if s.is_empty() || xb_proto.utf16_unit_count(s) > limit { return .None }
+    .Some(s)
+}
+
+priv fn verified_profile(mut s: Session, body: [u8]) -> bool {
+    if body.is_empty() || body.len() > 65536 { return false }
+    let .Ok(text) = try std.text.from_utf8_slice(body) else { return false }
+    let .Ok(row) = try std.json.Value.parse(text) else { return false }
+    let .Some(uuid) = profile_text(row, "id", 36) else { return false }
+    let .Some(user) = profile_text(row, "name", 16) else { return false }
+    if !xb_proto.valid_player_name(user) || !ascii_eq_ignore_case(s.name, user) { return false }
+    if uuid.len() != 32 && uuid.len() != 36 { return false }
+    let .Some(id) = parse_uuid_any(uuid) else { return false }
+    if id == xb_proto.Uuid.nil() { return false }
+    if uuid.len() == 36 && !ascii_eq_ignore_case(id.to_dashed_str(), uuid) { return false }
+    let props: Vec<xb_proto.ProfileProperty> = []
+    if row.get_view("properties") is .Some(values) {
+        let .List { items } = values else { return false }
+        if items.len() > xb_proto.MAX_PROFILE_PROPERTIES { return false }
+        for i in 0..items.len() {
+            let .Some(name) = profile_text(items[i], "name", 64) else { return false }
+            let .Some(value) = profile_text(items[i], "value", 32767) else { return false }
+            let sig = profile_text(items[i], "signature", 1024)
+            if items[i].get_view("signature").is_some() && sig.is_none() { return false }
+            props.push(xb_proto.ProfileProperty { name, value, signature: move sig })
+        }
+    }
+    s.uuid = id
+    s.properties = move props
+    s.forwarded_addr = s.peer.clone()
+    true
+}
+
+priv fn apply_verified_profile(mut srv: ServerState, mut s: Session, move response: xb_net.ProfileReply) -> bool
+    needs { xb_net.NetTransport } {
+    match response {
+        .Pending => {
+            srv.profile_queue.push(s.conn_id.raw)
+            true
+        },
+        .Unavailable => join_refuse(mut srv, s.conn_id, s.phase, "multiplayer.disconnect.authservers_down"),
+        .Rejected => join_refuse(mut srv, s.conn_id, s.phase, "multiplayer.disconnect.unverified_username"),
+        .Ready(bytes) => {
+            if !verified_profile(mut s, bytes.view_of()) {
+                return join_refuse(mut srv, s.conn_id, s.phase, "multiplayer.disconnect.unverified_username")
+            }
+            s.phase = .LoginAwaitEncryption
+            srv.writer.clear()
+            srv.writer.write_u8(xb_proto.CONNECTION_OPT_ENCRYPTION)
+            send_packet_from_writer(mut srv, s.conn_id, xb_proto.LOGIN_CB_APPLY_OPTIONS)
+        },
+    }
+}
+
+priv fn poll_profiles(mut srv: ServerState) needs { xb_net.NetTransport } {
+    if srv.profile_queue.is_empty() { return }
+    let ids = std.mem.replace(mut srv.profile_queue, [])
+    for raw in ids {
+        let .Some(s) = srv.sessions.remove(raw) else { continue }
+        if s.phase != .LoginVerifying {
+            srv.sessions.insert(raw, move s)
+            continue
+        }
+        let result = xb_net.NetTransport.poll_profile(s.conn_id)
+        if apply_verified_profile(mut srv, mut s, move result) {
+            srv.sessions.insert(raw, move s)
+        } else {
+            xb_net.NetTransport.disconnect(s.conn_id, "Session verification failed")
+        }
+    }
+}

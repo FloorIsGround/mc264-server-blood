@@ -1,0 +1,81 @@
+namespace xb_server
+
+priv fn swarm_check_beacon_recipient(
+    mut srv: ServerState,
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    dim: xb_survival.SurvivalDim,
+    x: f64, y: f64, z: f64,
+    spectator: bool,
+    expected: bool,
+) needs { xb_net.NetTransport } {
+    let conn = xb_net.client_connect(hub, "loopback")
+    let player = Session.new(conn, "loopback")
+    player.phase = .Play
+    player.loaded = true
+    player.entity_id = conn.raw.to_i32()
+    player.x = x
+    player.y = y
+    player.z = z
+    player.vitals.gamemode = if spectator { .Spectator } else { .Survival }
+    srv.sessions.insert(conn.raw, move player)
+    let _ = srv.play_conns.insert(conn.raw)
+    srv.stage10.player_dims.insert(conn.raw, dim)
+
+    menu_beacon_pulse(mut srv, xb_block_entities.BeaconEffectPulse {
+        pos: xb_math.BlockPos.new(0, 64, 0),
+        levels: 4u8,
+        primary: .Some(1u8),
+        secondary: .Some(10u8),
+        range_blocks: 50u32,
+    })
+
+    let .Some(after) = srv.sessions.remove(conn.raw) else { assert false; return }
+    assert xb_player.has(after.vitals.effects, .Speed) == expected
+    assert xb_player.has(after.vitals.effects, .Regeneration) == expected
+    let _ = srv.play_conns.remove(conn.raw)
+    let _ = srv.stage10.player_dims.remove(conn.raw)
+}
+
+test "BAM swarm beacons share full-block horizontal and strict vertical edges for both effects" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { xb_net.NetTransport.Loopback(layer) } {
+        for (x, z, expected) in [
+            (-50.125f64, 0.5f64, true),
+            (51.125, 0.5, true),
+            (0.5, -50.125, true),
+            (0.5, 51.125, true),
+            (-50.5, 0.5, false),
+            (51.5, 0.5, false),
+            (0.5, -50.5, false),
+            (0.5, 51.5, false),
+        ] {
+            swarm_check_beacon_recipient(mut srv, hub, .Overworld, x, 64.0, z, false, expected)
+        }
+        swarm_check_beacon_recipient(mut srv, hub, .Overworld, 0.5, 12.2, 0.5, false, false)
+        swarm_check_beacon_recipient(mut srv, hub, .Overworld, 0.5, 12.25, 0.5, false, true)
+        swarm_check_beacon_recipient(mut srv, hub, .Overworld, 0.5, 498.75, 0.5, false, true)
+        swarm_check_beacon_recipient(mut srv, hub, .Overworld, 0.5, 499.0, 0.5, false, false)
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "BAM swarm beacons use the active dimension build height and exclude spectators" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { xb_net.NetTransport.Loopback(layer) } {
+        for dim in [xb_survival.SurvivalDim.Nether, xb_survival.SurvivalDim.TheEnd] {
+            assert dim_enter(mut srv, dim)
+            swarm_check_beacon_recipient(mut srv, hub, dim, 0.5, 370.75, 0.5, false, true)
+            swarm_check_beacon_recipient(mut srv, hub, dim, 0.5, 371.0, 0.5, false, false)
+            swarm_check_beacon_recipient(mut srv, hub, dim, 0.5, 64.0, 0.5, true, false)
+            swarm_check_beacon_recipient(mut srv, hub, .Overworld, 0.5, 64.0, 0.5, false, false)
+            dim_leave(mut srv)
+        }
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}

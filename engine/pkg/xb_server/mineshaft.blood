@@ -1,0 +1,84 @@
+/// Commit generation effects on the server thread, never on speculative workers.
+namespace xb_server
+
+priv const MINE_CART_LOOT: str = "minecraft:chests/abandoned_mineshaft"
+
+priv fn s9_apply_mine_markers(
+    mut srv: ServerState,
+    owner: xb_math.ChunkPos,
+    markers: [xb_worldgen.MineMarker],
+) {
+    if markers.is_empty() || srv.active_dim != 0 || !srv.world.contains_chunk(owner)
+        || persistence_is_unreadable(srv, .Overworld, owner) { return }
+    let changed = false
+    for marker in markers {
+        match marker {
+            .Spawner(pos) => {
+                if pos.chunk_pos() != owner || srv.stage6.block_entities.get_view(pos).is_some() { continue }
+                if !s6_state_name_is(srv, srv.world.get_block(pos), "minecraft:spawner") { continue }
+                let be = xb_block_entities.SpawnerBe.new("minecraft:cave_spider")
+                srv.stage6.block_entities.insert(pos, .Spawner(move be))
+                changed = true
+            },
+            .Cart(pos, seed) => {
+                if pos.chunk_pos() != owner || !s6_rail_is_rail(srv, srv.world.get_block(pos)) { continue }
+                if s6_minecart_eid_at_cell(srv, pos).is_some() { continue }
+                let uuid = xb_proto.Uuid.offline_player("mineshaft:${srv.level_dat.seed}:${pos.pack_long()}")
+                if pb_find_mob_by_uuid(srv, uuid).is_some() { continue }
+                let prev_dim = srv.stage8.pending_dim
+                let prev_eid = srv.stage8.last_summon_eid
+                srv.stage8.pending_dim = 0
+                // Initial generation uses the block center. The rail
+                // simulation settles it on the first active vehicle tick.
+                let cart = summon_mob_raw(mut srv, "minecraft:chest_minecart",
+                    pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5)
+                srv.stage8.pending_dim = prev_dim
+                srv.stage8.last_summon_eid = prev_eid
+                let .Ok((_, id)) = cart else {
+                    srv.log_line("Could not create mineshaft cart at ${pos.x},${pos.y},${pos.z}")
+                    continue
+                }
+                let tag = xb_nbt.NbtCompound.new()
+                pb_put_uuid(mut tag, uuid)
+                tag.put_str("LootTable", MINE_CART_LOOT.clone())
+                tag.put_long("LootTableSeed", seed)
+                srv.stage8.mob_nbt_extra.insert(id, move tag)
+                mark_entity_chunk_dirty(mut srv, 0, owner.pack_long())
+                changed = true
+            },
+        }
+    }
+    // Persist the column even if only a cart was added. Reloads must never
+    // regenerate a marker after a player has moved or destroyed its cart.
+    if changed { stage6_mark_chunk_dirty(mut srv, owner) }
+}
+
+priv fn s8_pending_cart_loot(srv: ServerState, id: u32) -> bool {
+    srv.stage8.mob_nbt_extra.get_view(id) is .Some(tag) && tag.contains("LootTable") && s8_veh_is_chest(srv, id)
+}
+
+/// Opening and breaking must resolve the same pending table exactly once.
+/// A saved seed overrides the table's named global sequence.
+priv fn s8_unpack_cart_loot(
+    mut srv: ServerState,
+    eid: i32,
+    player: Option<view Session>,
+) -> bool needs { xb_net.NetTransport } {
+    let id = eid.cast_unsigned()
+    if !s8_pending_cart_loot(srv, id) { return true }
+    if player is .Some(s) && s.vitals.gamemode == .Spectator { return false }
+    let luck = if player is .Some(s) { menu_player_luck(s) } else { 0.0f32 }
+    s6_cart_ensure(mut srv, eid, 27)
+    let .Some(slots) = srv.stage6.cart_items.remove(eid) else { return false }
+    let .Some(tag) = srv.stage8.mob_nbt_extra.remove(id) else {
+        srv.stage6.cart_items.insert(eid, move slots)
+        return false
+    }
+    let result = menu_resolve_container_loot(mut srv, mut tag, mut slots, luck)
+    srv.stage6.cart_items.insert(eid, move slots)
+    srv.stage8.mob_nbt_extra.insert(id, move tag)
+    let .Some(table) = result else { return false }
+    s8_veh_sync_container(mut srv, id)
+    if player is .Some(s) { adv_on_generated_container_loot_session(mut srv, s, table) }
+    true
+}

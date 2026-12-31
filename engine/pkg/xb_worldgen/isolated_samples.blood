@@ -1,0 +1,111 @@
+/// Offline paired experiment. The fixture contains only the writes
+/// *preceding* each requested feature. Give each attempt a fresh context
+/// and discard all its output before reading the next observation.
+namespace xb_worldgen
+
+pub fn sample_feature_inputs(
+    data: VanillaPipelineData, seed: i64, dim: DimensionKind,
+    mut scratch: VanillaChunkScratch, cache: view std.sync.Mutex<TerrainMemo>,
+    input: [u8], mut out: std.bytes.Bytes,
+) -> bool {
+    if input.len() < 4 || input.len()%4 != 0 { return false }
+    let regions = std.bytes.load_u32_be(input,0).to_u64()
+    if regions == 0 || regions > 49 { return false }
+    let pos = 4u64
+    let pack = data.feature_pack
+    let .Some(registry) = data.resolver.registry else { return false }
+    for _ in 0..regions {
+        if pos+12 > input.len() { return false }
+        let cx = std.bytes.load_u32_be(input,pos).cast_signed()
+        let cz = std.bytes.load_u32_be(input,pos+4).cast_signed()
+        let count = std.bytes.load_u32_be(input,pos+8).to_u64()
+        if count > 512 || cx < -1875000 || cx > 1875000 || cz < -1875000 || cz > 1875000 { return false }
+        pos += 12
+        let columns = Vec.with_capacity<xb_world_core.ChunkColumn>(9)
+        let levels: Vec<FrozenLevels> = []
+        for dz in -1i32..=1i32 {
+            for dx in -1i32..=1i32 {
+                let bare = bare_column(data,seed,dim,mut scratch,cache,cx+dx,cz+dz)
+                if dim == .Overworld { levels.push(bare.levels) }
+                columns.push(move bare.chunk)
+            }
+        }
+        let origin = xb_math.BlockPos.new(cx*16,columns[4].min_y,cz*16)
+        let random = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(0))
+        let decor = random.set_decoration_seed(seed,origin.x,origin.z)
+        for _ in 0..count {
+            if pos+12 > input.len() { return false }
+            let mode = std.bytes.load_u32_be(input,pos)
+            let step = (mode & 0x7fffffffu32).to_u64()
+            let tree = mode >> 31 == 1
+            let index = std.bytes.load_u32_be(input,pos+4).to_u64()
+            let delta = std.bytes.load_u32_be(input,pos+8).to_u64()
+            pos += 12
+            if step >= pack.step_features.len() || index >= pack.step_features[step].len() ||
+               delta > 9*98304 || pos+8*delta > input.len() { return false }
+            let configured: u32 = 0
+            let advance: u32 = 0
+            let where = origin
+            if tree {
+                if pos+20 > input.len() { return false }
+                advance = std.bytes.load_u32_be(input,pos)
+                where = xb_math.BlockPos.new(std.bytes.load_u32_be(input,pos+4).cast_signed(),
+                    std.bytes.load_u32_be(input,pos+8).cast_signed(),std.bytes.load_u32_be(input,pos+12).cast_signed())
+                let length = std.bytes.load_u32_be(input,pos+16).to_u64()
+                pos += 20
+                if advance > 1000000 || length > 256 || pos+length > input.len() ||
+                   (where.x>>4) < cx-1 || (where.x>>4) > cx+1 || (where.z>>4) < cz-1 ||
+                   (where.z>>4) > cz+1 || where.y < -128 || where.y > 384 { return false }
+                let name = std.text.from_utf8_slice(input[pos..(pos+length)]) catch {
+                    std.Malformed { .. } => { return false },
+                }
+                let .Some(id) = pack.configured_id_to_idx.get_cloned(name) else { return false }
+                if id.to_u64() >= pack.configured.len() { return false }
+                if !(pack.configured[id.to_u64()].kind is .Tree(_)) { return false }
+                configured = id
+                pos += ((length+3)/4)*4
+                if pos+8*delta > input.len() { return false }
+            }
+            for _ in 0..delta {
+                let k = std.bytes.load_u32_be(input,pos).to_u64()
+                let state = std.bytes.load_u32_be(input,pos+4)
+                pos += 8
+                let slot = k >> 17
+                let section = (k >> 12) & 31
+                if slot >= 9 || section >= columns[slot].sections.len() || state.to_u64() >= registry.state_count() { return false }
+                let _ = columns[slot].sections[section].set_block(k&15,(k>>8)&15,(k>>4)&15,state)
+            }
+            let r = Region3x3.from_chunks(cx,cz,columns.clone(),dim,scratch.fast_resolver.without_registry())
+            r.placement_zoom = .Some(xb_worldgen_noise.obfuscate_seed(seed))
+            r.decoration_origin = .Some(seed)
+            r.levels = levels.clone()
+            for _ in 0..9 { r.journal.push([]) }
+            r.inspect = true
+            r.step_index = index.to_u32()
+            r.journal_step = step.to_u32()
+            let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(0))
+            rng.set_feature_seed(decor,index.to_i32(),step.to_i32())
+            for _ in 0..advance { let _ = rng.next_int() }
+            r.start_count = rng.count
+            let id = pack.step_features[step][index]
+            let accepted = if tree {
+                execute_configured_feature(pack,configured,mut r,where,mut rng,seed,1)
+            } else { execute_placed_feature(pack,id,mut r,origin,mut rng,seed,true,0) }
+            let draws = (rng.count-r.start_count).to_u32()
+            out.push_u32_be(if tree && accepted { draws|0x80000000u32 } else { draws })
+            out.push_u32_be(r.sites.len().to_u32())
+            out.push_bytes(r.sites)
+            let n = 0u32
+            for writes in r.journal { n += writes.len().to_u32() }
+            out.push_u32_be(n)
+            for slot in 0..9u64 {
+                for w in r.journal[slot] {
+                    out.push_u32_be((slot.to_u32()<<17)|(w.local&131071))
+                    out.push_u32_be(w.state)
+                }
+            }
+            if out.len() > 128*1024*1024 { return false }
+        }
+    }
+    pos == input.len()
+}

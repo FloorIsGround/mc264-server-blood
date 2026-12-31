@@ -1,0 +1,73 @@
+/// Optional paired noise and material-stage records for bam_columns.
+namespace xb_worldgen
+
+// Unmodified density samples in X, Z, Y order. Keep the full float
+// precision for checking the interpolation before a block is selected.
+pub fn sample_densities(
+    data: VanillaPipelineData, mut scratch: VanillaChunkScratch,
+    positions: [xb_math.ChunkPos], mut out: std.bytes.Bytes,
+) -> bool {
+    if positions.is_empty() || positions.len() > 128 { return false }
+    let .Some(field) = data.rs.router_fields.get_view("final_density") else { return false }
+    for pos in positions {
+        scratch.noise_scratch.df_cache.reset_graph()
+        for x in 0i32..16i32 {
+            for z in 0i32..16i32 {
+                for y in data.rs.min_y..(data.rs.min_y+data.rs.height) {
+                    let density = field.compute_cached(pos.x*16+x, y, pos.z*16+z,
+                        0.0f32, mut scratch.noise_scratch.df_cache)
+                    out.push_u32_be(density.to_bits())
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn material_inputs(
+    data: VanillaPipelineData, seed: i64, dim: DimensionKind, ch: xb_world_core.ChunkColumn,
+    prelim: [i32;256], heights: [i32;256], tops: [i32;256], mut out: std.bytes.Bytes,
+) {
+    let settings = CarverContext { min_gen_y: ch.min_y, gen_depth: data.rs.height, sea_level: data.rs.sea_level }
+    let mask = CarvingMask.new(ch.min_y+1,ch.min_y+data.rs.height-8)
+    if dim != .TheEnd { generate_carving_mask(seed,dim,ch.pos.x,ch.pos.z,settings,data.carver_pack,mut mask) }
+    for x in 0..16u64 {
+        for z in 0..16u64 {
+            let wx = ch.pos.x*16+x.to_i32()
+            let wz = ch.pos.z*16+z.to_i32()
+            let i = z*16+x
+            let dx = heights[if x<15 { i+1 } else { i }] - heights[if x>0 { i-1 } else { i }]
+            let dz = heights[if z<15 { i+16 } else { i }] - heights[if z>0 { i-16 } else { i }]
+            for k in [wx,wz,tops[i]-1,dx,dz] { out.push_u32_be(k.cast_unsigned()) }
+            // The Nether fills 128 terrain levels in a 256-block column.
+            for y in ch.min_y..ch.max_y() {
+                let state = ch.get_block(x,y,z)
+                let code = if data.resolver.is_air(state) { 0u16 } else if data.resolver.is_fluid(state) {
+                    (state+2).to_u16()
+                } else { 1u16 }
+                if mask.is_carved(x.to_i32(),y,z.to_i32()) { code |= 32768 }
+                out.push_u16_be(code)
+            }
+            let depth = data.surface_sys.get_surface_depth(wx,wz)
+            out.push_u32_be(depth.cast_unsigned())
+            out.push_u32_be((prelim[i]+depth-8).cast_unsigned())
+        }
+    }
+}
+
+pub fn sample_material_inputs(
+    data: VanillaPipelineData, seed: i64, dim: DimensionKind,
+    mut scratch: VanillaChunkScratch, cache: view std.sync.Mutex<TerrainMemo>,
+    positions: [xb_math.ChunkPos], mut out: std.bytes.Bytes,
+) -> bool {
+    if positions.is_empty() || positions.len() > 128 { return false }
+    scratch.sample_materials = true
+    for pos in positions {
+        scratch.observed.clear()
+        let base = generate_bare_column(data,seed,dim,mut scratch,cache,pos.x,pos.z)
+        out.push_bytes(scratch.observed)
+        dump_states(base.chunk,mut out)
+    }
+    scratch.sample_materials = false
+    true
+}

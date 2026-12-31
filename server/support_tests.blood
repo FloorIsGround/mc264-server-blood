@@ -1,0 +1,241 @@
+priv fn support_column(mut w: World, key: ChunkPos) {
+    w.chunks.insert(key, Column {
+        pos: key, layout: Layout { compact: true }, data: Landscape { cells: [], biomes: [] },
+        frame_bytes: std.bytes.Bytes.new(), correction: std.bytes.Bytes.new(),
+        changes: Map.new(), faces: LightFaces {},
+    })
+}
+
+priv fn support_world() -> World {
+    let w = new_world(WorldMeta { seed: 34, legacy: false }, "", 2)
+    support_column(mut w, ORIGIN)
+    move w
+}
+
+priv fn support_id(name: str) -> u16 {
+    let .Some(id) = named_state(name) else { assert false; return 0 }
+    id
+}
+
+priv fn support_put(mut w: World, p: Block, name: str) {
+    let id = support_id(name)
+    let _ = set_block(mut w, p, id)
+    assert block_at(p, w) == id
+}
+
+test "support rules cover every state and both original ground surfaces" {
+    let falling: u64 = 0
+    let attached: u64 = 0
+    for i in 0..STATE_COUNT {
+        let rule = support_data(i.to_u16()).to_u16()
+        assert rule <= 1 || ((rule & 7) < 6 && (rule >> 3) > 0 && (rule >> 3) <= 23)
+    }
+    for id in BLOCK_DEFAULTS {
+        let rule = support_data(id).to_u16()
+        if rule == 1 { falling += 1 }
+        if rule > 1 { attached += 1 }
+    }
+    assert falling == 23 && attached == 277
+    let w = support_world()
+    let p = Block { x: 3, y: 65, z: 3 }
+    let base = offset(p, 0)
+    for ground in ["stone", "grass_block"] {
+        support_put(mut w, base, ground)
+        for label in ["torch", "soul_torch", "rail", "lever[face=floor]", "stone_pressure_plate"] {
+            assert placement_supported(w, p, support_id(label))
+        }
+        assert !placement_supported(w, p, support_id("wheat"))
+    }
+    assert placement_supported(w, p, support_id("poppy"))
+    support_put(mut w, base, "stone")
+    assert !placement_supported(w, p, support_id("poppy"))
+    support_put(mut w, base, "farmland")
+    assert placement_supported(w, p, support_id("wheat"))
+    assert placement_supported(w, p, support_id("carrots"))
+    support_put(mut w, base, "oak_fence")
+    assert placement_supported(w, p, support_id("torch"))
+    assert !placement_supported(w, p, support_id("rail"))
+}
+
+test "support direction selects the correct wall, floor or ceiling" {
+    let w = support_world()
+    let p = Block { x: 3, y: 70, z: 3 }
+    support_put(mut w, offset(p, 4), "stone")
+    for label in ["wall_torch", "ladder", "lever[face=wall]", "oak_button[face=wall]"] {
+        let value = support_id(label)
+        assert placement_supported(w, p, with_property(value, "facing", "east") ?? 0)
+        assert !placement_supported(w, p, with_property(value, "facing", "west") ?? 0)
+    }
+    support_put(mut w, offset(p, 1), "stone")
+    assert placement_supported(w, p, support_id("lantern[hanging=true]"))
+    assert placement_supported(w, p, support_id("oak_button[face=ceiling]"))
+    assert !placement_supported(w, p, support_id("lever[face=floor]"))
+}
+
+test "queued attachment changes recheck support, current contents, and missing chunks" {
+    let w = support_world()
+    let peers: Vec<Peer> = []
+    let p = Block { x: 0, y: 90, z: 3 }
+    let west = offset(p, 4)
+    let key = block_chunk(west)
+    let id = support_id("ladder[facing=east,waterlogged=true]")
+    assert !placement_supported(w, p, id)
+    support_column(mut w, key)
+    assert set_block(mut w, p, id)
+    support_changed(mut w, west)
+    assert support_pending(w) && support_in_chunk(w, ORIGIN)
+    assert !support_in_chunk(w, key)
+    let _ = w.chunks.remove(key)
+    tick_support(mut w, mut peers)
+    assert !support_pending(w) && !support_in_chunk(w, ORIGIN)
+    assert block_at(p, w) == id
+    support_column(mut w, key)
+    support_changed(mut w, west)
+    support_put(mut w, west, "stone")
+    tick_support(mut w, mut peers)
+    assert block_at(p, w) == id
+    support_put(mut w, west, "air")
+    support_changed(mut w, west)
+    support_put(mut w, p, "gold_block")
+    tick_support(mut w, mut peers)
+    assert block_at(p, w) == support_id("gold_block")
+    assert set_block(mut w, p, id)
+    support_changed(mut w, west)
+    tick_support(mut w, mut peers)
+    assert block_at(p, w) == WATER.to_u16()
+}
+
+test "gravity moves a stack once per tick and drains at a paused world age" {
+    let w = support_world()
+    let peers: Vec<Peer> = []
+    let base = Block { x: 3, y: 64, z: 3 }
+    let hole = Block { x: 3, y: 67, z: 3 }
+    let sand = offset(hole, 1)
+    let gravel = offset(sand, 1)
+    support_put(mut w, base, "stone")
+    support_put(mut w, hole, "stone")
+    support_put(mut w, sand, "sand")
+    support_put(mut w, gravel, "gravel")
+    assert !support_pending(w)
+    support_put(mut w, hole, "air")
+    // Simulate newly loaded cells with no event, then an unrelated change.
+    tick_support(mut w, mut peers)
+    support_changed(mut w, offset(sand, 5))
+    assert !support_pending(w) && block_at(sand, w) == SAND.to_u16()
+    for _ in 0..50 { support_changed(mut w, hole) }
+    assert w.support.order.len() == 1
+    tick_support(mut w, mut peers)
+    assert block_at(hole, w) == SAND.to_u16()
+    assert block_at(sand, w) == 0
+    assert block_at(gravel, w) == GRAVEL.to_u16()
+    for _ in 0..8 { tick_support(mut w, mut peers) }
+    assert block_at(offset(base, 1), w) == SAND.to_u16()
+    assert block_at(offset(hole, 0), w) == GRAVEL.to_u16()
+    assert !support_pending(w) && !support_in_chunk(w, ORIGIN)
+    assert w.age == 0
+}
+
+test "gravity leaves new builds, plants, water and the spawn floor intact" {
+    let w = support_world()
+    let peers: Vec<Peer> = []
+    let p = Block { x: 3, y: 76, z: 3 }
+    let below = offset(p, 0)
+    support_put(mut w, p, "blue_concrete_powder")
+    for name in ["stone", "torch", "water", "poppy"] {
+        support_put(mut w, below, "air")
+        support_changed(mut w, p)
+        support_put(mut w, below, name)
+        tick_support(mut w, mut peers)
+        assert block_at(p, w) == support_id("blue_concrete_powder")
+        assert block_at(below, w) == support_id(name)
+    }
+    let floor = Block { x: 0, y: 64, z: 0 }
+    support_put(mut w, floor, "sand")
+    support_changed(mut w, floor)
+    tick_support(mut w, mut peers)
+    assert block_at(floor, w) == SAND.to_u16()
+    assert !support_pending(w)
+}
+
+test "unsupported double flowers remove only matching upper halves" {
+    let w = support_world()
+    let peers: Vec<Peer> = []
+    let p = Block { x: 5, y: 70, z: 5 }
+    let above = offset(p, 1)
+    for name in ["sunflower[half=upper]", "oak_planks"] {
+        support_put(mut w, p, "sunflower[half=lower]")
+        support_put(mut w, above, name)
+        support_changed(mut w, offset(p, 0))
+        tick_support(mut w, mut peers)
+        assert block_at(p, w) == 0
+        assert block_at(above, w) == (if name == "oak_planks" { support_id(name) } else { 0 })
+    }
+}
+
+test "falling writes roll back when the second edit would exceed storage capacity" {
+    let w = support_world()
+    let peers: Vec<Peer> = []
+    let p = Block { x: 3, y: 81, z: 3 }
+    w.chunks.with_value_mut(0) { mut c => compact_put(mut c, local_cell(p.x, p.y, p.z), SAND) }
+    w.memory_edits = 1048575
+    support_changed(mut w, p)
+    tick_support(mut w, mut peers)
+    assert block_at(p, w) == SAND.to_u16() && block_at(offset(p, 0), w) == 0
+    assert w.memory_edits == 1048575
+    assert !support_pending(w)
+}
+
+test "queue is deduplicated, bounded and fair to older work" {
+    let w = support_world()
+    let peers: Vec<Peer> = []
+    for n in 0..SUPPORT_LIMIT + 1 {
+        let p = Block { x: (n % 16).to_i32(), y: (n / 256).to_i32(), z: (n / 16 % 16).to_i32() }
+        enqueue_support(mut w.support, p, 1)
+        enqueue_support(mut w.support, p, 1)
+    }
+    assert w.support.order.len() == SUPPORT_LIMIT && w.support.skipped == 2
+    tick_support(mut w, mut peers)
+    assert w.support.order.len() == SUPPORT_LIMIT - SUPPORT_BUDGET
+    assert !w.support.expected.contains(pack(Block { x: 0, y: 0, z: 0 }))
+    assert support_in_chunk(w, ORIGIN)
+}
+
+test "a falling block cannot inherit a stale job for its destination" {
+    let w = support_world()
+    let peers: Vec<Peer> = []
+    let p = Block { x: 3, y: 75, z: 3 }
+    let below = offset(p, 0)
+    support_put(mut w, p, "sand")
+    support_changed(mut w, p)
+    support_put(mut w, below, "sand")
+    support_changed(mut w, below)
+    support_put(mut w, below, "air")
+    support_changed(mut w, below)
+    tick_support(mut w, mut peers)
+    assert block_at(below, w) == SAND.to_u16()
+    assert block_at(offset(below, 0), w) == 0
+}
+
+test "an occupied landing retries, then releases its column when the player leaves" {
+    let w = support_world()
+    let p = Block { x: 34, y: 66, z: 2 }
+    let key = block_chunk(p)
+    support_column(mut w, key)
+    let peers: Vec<Peer> = [new_peer(1, 0)]
+    peers[0].phase = .Play
+    peers[0].pose = Pose { x: 34.5, y: 65.0, z: 2.5 }
+    support_put(mut w, Block { x: 34, y: 64, z: 2 }, "stone")
+    support_put(mut w, p, "sand")
+    support_changed(mut w, p)
+    tick_support(mut w, mut peers)
+    assert support_in_chunk(w, key) && block_at(p, w) == SAND.to_u16()
+    peers.clear()
+    tick_support(mut w, mut peers)
+    assert !support_pending(w) && !support_in_chunk(w, key)
+    assert block_at(offset(p, 0), w) == SAND.to_u16()
+    let jobs = std.sync.Channel.new<Work>(2)
+    defer std.sync.Channel.release(move jobs)
+    queue_saves(mut w, jobs, 10)
+    evict(mut w, peers, 10)
+    assert !w.chunks.contains(key)
+}

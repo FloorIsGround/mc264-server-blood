@@ -1,0 +1,104 @@
+namespace xb_server
+
+priv fn aquatic_water_height(srv: ServerState, dim: u8, pos: xb_math.BlockPos) -> f64 {
+    let state = s8_dim_block(srv, dim, pos)
+    let fluid = srv.stage6.fluids.table.fluid_of(state)
+    let has_fluid = s8_is_water_state(fluid)
+    if !has_fluid && !ns_water_state(srv, state) { return 0.0 }
+    let above = s8_dim_block(srv, dim, pos.offset(0, 1, 0))
+    if ns_water_state(srv, above) { return 1.0 }
+    if has_fluid { return fluid.own_height().to_f64() }
+    xb_fluids.FluidState.source(.Water).own_height().to_f64()
+}
+
+priv fn aquatic_body_in_water(srv: ServerState, dim: u8, body: xb_math.Aabb) -> bool {
+    let min_x = xb_math.floor_f64(body.min_x)
+    let min_y = xb_math.floor_f64(body.min_y)
+    let min_z = xb_math.floor_f64(body.min_z)
+    let max_x = xb_math.ceil_f64(body.max_x)
+    let max_y = xb_math.ceil_f64(body.max_y)
+    let max_z = xb_math.ceil_f64(body.max_z)
+    for x in min_x..max_x {
+        for y in min_y..max_y {
+            for z in min_z..max_z {
+                let pos = xb_math.BlockPos.new(x, y, z)
+                let height = aquatic_water_height(srv, dim, pos)
+                if height > 0.0 && y.to_f64() + height >= body.min_y { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn aquatic_rain_at(mut srv: ServerState, pos: xb_math.BlockPos) -> bool {
+    let .Some(top) = ns_motion_top_y(srv, 0u8, pos.chunk_pos(),
+        (pos.x & 15).to_u64(), (pos.z & 15).to_u64()) else { return false }
+    if pos.y < top { return false }
+    let biome = ns_biome_id(srv, 0u8, pos)
+    s6_precip_kind(mut srv, biome, pos.x, pos.y, pos.z, 63) == 1u8
+}
+
+priv fn aquatic_body_in_rain(
+    mut srv: ServerState, dim: u8, x: f64, y: f64, z: f64, height: f64,
+) -> bool {
+    if dim != 0u8 || srv.stage7.weather.rain_level.to_f64() <= 0.2 { return false }
+    let feet = xb_math.BlockPos.new(floor_to_i32(x), floor_to_i32(y), floor_to_i32(z))
+    let top = xb_math.BlockPos.new(feet.x, floor_to_i32(y + height), feet.z)
+    aquatic_rain_at(mut srv, feet) || (top.y != feet.y && aquatic_rain_at(mut srv, top))
+}
+
+priv fn dolphin_tick_moisture(
+    mut srv: ServerState, id: u32, dim: u8, x: f64, y: f64, z: f64,
+) needs { xb_net.NetTransport } {
+    let spec = xb_mobs.mob_spec(.Dolphin)
+    let scale = if s8_mob_is_baby(srv, id) { 0.65 } else { 1.0 }
+    let half = spec.width * scale * 0.5
+    let height = spec.height * scale
+    let body = xb_math.Aabb.new(x - half, y, z - half, x + half, y + height, z + half)
+    let wet = aquatic_body_in_water(srv, dim, body.inflate(-0.001, -0.001, -0.001))
+    if !wet { wet = aquatic_body_in_rain(mut srv, dim, x, y, z, height) }
+    // Persisted mobs can enter the world without a sparse species record.
+    let state = srv.stage8.ambient_store.dolphins.lookup(id) ?? xb_mobs.DolphinState.new()
+    let drying_out = xb_mobs.dolphin_tick(mut state, wet)
+    srv.stage8.ambient_store.dolphins.insert(id, state)
+    if drying_out { let _ = smp_hurt_mob(mut srv, id, 1.0f32, .DryOut) }
+}
+
+priv fn axolotl_tick_air(
+    mut srv: ServerState, id: u32, dim: u8, x: f64, y: f64, z: f64, no_ai: bool,
+) needs { xb_net.NetTransport } {
+    let air = srv.stage8.mobs.air_supply.lookup(id) ?? SMP_AXOLOTL_MAX_AIR
+    let baby = s8_mob_is_baby(srv, id)
+    if no_ai {
+        // NoAI skips dehydration. LivingEntity still replenishes air for axolotls.
+        if air >= SMP_AXOLOTL_MAX_AIR { return }
+        if srv.stage8.mob_effects.get_view(id) is .Some(effects) {
+            if xb_player.has(effects, .BreathOfTheNautilus)
+                && !xb_player.has(effects, .WaterBreathing)
+                && !xb_player.has(effects, .ConduitPower) {
+                let eye_y = y + if baby { 0.09375 } else { xb_mobs.mob_eye_height(.Axolotl) }
+                let eye = xb_math.BlockPos.new(floor_to_i32(x), floor_to_i32(eye_y), floor_to_i32(z))
+                let state = s8_dim_block(srv, dim, eye)
+                let height = aquatic_water_height(srv, dim, eye)
+                if height > 0.0 && eye_y <= eye.y.to_f64() + height
+                    && !s6_state_name_is(srv, state, "minecraft:bubble_column") { return }
+            }
+        }
+        srv.stage8.mobs.air_supply.insert(id, std.num.min(air + 4, SMP_AXOLOTL_MAX_AIR))
+        return
+    }
+    let spec = xb_mobs.mob_spec(.Axolotl)
+    let scale = if baby { 0.5 } else { 1.0 }
+    let half = spec.width * scale * 0.5
+    let height = spec.height * scale
+    let body = xb_math.Aabb.new(x - half, y, z - half, x + half, y + height, z + half)
+    if aquatic_body_in_water(srv, dim, body.inflate(-0.001, -0.001, -0.001))
+        || aquatic_body_in_rain(mut srv, dim, x, y, z, height) {
+        srv.stage8.mobs.air_supply.insert(id, SMP_AXOLOTL_MAX_AIR)
+    } else if air <= -19 {
+        srv.stage8.mobs.air_supply.insert(id, 0)
+        let _ = smp_hurt_mob(mut srv, id, 2.0f32, .DryOut)
+    } else {
+        srv.stage8.mobs.air_supply.insert(id, air - 1)
+    }
+}

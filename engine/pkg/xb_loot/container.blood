@@ -1,0 +1,82 @@
+/// Fill a generated container using a single stream for pool draws,
+/// empty-slot permutation, stack splitting and the final item shuffle.
+namespace xb_loot
+
+priv fn container_index(mut rng: xb_rng.RandomSource, n: u64) -> u64 {
+    if n <= 1 { 0 } else { rng.next_int_bounded(n.to_i32()).to_u64() }
+}
+
+priv fn container_partition(
+    move part: xb_menu.ItemStack, mut rng: xb_rng.RandomSource,
+    mut pending: Vec<xb_menu.ItemStack>, mut ready: Vec<xb_menu.ItemStack>,
+) {
+    if part.count > 1 && rng.next_bool() { pending.push(move part) }
+    else { ready.push(move part) }
+}
+
+priv fn distribute_container(
+    move drops: Vec<xb_menu.ItemStack>, mut rng: xb_rng.RandomSource, mut slots: Vec<xb_menu.ItemStack>,
+) {
+    let available: Vec<u64> = []
+    for i in 0..slots.len() {
+        if xb_menu.is_empty(slots[i]) { available.push(i) }
+    }
+    let n = available.len()
+    while n > 1 {
+        available.swap(n - 1, container_index(mut rng, n))
+        n -= 1
+    }
+
+    let pending: Vec<xb_menu.ItemStack> = []
+    let ready: Vec<xb_menu.ItemStack> = []
+    for stack in move drops {
+        if xb_menu.is_empty(stack) { continue }
+        if stack.count == 1 { ready.push(move stack) }
+        else { pending.push(move stack) }
+    }
+    while !pending.is_empty() && pending.len() + ready.len() < available.len() {
+        let index = container_index(mut rng, pending.len())
+        let .Ok(original) = try pending.remove(index) else { break }
+        let take = 1 + container_index(mut rng, original.count.to_u64() / 2)
+        let piece = xb_menu.split_stack(mut original, take.to_u8())
+        container_partition(move original, mut rng, mut pending, mut ready)
+        container_partition(move piece, mut rng, mut pending, mut ready)
+    }
+    for rest in move pending { ready.push(move rest) }
+    n = ready.len()
+    while n > 1 {
+        ready.swap(n - 1, container_index(mut rng, n))
+        n -= 1
+    }
+    for stack in move ready {
+        let .Some(slot) = available.try_pop() else { break }
+        slots[slot] = move stack
+    }
+}
+
+pub fn fill_container(
+    reg: LootTableRegistry, table_id: str, ctx: LootContext,
+    items: Option<view xb_data.ItemRegistry>, seed: i64,
+    mut fallback: LootRandom, mut slots: Vec<xb_menu.ItemStack>,
+) -> bool {
+    let .Some(table) = reg.get_view(table_id) else { return false }
+    let key = table.random_sequence
+    let source: xb_rng.RandomSource = if seed != 0 {
+        xb_rng.RandomSource.legacy(seed)
+    } else if key.is_empty() {
+        .Legacy(fallback.level)
+    } else {
+        match fallback.sequences.remove(key) {
+            .Some(s) => move s,
+            .None => named_sequence(key, fallback.world_seed),
+        }
+    }
+    let drops: Vec<xb_menu.ItemStack> = []
+    roll_loot_table_depth(reg, table_id, ctx, items, mut source, mut drops, 0)
+    distribute_container(move drops, mut source, mut slots)
+    if seed == 0 {
+        if !key.is_empty() { fallback.sequences.insert(key.clone(), move source) }
+        else if source is .Legacy(next) { fallback.level = next }
+    }
+    true
+}

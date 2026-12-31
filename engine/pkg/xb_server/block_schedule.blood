@@ -1,0 +1,85 @@
+/// Pending block ticks share the same relative clock as liquids. Buttons
+/// still release in the server handler that checks for overlapping arrows.
+namespace xb_server
+
+priv fn timed_block_decode(
+    blocks: xb_blocks.BlockSemanticsTable, tag: xb_nbt.NbtTag, owner: xb_math.ChunkPos, secondary: bool,
+) -> Option<xb_blocks.LiveBlockTick> {
+    let .Compound(row) = tag else { return .None }
+    let .Some(.String(id)) = row.get_view("i") else { return .None }
+    let .Some((pos, delay, priority)) = tick_location(row, owner, secondary) else { return .None }
+    let device = control_timer_name(id) && priority == 0
+    if (!device && !xb_blocks.live_timed_block(id)) || blocks.default_state_of(id).is_none() { return .None }
+    .Some(xb_blocks.LiveBlockTick { pos, name: id.clone(), delay, priority })
+}
+
+priv fn restored_block_ticks(
+    blocks: xb_blocks.BlockSemanticsTable, pos: xb_math.ChunkPos, extra: xb_nbt.NbtCompound, secondary: bool,
+) -> Vec<xb_blocks.LiveBlockTick> {
+    let out: Vec<xb_blocks.LiveBlockTick> = []
+    let .Some(.List(entries)) = extra.get_view("block_ticks") else { return out }
+    if entries.len() > COLUMN_TICK_LIMIT { return out }
+    for i in 0..entries.len() {
+        let .Some(tag) = entries.get_view(i) else { continue }
+        if timed_block_decode(blocks, tag, pos, secondary) is .Some(tick) { out.push(move tick) }
+    }
+    out
+}
+
+priv fn save_column_timers(srv: ServerState, col: xb_world_core.ChunkColumn, mut extra: xb_nbt.NbtCompound) {
+    if !srv.stage6.use_real_registry_ids { return }
+    let key = col.pos.pack_long()
+    s9_save_fluids(srv, key, mut extra)
+    let result = xb_nbt.NbtList.new()
+    if srv.stage6.deferred_ticks.get_view(key) is .Some(record) {
+        for tick in record.blocks { result.push(timer_entry(tick.name, tick.pos, tick.delay, tick.priority)) }
+    }
+    let now = srv.tick.to_i64()
+    if srv.stage6.obu_level is .Some(level) {
+        let active = xb_blocks.live_block_snapshot(level, key, now)
+        for tick in active { result.push(timer_entry(tick.name, tick.pos, tick.delay, tick.priority)) }
+    }
+    // The immutable save snapshot may already have been taken out of
+    // srv.world. Read the exact button variant from this column.
+    for packed in srv.stage6.arrow_buttons.keys_view() {
+        let p = xb_math.BlockPos.unpack_long(packed)
+        if p.chunk_pos() != col.pos { continue }
+        let state = col.get_block((p.x & 15).to_u64(), p.y, (p.z & 15).to_u64())
+        let name = s6_block_name_for_state(srv, state)
+        if !name.ends_with("_button") || !s6_prop_bool(srv, state, "powered") { continue }
+        let .Some(due) = srv.stage6.arrow_buttons.lookup(packed) else { continue }
+        let delay = std.num.clamp(due.to_i64() - now, -2147483648i64, 2147483647i64)
+        result.push(timer_entry(name, p, delay.to_i32(), 0))
+    }
+    save_control_timers(srv, col, mut result)
+    if extra.get_view("block_ticks") is .Some(previous) {
+        let .List(entries) = previous else { return }
+        if entries.len() > COLUMN_TICK_LIMIT { return }
+        for i in 0..entries.len() {
+            let .Some(tag) = entries.get_view(i) else { continue }
+            if !(tag is .Compound(_)) { return }
+            if timed_block_decode(srv.stage6.blocks, tag, col.pos, srv.active_dim != 0).is_none() {
+                result.push(xb_nbt.clone_tag(tag))
+            }
+        }
+        let _ = extra.remove("block_ticks")
+    }
+    if !result.is_empty() { extra.put_list("block_ticks", move result) }
+}
+
+priv fn restore_button_timer(mut srv: ServerState, tick: xb_blocks.LiveBlockTick) {
+    let state = srv.world.get_block(tick.pos)
+    let key = tick.pos.pack_long()
+    if !s6_state_name_is(srv, state, tick.name) || !s6_prop_bool(srv, state, "powered")
+        || srv.stage6.arrow_buttons.contains(key) { return }
+    srv.stage6.arrow_buttons.insert(key, srv.tick + std.num.max(tick.delay, 0).to_u64())
+}
+
+priv fn discard_button_timers(mut state: Stage6State, pos: xb_math.ChunkPos) {
+    if state.arrow_buttons.is_empty() { return }
+    let drop: Vec<i64> = []
+    for key in state.arrow_buttons.keys_view() {
+        if xb_math.BlockPos.unpack_long(key).chunk_pos() == pos { drop.push(key) }
+    }
+    for key in drop { let _ = state.arrow_buttons.remove(key) }
+}

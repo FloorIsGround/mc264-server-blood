@@ -1,0 +1,73 @@
+namespace xb_server
+
+test "779 Hardcore mode configuration uses the dedicated property and TOML priority" {
+    provide { std.sys.MemFs } {
+        let root = "/hardcore"
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text("$root/server.properties", "hardcore=true\ngamemode=survival\nforce-gamemode=true\ndifficulty=normal\n")?
+        let .Ok(cfg) = load_server_config(root, .None, false) else { assert false; return }
+        assert cfg.hardcore && cfg.force_gamemode && cfg.difficulty == 3u8
+        std.sys.write_text("$root/server.toml", "force_gamemode = false\n")?
+        let .Ok(disabled) = load_server_config(root, .None, false) else { assert false; return }
+        assert disabled.hardcore && !disabled.force_gamemode
+        std.sys.write_text("$root/server.properties", "force-gamemode=maybe\n")?
+        assert load_server_config(root, .None, false).is_err()
+    }
+}
+
+test "779 Hardcore respawn leaves a living request alone and changes only a dead guest" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(layer) } {
+        for enabled in [false, true] {
+            let cfg = ServerConfig.default()
+            cfg.hardcore = enabled
+            cfg.view_distance = 1u8
+            cfg.gamemode = 0u8
+            cfg.compression_threshold = -1
+            let srv = ServerState.minimal(move cfg)
+            let cid = join_offline_player(mut srv, hub, "Hardcore")
+            let _ = drain_s2c(hub, cid)
+            handle_client_command_pkt(mut srv, cid.raw, xb_proto.CLIENT_CMD_PERFORM_RESPAWN)
+            let .Some(before) = srv.sessions.remove(cid.raw) else { assert false; return }
+            assert before.vitals.gamemode == .Survival
+            before.vitals.dead = true
+            before.vitals.health = 0.0f32
+            srv.sessions.insert(cid.raw, move before)
+            handle_client_command_pkt(mut srv, cid.raw, xb_proto.CLIENT_CMD_PERFORM_RESPAWN)
+            let .Some(after) = srv.sessions.get_view(cid.raw) else { assert false; return }
+            assert !after.vitals.dead && after.vitals.health > 0.0f32
+            assert (after.vitals.gamemode == .Spectator) == enabled
+            assert after.flying == enabled
+            if enabled { assert after.previous_mode == .Some(0) }
+        }
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "779 saved death screen keeps one respawn pending without repeating death" {
+    provide { std.sys.MemFs } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let id = xb_proto.Uuid.offline_player("Return")
+        for hp in [0.0f32, 0.5f32, 20.0f32] {
+            let before = Session.new(xb_net.ConnId { raw: 50u64 }, "loopback")
+            before.uuid = id
+            before.vitals.health = hp
+            before.vitals.dead = hp <= 0.0f32
+            before.last_death = .Some((0u8, xb_math.BlockPos.new(5, 160, 0)))
+            let root = xb_nbt.NbtCompound.new()
+            pb_build_player_root(srv, before, mut root)
+            srv.player_data_memory.insert(id.to_dashed_str(), move root)
+            let after = Session.new(xb_net.ConnId { raw: 51u64 }, "loopback")
+            after.uuid = id
+            persistence_load_player(mut srv, mut after)
+            assert after.vitals.health == hp && after.vitals.dead == before.vitals.dead
+            assert after.last_death.is_some()
+            assert srv.ground_stacks.is_empty() && srv.stage8.xp_orbs.is_empty()
+        }
+        let plain = Session.new(xb_net.ConnId { raw: 52u64 }, "loopback")
+        pb_load_score_and_death(xb_nbt.NbtCompound.new(), mut plain)
+        assert !plain.vitals.dead && plain.vitals.health == 20.0f32
+    }
+}

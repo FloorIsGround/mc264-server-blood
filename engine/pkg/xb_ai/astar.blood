@@ -1,0 +1,439 @@
+/// Bounded, chunk-aware, reusable-buffer A* pathfinder matching vanilla `PathFinder`.
+namespace xb_ai
+
+pub const DEFAULT_MAX_NODES: u32 = 200u32
+pub const DEFAULT_MAX_FALL: i32 = 3
+pub const DEFAULT_MOB_HEIGHT: i32 = 2
+pub const NO_NODE_INDEX: u32 = 4294967295u32
+
+/// Concrete waypoint sequence returned by `find_path`.
+pub struct Path {
+    pub nodes: Vec<xb_math.BlockPos>,
+    pub next_index: u64,
+    pub reached_target: bool,
+}
+
+pub fn Path.empty() -> Path {
+    Path { nodes: [], next_index: 0, reached_target: false }
+}
+
+pub fn Path.current_node(p: Path) -> Option<xb_math.BlockPos> {
+    p.nodes.get_cloned(p.next_index)
+}
+
+pub fn Path.advance(mut p: Path) {
+    if p.next_index < p.nodes.len() {
+        p.next_index += 1
+    }
+}
+
+pub fn Path.is_done(p: Path) -> bool {
+    p.next_index >= p.nodes.len()
+}
+
+pub fn Path.reaches_target(p: Path) -> bool {
+    p.reached_target
+}
+
+pub fn Path.len(p: Path) -> u64 {
+    p.nodes.len()
+}
+
+/// Reusable A* scratch arena holding preallocated open binary heap, closed flags,
+/// g/f scores, parent links, and position-to-node index map.
+pub struct Pathfinder {
+    pub max_nodes: u32,
+    pub mob_height_blocks: i32,
+    pub mob_width_blocks: i32,
+    priv cells: Vec<WalkCell>,
+    priv search: u64,
+    pub last_visited_nodes: u32,
+    pub nodes_pos: Vec<xb_math.BlockPos>,
+    pub nodes_g: Vec<f32>,
+    pub nodes_h: Vec<f32>,
+    pub nodes_f: Vec<f32>,
+    pub nodes_parent: Vec<u32>,
+    pub nodes_closed: Vec<bool>,
+    pub nodes_heap_pos: Vec<u32>,
+    pub open_heap: Vec<u32>,
+    pub pos_to_id: Map<i64, u32>,
+    pub reverse_scratch: Vec<xb_math.BlockPos>,
+}
+
+pub fn Pathfinder.new(max_nodes: u32) -> Pathfinder {
+    let cap = max_nodes.to_u64() * 4 + 16
+    Pathfinder {
+        max_nodes,
+        mob_height_blocks: DEFAULT_MOB_HEIGHT,
+        mob_width_blocks: 1,
+        cells: walk_buffer(),
+        search: 0,
+        last_visited_nodes: 0u32,
+        nodes_pos: Vec.with_capacity(cap),
+        nodes_g: Vec.with_capacity(cap),
+        nodes_h: Vec.with_capacity(cap),
+        nodes_f: Vec.with_capacity(cap),
+        nodes_parent: Vec.with_capacity(cap),
+        nodes_closed: Vec.with_capacity(cap),
+        nodes_heap_pos: Vec.with_capacity(cap),
+        open_heap: Vec.with_capacity(cap),
+        pos_to_id: Map.with_capacity(cap),
+        reverse_scratch: Vec.with_capacity(max_nodes.to_u64() + 1),
+    }
+}
+
+pub fn Pathfinder.with_height(max_nodes: u32, mob_height_blocks: i32) -> Pathfinder {
+    let pf = Pathfinder.new(max_nodes)
+    pf.mob_height_blocks = if mob_height_blocks < 1 { 1 } else { mob_height_blocks }
+    pf
+}
+
+priv fn reset_buffers(mut pf: Pathfinder) {
+    pf.search = pf.search.wrapping_add(1)
+    if pf.search == 0 {
+        for i in 0..pf.cells.len() { pf.cells[i].search = 0 }
+        pf.search = 1
+    }
+    pf.nodes_pos.clear()
+    pf.nodes_g.clear()
+    pf.nodes_h.clear()
+    pf.nodes_f.clear()
+    pf.nodes_parent.clear()
+    pf.nodes_closed.clear()
+    pf.nodes_heap_pos.clear()
+    pf.open_heap.clear()
+    pf.pos_to_id.clear()
+    pf.reverse_scratch.clear()
+    pf.last_visited_nodes = 0u32
+}
+
+priv fn heuristic_dist(a: xb_math.BlockPos, b: xb_math.BlockPos) -> f32 {
+    let dx = (a.x.to_i64() - b.x.to_i64()).to_f64()
+    let dy = (a.y.to_i64() - b.y.to_i64()).to_f64()
+    let dz = (a.z.to_i64() - b.z.to_i64()).to_f64()
+    (dx * dx + dy * dy + dz * dz).sqrt().to_f32()
+}
+
+priv fn node_less(pf: Pathfinder, a_id: u32, b_id: u32) -> bool {
+    pf.nodes_f[a_id.to_u64()] < pf.nodes_f[b_id.to_u64()]
+}
+
+priv fn heap_swap(mut pf: Pathfinder, i: u64, j: u64) {
+    let ni = pf.open_heap[i]
+    let nj = pf.open_heap[j]
+    pf.open_heap[i] = nj
+    pf.open_heap[j] = ni
+    pf.nodes_heap_pos[nj.to_u64()] = i.to_u32()
+    pf.nodes_heap_pos[ni.to_u64()] = j.to_u32()
+}
+
+priv fn heap_sift_up(mut pf: Pathfinder, start_idx: u64) {
+    loop (idx: u64 = start_idx) {
+        if idx == 0 { break }
+        let parent = (idx - 1) / 2
+        if node_less(pf, pf.open_heap[idx], pf.open_heap[parent]) {
+            heap_swap(mut pf, idx, parent)
+            continue(parent)
+        }
+        break
+    }
+}
+
+priv fn heap_sift_down(mut pf: Pathfinder, start_idx: u64) {
+    let len = pf.open_heap.len()
+    loop (idx: u64 = start_idx) {
+        let left = idx * 2 + 1
+        if left >= len { break }
+        let best = left
+        let right = left + 1
+        if right < len && !node_less(pf, pf.open_heap[left], pf.open_heap[right]) {
+            best = right
+        }
+        if node_less(pf, pf.open_heap[best], pf.open_heap[idx]) {
+            heap_swap(mut pf, idx, best)
+            continue(best)
+        }
+        break
+    }
+}
+
+priv fn heap_push(mut pf: Pathfinder, node_id: u32) {
+    let idx = pf.open_heap.len()
+    pf.nodes_heap_pos[node_id.to_u64()] = idx.to_u32()
+    pf.open_heap.push(node_id)
+    heap_sift_up(mut pf, idx)
+}
+
+priv fn heap_pop(mut pf: Pathfinder) -> Option<u32> {
+    let len = pf.open_heap.len()
+    if len == 0 {
+        return .None
+    }
+    let top = pf.open_heap[0]
+    pf.nodes_heap_pos[top.to_u64()] = NO_NODE_INDEX
+    let last_idx = len - 1
+    if last_idx == 0 {
+        pf.open_heap.truncate(0)
+        return .Some(top)
+    }
+    let last = pf.open_heap[last_idx]
+    pf.open_heap[0] = last
+    pf.nodes_heap_pos[last.to_u64()] = 0u32
+    pf.open_heap.truncate(last_idx)
+    heap_sift_down(mut pf, 0)
+    .Some(top)
+}
+
+priv fn ensure_or_relax(
+    mut pf: Pathfinder,
+    pos: xb_math.BlockPos,
+    parent_id: u32,
+    new_g: f32,
+    goal: xb_math.BlockPos,
+) {
+    let key = pos.pack_long()
+    if pf.pos_to_id.lookup(key) is .Some(existing_id) {
+        let idx = existing_id.to_u64()
+        if pf.nodes_closed[idx] {
+            return
+        }
+        if new_g < pf.nodes_g[idx] {
+            let h = pf.nodes_h[idx]
+            pf.nodes_g[idx] = new_g
+            pf.nodes_f[idx] = new_g + 1.5f32 * h
+            pf.nodes_parent[idx] = parent_id
+            let hpos = pf.nodes_heap_pos[idx]
+            if hpos != NO_NODE_INDEX {
+                heap_sift_up(mut pf, hpos.to_u64())
+            } else {
+                heap_push(mut pf, existing_id)
+            }
+        }
+    } else {
+        let id = pf.nodes_pos.len().to_u32()
+        let h = heuristic_dist(pos, goal)
+        pf.nodes_pos.push(pos)
+        pf.nodes_g.push(new_g)
+        pf.nodes_h.push(h)
+        // Keep the true distance for partial routes. Weight only the
+        // frontier priority, as observed in the 26.4.1 search.
+        pf.nodes_f.push(new_g + 1.5f32 * h)
+        pf.nodes_parent.push(parent_id)
+        pf.nodes_closed.push(false)
+        pf.nodes_heap_pos.push(NO_NODE_INDEX)
+        pf.pos_to_id.insert(key, id)
+        heap_push(mut pf, id)
+    }
+}
+
+priv fn is_standable_type(nt: PathNodeType) -> bool {
+    nt != .Open
+}
+
+// Return the destination and whether the same-level side is clear for
+// diagonal motion. A valid stair or drop is not a clear corner.
+priv fn ground_neighbor(
+    mut pf: Pathfinder, world: xb_world_core.WorldMap, table: PathNodeTable,
+    from: xb_math.BlockPos, flat: xb_math.BlockPos, caps: MobPathCaps, max_fall: i32,
+) -> Option<(xb_math.BlockPos, f32, bool)> {
+    let kind = walk_surface(mut pf, world, table, flat, caps)
+    if kind == .Open {
+        let depth = 1i32
+        while depth <= max_fall {
+            let lower = flat.offset(0,-depth,0)
+            let surface = walk_surface(mut pf, world, table, lower, caps)
+            if surface != .Open {
+                let penalty = node_malus(surface, caps)
+                if penalty < 0.0f32 { return .None }
+                return .Some((lower, penalty, false))
+            }
+            depth += 1
+        }
+        return .None
+    }
+    let cost = node_malus(kind, caps)
+    if cost >= 0.0f32 {
+        return .Some((flat, cost, kind != .DoorOpen))
+    }
+    if kind != .Blocked { return .None }
+    if pf.mob_width_blocks == 1 && classify_raw(world, table, flat) != .Blocked { return .None }
+    if !clear_above(pf, world, table, from) { return .None }
+    let upper = flat.offset(0,1,0)
+    let top = walk_surface(mut pf, world, table, upper, caps)
+    let penalty = node_malus(top, caps)
+    if top == .Open || penalty < 0.0f32 { return .None }
+    .Some((upper, penalty, false))
+}
+
+priv fn expand_ground(
+    mut pf: Pathfinder, world: xb_world_core.WorldMap, table: PathNodeTable, id: u32,
+    from: xb_math.BlockPos, g: f32, goal: xb_math.BlockPos, caps: MobPathCaps, max_fall: i32,
+) {
+    let xs = [0i32, 1, 0, -1]
+    let zs = [-1i32, 0, 1, 0]
+    let sides = [false; 4]
+    for i in 0..4u64 {
+        let flat = from.offset(xs[i], 0, zs[i])
+        if ground_neighbor(mut pf, world, table, from, flat, caps, max_fall) is .Some((dest, penalty, clear)) {
+            sides[i] = clear
+            let tentative = g + heuristic_dist(from, dest) + penalty
+            ensure_or_relax(mut pf, dest, id, tentative, goal)
+        }
+    }
+    for i in 0..4u64 {
+        let j = (i+1) % 4
+        if !sides[i] || !sides[j] { continue }
+        let dest = from.offset(xs[i]+xs[j], 0, zs[i]+zs[j])
+        let kind = walk_surface(mut pf, world, table, dest, caps)
+        if kind == .Open || kind == .DoorOpen { continue }
+        let penalty = node_malus(kind, caps)
+        if penalty < 0.0f32 { continue }
+        ensure_or_relax(mut pf, dest, id, g + 1.4142135f32 + penalty, goal)
+    }
+}
+
+priv fn reconstruct_path(mut pf: Pathfinder, target_id: u32, reached_target: bool) -> Path {
+    pf.reverse_scratch.clear()
+    loop (cur: u32 = target_id) {
+        if cur == NO_NODE_INDEX { break }
+        let idx = cur.to_u64()
+        pf.reverse_scratch.push(pf.nodes_pos[idx])
+        continue(pf.nodes_parent[idx])
+    }
+    let n = pf.reverse_scratch.len()
+    let out: Vec<xb_math.BlockPos> = Vec.with_capacity(n)
+    loop (i: u64 = n) {
+        if i == 0 { break }
+        let idx = i - 1
+        out.push(pf.reverse_scratch[idx])
+        continue(idx)
+    }
+    Path { nodes: out, next_index: 0, reached_target }
+}
+
+priv fn reconstruct_path_into(
+    mut pf: Pathfinder,
+    target_id: u32,
+    reached_target: bool,
+    mut out_path: Path,
+) {
+    pf.reverse_scratch.clear()
+    loop (cur: u32 = target_id) {
+        if cur == NO_NODE_INDEX { break }
+        let idx = cur.to_u64()
+        pf.reverse_scratch.push(pf.nodes_pos[idx])
+        continue(pf.nodes_parent[idx])
+    }
+    let n = pf.reverse_scratch.len()
+    out_path.nodes.clear()
+    loop (i: u64 = n) {
+        if i == 0 { break }
+        let idx = i - 1
+        out_path.nodes.push(pf.reverse_scratch[idx])
+        continue(idx)
+    }
+    out_path.next_index = 0
+    out_path.reached_target = reached_target
+}
+
+/// Runs bounded chunk-aware A* using `pf`'s preallocated scratch buffers, writing the resulting
+/// waypoints directly into `out_path` (reusing its backing capacity across replans).
+pub fn find_path_into(
+    mut pf: Pathfinder,
+    world: xb_world_core.WorldMap,
+    table: PathNodeTable,
+    start: xb_math.BlockPos,
+    goal: xb_math.BlockPos,
+    caps: MobPathCaps,
+    max_fall: i32,
+    mut out_path: Path,
+) {
+    reset_buffers(mut pf)
+    out_path.nodes.clear()
+    out_path.next_index = 0
+    out_path.reached_target = false
+    if !world.contains_chunk(start.chunk_pos()) {
+        return
+    }
+    if start == goal {
+        out_path.nodes.push(start)
+        out_path.reached_target = true
+        return
+    }
+
+    let eff_max_fall = if max_fall < 0 { 0 } else { max_fall }
+    ensure_or_relax(mut pf, start, NO_NODE_INDEX, 0.0f32, goal)
+
+    let best_id: u32 = 0u32
+    let best_h: f32 = pf.nodes_h[0]
+    let visited: u32 = 0u32
+
+    loop {
+        if visited >= pf.max_nodes {
+            break
+        }
+        let .Some(cur_id) = heap_pop(mut pf) else { break }
+        let cur_idx = cur_id.to_u64()
+        if pf.nodes_closed[cur_idx] {
+            continue
+        }
+        pf.nodes_closed[cur_idx] = true
+        visited += 1u32
+
+        let cur_pos = pf.nodes_pos[cur_idx]
+        let cur_h = pf.nodes_h[cur_idx]
+        if cur_h < best_h {
+            best_h = cur_h
+            best_id = cur_id
+        }
+        if cur_pos == goal {
+            pf.last_visited_nodes = visited
+            reconstruct_path_into(mut pf, cur_id, true, mut out_path)
+            return
+        }
+
+        let cur_g = pf.nodes_g[cur_idx]
+
+        expand_ground(mut pf, world, table, cur_id, cur_pos, cur_g, goal, caps, eff_max_fall)
+
+        if caps.can_swim && classify_raw(world, table, cur_pos) == .Water {
+            let up = cur_pos.offset(0, 1, 0)
+            let up_nt = classify_block_pos(world, table, up, pf.mob_height_blocks)
+            if is_standable_type(up_nt) {
+                let malus = node_malus(up_nt, caps)
+                if malus >= 0.0f32 {
+                    ensure_or_relax(mut pf, up, cur_id, cur_g + 1.0f32 + malus, goal)
+                }
+            }
+            let down = cur_pos.offset(0, -1, 0)
+            if classify_raw(world, table, down) == .Water {
+                let down_nt = classify_block_pos(world, table, down, pf.mob_height_blocks)
+                if is_standable_type(down_nt) {
+                    let malus = node_malus(down_nt, caps)
+                    if malus >= 0.0f32 {
+                        ensure_or_relax(mut pf, down, cur_id, cur_g + 1.0f32 + malus, goal)
+                    }
+                }
+            }
+        }
+    }
+
+    pf.last_visited_nodes = visited
+    reconstruct_path_into(mut pf, best_id, false, mut out_path)
+}
+
+/// Runs bounded chunk-aware A* using `pf`'s preallocated scratch buffers.
+/// Respects `pf.max_nodes` and returns the closest partial path if the goal is unreachable or budget runs out.
+pub fn find_path(
+    mut pf: Pathfinder,
+    world: xb_world_core.WorldMap,
+    table: PathNodeTable,
+    start: xb_math.BlockPos,
+    goal: xb_math.BlockPos,
+    caps: MobPathCaps,
+    max_fall: i32,
+) -> Path {
+    let out = Path.empty()
+    find_path_into(mut pf, world, table, start, goal, caps, max_fall, mut out)
+    out
+}

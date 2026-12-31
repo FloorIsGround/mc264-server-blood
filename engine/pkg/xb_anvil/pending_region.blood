@@ -1,0 +1,182 @@
+/// At most one save job per world may be outstanding. Its region
+/// images live beside the originals and can only be installed by the
+/// game thread after it has checked the job sequence. A cancelled job
+/// never changes a live region or a separate external chunk file.
+namespace xb_anvil
+
+// Save workers build from an earlier filesystem view. A newer replacement
+// can have exactly the same size and a different inode.
+@derive(Copy, Eq)
+priv struct RegionMark {
+    device: u64,
+    low: u64,
+    high: u64,
+    size: u64,
+    modified: i64,
+    changed: i64,
+}
+
+priv fn region_mark(path: str) -> Option<RegionMark> needs { std.sys.Fs } fails { AnvilError } {
+    let info = std.sys.Fs.stat_os(std.path.OsPath.from_str(path)) catch {
+        e => {
+            if e.kind is .NotFound { return .None }
+            fail .Io(std.text.show(e))
+        },
+    }
+    if !(info.kind is .File) { fail .CorruptChunk("expected a regular region file") }
+    .Some(RegionMark { device: info.dev, low: info.inode, high: info.inode_hi, size: info.len,
+        modified: info.modified.ns, changed: info.changed.ns })
+}
+
+pub struct PendingRegion {
+    priv basis: Option<RegionMark>,
+    priv prepared: RegionMark,
+    priv path: str,
+    priv staging: str,
+    priv rx: i32, priv rz: i32,
+    pub size: u64,
+    pub count: u64,
+}
+
+priv fn compact_region(slots: [RawSlotData]) -> Vec<u8> fails { AnvilError } {
+    // Compute exact compacted sector layout starting at sector 2.
+    let loc_table: Vec<u32> = Vec.with_capacity(ENTRIES_PER_REGION)
+    let ts_table: Vec<u32> = Vec.with_capacity(ENTRIES_PER_REGION)
+    let cur_sector: u64 = 2
+    for i in 0..ENTRIES_PER_REGION {
+        if !slots[i].present {
+            loc_table.push(0u32)
+            ts_table.push(0u32)
+            continue
+        }
+        let entry_bytes: u64 = if slots[i].external { 5 } else { 5 + slots[i].payload.len() }
+        let sec_count = sectors_for_bytes(entry_bytes)
+        if sec_count > MAX_INLINE_SECTORS {
+            fail .ChunkTooLarge(entry_bytes)
+        }
+        if cur_sector > 0xFFFFFF {
+            fail .ChunkTooLarge(cur_sector * SECTOR_BYTES)
+        }
+        loc_table.push((cur_sector.to_u32() << 8u32) | sec_count.to_u32())
+        ts_table.push(slots[i].timestamp)
+        cur_sector += sec_count
+    }
+
+    let total_bytes = cur_sector * SECTOR_BYTES
+    let out: Vec<u8> = Vec.with_capacity(total_bytes)
+    let zeroes = Vec.filled<u8>(SECTOR_BYTES, 0u8)
+    for i in 0..ENTRIES_PER_REGION {
+        push_u32_be_vec(mut out, loc_table[i])
+    }
+    for i in 0..ENTRIES_PER_REGION {
+        push_u32_be_vec(mut out, ts_table[i])
+    }
+    for i in 0..ENTRIES_PER_REGION {
+        if !slots[i].present {
+            continue
+        }
+        if slots[i].external {
+            push_u32_be_vec(mut out, 1u32)
+            out.push(slots[i].codec | CODEC_EXTERNAL_FLAG)
+            let pad = SECTOR_BYTES - 5
+            out.push_bytes(zeroes.view_of()[0..pad])
+        } else {
+            let plen = slots[i].payload.len()
+            let total_entry = 5 + plen
+            let sec_count = sectors_for_bytes(total_entry)
+            push_u32_be_vec(mut out, (plen + 1).to_u32())
+            out.push(slots[i].codec)
+            push_slice_vec(mut out, slots[i].payload.view_of())
+            let pad = sec_count * SECTOR_BYTES - total_entry
+            out.push_bytes(zeroes.view_of()[0..pad])
+        }
+    }
+
+    out
+}
+
+/// Leave external payloads and conversions to the synchronous writer.
+/// Unchanged external siblings are retained by the ordinary compactor.
+pub fn stage_inline_region(
+    dir: str, rx: i32, rz: i32, entries: [PrecompressedRegionEntry],
+    options: RegionOptions, epoch: i64, seq: u64,
+) -> Option<PendingRegion> needs { std.sys.Fs } fails { AnvilError } {
+    if entries.is_empty() { return .None }
+    validate_save_entries(rx, rz, entries, options)?
+    let path = region_file_path(dir, rx, rz)
+    let staging = "$path.bam-$epoch-$seq.pending"
+    if file_exists(staging)? { return .None }
+    let basis = region_mark(path)?
+    let slots = load_existing_slots(path)?
+    let limit = std.num.min(MAX_INLINE_PAYLOAD_BYTES, options.external_threshold_bytes)
+    for i in 0..entries.len() {
+        let entry = entries[i]
+        let idx = local_slot_index(entry.pos)
+        if slots[idx].external || entry.payload.len() > limit { return .None }
+        slots[idx] = RawSlotData {
+            present: true,
+            timestamp: entry.timestamp,
+            external: false,
+            codec: if entry.codec == 0 { options.default_codec } else { entry.codec },
+            payload: entry.payload.clone(),
+        }
+    }
+    let image = compact_region(slots.view_of())?
+    let size = image.len()
+    std.sys.Fs.write(staging, image) catch {
+        err => {
+            let _ = try remove_file_if_exists(staging)
+            fail .Io(std.text.show(err))
+        },
+    }
+    let .Some(prepared) = region_mark(staging)? else { fail .Io("pending image disappeared") }
+    .Some(PendingRegion { path, staging, rx, rz, size, count: entries.len(), basis, prepared })
+}
+
+pub fn discard_pending_regions(images: [PendingRegion]) needs { std.sys.Fs } {
+    for i in 0..images.len() {
+        if (try region_mark(images[i].staging)) is .Ok(.Some(mark)) && mark == images[i].prepared {
+            let _ = try remove_file_if_exists(images[i].staging)
+        }
+    }
+}
+
+/// The synchronous caller needs a durability barrier before returning.
+pub fn publish_pending_regions(dir: str, images: [PendingRegion], expected: u64) -> u64 needs { std.sys.Fs } fails { AnvilError } {
+    let n = install_pending_regions(dir, images, expected)?
+    if n > 0 { sync_region_directory(dir)? }
+    n
+}
+
+pub fn sync_region_directory(dir: str) needs { std.sys.Fs } fails { AnvilError } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir)) catch {
+        e => { fail .Io(std.text.show(e)) },
+    }
+}
+
+/// Preflight all siblings before the first rename. The worker may issue
+/// the directory barrier later while the game keeps the tickets in flight.
+pub fn install_pending_regions(dir: str, images: [PendingRegion], expected: u64) -> u64 needs { std.sys.Fs } fails { AnvilError } {
+    let count = 0u64
+    for i in 0..images.len() {
+        let item = images[i]
+        if region_file_path(dir, item.rx, item.rz) != item.path {
+            fail .InvalidSchema("pending image belongs to a different store")
+        }
+        if region_mark(item.path)? != item.basis { fail .InvalidSchema("region changed while save was pending") }
+        if item.prepared.size != item.size || region_mark(item.staging)? != .Some(item.prepared) {
+            fail .CorruptChunk("pending region changed before publication")
+        }
+        for j in 0..i {
+            if images[j].rx == item.rx && images[j].rz == item.rz { fail .InvalidSchema("duplicate pending region") }
+        }
+        count += item.count
+    }
+    if count != expected { fail .InvalidSchema("pending region count changed") }
+    for i in 0..images.len() {
+        std.sys.Fs.rename(images[i].staging, images[i].path) catch {
+            err => { fail .Io(std.text.show(err)) },
+        }
+    }
+    count
+}

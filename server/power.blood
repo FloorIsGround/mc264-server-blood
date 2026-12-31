@@ -1,0 +1,265 @@
+// Circuit work starts at a committed edit. Keep wire relaxation separate
+// from receiver changes, so a loop discharging through its own old levels
+// cannot repeatedly flip a bulb or publish intermediate block states.
+priv const POWER_LIMIT: u64 = 4096
+priv const POWER_BUDGET: u64 = 128
+priv const POWER_TIMERS: u64 = 1024
+
+priv struct PowerList {
+    priv order: std.VecDeque<u64> = std.VecDeque.new()
+    priv members: Set<u64> = Set.new()
+}
+
+@derive(Copy)
+priv struct PowerTimer {
+    priv due: u64
+    priv expected: u16
+    priv cooling: bool = false
+}
+
+pub struct PowerQueue {
+    priv wires: PowerList = PowerList {}
+    priv outputs: PowerList = PowerList {}
+    priv timers: Map<u64, PowerTimer> = Map.new()
+    priv heat: Map<u64, TorchHistory> = Map.new()
+    priv paused: PowerList = PowerList {}
+    priv last_sent: u64 = 0
+    priv recheck: u64 = 0
+    priv columns: Map<ChunkPos, u64> = Map.new()
+    priv now: u64 = 0
+    priv released: bool = false
+    pub skipped: u64 = 0
+}
+
+pub fn power_pending(w: World) -> bool {
+    !w.power.wires.order.is_empty() || !w.power.outputs.order.is_empty() || !w.power.timers.is_empty()
+}
+
+pub fn power_in_chunk(w: World, key: ChunkPos) -> bool {
+    if !power_pending(w) { return false }
+    // Hold the immediate ring while a circuit drains. A button can feed
+    // a wire across a border after the last observer has disconnected.
+    // Never request a column from the loader.
+    for x in -1i32..2 {
+        for z in -1i32..2 {
+            if w.power.columns.contains(ChunkPos { x: key.x + x, z: key.z + z }) { return true }
+        }
+    }
+    false
+}
+
+priv fn power_pin(mut q: PowerQueue, p: Block) {
+    let key = block_chunk(p)
+    let n = q.columns.get(key) ?? 0
+    q.columns.insert(key, n + 1)
+}
+
+priv fn power_unpin(mut q: PowerQueue, p: Block) {
+    let key = block_chunk(p)
+    let n = q.columns.get(key) ?? 0
+    if n <= 1 {
+        let _ = q.columns.remove(key)
+        q.released = true
+    } else { q.columns.insert(key, n - 1) }
+}
+
+priv fn push_power(mut q: PowerQueue, p: Block, wire: bool) {
+    let key = pack(p)
+    if wire {
+        if q.wires.members.contains(key) { return }
+        if q.wires.order.len() >= POWER_LIMIT { q.skipped += 1; return }
+        let _ = q.wires.members.insert(key)
+        q.wires.order.push_back(key)
+    } else {
+        if q.outputs.members.contains(key) { return }
+        if q.outputs.order.len() >= POWER_LIMIT { q.skipped += 1; return }
+        let _ = q.outputs.members.insert(key)
+        q.outputs.order.push_back(key)
+    }
+    power_pin(mut q, p)
+}
+
+priv fn pop_power(mut q: PowerQueue, wire: bool) -> Option<Block> {
+    let entry = if wire { q.wires.order.pop_front() } else { q.outputs.order.pop_front() }
+    let .Some(key) = entry else { return .None }
+    if wire { let _ = q.wires.members.remove(key) }
+    else { let _ = q.outputs.members.remove(key) }
+    let p = unpack(key)
+    power_unpin(mut q, p)
+    .Some(p)
+}
+
+priv fn power_cancel(mut q: PowerQueue, p: Block) {
+    if q.timers.remove(pack(p)).is_some() { power_unpin(mut q, p) }
+}
+
+priv fn power_schedule(mut q: PowerQueue, p: Block, expected: u16, delay: u64) -> bool {
+    let key = pack(p)
+    if q.timers.contains(key) { return true }
+    if q.timers.len() >= POWER_TIMERS { q.skipped += 1; return false }
+    q.timers.insert(key, PowerTimer { due: q.now + delay, expected, cooling: delay == TORCH_COOLDOWN })
+    power_pin(mut q, p)
+    true
+}
+
+// Protocol 779 block numbers, checked against every name in power_tests.
+// No strings or property parsing for ordinary blocks in the event path.
+priv const DUST_BLOCK: u32 = 246
+priv const LEVER_BLOCK: u32 = 306
+priv const LAMP_BLOCK: u32 = 449
+priv const CONSTANT_BLOCK: u32 = 532
+
+priv fn button_delay(block: u32) -> u64 {
+    if block == 324 || block == 1039 { 20 }
+    else if (block >= 499 && block <= 509) || block == 997 || block == 998 { 30 }
+    else { 0 }
+}
+
+priv fn power_input(block: u32) -> bool {
+    block == LEVER_BLOCK || block == CONSTANT_BLOCK || button_delay(block) > 0 || pressure_plate(block)
+}
+
+priv fn copper_bulb(block: u32) -> bool { block >= 1214 && block <= 1221 }
+
+priv fn power_output(block: u32) -> bool {
+    block == LAMP_BLOCK || copper_bulb(block) ||
+        block == 265 || block == 308 || block == 423 || block == 584 ||
+        (block >= 369 && block <= 379) || (block >= 691 && block <= 700) ||
+        (block >= 711 && block <= 720) || (block >= 991 && block <= 994) ||
+        block == 999 || block == 1000 || (block >= 1190 && block <= 1205)
+}
+
+priv fn power_solid(id: u16) -> bool {
+    state_traits(id) & 15 == 15 && state_block(id) != CONSTANT_BLOCK
+}
+
+priv fn power_consider(mut w: World, p: Block, wires: bool, outputs: bool) {
+    let id = block_at(p, w)
+    if id == 0 { return }
+    let block = state_block(id)
+    if wires && block == DUST_BLOCK { push_power(mut w.power, p, true) }
+    if outputs && (power_output(block) || pulse_device(block)) { push_power(mut w.power, p, false) }
+}
+
+priv fn power_neighbors(mut w: World, p: Block, wires: bool) {
+    for face in 0..6 {
+        let d = face.to_u32()
+        let other = offset(p, d)
+        power_consider(mut w, other, wires, true)
+        // A lever/button can power its mount, or dust can energize the
+        // solid it points into. This path is exactly one solid deep.
+        if power_solid(block_at(other, w)) {
+            for side in 0..6 {
+                if side.to_u32() != (d ^ 1) {
+                    power_consider(mut w, offset(other, side.to_u32()), wires, true)
+                }
+            }
+        }
+        if wires && d >= 2 {
+            power_consider(mut w, offset(other, 1), true, false)
+            power_consider(mut w, offset(other, 0), true, false)
+        }
+    }
+}
+
+priv fn power_changed(mut w: World, p: Block) {
+    let id = block_at(p, w)
+    let delay = if pressure_plate(state_block(id)) { 20u64 } else { button_delay(state_block(id)) }
+    power_cancel(mut w.power, p)
+    if !w.power.heat.is_empty() { let _ = w.power.heat.remove(pack(p)) }
+    if delay != 0 && state_property(id, "powered") == .Some("true") {
+        if !power_schedule(mut w.power, p, id, delay) {
+            // Under timer pressure use an immediate release instead of
+            // leaving the button permanently pressed.
+            push_power(mut w.power, p, false)
+        }
+    }
+    // Replacing the last pressed button may cancel all outstanding
+    // work without scheduling a later tick to release its columns.
+    if w.power.released { w.sweep = true; w.power.released = false }
+    power_consider(mut w, p, true, true)
+    power_neighbors(mut w, p, true)
+}
+
+priv fn power_publish(mut w: World, mut peers: Vec<Peer>, p: Block, next: u16) -> bool {
+    if protected_floor(p) || !set_block(mut w, p, next) { return false }
+    report_change(mut peers, p, next)
+    true
+}
+
+// Timers run on simulation steps, including the final idle drain when the
+// world clock is paused. Re-read the state so replacements are never lost.
+priv fn tick_power_timers(mut w: World, mut peers: Vec<Peer>) {
+    if w.power.timers.is_empty() {
+        let _ = tick_wires(mut w, mut peers, POWER_BUDGET)
+        return
+    }
+    let due: [u64; 64] = [0; 64]
+    let n: u64 = 0
+    for i in 0..w.power.timers.len() {
+        let timer = w.power.timers.values_view()[i]
+        let key = w.power.timers.keys_view()[i]
+        if timer.due > w.power.now {
+            // Do not spend eight seconds draining an unobserved burnout.
+            if !timer.cooling || (!peers.is_empty() && w.power.now % 10 != 0) ||
+               pulse_seen(peers, unpack(key)) { continue }
+        }
+        due[n] = key
+        n += 1
+        if n == due.len() { break }
+    }
+    // Release controls, settle dust, then inspect expiring lamps. A
+    // source restored on this exact tick must not cause an off/on flash.
+    for i in 0..n {
+        let .Some(timer) = w.power.timers.lookup(due[i]) else { continue }
+        let block = state_block(timer.expected)
+        if block == LAMP_BLOCK || pulse_device(block) { continue }
+        let p = unpack(due[i])
+        power_cancel(mut w.power, p)
+        let id = block_at(p, w)
+        if id != timer.expected { continue }
+        if pressure_plate(block) && pressure_held(peers, p) {
+            let _ = power_schedule(mut w.power, p, id, 20)
+            continue
+        }
+        let next = with_property(id, "powered", "false") ?? id
+        if power_publish(mut w, mut peers, p, next) { power_neighbors(mut w, p, true) }
+    }
+    // Settle the inputs before applying delayed edges. Both dust passes
+    // share one fixed tick budget even if the circuit contains a clock.
+    let spent = tick_wires(mut w, mut peers, POWER_BUDGET)
+    for i in 0..n {
+        let .Some(timer) = w.power.timers.lookup(due[i]) else { continue }
+        if !pulse_device(state_block(timer.expected)) { continue }
+        let p = unpack(due[i])
+        power_cancel(mut w.power, p)
+        let id = block_at(p, w)
+        if id == timer.expected { update_pulse(mut w, mut peers, p, id, true) }
+    }
+    let _ = tick_wires(mut w, mut peers, POWER_BUDGET - spent)
+    for i in 0..n {
+        let .Some(before) = w.power.timers.lookup(due[i]) else { continue }
+        if state_block(before.expected) != LAMP_BLOCK { continue }
+        let .Some(timer) = w.power.timers.remove(due[i]) else { continue }
+        let p = unpack(due[i])
+        power_unpin(mut w.power, p)
+        let id = block_at(p, w)
+        if id == timer.expected && !power_receives(w, p, true) {
+            let _ = power_publish(mut w, mut peers, p, with_property(id, "lit", "false") ?? id)
+        }
+    }
+}
+
+pub fn tick_power(mut w: World, mut peers: Vec<Peer>) {
+    if !power_pending(w) { return }
+    w.power.now += 1
+    tick_power_timers(mut w, mut peers)
+    for _ in 0..POWER_BUDGET {
+        let .Some(p) = pop_power(mut w.power, false) else { break }
+        update_output(mut w, mut peers, p)
+    }
+    if w.power.released {
+        w.power.released = false
+        w.sweep = true
+    }
+}

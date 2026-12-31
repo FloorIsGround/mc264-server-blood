@@ -1,0 +1,82 @@
+namespace xb_server
+
+// Four spawners, two vaults and loot containers in a Java 779 chamber.
+// Exercise a real generated column through the same prepared-item handoff
+// as a worker. A second load must restore its profile from Anvil alone.
+priv fn verify_chamber(srv: ServerState, pos: xb_math.ChunkPos) {
+    let be = s10_export_chunk_block_entities(srv, pos)
+    assert be.len() == 6
+    let spawners = 0i32
+    let vaults = 0i32
+    for row in be {
+        if row.get_str("id") == .Some("minecraft:trial_spawner") {
+            spawners += 1
+            for kind in ["normal_config", "ominous_config"] {
+                let .Some(profile) = row.get_compound(kind) else { assert false; return }
+                let .Some(pots) = profile.get_list("spawn_potentials") else { assert false; return }
+                assert pots.len() >= 1
+                let .Some(entry) = pots.get_compound(0) else { assert false; return }
+                let .Some(src) = entry.get_compound("data") else { assert false; return }
+                let .Some(entity) = src.get_compound("entity") else { assert false; return }
+                assert entity.get_str("id").is_some()
+            }
+        } else if row.get_str("id") == .Some("minecraft:vault") {
+            vaults += 1
+        }
+    }
+    assert spawners == 4 && vaults == 2
+    let .Some(.Barrel(box)) = srv.stage6.block_entities.get_view(xb_math.BlockPos.new(42,-15,785))
+        else { assert false; return }
+    assert box.extra.get_str("LootTable") == .Some("minecraft:chests/trial_chambers/corridor")
+    assert box.extra.get_long("LootTableSeed") == .Some(3239869689866414673i64)
+    let .Some(.DecoratedPot(pot)) = srv.stage6.block_entities.get_view(xb_math.BlockPos.new(30,-22,807))
+        else { assert false; return }
+    assert pot.extra.get_str("LootTable") == .Some("minecraft:pots/trial_chambers/corridor")
+    assert pot.extra.get_long("LootTableSeed") == .Some(-2251652094237256650i64)
+    assert pot.sherds.len() == 4
+}
+
+test "779 trial chamber template profiles survive unloading and saved reload" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        if !std.sys.Fs.exists(std.path.join(root, "worldgen/jigsaw-index.json"))? { return }
+        let .Ok(vd) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let .Ok(reg) = try xb_data.BlockRegistry.load(root) else { assert false; return }
+        let resolver = xb_worldgen.BlockStateResolver.from_registry(move reg)
+        let cfg = xb_worldgen.WorldgenConfig.vanilla()
+        let .Ok(data) = try xb_worldgen.VanillaPipelineData.load(root, 34, .Overworld, cfg, move resolver)
+            else { assert false; return }
+        let scratch = xb_worldgen.VanillaChunkScratch.new(data)
+        let memo = std.sync.Mutex.new(xb_worldgen.TerrainMemo.streaming())
+        let pos = xb_math.ChunkPos.new(1,50)
+        let gc = xb_worldgen.generate_with_neighbors(data, 34, .Overworld, cfg, mut scratch, memo, pos.x, pos.z)
+        let second = xb_math.ChunkPos.new(2,49)
+        let stash = xb_worldgen.generate_with_neighbors(data, 34, .Overworld, cfg, mut scratch, memo, second.x, second.z)
+        let _ = std.sync.Mutex.into_inner(move memo)
+        // The complete index also retains empty container markers.
+        // Check the two independently observed loot seeds after reload.
+        assert gc.dungeon_markers.len() == 19
+        assert stash.dungeon_markers.len() == 14
+        let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move vd))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay) } {
+            let .Ok(store) = try xb_anvil.AnvilWorldStore.open("/chamber") else { assert false; return }
+            srv.anvil = .Some(move store)
+            srv.stage9.enabled = true
+            srv.stage9.boot_results.insert(pos.pack_long(), s9_prepare_generated_item(move gc, srv.light, pos))
+            srv.stage9.boot_results.insert(second.pack_long(), s9_prepare_generated_item(move stash, srv.light, second))
+            let _ = ensure_chunk_loaded_internal(mut srv, pos)
+            let _ = ensure_chunk_loaded_internal(mut srv, second)
+            verify_chamber(srv, pos)
+            assert flush_chunk_list_sync(mut srv, [pos, second]).is_ok()
+            s10_unload_chunk_state(mut srv, pos)
+            assert s10_export_chunk_block_entities(srv, pos).is_empty()
+            mine_reload(mut srv, pos)
+            mine_reload(mut srv, second)
+            verify_chamber(srv, pos)
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}

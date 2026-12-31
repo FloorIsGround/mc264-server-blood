@@ -1,0 +1,229 @@
+priv fn circuit_observer() -> Vec<Peer> {
+    let peer = new_peer(1, 0)
+    peer.phase = .Play
+    let _ = peer.view.seen.insert(ORIGIN)
+    let _ = peer.view.seen.insert(ChunkPos { x: 1, z: 0 })
+    let peers: Vec<Peer> = []
+    peers.push(move peer)
+    move peers
+}
+
+priv fn circuit_steps(mut w: World, mut peers: Vec<Peer>, count: u64) {
+    for _ in 0..count {
+        tick_controls(mut w, mut peers)
+        tick_power(mut w, mut peers)
+    }
+}
+
+test "device registry groups, directions and mounted output match the pinned states" {
+    for id in BLOCK_DEFAULTS {
+        let name = state_name(id)
+        let block = state_block(id)
+        assert pulse_device(block) == (name == "repeater" || name == "redstone_torch" || name == "redstone_wall_torch")
+    }
+    for face in 2..6 {
+        let d = face.to_u32()
+        let side = DIRECTION_KEYS[face]
+        let repeater = power_id("repeater[facing=$side,powered=true]")
+        let torch = power_id("redstone_wall_torch[facing=$side]")
+        assert (support_data(torch) & 7).to_u32() == (d ^ 1)
+        for from in 0..6 {
+            let f = from.to_u32()
+            assert sends_into(repeater, f, false, true) == (f == d)
+            assert sends_into(repeater, f, true, true) == (f == d)
+            assert sends_into(torch, f, false, true) == (f != d)
+            assert sends_into(torch, f, true, true) == (f == 0)
+            if f >= 2 { assert pulse_connects(repeater, f) == (f / 2 == d / 2) }
+        }
+    }
+    let standing = power_id("redstone_torch")
+    assert !sends_into(standing, 1, false, true)
+    assert sends_into(standing, 0, true, true)
+    assert !sends_into(power_id("redstone_torch[lit=false]"), 3, false, true)
+}
+
+test "all four repeater delays and directional output cross a column boundary" {
+    for delay in 1..5 {
+        let w = power_world()
+        power_column(mut w, 1)
+        let peers = circuit_observer()
+        let p = Block { x: 15, y: 68, z: 5 }
+        let source = offset(p, 4)
+        let wire = offset(p, 5)
+        let side = offset(p, 3)
+        let low = "repeater[facing=west,delay=$delay]"
+        let high = "repeater[facing=west,delay=$delay,powered=true]"
+        power_put(mut w, p, low)
+        power_put(mut w, wire, "redstone_wire")
+        power_put(mut w, side, "redstone_lamp")
+        power_put(mut w, source, "redstone_block")
+        circuit_steps(mut w, mut peers, 2 * delay)
+        assert block_at(p, w) == power_id(low)
+        assert wire_level(block_at(wire, w)) == 0
+        circuit_steps(mut w, mut peers, 1)
+        assert block_at(p, w) == power_id(high)
+        assert block_at(wire, w) == power_id("redstone_wire[west=side,east=side,power=15]")
+        assert block_at(side, w) == power_id("redstone_lamp")
+        power_put(mut w, source, "air")
+        circuit_steps(mut w, mut peers, 2 * delay)
+        assert block_at(p, w) == power_id(high)
+        circuit_steps(mut w, mut peers, 1)
+        assert block_at(p, w) == power_id(low)
+        assert wire_level(block_at(wire, w)) == 0
+        assert !power_pending(w) && w.power.columns.is_empty()
+    }
+}
+
+test "short pulses are stretched and a side repeater locks the existing signal" {
+    let w = power_world()
+    let peers = circuit_observer()
+    let p = Block { x: 7, y: 71, z: 6 }
+    let source = offset(p, 4)
+    let lock = offset(p, 2)
+    power_put(mut w, p, "repeater[facing=west,delay=2]")
+    power_put(mut w, source, "redstone_block")
+    circuit_steps(mut w, mut peers, 1)
+    power_put(mut w, source, "air")
+    circuit_steps(mut w, mut peers, 3)
+    assert state_property(block_at(p, w), "powered") == .Some("false")
+    circuit_steps(mut w, mut peers, 4)
+    assert state_property(block_at(p, w), "powered") == .Some("true")
+    circuit_steps(mut w, mut peers, 1)
+    assert state_property(block_at(p, w), "powered") == .Some("false")
+    power_put(mut w, source, "redstone_block")
+    circuit_steps(mut w, mut peers, 5)
+    power_put(mut w, lock, "repeater[facing=north]")
+    power_put(mut w, offset(lock, 2), "redstone_block")
+    circuit_steps(mut w, mut peers, 3)
+    power_put(mut w, source, "air")
+    circuit_steps(mut w, mut peers, 8)
+    assert block_at(p, w) == power_id("repeater[facing=west,delay=2,locked=true,powered=true]")
+    power_put(mut w, lock, "air")
+    circuit_steps(mut w, mut peers, 5)
+    assert block_at(p, w) == power_id("repeater[facing=west,delay=2]")
+    assert !power_pending(w)
+}
+
+test "standing and wall torches invert their mount with two ticks of delay" {
+    let w = power_world()
+    let peers = circuit_observer()
+    let mount = Block { x: 6, y: 70, z: 7 }
+    let stand = offset(mount, 1)
+    let wall = offset(mount, 5)
+    let input = offset(mount, 4)
+    let wire = offset(wall, 5)
+    power_put(mut w, mount, "stone")
+    power_put(mut w, stand, "redstone_torch")
+    power_put(mut w, wall, "redstone_wall_torch[facing=east]")
+    power_put(mut w, wire, "redstone_wire")
+    circuit_steps(mut w, mut peers, 3)
+    assert !power_pending(w) && wire_level(block_at(wire, w)) == 15
+    power_put(mut w, input, "redstone_block")
+    circuit_steps(mut w, mut peers, 2)
+    assert block_at(stand, w) == power_id("redstone_torch")
+    assert state_property(block_at(wall, w), "lit") == .Some("true")
+    circuit_steps(mut w, mut peers, 1)
+    assert block_at(stand, w) == power_id("redstone_torch[lit=false]")
+    assert block_at(wall, w) == power_id("redstone_wall_torch[facing=east,lit=false]")
+    assert wire_level(block_at(wire, w)) == 0
+    power_put(mut w, input, "air")
+    circuit_steps(mut w, mut peers, 3)
+    assert wire_level(block_at(wire, w)) == 15 && !power_pending(w)
+    power_put(mut w, input, "redstone_block")
+    circuit_steps(mut w, mut peers, 1)
+    power_put(mut w, input, "air")
+    circuit_steps(mut w, mut peers, 3)
+    assert block_at(stand, w) == power_id("redstone_torch")
+    assert !power_pending(w)
+}
+
+test "pressure plates sample player feet, hold, and release with no players" {
+    let w = power_world()
+    let peers = circuit_observer()
+    let plate = Block { x: 7, y: 70, z: 7 }
+    let wire = offset(plate, 5)
+    power_put(mut w, plate, "oak_pressure_plate")
+    power_put(mut w, wire, "redstone_wire")
+    peers[0].pose = Pose { x: 7.5, y: 70.4, z: 7.5 }
+    circuit_steps(mut w, mut peers, 1)
+    assert block_at(plate, w) == power_id("oak_pressure_plate")
+    peers[0].pose.x = 6.9
+    peers[0].pose.y = 70.0
+    circuit_steps(mut w, mut peers, 20)
+    assert block_at(plate, w) == power_id("oak_pressure_plate[powered=true]")
+    assert wire_level(block_at(wire, w)) == 15
+    power_steps(mut w, 19)
+    assert wire_level(block_at(wire, w)) == 15
+    power_steps(mut w, 1)
+    assert wire_level(block_at(wire, w)) == 0 && !power_pending(w)
+    assert block_at(plate, w) == power_id("oak_pressure_plate")
+}
+
+priv fn pulse_clock(mut w: World) -> Block {
+    let mount = Block { x: 6, y: 69, z: 6 }
+    let torch = offset(mount, 5)
+    power_put(mut w, mount, "stone")
+    power_put(mut w, torch, "redstone_wall_torch[facing=east]")
+    // Return the torch output to its mounting block with one straight
+    // dust endpoint pointing north into the mount.
+    for (x, z) in [(8i32, 6i32), (9, 6), (9, 7), (9, 8), (8, 8), (7, 8), (6, 8), (6, 7)] {
+        let p = Block { x, y: 69, z }
+        power_put(mut w, offset(p, 0), "stone")
+        power_put(mut w, p, "redstone_wire")
+    }
+    torch
+}
+
+test "torch feedback burns out then restarts after a bounded cooldown" {
+    let w = power_world()
+    let peers = circuit_observer()
+    let torch = pulse_clock(mut w)
+    circuit_steps(mut w, mut peers, 31)
+    let .Some(timer) = w.power.timers.lookup(pack(torch)) else { assert false; return }
+    assert timer.cooling && timer.due == w.power.now + 160
+    assert state_property(block_at(torch, w), "lit") == .Some("false")
+    circuit_steps(mut w, mut peers, 159)
+    assert state_property(block_at(torch, w), "lit") == .Some("false")
+    circuit_steps(mut w, mut peers, 1)
+    assert state_property(block_at(torch, w), "lit") == .Some("true")
+    assert w.power.skipped == 0
+}
+
+test "unobserved feedback pauses without pins and wakes only on a new delivery" {
+    let w = power_world()
+    w.path = "pulse-shutdown-test"
+    let peers = circuit_observer()
+    let torch = pulse_clock(mut w)
+    circuit_steps(mut w, mut peers, 5)
+    let previous = block_at(torch, w)
+    assert power_pending(w)
+    assert settle_blocks(mut w)
+    assert !power_pending(w) && w.power.columns.is_empty() && !blocks_in_chunk(w, ORIGIN)
+    assert w.power.paused.members.contains(pack(torch))
+    assert block_at(torch, w) == previous
+    w.sent += 1
+    circuit_steps(mut w, mut peers, 3)
+    assert block_at(torch, w) != previous
+    assert w.power.paused.members.is_empty()
+    circuit_steps(mut w, mut peers, 25)
+    assert settle_blocks(mut w)
+    assert w.power.columns.is_empty() && !blocks_pending(w)
+    assert w.power.paused.members.contains(pack(torch))
+}
+
+test "pulse work never mutates unedited, protected, or replaced cells" {
+    let w = power_world()
+    let peers = circuit_observer()
+    let p = Block { x: 4, y: 69, z: 5 }
+    power_put(mut w, p, "repeater[facing=west]")
+    power_put(mut w, offset(p, 4), "redstone_block")
+    circuit_steps(mut w, mut peers, 1)
+    assert w.power.timers.contains(pack(p))
+    power_put(mut w, p, "gold_block")
+    circuit_steps(mut w, mut peers, 4)
+    assert block_at(p, w) == power_id("gold_block")
+    let floor = Block { x: 0, y: 64, z: 0 }
+    assert !pulse_edited(w, floor) && !pulse_edited(w, offset(p, 1))
+    assert !power_publish(mut w, mut peers, floor, power_id("redstone_torch"))
+    assert !power_pending(w)
+}

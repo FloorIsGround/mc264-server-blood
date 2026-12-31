@@ -1,0 +1,117 @@
+namespace xb_worldgen
+
+// Choose a fixed arrival point near a Nether complex. The grid is part
+// of the seed's generation settings, and the first crossing is also the
+// destination of fortress travel. Keep all dependencies in a 9x9 square
+// of owners (81 entries at most, from the existing feature cache).
+priv const DELTA_RADIUS: i32 = 4
+
+// The first full column requires its nine feature owners in ascending X,
+// then Z. An owner outside this square first becomes necessary when the
+// nearest full column touching its footprint is requested.
+priv fn delta_order(cx: i32, cz: i32, center: Option<xb_math.ChunkPos>) -> [u64; 9] {
+    let .Some(p) = center else { return [0u64, 1, 2, 3, 4, 5, 6, 7, 8] }
+    let rank: [i32; 9] = [0; 9]
+    let slots: [u64; 9] = [0; 9]
+    let n = 0u64
+    let width = 2 * DELTA_RADIUS + 1
+    for k in WAVE_SLOTS {
+        let dx = cx - p.x + (k % 3).to_i32() - 1
+        let dz = cz - p.z + (k / 3).to_i32() - 1
+        let x = dx - std.num.clamp(dx, -1, 1)
+        let z = dz - std.num.clamp(dz, -1, 1)
+        // Sort by squared request distance, then request X and Z.
+        // Retain WAVE_SLOTS order for owners of the same request.
+        let score = ((x * x + z * z) * width + x) * width + z
+        let i = n
+        while i > 0 && rank[i - 1] > score {
+            rank[i] = rank[i - 1]
+            slots[i] = slots[i - 1]
+            i -= 1
+        }
+        rank[i] = score
+        slots[i] = k
+        n += 1
+    }
+    slots
+}
+
+priv fn delta_center(data: VanillaPipelineData, cx: i32, cz: i32) -> Option<xb_math.ChunkPos> {
+    let state = data.structure_state
+    let .Some(idx) = state.set_index_by_id.get_cloned("minecraft:nether_complexes") else { return .None }
+    let .RandomSpread(grid) = state.sets[idx].placement else { return .None }
+    if grid.spacing <= 0 { return .None }
+    let best: Option<xb_math.ChunkPos> = .None
+    let distance = 2 * DELTA_RADIUS * DELTA_RADIUS + 1
+    let gx0 = st_floor_div_i32(cx - DELTA_RADIUS, grid.spacing)
+    let gx1 = st_floor_div_i32(cx + DELTA_RADIUS, grid.spacing)
+    let gz0 = st_floor_div_i32(cz - DELTA_RADIUS, grid.spacing)
+    let gz1 = st_floor_div_i32(cz + DELTA_RADIUS, grid.spacing)
+    for gx in gx0..=gx1 {
+        for gz in gz0..=gz1 {
+            let pos = grid.potential_chunk_in_grid(state.level_seed, gx, gz)
+            let dx = (pos.x - cx).abs()
+            let dz = (pos.z - cz).abs()
+            if dx > DELTA_RADIUS || dz > DELTA_RADIUS { continue }
+            let d = dx * dx + dz * dz
+            if d < distance {
+                best = .Some(pos)
+                distance = d
+            }
+        }
+    }
+    best
+}
+
+// Two nearby complexes can share a border. Defer incoming writes from
+// the other side until this owner's journal has replayed. Its preparation
+// and final replay then have exactly the same prefix.
+priv fn delta_slots(data: VanillaPipelineData, cx: i32, cz: i32, center: Option<xb_math.ChunkPos>) -> [u64; 9] {
+    let slots = delta_order(cx, cz, center)
+    if center.is_none() { return slots }
+    let i = 0u64
+    while slots[i] != 4 {
+        let k = slots[i]
+        let x = cx + (k % 3).to_i32() - 1
+        let z = cz + (k / 3).to_i32() - 1
+        if delta_center(data, x, z) == center {
+            i += 1
+        } else {
+            let j = i
+            while slots[j] != 4 {
+                slots[j] = slots[j + 1]
+                j += 1
+            }
+            slots[j] = k
+        }
+    }
+    slots
+}
+
+// Earlier owners consume netherrack before this owner's downward search.
+// Recreate only the incoming writes into this column, before journaling
+// its own decoration. A missing neighbor follows a strictly earlier rank
+// at this same complex, so cold caches cannot form dependency cycles.
+// Markers and fluid ticks are emitted only on final replay.
+priv fn delta_projection(
+    data: VanillaPipelineData, seed: i64, mut scratch: VanillaChunkScratch, cache: view std.sync.Mutex<TerrainMemo>,
+    mut r: Region3x3,
+) {
+    let cx = r.center_cx
+    let cz = r.center_cz
+    let center = delta_center(data, cx, cz)
+    if center.is_none() { return }
+    let markers: Vec<MineMarker> = []
+    let residents: Vec<BastionMob> = []
+    let rooms: Vec<DungeonMarker> = []
+    let inputs: Vec<Vec<FeatureWrite>> = []
+    for slot in delta_slots(data, cx, cz, center) {
+        if slot == 4 { break }
+        let pos = r.chunks[slot].pos
+        let changes = origin_changes(data, seed, .Nether, mut scratch, cache, pos.x, pos.z,
+            8 - slot, .None, mut markers, mut rooms, mut residents)
+        if !changes.is_empty() { inputs.push(move changes) }
+    }
+    let _ = replay_ordered(mut r.chunks[4], inputs, 1, data.feature_pack.tags, .None, true, [])
+    r.projected_deltas = true
+}

@@ -1,0 +1,112 @@
+/// The square below a downward pillar can decline to place a block
+/// at a projected position. Preserve that distinction from placing air.
+namespace xb_worldgen
+
+pub struct SinglePillar {
+    priv state:u32, priv predicate:u32, priv direction:i32,
+    priv chance:f32, priv cap:Option<u32>,
+}
+
+pub struct ProjectedSquare {
+    priv state:Option<u32>, priv predicate:u32, priv radius:u32,
+    priv limit:i32, priv first:u32, priv stop:u32,
+}
+
+priv fn read_patch_rules(sc:std.json.Cursor,mut pack:FeatureDataPack,resolver:BlockStateResolver) {
+    if (try { sc.opt_field("rules")? } catch { std.json.Bad { .. } => .None }) is .Some(items) {
+        let it = items
+        loop () {
+            let .Some(row) = (try { it.next_elem()? } catch { std.json.Bad { .. } => .None }) else { break }
+            let .Some(cond) = (try { row.opt_field("if_true")? } catch { std.json.Bad { .. } => .None }) else { break }
+            let .Some(value) = (try { row.opt_field("then")? } catch { std.json.Bad { .. } => .None }) else { break }
+            let predicate = ft_parse_block_predicate(cond,mut pack.pred_arena,mut pack.tags,resolver)
+            let output = ft_parse_state_provider(value,mut pack.state_arena,resolver)
+            pack.state_arena.disk_rules.push((predicate,output))
+            continue()
+        }
+    }
+}
+
+priv fn read_pillar(c:std.json.Cursor,mut pack:FeatureDataPack,resolver:BlockStateResolver,depth:i32) -> SinglePillar {
+    let state=match st_opt_cursor_field(c,"block") {
+        .Some(raw) => ft_parse_state_provider(raw,mut pack.state_arena,resolver),
+        .None => pack.state_arena.push_simple(resolver.blocks.basalt),
+    }
+    let predicate=match st_opt_cursor_field(c,"can_replace") {
+        .Some(check) => ft_parse_block_predicate(check,mut pack.pred_arena,mut pack.tags,resolver),
+        .None => pack.pred_arena.push_node(.AlwaysTrue),
+    }
+    let direction=if st_opt_str_field(c,"direction")==.Some("down") { -1i32 } else { 1i32 }
+    let chance=(try { c.f64_or("chance_to_continue",1.0)? } catch { std.json.Bad { .. } => 1.0 }).to_f32()
+    let cap:Option<u32> = match st_opt_cursor_field(c,"cap_feature") {
+        .Some(sub) => .Some(ft_parse_inline_or_ref_placed(sub,mut pack,resolver,depth+1)),
+        .None => .None,
+    }
+    SinglePillar { state,predicate,direction,chance,cap }
+}
+
+priv fn read_projected_square(c:std.json.Cursor,mut pack:FeatureDataPack,resolver:BlockStateResolver) -> ProjectedSquare {
+    let first=pack.state_arena.disk_rules.len().to_u32()
+    let state:Option<u32> = .None
+    if st_opt_cursor_field(c,"block") is .Some(raw) {
+        read_patch_rules(raw,mut pack,resolver)
+        if st_opt_cursor_field(raw,"rules").is_none() || st_opt_cursor_field(raw,"fallback").is_some() {
+            state=.Some(ft_parse_state_provider(raw,mut pack.state_arena,resolver))
+        }
+    }
+    let stop=pack.state_arena.disk_rules.len().to_u32()
+    let radius=match st_opt_cursor_field(c,"size") {
+        .Some(side) => ft_parse_int_provider(side,mut pack.int_arena),
+        .None => pack.int_arena.push_const(0),
+    }
+    let predicate=match st_opt_cursor_field(c,"project_through") {
+        .Some(check) => ft_parse_block_predicate(check,mut pack.pred_arena,mut pack.tags,resolver),
+        .None => pack.pred_arena.push_node(.AlwaysTrue),
+    }
+    let limit=std.num.clamp(st_opt_i64_field(c,"max_projection_height") ?? 1,1,384).to_i32()
+    ProjectedSquare { first,stop,state,radius,predicate,limit }
+}
+
+priv fn single_pillar(
+    pack:FeatureDataPack,mut r:Region3x3,p:xb_math.BlockPos,cfg:SinglePillar,
+    mut rng:xb_rng.WorldgenRandom,seed:i64,depth:i32,
+) -> bool {
+    let y=p.y
+    while pack.pred_arena.test(cfg.predicate,r,pack.tags,p.x,y,p.z) && rng.next_float()<cfg.chance {
+        if y<r.min_y || y>=r.max_y { break }
+        let id=pack.state_arena.get_state(cfg.state,mut rng,p.x,y,p.z)
+        let _=r.set_block(p.x,y,p.z,id)
+        y+=cfg.direction
+    }
+    if cfg.cap is .Some(idx) {
+        let top=xb_math.BlockPos.new(p.x,y-cfg.direction,p.z)
+        let _=execute_placed_feature(pack,idx,mut r,top,mut rng,seed,true,depth+1)
+    }
+    true
+}
+
+priv fn projected_square(
+    pack:FeatureDataPack,mut r:Region3x3,p:xb_math.BlockPos,cfg:ProjectedSquare,mut rng:xb_rng.WorldgenRandom,
+) -> bool {
+    let span=std.num.clamp(pack.int_arena.sample(cfg.radius,mut rng),0,16)
+    let bound=span*span+1
+    for dx in (-span)..=span {
+        for dz in (-span)..=span {
+            if rng.next_int_bounded(bound)>=bound-dx.abs()*dz.abs() { continue }
+            let x=p.x+dx
+            let z=p.z+dz
+            let y=p.y
+            while y>p.y-cfg.limit && pack.pred_arena.test(cfg.predicate,r,pack.tags,x,y-1,z) { y-=1 }
+            let provider=cfg.state
+            for j in cfg.first..cfg.stop {
+                let (predicate,result)=pack.state_arena.disk_rules[j.to_u64()]
+                if pack.pred_arena.test(predicate,r,pack.tags,x,y,z) { provider=.Some(result); break }
+            }
+            if provider is .Some(source) {
+                let id=pack.state_arena.get_state(source,mut rng,x,y,z)
+                let _=r.set_block(x,y,z,id)
+            }
+        }
+    }
+    true
+}

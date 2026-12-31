@@ -1,0 +1,49 @@
+namespace xb_server
+
+priv fn staged_column(pos: xb_math.ChunkPos, light: xb_light.LightEngine) -> S9PreparedChunk {
+    let col = xb_world_core.ChunkColumn.empty(pos, S10_NETHER_MIN_Y, S10_NETHER_SECTIONS, 0)
+    let _ = col.set_block(10, 54, 1, 1)
+    let gc = xb_worldgen.GeneratedChunk {
+        chunk: move col, surface_y: [54i16; 256], primary_biome: 0, structures: [],
+        chest_markers: [], fingerprint: 0,
+    }
+    s9_prepare_generated_item(move gc, light, pos)
+}
+
+test "secondary results span ticks without rescheduling, losing progress or reviving stale edits" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.Clock.Test, std.sys.MemFs, xb_net.NetTransport.Loopback(lay) } {
+        let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .None)
+        let existing = xb_math.ChunkPos.new(18, -3)
+        let pending = xb_math.ChunkPos.new(19, -3)
+        let written = xb_math.ChunkPos.new(20, -3)
+        let gone = xb_math.ChunkPos.new(21, -3)
+        let light = dim_new_light(srv, 1)
+        let items: Vec<S9PreparedChunk> = []
+        for cp in [existing, pending, written, gone] {
+            door_pin(mut srv, 1, cp, 400)
+            items.push(staged_column(cp, light))
+        }
+        let before = std.time.Timer.start()
+        std.sys.Clock.sleep(std.time.millis(28))
+        dim_commit_columns(mut srv, 1, move items, before, false)
+        assert dim_has_chunk(srv, 1, existing) && !dim_has_chunk(srv, 1, pending)
+        assert srv.stage9.secondary.pending_light.len() == 3
+        assert srv.stage9.secondary.deferred == 3
+        assert srv.stage9.secondary.pending_keys.len() == 3
+        assert door_batch(srv, 1, 9).is_empty()
+        let _ = srv.stage10.portal_tickets.remove(S10DimKey { dim: 1, pos: gone.pack_long() })
+        let _ = srv.stage9.secondary.pending_keys.remove(S10DimKey { dim: 1, pos: written.pack_long() })
+        srv.stage9.secondary.working = 2
+        dim_finish_light(mut srv)
+        assert srv.stage9.secondary.working == 2 && srv.stage9.secondary.carry_ticks == 1
+        assert dim_has_chunk(srv, 1, pending) && !dim_has_chunk(srv, 1, written) && !dim_has_chunk(srv, 1, gone)
+        assert srv.stage9.secondary.stale == 2 && srv.stage9.secondary.generated[0] == 2
+        assert srv.stage9.secondary.pending_keys.is_empty() && srv.stage9.secondary.pending_light.is_empty()
+        assert srv.stage9.secondary.pending_code == 0
+        assert door_batch(srv, 1, 9).contains(written)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

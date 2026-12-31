@@ -1,0 +1,283 @@
+/// One in-flight swing and at most one released block per player. The
+/// released block continues on the player clock even when the world is frozen.
+namespace xb_server
+
+@derive(Copy, Show)
+pub struct ReleasedBlock {
+    pub pos: xb_math.BlockPos,
+    pub dim: u8,
+    pub started: u64,
+    pub stage: i32,
+}
+
+priv fn mining_eye(s: Session) -> f64 {
+    s.y + if s.gliding { 0.4 } else if s.sneaking && !s.flying { 1.27 } else { 1.62 }
+}
+
+priv fn mining_wet(srv: ServerState, s: Session) -> bool {
+    let y = mining_eye(s) - 0.1111111119389534
+    let p = xb_math.BlockPos.new(floor_to_i32(s.x), floor_to_i32(y), floor_to_i32(s.z))
+    let fluid = srv.stage6.fluids.table.fluid_of(srv.world.get_block(p))
+    if !s8_is_water_state(fluid) { return false }
+    let above = srv.stage6.fluids.table.fluid_of(srv.world.get_block(p.offset(0, 1, 0)))
+    p.y.to_f64() + xb_fluids.fluid_height_with_above(fluid, s8_is_water_state(above)).to_f64() > y
+}
+
+priv fn distance_to_voxel(eye: f64, block: i32) -> f64 {
+    let d = eye - block.to_f64()
+    if d < 0.0 { -d } else if d > 1.0 { d - 1.0 } else { 0.0 }
+}
+
+priv fn mining_in_reach(srv: ServerState, s: Session, pos: xb_math.BlockPos) -> bool {
+    let dx = distance_to_voxel(s.x, pos.x)
+    let dy = distance_to_voxel(mining_eye(s), pos.y)
+    let dz = distance_to_voxel(s.z, pos.z)
+    let base = s7_attr_value(srv, s.entity_id, "block_interaction_range")
+    let reach = base + if s.vitals.gamemode == .Creative { 1.5 } else { 1.0 }
+    dx * dx + dy * dy + dz * dz < reach * reach
+}
+
+priv fn held_mining_tool(srv: ServerState, s: Session, state: u32) -> xb_blocks.ToolSpec {
+    let slot = xb_menu.selected_slot_index(s.inventory)
+    if slot >= s.inventory.slots.len() || xb_menu.is_empty(s.inventory.slots[slot]) {
+        return xb_blocks.ToolSpec.hand()
+    }
+    let held = s.inventory.slots[slot]
+    wi_tool_spec(srv, state, item_name_by_id(srv, held.item_id), held)
+}
+
+priv fn creative_break_allowed(srv: ServerState, s: Session, name: str) -> bool {
+    if (name.ends_with("command_block") || name == "minecraft:structure_block" || name == "minecraft:jigsaw")
+        && ac_op_level(srv, s) < 2u8 { return false }
+    let slot = xb_menu.selected_slot_index(s.inventory)
+    if slot >= s.inventory.slots.len() { return true }
+    let held = s.inventory.slots[slot]
+    if xb_menu.is_empty(held) || held.components.contains("!minecraft:tool") { return true }
+    if held.components.get_view("minecraft:tool") is .Some(.Compound(tool)) {
+        return tool.get_bool("can_destroy_blocks_in_creative") ?? true
+    }
+    if srv.item_components.get_view(held.item_id.to_u64()) is .Some(defaults)
+        && defaults.get_view("minecraft:tool") is .Some(.Compound(tool)) {
+        return tool.get_bool("can_destroy_blocks_in_creative") ?? true
+    }
+    true
+}
+
+priv fn mining_effect(s: Session, kind: xb_player.EffectKind) -> u16 {
+    if xb_player.amplifier_of(s.vitals.effects, kind) is .Some(amp) {
+        return amp.to_u16() + 1u16
+    }
+    0u16
+}
+
+priv fn mining_rate(srv: ServerState, s: Session, state: u32) -> f32 {
+    let haste = mining_effect(s, .Haste)
+    let conduit = mining_effect(s, .ConduitPower)
+    let tool = held_mining_tool(srv, s, state)
+    let submerged = if mining_wet(srv, s) {
+        mining_attribute(srv, s, "submerged_mining_speed").to_f32()
+    } else { 1.0f32 }
+    xb_blocks.mining_progress(srv.stage6.blocks.meta(state), tool, xb_blocks.MiningFactors {
+        efficiency: mining_attribute(srv, s, "mining_efficiency").to_f32(),
+        haste: if conduit > haste { conduit } else { haste },
+        fatigue: mining_effect(s, .MiningFatigue),
+        speed: mining_attribute(srv, s, "block_break_speed").to_f32(),
+        submerged,
+        airborne: !s.on_ground,
+    })
+}
+
+priv fn mining_elapsed(srv: ServerState, started: u64) -> u64 {
+    chunk_batch_clock(srv).saturating_sub(started) + 1u64
+}
+
+priv fn mining_stage(progress: f32) -> i32 {
+    if progress >= 1.0f32 { 10 } else { (10.0f32 * progress).to_i32() }
+}
+
+priv fn mining_crack(mut srv: ServerState, s: Session, pos: xb_math.BlockPos, stage: i32)
+    needs { xb_net.NetTransport } {
+    let code = if stage < 0 { 255u8 } else { stage.to_u8() }
+    broadcast_block_destruction(mut srv, s.entity_id, pos, code, .Some(s.conn_id.raw))
+}
+
+priv fn wi_clear_dig_cracks(mut srv: ServerState, mut s: Session) needs { xb_net.NetTransport } {
+    if s.dig_stage >= 0 && s.dig_dim == srv.active_dim {
+        mining_crack(mut srv, s, xb_math.BlockPos.new(s.dig_x, s.dig_y, s.dig_z), -1)
+    }
+    s.dig_stage = -1
+}
+
+/// One commit path for instant, normal and late completions. A plugin can
+/// cancel or close the session. Never consume wear or spawn loot on a refusal.
+priv fn finish_break(mut srv: ServerState, move s: Session, pos: xb_math.BlockPos, state: u32) -> Option<Session>
+    needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let name = s6_block_name_for_state(srv, state)
+    let creative = s.vitals.gamemode == .Creative
+    if creative && !creative_break_allowed(srv, s, name) {
+        refuse_dig(mut srv, mut s, pos)
+        return .Some(move s)
+    }
+    let cid = s.conn_id.raw
+    let (result, allowed) = wi_check_plugin_block_break(mut srv, move s, cid, pos, state)
+    let .Some(player) = result else { return .None }
+    if !allowed || srv.world.get_block(pos) != state { return .Some(move player) }
+    let meta = srv.stage6.blocks.meta(state)
+    let tool = if creative { xb_blocks.ToolSpec.hand() } else { held_mining_tool(srv, player, state) }
+    ensure_chunk_loaded(mut srv, pos.chunk_pos())
+    let drop = wi_piston_prepare_break(mut srv, pos, state)
+    if creative && (name.ends_with("_shulker_box") || name == "minecraft:shulker_box") {
+        s6_break_shulker_box(mut srv, pos, state, true)
+    }
+    let data: Option<xb_nbt.NbtCompound> = if creative { .None } else { s6_capture_be_nbt(srv, pos) }
+    if set_block_and_propagate(mut srv, pos, 0u32) {
+        stage6_on_block_mutated(mut srv, pos, state, 0u32)
+        game_event_dispatch(
+            mut srv, srv.active_dim, GE_BLOCK_DESTROY,
+            pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5, player.entity_id,
+        )
+        broadcast_level_event(mut srv, 2001, pos, state.cast_signed(), false, .Some(cid))
+        wi_on_block_broken(mut srv, pos, name)
+        if !creative { wi_dig_drop_and_tool_wear(mut srv, mut player, pos, state, drop, meta, tool, data) }
+    }
+    .Some(move player)
+}
+
+priv fn mining_permitted(srv: ServerState, s: Session, pos: xb_math.BlockPos) -> bool {
+    !s.vitals.dead && s.vitals.gamemode != .Spectator && mining_in_reach(srv, s, pos)
+        && adventure_permits(srv, s, xb_menu.selected_slot_index(s.inventory), pos, "minecraft:can_break")
+}
+
+priv fn tick_release(mut srv: ServerState, move s: Session, job: ReleasedBlock) -> Option<Session>
+    needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    s.released_block = .None
+    if job.dim != srv.active_dim { return .Some(move s) }
+    let state = srv.world.get_block(job.pos)
+    if state == 0u32 || !mining_permitted(srv, s, job.pos)
+        || s.vitals.gamemode == .Creative || wi_is_unbreakable_name(s6_block_name_for_state(srv, state))
+        || srv.stage6.blocks.meta(state).hardness < 0.0f32
+        || (is_spawn_protected_pos(srv, job.pos) && spawn_restricted_player(srv, s)) {
+        mining_crack(mut srv, s, job.pos, -1)
+        return .Some(move s)
+    }
+    let progress = mining_rate(srv, s, state) * mining_elapsed(srv, job.started).to_f32()
+    let stage = mining_stage(progress)
+    if stage != job.stage { mining_crack(mut srv, s, job.pos, stage) }
+    if progress >= 1.0f32 { return finish_break(mut srv, move s, job.pos, state) }
+    s.released_block = .Some(ReleasedBlock { pos: job.pos, dim: job.dim, started: job.started, stage })
+    .Some(move s)
+}
+
+/// A release below 70 percent needs the full mining time. Merely holding
+/// the mouse button never completes a non-instant block without a release.
+priv fn tick_mining(mut srv: ServerState, move s: Session) -> Option<Session>
+    needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    if s.released_block is .Some(job) { return tick_release(mut srv, move s, job) }
+    let pos = xb_math.BlockPos.new(s.dig_x, s.dig_y, s.dig_z)
+    let state = srv.world.get_block(pos)
+    if !s.dig_active || s.dig_dim != srv.active_dim || state == 0u32
+        || s.vitals.dead || s.vitals.gamemode == .Spectator || s.vitals.gamemode == .Creative {
+        s.dig_active = false
+        wi_clear_dig_cracks(mut srv, mut s)
+        return .Some(move s)
+    }
+    let count = mining_elapsed(srv, s.dig_start_tick)
+    let progress = mining_rate(srv, s, state) * count.to_f32()
+    let stage = mining_stage(progress)
+    if stage != s.dig_stage {
+        s.dig_stage = stage
+        mining_crack(mut srv, s, pos, stage)
+    }
+    if progress > 0.0f32 && progress < 1.0f32 {
+        let event = if (count - 1u64) % 4u64 == 0u64 { 2020 } else { 2019 }
+        broadcast_level_event(mut srv, event, pos, s.dig_face.to_i32(), false, .None)
+    }
+    .Some(move s)
+}
+
+priv fn mine_action(mut srv: ServerState, move s: Session, pa: xb_proto.PlayerAction) -> Option<Session>
+    needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let pos = pa.pos
+    let same = s.dig_active && s.dig_dim == srv.active_dim
+        && s.dig_x == pos.x && s.dig_y == pos.y && s.dig_z == pos.z
+    if pa.action == xb_proto.PLAYER_ACTION_ABORT_DESTROY_BLOCK {
+        if s.dig_active && !same { wi_clear_dig_cracks(mut srv, mut s) }
+        s.dig_active = false
+        s.dig_stage = -1
+        if mining_in_reach(srv, s, pos) { mining_crack(mut srv, s, pos, -1) }
+        return .Some(move s)
+    }
+    if pa.action == xb_proto.PLAYER_ACTION_CHANGE_DESTROY_DIRECTION {
+        if same { s.dig_face = pa.direction }
+        return .Some(move s)
+    }
+    if pa.action == xb_proto.PLAYER_ACTION_STOP_DESTROY_BLOCK && !same { return .Some(move s) }
+    if !mining_permitted(srv, s, pos) {
+        refuse_dig(mut srv, mut s, pos)
+        return .Some(move s)
+    }
+    if pa.action == xb_proto.PLAYER_ACTION_START_DESTROY_BLOCK {
+        if s.dig_active && !same {
+            refuse_dig(mut srv, mut s, xb_math.BlockPos.new(s.dig_x, s.dig_y, s.dig_z))
+        }
+        s.dig_active = false
+        let state = es_tripwire_dig_state(mut srv, s, pos)
+        if state == 0u32 { return .Some(move s) }
+        if s.vitals.gamemode == .Creative { return finish_break(mut srv, move s, pos, state) }
+        let name = s6_block_name_for_state(srv, state)
+        if wi_is_unbreakable_name(name) || srv.stage6.blocks.meta(state).hardness < 0.0f32 {
+            refuse_dig(mut srv, mut s, pos)
+            return .Some(move s)
+        }
+        uo_attack_block(mut srv, s, pos, state, uo_strip_mc(name))
+        // A hit can light redstone ore or move a dragon egg. Commit only
+        // the surviving target, including the state changed by this hit.
+        let hit = srv.world.get_block(pos)
+        if hit == 0u32 || (hit != state && s6_block_name_for_state(srv, hit) != name) {
+            return .Some(move s)
+        }
+        let rate = mining_rate(srv, s, hit)
+        if rate >= 1.0f32 { return finish_break(mut srv, move s, pos, hit) }
+        s.dig_dim = srv.active_dim
+        s.dig_active = true
+        s.dig_face = pa.direction
+        s.dig_x = pos.x
+        s.dig_y = pos.y
+        s.dig_z = pos.z
+        s.dig_start_tick = chunk_batch_clock(srv)
+        s.dig_expected_ticks = (xb_blocks.mining_ticks(rate) ?? 2147483647u32).to_i32()
+        s.dig_stage = mining_stage(rate)
+        mining_crack(mut srv, s, pos, s.dig_stage)
+    } else if pa.action == xb_proto.PLAYER_ACTION_STOP_DESTROY_BLOCK {
+        let state = srv.world.get_block(pos)
+        if state == 0u32 || wi_is_unbreakable_name(s6_block_name_for_state(srv, state))
+            || srv.stage6.blocks.meta(state).hardness < 0.0f32 || s.vitals.gamemode == .Creative {
+            refuse_dig(mut srv, mut s, pos)
+            return .Some(move s)
+        }
+        let elapsed = mining_elapsed(srv, s.dig_start_tick)
+        if mining_rate(srv, s, state) * elapsed.to_f32() >= 0.7f32 {
+            s.dig_active = false
+            wi_clear_dig_cracks(mut srv, mut s)
+            return finish_break(mut srv, move s, pos, state)
+        }
+        if s.released_block.is_none() {
+            s.released_block = .Some(ReleasedBlock {
+                pos, dim: s.dig_dim, started: s.dig_start_tick, stage: s.dig_stage,
+            })
+            s.dig_active = false
+            s.dig_stage = -1
+        }
+    }
+    .Some(move s)
+}
+
+pub fn handle_player_dig_action(
+    mut srv: ServerState,
+    conn_raw: u64,
+    pa: xb_proto.PlayerAction,
+) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let .Some(player) = srv.sessions.remove(conn_raw) else { return }
+    defer_dig_ack(mut srv, conn_raw, pa.sequence)
+    if mine_action(mut srv, move player, pa) is .Some(s) { srv.sessions.insert(conn_raw, move s) }
+}

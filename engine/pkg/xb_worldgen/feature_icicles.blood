@@ -1,0 +1,127 @@
+namespace xb_worldgen
+
+// Dry ceiling clusters attach to an existing base, with separate states
+// for attached tips, frusta, bases and freely hanging lower segments.
+pub struct IceCluster {
+    priv shape: SpeleothemConfigDef,
+    priv density: FloatProvider,
+    priv thickness: u32,
+    priv deviation: f32,
+    priv edge_width: i32,
+    priv falloff: i32,
+    priv edge_chance: f64,
+    priv blocks: [u32; 6],
+}
+
+priv fn ice_cluster(
+    c: std.json.Cursor, r: BlockStateResolver, shape: SpeleothemConfigDef, mut ints: IntProviderArena,
+) -> Option<IceCluster> {
+    let .Some(reg) = r.registry else { return .None }
+    let .Some(settings) = (try { c.opt_field("placement_options")? } catch { std.json.Bad { .. } => .None }) else { return .None }
+    if (ft_cursor_str_or_opt(settings, "placement_mode") ?? "") != "ceiling_only" ||
+        (ft_cursor_str_or_opt(settings, "base_block_transformer") ?? "") != "set_attached" { return .None }
+    let .Some(name) = ft_cursor_str_or_opt(c, "pointed_block") else { return .None }
+    let .Some(thickness) = (try { c.opt_field("speleothem_block_layer_thickness")? } catch { std.json.Bad { .. } => .None }) else { return .None }
+    let .Some(density) = (try { c.opt_field("density")? } catch { std.json.Bad { .. } => .None }) else { return .None }
+    let lo = try { density.f64_or("min_inclusive", 0.0)? } catch { std.json.Bad { .. } => 0.0 }
+    let hi = try { density.f64_or("max_exclusive", 0.0)? } catch { std.json.Bad { .. } => 0.0 }
+    let deviation = try { c.f64_or("height_deviation", 0.0)? } catch { std.json.Bad { .. } => 0.0 }
+    let width = try { c.i64_or("max_distance_from_edge_affecting_chance_of_speleothem", 1)? } catch { std.json.Bad { .. } => 1 }
+    let bias = try { c.i64_or("max_distance_from_center_affecting_height_bias", 1)? } catch { std.json.Bad { .. } => 1 }
+    let prob = try { c.f64_or("chance_of_speleothem_at_max_distance_from_center", 0.0)? } catch { std.json.Bad { .. } => 0.0 }
+    let props: Map<str, str> = Map.new()
+    props.insert("waterlogged", "false")
+    props.insert("vertical_direction", "down")
+    let shapes = ["tip", "frustum", "base", "tip", "frustum", "middle"]
+    let states: [u32; 6] = [0u32; 6]
+    for i in 0..6u64 {
+        props.insert("attached", if i < 3 { "true" } else { "false" })
+        props.insert("thickness", shapes[i].clone())
+        let .Some(id) = reg.state_from_name_and_props(name, props) else { return .None }
+        states[i] = id
+    }
+    .Some(IceCluster {
+        shape, density: .Uniform(lo.to_f32(), hi.to_f32()),
+        thickness: ft_parse_int_provider(thickness, mut ints), deviation: deviation.to_f32(),
+        edge_width: std.num.clamp(width, 1, 32).to_i32(), falloff: std.num.clamp(bias, 1, 64).to_i32(),
+        edge_chance: prob, blocks: states,
+    })
+}
+
+priv fn ice_deviation(mut r: Region3x3, mut rng: xb_rng.WorldgenRandom) -> f32 {
+    if r.ice_spare is .Some(second) {
+        r.ice_spare = .None
+        return second.to_f32()
+    }
+    loop () {
+        let u = rng.next_double() * 2.0 - 1.0
+        let v = rng.next_double() * 2.0 - 1.0
+        let size = u * u + v * v
+        if size == 0.0 || size >= 1.0 { continue() }
+        let scale = (-2.0 * xb_rng.strict_ln(size) / size).sqrt()
+        r.ice_spare = .Some(v * scale)
+        break (u * scale).to_f32()
+    }
+}
+
+priv fn ice_anchor(r: Region3x3, p: xb_math.BlockPos, dir: i32, reach: i32) -> Option<i32> {
+    for i in 1..reach {
+        let y = p.y + i * dir
+        if y < r.min_y || y >= r.max_y { break }
+        if r.is_water(p.x, y, p.z) { break }
+        if !r.is_air(p.x, y, p.z) { return .Some(y) }
+    }
+    .None
+}
+
+priv fn place_icicles(
+    mut r: Region3x3, origin: xb_math.BlockPos, cfg: IceCluster, ints: IntProviderArena, mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    // Check the center before sampling the cluster. A flooded origin
+    // still reaches nearby dry columns, but a solid one consumes no draws.
+    if !drip_open(r, origin) { return false }
+    let height = std.num.clamp(ints.sample(cfg.shape.height_ip, mut rng), 0, 32)
+    let density = cfg.density.sample(mut rng)
+    let rx = std.num.clamp(ints.sample(cfg.shape.radius_ip, mut rng), 0, 16)
+    let rz = std.num.clamp(ints.sample(cfg.shape.radius_ip, mut rng), 0, 16)
+    let range = std.num.clamp(cfg.shape.floor_to_ceiling_search_range, 1, 64)
+    let placed = false
+    for dx in (-rx)..=rx {
+        for dz in (-rz)..=rz {
+            let p = origin.offset(dx, 0, dz)
+            if !r.is_in_bounds(p.x, p.y, p.z) || !r.is_air(p.x, p.y, p.z) { continue }
+            // This profile suppresses floor-only columns before rolling.
+            let .Some(y) = ice_anchor(r, p, 1, range) else { continue }
+            let bottom = ice_anchor(r, p, -1, range)
+            let cap = if bottom is .Some(floor) { std.num.min(height, y-floor-1) } else { height }
+            let dist = std.num.min(rx - dx.abs(), rz - dz.abs())
+            let weight = std.num.min(dist, cfg.edge_width).to_f64() / cfg.edge_width.to_f64()
+            let chance = cfg.edge_chance + weight * (1.0 - cfg.edge_chance)
+            // Dry profiles still draw for wetness before rolling the ceiling.
+            let _ = rng.next_float()
+            let h = 0i32
+            if rng.next_double() < chance && r.get_block(p.x,y,p.z) != r.resolver.blocks.lava {
+                let _ = ints.sample(cfg.thickness, mut rng)
+                if rng.next_float() <= density {
+                    let offset = std.num.min(cfg.falloff, dx.abs() + dz.abs())
+                    let center = 0.5f32 * cap.to_f32() * (1.0f32 - offset.to_f32() / cfg.falloff.to_f32())
+                    h = std.num.clamp((center + cfg.deviation * ice_deviation(mut r, mut rng)).to_i32(), 0, cap)
+                }
+            }
+            // Keep the floor chance and junction draw in the stream, even
+            // when only the ceiling half can be written.
+            let _ = rng.next_double()
+            let _ = rng.next_bool()
+            if h == 0 || r.get_block(p.x,y,p.z) != cfg.shape.base_block { continue }
+            // Water can stop the column without being a valid floor.
+            for i in 0..h {
+                if !r.is_air(p.x,y-1-i,p.z) { h = i; break }
+            }
+            for i in 0..h {
+                let shape = std.num.min(2, h - 1 - i) + (if i > 0 { 3 } else { 0 })
+                if r.set_block(p.x, y - 1 - i, p.z, cfg.blocks[shape.to_u64()]) { placed = true }
+            }
+        }
+    }
+    placed
+}

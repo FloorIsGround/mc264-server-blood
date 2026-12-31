@@ -1,0 +1,130 @@
+// One replicated state per player. Each observer enters with a full
+// snapshot after receiving the player's column. Subsequent changes use
+// the same deltas for all observers who stayed in view.
+@derive(Copy, Eq)
+pub struct Appearance {
+    priv hand: BlockStack = BlockStack {}
+    priv other: BlockStack = BlockStack {}
+    priv skin: u8 = 0
+    priv arm: u8 = 1
+    priv flags: u8 = 0
+    priv pose: u8 = 0
+}
+
+priv fn visible_player(p: Peer) -> Appearance {
+    let flags: u8 = if p.crouch { 2 } else { 0 }
+    if p.sprinting { flags |= 8 }
+    Appearance { hand: player_stack(p, p.selected), other: p.offhand,
+        skin: p.view.skin, arm: p.view.arm, flags, pose: if p.crouch && !p.flying { 5 } else { 0 } }
+}
+
+priv fn player_metadata(mut out: std.bytes.Bytes, id: u32, old: Appearance, current: Appearance, first: bool) {
+    let b = packet(102)
+    put_var(mut b, id)
+    let start = b.len()
+    if old.flags != current.flags { b.push_bytes([0u8, 0, current.flags]) }
+    if first && current.pose != 0 { b.push_bytes([6u8, 20, current.pose]) }
+    if first { put_health(mut b, 20) }
+    if old.arm != current.arm { b.push_bytes([15u8, 42, current.arm]) }
+    if old.skin != current.skin { b.push_bytes([16u8, 0, current.skin]) }
+    if b.len() != start {
+        b.push_byte(255)
+        session_frame(mut out, b)
+    }
+    if !first && old.pose != current.pose {
+        b.truncate(start)
+        b.push_bytes([6u8, 20, current.pose, 255])
+        session_frame(mut out, b)
+    }
+}
+
+priv fn player_equipment(mut out: std.bytes.Bytes, id: u32, old: Appearance, current: Appearance) {
+    let main = old.hand != current.hand
+    let off = old.other != current.other
+    if !main && !off { return }
+    if main && off && old.hand == current.other && old.other == current.hand {
+        let swap = packet(35)
+        swap.push_u32_be(id)
+        swap.push_byte(55)
+        session_frame(mut out, swap)
+        return
+    }
+    let b = packet(105)
+    put_var(mut b, id)
+    if main {
+        b.push_byte(if off { 128 } else { 0 })
+        put_stack(mut b, current.hand)
+    }
+    if off {
+        b.push_byte(1)
+        put_stack(mut b, current.other)
+    }
+    session_frame(mut out, b)
+}
+
+priv fn present_player(mut out: std.bytes.Bytes, p: Peer, current: Appearance, first: bool) {
+    let old = if first { Appearance {} } else { p.shown }
+    if first || old != current {
+        player_metadata(mut out, p.id, old, current, first)
+        player_equipment(mut out, p.id, old, current)
+    }
+    if !first && p.swing != 0 {
+        let b = packet(124)
+        put_var(mut b, p.id)
+        b.push_byte(p.swing - 1)
+        b.push_bytes([1u8, 6]) // normal six-tick swing
+        session_frame(mut out, b)
+    }
+}
+
+// Quantize endpoints separately. Rounding the difference directly
+// accumulates drift during repeated fractional movements.
+@inline
+priv fn difference(previous: f64, current: f64) -> i64 {
+    (current * 4096.0 + 0.5).floor().to_i64() - (previous * 4096.0 + 0.5).floor().to_i64()
+}
+
+priv fn relative_move(mut out: std.bytes.Bytes, p: Peer) {
+    let old = p.previous_pose
+    let dx = difference(old.x, p.pose.x)
+    let dy = difference(old.y, p.pose.y)
+    let dz = difference(old.z, p.pose.z)
+    if p.movement_warp || dx < -32768 || dx > 32767 || dy < -32768 || dy > 32767 || dz < -32768 || dz > 32767 {
+        movement_packet(mut out, p)
+        return
+    }
+    let yaw = angle(p.pose.yaw)
+    let pitch = angle(p.pose.pitch)
+    let turned = yaw != angle(old.yaw)
+    let rotated = turned || pitch != angle(old.pitch)
+    let translated = dx != 0 || dy != 0 || dz != 0
+    if !rotated && !translated && p.pose.ground == old.ground { return }
+    let code: u32 = if !translated { 58 } else if rotated { 56 } else { 55 }
+    let b = packet(code)
+    put_var(mut b, p.id)
+    b.push_byte(if p.pose.ground { 1 } else { 0 })
+    if translated {
+        b.push_u16_be(dx.to_u16())
+        b.push_u16_be(dy.to_u16())
+        b.push_u16_be(dz.to_u16())
+    }
+    if code != 55 {
+        b.push_byte(yaw)
+        b.push_byte(pitch)
+    }
+    session_frame(mut out, b)
+    if turned {
+        let head = packet(86)
+        put_var(mut head, p.id)
+        head.push_byte(yaw)
+        session_frame(mut out, head)
+    }
+}
+
+priv fn sprint_command(mut p: Peer, mut r: std.bytes.Reader) -> bool {
+    let .Some(id) = get_var(mut r) else { return false }
+    let .Some(action) = get_var(mut r) else { return false }
+    if get_var(mut r).is_none() || !r.is_empty() || id != p.id { return false }
+    if action == 1 || action == 2 { p.sprinting = action == 1 }
+    true
+}

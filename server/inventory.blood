@@ -1,0 +1,129 @@
+// Stone, oak planks, bricks, white, black, red, yellow, lime, blue concrete.
+pub const HOTBAR: [u16; 9] = [1, 30, 89, 149, 164, 163, 153, 154, 160]
+pub const START_COUNTS: [u8; 36] = [
+    1, 1, 1, 1, 1, 1, 1, 1, 1,
+    0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0,
+]
+
+@derive(Copy, Eq)
+priv struct BlockStack {
+    priv value: u16 = 0
+    priv count: u8 = 0
+}
+
+// Numeric default component limits for all 1,166 protocol 779 BlockItems.
+// The inventory only accepts plain items in their canonical placement state.
+pub fn stack_limit(id: u16) -> u8 {
+    if id == 0 || id.to_u64() >= STATE_COUNT { return 0 }
+    let item = state_item(id)
+    if item == 0 || item_state(item) != .Some(id) { return 0 }
+    if item >= 678 && item <= 694 || item == 1154 || item >= 1242 && item <= 1258 { return 1 }
+    if item >= 1125 && item <= 1150 || item == 1259 || item >= 1442 && item <= 1457 { return 16 }
+    64
+}
+
+// Inventory indices 0..8 are the hotbar and 9..35 the main storage grid.
+pub fn inventory_item(p: Peer, slot: u64) -> u16 {
+    if slot < 9 { p.slots[slot] } else if slot < 36 { p.pack[slot - 9] } else { 0 }
+}
+
+pub fn inventory_count(p: Peer, slot: u64) -> u8 {
+    if inventory_item(p, slot) == 0 { 0 } else { p.counts[slot] }
+}
+
+pub fn set_inventory(mut p: Peer, slot: u64, value: u16, count: u8) {
+    if slot >= 36 || count > stack_limit(value) { return }
+    let id = if count == 0 { 0 } else { value }
+    if slot < 9 { p.slots[slot] = id } else { p.pack[slot - 9] = id }
+    p.counts[slot] = count
+}
+
+priv fn player_stack(p: Peer, slot: u64) -> BlockStack {
+    BlockStack { value: inventory_item(p, slot), count: inventory_count(p, slot) }
+}
+
+priv fn put_stack(mut out: std.bytes.Bytes, s: BlockStack) {
+    out.push_byte(s.count)
+    if s.count == 0 { return }
+    put_var(mut out, state_item(s.value))
+    out.push_u16_be(0)
+}
+
+priv fn send_stack(mut out: std.bytes.Bytes, slot: u64, s: BlockStack) {
+    let b = packet(111)
+    put_var(mut b, slot.to_u32())
+    put_stack(mut b, s)
+    session_frame(mut out, b)
+}
+
+pub fn send_inventory_slot(mut p: Peer, slot: u64) {
+    if slot >= 36 { return }
+    let s = player_stack(p, slot)
+    send_stack(mut p.out, slot, s)
+}
+
+pub fn send_inventory(mut p: Peer) {
+    for i in 0..36 { send_inventory_slot(mut p, i) }
+}
+
+pub fn send_hotbar(mut out: std.bytes.Bytes, slots: [u16]) {
+    for i in 0..slots.len() {
+        send_stack(mut out, i, BlockStack { value: slots[i], count: if slots[i] == 0 { 0 } else { 1 } })
+    }
+}
+
+priv fn simple_stack(mut r: std.bytes.Reader) -> Option<BlockStack> {
+    let .Some(count) = get_var(mut r) else { return .None }
+    if count == 0 && r.is_empty() { return .Some(BlockStack {}) }
+    if count == 0 || count > 64 { return .None }
+    let .Some(item) = get_var(mut r) else { return .None }
+    if item == 0 || r.u16_be() != .Some(0) || !r.is_empty() { return .None }
+    let .Some(value) = item_state(item) else { return .None }
+    if count > stack_limit(value).to_u32() { return .None }
+    .Some(BlockStack { value, count: count.to_u8() })
+}
+
+pub fn creative_slot(mut w: World, mut p: Peer, mut r: std.bytes.Reader, now: u64) -> bool {
+    let .Some(slot) = r.u16_be() else { return false }
+    if slot == 65535 {
+        if simple_stack(mut r) is .Some(s) {
+            if s.count > 0 { let _ = toss(mut w, mut p, .Item, s.value, s.count) }
+        }
+        return true
+    }
+    if slot == 45 {
+        if simple_stack(mut r) is .Some(stack) { p.offhand = stack }
+        else { send_offhand(mut p) }
+        return true
+    }
+    if slot < 9 || slot > 44 { return true }
+    let i = if slot >= 36 { slot.to_u64() - 36 } else { slot.to_u64() }
+    if simple_stack(mut r) is .Some(s) {
+        set_inventory(mut p, i, s.value, s.count)
+    } else {
+        send_inventory_slot(mut p, i)
+        if now >= p.next_chat {
+            message(mut p.out, "Unsupported item or stack size. Use a plain block item or /palette.")
+            p.next_chat = now + 1000
+        }
+    }
+    true
+}
+
+priv fn send_offhand(mut p: Peer) {
+    let stack = p.offhand
+    send_stack(mut p.out, 40, stack)
+}
+
+priv fn swap_hands(mut p: Peer) {
+    let slot = p.selected
+    if !p.menu.active && !p.waiting {
+        let other = p.offhand
+        p.offhand = player_stack(p, slot)
+        set_inventory(mut p, slot, other.value, other.count)
+    }
+    send_inventory_slot(mut p, slot)
+    send_offhand(mut p)
+}

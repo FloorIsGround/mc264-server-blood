@@ -1,0 +1,238 @@
+/// A compact catalogue prepared from the operator's local village templates.
+/// Workers share the immutable table and never decode NBT or JSON on a miss.
+namespace xb_worldgen
+
+priv const VILLAGE_PATH: str = "worldgen/village-index.json"
+
+priv struct VillageVariant {
+    id: str,
+    pool: u64,
+    biomes: Vec<str>,
+    step_index: i32 = 0,
+    group: str = "",
+    anchor: i32 = -1,
+    step: i32 = 4,
+    height: HeightProvider = .ConstantAbsolute(0),
+    max_depth: i32 = 6,
+    radius: i32 = 80,
+    bottom: i32 = -64,
+    top: i32 = 319,
+    projected: bool = true,
+    adaptation: TerrainAdaptation = .BeardThin,
+}
+
+priv struct VillageShape {
+    name: str,
+    extent: xb_math.BlockPos,
+    clearance: i32 = 0,
+    priorities: bool = false,
+    overlay: u64 = std.u64.MAX,
+    joints: Vec<BastionJoint> = [],
+    runs: Vec<i32>,
+    mobs: Vec<i32>,
+}
+
+priv struct VillageLibrary {
+    variants: Vec<VillageVariant> = [],
+    fallback: Vec<i32> = [],
+    pools: Vec<Vec<i32>> = [],
+    palette: Vec<Vec<i32>> = [],
+    processors: Vec<Vec<i32>> = [],
+    labels: Vec<str> = [],
+    shapes: Vec<VillageShape> = [],
+    residents: Map<u64, VillageResident> = Map.new(),
+    kernel: Vec<f32> = [],
+    aliases: Vec<Vec<i32>> = [],
+    options: Vec<Vec<i32>> = [],
+}
+
+priv fn village_invalid(key: str) -> xb_worldgen_noise.WorldgenDataError {
+    xb_worldgen_noise.WorldgenDataError.Parse("invalid village index: $key")
+}
+
+priv fn village_next(mut c: std.json.Cursor) -> Option<std.json.Cursor>
+    fails { xb_worldgen_noise.WorldgenDataError } {
+    try { c.next_elem()? } catch { std.json.Bad { .. } => fail village_invalid("record") }
+}
+
+priv fn village_shapes(c: std.json.Cursor, mut lib: VillageLibrary, expected: u64)
+    fails { xb_worldgen_noise.WorldgenDataError } {
+    let dirs = [Direction.North, Direction.East, Direction.South, Direction.West, Direction.Up, Direction.Down]
+    let raw = bast_field(c, "templates")?
+    loop () {
+        let .Some(t) = village_next(mut raw)? else { break }
+        let .Some(name) = st_opt_str_field(t, "name") else { fail village_invalid("name") }
+        let size = st_parse_i32_array(bast_field(t, "size")?)
+        let mobs = st_parse_i32_array(bast_field(t, "mobs")?)
+        let joints = st_parse_i32_array(bast_field(t, "joints")?)
+        let runs = st_parse_i32_array(bast_field(t, "runs")?)
+        if size.len() != 3 || joints.len() % 9 != 0 || joints.len() > 576 || mobs.len() % 4 != 0 ||
+            runs.len() % 2 != 0 || runs.len() > 8192 || lib.shapes.len() >= expected {
+            fail village_invalid("template")
+        }
+        for n in size { if n < 1 || n > 64 { fail village_invalid("size") } }
+        for i in 0..(runs.len() / 2) {
+            let base = runs[i*2]
+            let id = runs[i*2+1]
+            if id < 0 || (id & 65535).to_u64() >= lib.palette.len() || (id >> 16).to_u64() >= lib.labels.len() ||
+                base < 0 || ((base & 63) + (base >> 18)) >= size[2] || ((base >> 6) & 63) >= size[0] ||
+                ((base >> 12) & 63) >= size[1] { fail village_invalid("span") }
+        }
+        for j in 0..(mobs.len()/4) {
+            for k in 0..3u64 {
+                if mobs[4*j+k] < -1 || mobs[4*j+k] > size[k] { fail village_invalid("entity") }
+            }
+            if mobs[4*j+3] <= 0 || mobs[4*j+3].to_u64() >= lib.labels.len() { fail village_invalid("type") }
+        }
+        let split = (st_opt_i64_field(t, "overlay") ?? -1).to_i32()
+        if split < -1 || split >= (runs.len()/2).to_i32() && split != -1 { fail village_invalid("overlay") }
+        let shape = VillageShape {
+            overlay: if split < 0 { std.u64.MAX } else { split.to_u64() },
+            name, runs: move runs, mobs: move mobs, extent: xb_math.BlockPos.new(size[0]-1, size[1]-1, size[2]-1),
+        }
+        for j in 0..(joints.len() / 9) {
+            let i = j * 9
+            let a = joints[i+3]
+            let b = joints[i+4]
+            let pool = joints[i+8]
+            if a < 0 || a >= 6 || b < 0 || b >= 6 || pool < 0 || pool.to_u64() >= lib.pools.len() {
+                fail village_invalid("connector")
+            }
+            for k in 0..3u64 {
+                if joints[i+k] < 0 || joints[i+k] >= size[k] { fail village_invalid("connector position") }
+            }
+            let flags = joints[i+5]
+            if flags < 0 || flags >= 1024 { fail village_invalid("joint priority") }
+            if flags > 1 { shape.priorities = true }
+            shape.joints.push(BastionJoint {
+                selection: (flags >> 1) & 127, placement: flags >> 8,
+                at: xb_math.BlockPos.new(joints[i], joints[i+1], joints[i+2]),
+                front: dirs[a.to_u64()], top: dirs[b.to_u64()], loose: (flags & 1) == 1,
+                name: joints[i+6], target: joints[i+7], pool: pool.to_u64(),
+            })
+        }
+        lib.shapes.push(move shape)
+        continue()
+    }
+    if lib.shapes.len() != expected { fail village_invalid("template count") }
+}
+
+// Reserve headroom for inward-facing joints in short templates. Heights
+// are invariant under rotation, so each template only needs this scan once.
+priv fn village_clearance(mut lib: VillageLibrary) {
+    let heights = Vec.filled<i32>(lib.pools.len(), 0)
+    for i in 0..lib.pools.len() {
+        for code in lib.pools[i] {
+            if code >= 0 {
+                heights[i] = std.num.max(heights[i], 1 + lib.shapes[(code & 65535).to_u64()].extent.y)
+            }
+        }
+    }
+    for i in 0..lib.shapes.len() {
+        let b = lib.shapes[i].extent
+        if b.y >= 16 { continue }
+        let gap = 0i32
+        for joint in lib.shapes[i].joints {
+            let d = joint.front
+            let p = joint.at.offset(d.step_x(), d.step_y(), d.step_z())
+            if p.x < 0 || p.y < 0 || p.z < 0 || p.x > b.x || p.y > b.y || p.z > b.z { continue }
+            gap = std.num.max(gap, heights[joint.pool])
+            gap = std.num.max(gap, heights[lib.fallback[joint.pool].to_u64()])
+        }
+        if gap > 0 { lib.shapes[i].clearance = gap + 1 }
+    }
+}
+
+priv fn village_read(path: str) -> VillageLibrary needs { std.sys.Fs } fails { xb_worldgen_noise.WorldgenDataError } {
+    read_jigsaw_library(path, false)?
+}
+
+priv fn read_jigsaw_library(path: str, deep: bool) -> VillageLibrary
+    needs { std.sys.Fs } fails { xb_worldgen_noise.WorldgenDataError } {
+    let blob = st_read_file_bytes(path, 16 * 1024 * 1024)?
+    let c = std.json.Cursor.new(blob.view_of())
+    let lib = VillageLibrary {
+        pools: bast_matrix(c, "pools")?,
+        fallback: st_parse_i32_array(bast_field(c, "fallback")?),
+        palette: bast_matrix(c, "palette")?,
+        processors: bast_matrix(c, "processors")?,
+        labels: st_parse_str_array(bast_field(c, "markers")?),
+        kernel: build_beard_kernel(),
+    }
+    let extended = !deep && lib.pools.len() == 124
+    let expected = if deep { 332u64 } else if extended { 819u64 } else { 491u64 }
+    if deep {
+        lib.aliases = bast_matrix(c, "aliases")?
+        lib.options = bast_matrix(c, "options")?
+        if lib.pools.len() != 66 || lib.fallback.len() != 66 || lib.processors.len() != 8 ||
+            (lib.labels.len() != 35 && lib.labels.len() != 37) || lib.aliases.len() != 4 || lib.options.len() != 8 {
+            fail village_invalid("underground tables")
+        }
+        for row in lib.options {
+            if row.len() != 4 || row[2] < 0 || row[2] > 6 || row[3] < 0 || row[3] > 3 { fail village_invalid("processor limits") }
+        }
+        for row in lib.aliases {
+            if row.len() < 5 || row[1] < 0 || row[1] > 2 ||
+                (row[1] == 2 && row.len() != 6) { fail village_invalid("alias") }
+            for k in 0..row.len() {
+                if row[k] < 0 || row[k].to_u64() >= lib.pools.len() { fail village_invalid("alias pool") }
+            }
+        }
+    } else if extended {
+        if lib.fallback.len() != 124 || lib.processors.len() != 17 || lib.labels.len() != 33 {
+            fail village_invalid("settlement tables")
+        }
+    } else if lib.pools.len() != 63 || lib.fallback.len() != 63 || lib.processors.len() != 17 || lib.labels.len() != 27 {
+        fail village_invalid("tables")
+    }
+    for id in lib.fallback {
+        if id < 0 || id.to_u64() >= lib.pools.len() { fail village_invalid("fallback") }
+    }
+    for line in lib.palette {
+        if line.len() != 4 { fail village_invalid("palette") }
+        for raw in line { if raw < 0 || raw > 65535 { fail village_invalid("block") } }
+    }
+    for line in lib.processors {
+        if line.len() % 9 != 0 { fail village_invalid("rule") }
+        for i in 0..(line.len()/9) {
+            for k in 5u64..9u64 {
+                let state = line[9*i+k]
+                if state < 0 || state > 65535 { fail village_invalid("output") }
+            }
+        }
+    }
+    for pool in lib.pools {
+        for code in pool {
+            if code == -1 { continue }
+            if code < 0 || (code & 65535).to_u64() >= expected || ((code >> 16) & 255).to_u64() >= lib.processors.len() ||
+                (code >> 24) > 1 { fail village_invalid("pool") }
+        }
+    }
+    let starts = bast_field(c, "starts")?
+    loop () {
+        let .Some(t) = village_next(mut starts)? else { break }
+        let .Some(id) = st_opt_str_field(t, "name") else { fail village_invalid("variant") }
+        let .Some(pool) = st_opt_i64_field(t, "pool") else { fail village_invalid("root") }
+        let biomes = st_parse_str_array(bast_field(t, "biomes")?)
+        if pool <= 0 || pool.to_u64() >= lib.pools.len() || biomes.is_empty() || lib.pools[pool.to_u64()].is_empty() {
+            fail village_invalid("start")
+        }
+        for code in lib.pools[pool.to_u64()] { if code < 0 { fail village_invalid("empty start") } }
+        let group = st_opt_str_field(t, "group") ?? "minecraft:villages"
+        let anchor = (st_opt_i64_field(t, "anchor") ?? -1i64).to_i32()
+        lib.variants.push(VillageVariant { id, group, anchor, pool: pool.to_u64(), biomes: move biomes })
+        continue()
+    }
+    if lib.variants.len() != (if deep { 3u64 } else if extended { 24u64 } else { 5u64 }) { fail village_invalid("starts") }
+    if !deep {
+        for i in 0..lib.variants.len() {
+            let group = if i < 5 { "minecraft:villages" } else if i < 23 { "minecraft:abandoned_camp" } else { "minecraft:pillager_outposts" }
+            if lib.variants[i].group != group { fail village_invalid("settlement group") }
+        }
+    }
+    village_shapes(c, mut lib, expected)?
+    if deep { return move lib }
+    village_residents(c, mut lib)?
+    village_clearance(mut lib)
+    lib
+}

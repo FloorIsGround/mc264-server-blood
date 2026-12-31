@@ -1,0 +1,61 @@
+namespace xb_server
+
+priv fn staged_ack_course(mut srv: ServerState, pool: SavePool, mode: u8)
+    needs { std.sys.Fs } fails { xb_anvil.AnvilError } {
+    let store = xb_anvil.AnvilWorldStore.open("/clock")?
+    let dir = store.region_dir.clone()
+    let opts = store.options
+    srv.anvil = .Some(move store)
+    let pos = xb_math.ChunkPos.new(-3, -3)
+    srv.tickets.mark_loaded(pos, true)
+    assert srv.tickets.begin_flush(pos)
+    srv.save_work.inflight_positions.push(pos)
+    srv.save_work.active_seq = 12
+    srv.save_work.outstanding_seq = .Some(12)
+    let staged: Vec<xb_anvil.PendingRegion> = []
+    let items: Vec<SaveJobResultItem> = [mock_prepared(-3, 44)]
+    assert stage_job_regions(dir, items.view_of(), opts, 24, 12, mut staged)?
+    let packet = SaveJobResult { seq: 12, items: move items, staged: move staged }
+    publish_or_finish(mut srv, pool, move packet)
+    assert srv.tickets.phase_of(pos) == .FlushingClean
+    assert srv.save_work.outstanding_seq == .Some(12) && srv.save_work.staged_chunks == 0
+    let .Ok(request) = pool.input.try_recv() else { assert false; return }
+    assert request.barrier.is_some() && request.seq == 12 && request.items.is_empty()
+    if mode == 1 {
+        srv.tickets.mark_dirty(pos)
+        assert srv.tickets.phase_of(pos) == .FlushingRedirtied
+    }
+    if mode == 2 { request.region_dir = .Some("/directory-that-does-not-exist") }
+    if mode == 3 {
+        cancel_save_work(mut srv)
+        let newer: Vec<xb_anvil.PrecompressedRegionEntry> = [
+            xb_anvil.PrecompressedRegionEntry { pos, timestamp: 32, codec: xb_anvil.CODEC_NONE, payload: [90] }
+        ]
+        assert xb_anvil.write_region_batch_precompressed(dir, -1, -1, move newer, opts)? == 1
+    }
+    let .Some(ack) = complete_directory_barrier(move request) else { assert false; return }
+    publish_or_finish(mut srv, pool, move ack)
+    assert srv.save_work.outstanding_seq.is_none() && srv.save_work.inflight_positions.is_empty()
+    assert srv.save_work.failed == (if mode == 2 { 1u64 } else { 0u64 })
+    assert srv.save_work.staged_chunks == (if mode < 2 { 1u64 } else { 0u64 })
+    if mode == 0 {
+        assert srv.tickets.phase_of(pos) == .LoadedClean
+    } else {
+        assert srv.tickets.phase_of(pos) == .LoadedDirty
+    }
+    let .Some(stored) = xb_anvil.read_region_payload(dir, pos)? else { assert false; return }
+    assert stored.payload.len() == 1 && stored.payload[0] == (if mode == 3 { 90u8 } else { 44u8 })
+}
+
+test "779 save tickets wait for directory sync and retain mutations on sync failure and cancellation" {
+    for mode in 0u8..4u8 {
+        provide { std.sys.MemFs } {
+            let srv = ServerState.minimal(ServerConfig.default())
+            let pool = SavePool.new(srv)
+            let result = try staged_ack_course(mut srv, pool, mode)
+            SavePool.close(pool)
+            SavePool.release(move pool)
+            assert result.is_ok()
+        }
+    }
+}

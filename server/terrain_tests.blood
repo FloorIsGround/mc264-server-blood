@@ -1,0 +1,109 @@
+test "generation is deterministic across visit order and uses high seed bits" {
+    let a = generate(34, -12, 7, false)
+    let b = generate(34 ^ (1 << 55), -12, 7, false)
+    let c = generate(34, -12, 7, false)
+    assert a.cells.len() == CHUNK_CELLS && a.biomes.len() == BIOME_CELLS
+    assert std.bytes.eq(a.cells, c.cells) && std.bytes.eq(a.biomes, c.biomes)
+    assert !std.bytes.eq(a.cells, b.cells)
+}
+
+test "legacy terrace preserves the original deck and air from 65 to 79" {
+    for cx in [-2i32, -1, 0, 1, 2] {
+        for cz in [-2i32, -1, 0, 1, 2] {
+            let g = generate(34, cx, cz, true)
+            for i in 0..256 {
+                assert g.cells[128 * 256 + i] == STONE
+                assert g.cells[127 * 256 + i] != AIR
+            }
+            for i in (129 * 256)..(144 * 256) { assert g.cells[i] == AIR }
+        }
+    }
+}
+
+test "generated terrain has strata, vegetation, surface water and connected underground space" {
+    let seen = Set.new<u8>()
+    let biomes = Set.new<u8>()
+    let caves: u64 = 0
+    let highest: i32 = 0
+    for (cx, cz) in [(-7i32, -6i32), (-1, 0), (4, 2), (1, 5), (7, 1), (24, -27), (-57, 31), (48, 245), (-1874998, 1874997)] {
+        let g = generate(34, cx, cz, false)
+        for i in 0..CHUNK_CELLS {
+            let id = g.cells[i]
+            assert id.to_u64() < BLOCK_COUNT
+            let _ = seen.insert(id)
+            if id == AIR && i >= 12 * 256 && i < 75 * 256 { caves += 1 }
+        }
+        for b in g.biomes { let _ = biomes.insert(b) }
+        for col in 0..256 {
+            assert g.cells[col] == BEDROCK
+            assert g.cells[383 * 256 + col] == AIR
+            let x = cx * 16 + (col % 16).to_i32()
+            let z = cz * 16 + (col / 16).to_i32()
+            let s = surface(34, x, z, false)
+            highest = std.num.max(highest, s.height)
+            if s.clear { assert g.cells[local_cell(x, 64, z)] == GRASS_BLOCK }
+            if s.height < SEA {
+                assert g.cells[local_cell(x, SEA, z)] is WATER | ICE | SEAGRASS
+            }
+        }
+    }
+    assert seen.contains(DEEPSLATE) && seen.contains(STONE) && seen.contains(WATER)
+    assert seen.contains(GRASS_BLOCK) && seen.contains(IRON_ORE)
+    assert seen.contains(OAK_LOG) || seen.contains(BIRCH_LOG) || seen.contains(SPRUCE_LOG)
+    assert seen.len() >= 30 && biomes.len() > 6 && caves > 1000 && highest > 100
+}
+
+test "a shared border can contain a tree whose root belongs to the other chunk" {
+    let found = false
+    for n in 0..10 {
+        let x = n.to_i32() - 8
+        let a = generate(34, x, 2, false)
+        let b = generate(34, x + 1, 2, false)
+        for k in 0..16 {
+            for y in 64..165 {
+                let p = (y + 64) * 256 + k * 16
+                if leaf(a.cells[p + 15]) && leaf(b.cells[p]) { found = true }
+            }
+        }
+        if found { break }
+    }
+    assert found
+}
+
+// These checksums cover both cell and biome planes. Keep generation version
+// 1 stable when changing scheduling or the internal terrain algorithms.
+priv fn legacy_samples() -> u32 {
+    let digest = std.bytes.Bytes.new()
+    for seed in [0u64, 1, 34, 78563412, 0xffffffffffffffff, 0x8000000000000f01] {
+        for legacy in [true, false] {
+            for (cx, cz) in [(0i32, 0i32), (2, 2), (-1, -1), (4, -4), (-1, -5),
+                        (9, 3), (-17, -10), (7, -13), (-31, 22), (-2, -16),
+                        (16, 2), (245, -12), (-990, 1741), (-6000, -130),
+                        (-1874998, 1874997), (1874997, -1874998)] {
+                let g = generate(seed, cx, cz, legacy)
+                digest.push_u32_be(std.hash.crc32(g.cells))
+                digest.push_u32_be(std.hash.crc32(g.biomes))
+            }
+        }
+    }
+    std.hash.crc32(digest)
+}
+
+test "version 1 terrain fingerprints preserve 192 seeded and legacy columns" {
+    assert legacy_samples() == 3060252879
+}
+
+test "cached terrain fields match independent samples at every column position" {
+    for seed in [0u64, 1, 34, 0x44abef01, 0x8000000001234567, 0xffffffffffffffff] {
+        for (cx, cz) in [(-1874998i32, 1874997i32), (-31, -90), (17, 14), (-1, 0), (32768, -32768)] {
+            let bx = cx * 16
+            let bz = cz * 16
+            let tiles = surface_tiles(seed, bx, bz)
+            for i in 0..256 {
+                let x = bx + (i & 15).to_i32()
+                let z = bz + (i >> 4).to_i32()
+                assert sample_surface(tiles, seed, x, z, false) == surface(seed, x, z, false)
+            }
+        }
+    }
+}

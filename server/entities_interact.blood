@@ -1,0 +1,209 @@
+// Sum the costs of completed levels. The increments change at levels
+// 15 and 30. The largest search bound needs more than 32 bits of XP.
+priv fn xp_threshold(level: u64) -> u64 {
+    if level <= 15 { return level * (level + 6) }
+    let middle = std.num.min(level, 30) - 15
+    let upper = level - 15 - middle
+    315 + (middle * (69 + 5 * middle) + upper * (215 + 9 * upper)) / 2
+}
+
+priv fn xp_level(points: u32) -> u64 {
+    let low: u64 = 0
+    let high: u64 = 32768
+    while low + 1 < high {
+        let mid = (low + high) / 2
+        if xp_threshold(mid) <= points.to_u64() { low = mid } else { high = mid }
+    }
+    low
+}
+
+priv fn give_xp(mut p: Peer, gain: u32) {
+    p.xp = std.num.min(2147483647, p.xp.to_u64() + gain.to_u64()).to_u32()
+    let level = xp_level(p.xp)
+    let base = xp_threshold(level)
+    let needed = xp_threshold(level + 1) - base
+    let b = packet(106)
+    b.push_u32_be(((p.xp.to_u64() - base).to_f32() / needed.to_f32()).to_bits())
+    put_var(mut b, level.to_u32())
+    put_var(mut b, p.xp)
+    session_frame(mut p.out, b)
+}
+
+priv fn put_health(mut b: std.bytes.Bytes, hp: u8) {
+    b.push_bytes([9u8, 3]) // living health, float
+    b.push_u32_be(hp.to_f32().to_bits())
+}
+
+priv fn status_event(mut out: std.bytes.Bytes, id: u32, status: u8) {
+    let b = packet(35)
+    b.push_u32_be(id)
+    b.push_byte(status)
+    session_frame(mut out, b)
+}
+
+priv fn hurt_event(mut out: std.bytes.Bytes, id: u32, attacker: u32) {
+    let b = packet(26)
+    put_var(mut b, id)
+    put_var(mut b, 34) // player_attack in the transmitted damage_type registry
+    put_var(mut b, attacker + 1)
+    put_var(mut b, attacker + 1)
+    b.push_byte(0) // no source position
+    session_frame(mut out, b)
+}
+
+// Traverse from the authoritative eye to the middle of the target.
+// Crossing a voxel face always advances at least one coordinate.
+priv fn next_face(start: f64, cell: i32, delta: f64) -> f64 {
+    if delta > 0.0 { (cell.to_f64() + 1.0 - start) / delta }
+    else if delta < 0.0 { (cell.to_f64() - start) / delta }
+    else { 2.0 }
+}
+
+priv fn can_touch(p: Peer, e: Body, w: World) -> bool {
+    let spec = entity_spec(e.kind)
+    let eye = p.pose.y + if p.crouch { 1.27 } else { 1.62 }
+    let dx = e.pose.x - p.pose.x
+    let dz = e.pose.z - p.pose.z
+    let dy = e.pose.y + spec.height * 0.5 - eye
+    // Creative reach is measured to the nearest point on the box.
+    let x = std.num.max(0.0, dx.abs() - spec.width * 0.5)
+    let y = std.num.max(0.0, dy.abs() - spec.height * 0.5)
+    let z = std.num.max(0.0, dz.abs() - spec.width * 0.5)
+    if x * x + y * y + z * z > 25.0 { return false }
+    let at = Block {
+        x: p.pose.x.floor().to_i32(), y: eye.floor().to_i32(), z: p.pose.z.floor().to_i32(),
+    }
+    // Even a diagonal five-block ray crosses fewer than 16 voxels.
+    for _ in 0..16 {
+        let pos = block_chunk(at)
+        if !p.view.seen.contains(pos) || !w.chunks.contains(pos) { return false }
+        if (state_traits(block_at(at, w)) & 512) != 0 { return false }
+        let tx = next_face(p.pose.x, at.x, dx)
+        let ty = next_face(eye, at.y, dy)
+        let tz = next_face(p.pose.z, at.z, dz)
+        let t = std.num.min(tx, std.num.min(ty, tz))
+        if t >= 1.0 { return true }
+        if t == tx { at.x += if dx < 0.0 { -1 } else { 1 } }
+        if t == ty { at.y += if dy < 0.0 { -1 } else { 1 } }
+        if t == tz { at.z += if dz < 0.0 { -1 } else { 1 } }
+    }
+    false
+}
+
+// Protocol 779 sends a compact relative hit vector. Its low three bits
+// carry scale information. Use the server's geometry for the actual hit.
+priv fn use_hand(mut r: std.bytes.Reader) -> Option<u32> {
+    let .Some(hand) = get_var(mut r) else { return .None }
+    let .Some(head) = r.u8() else { return .None }
+    if hand > 1 { return .None }
+    if head != 0 {
+        if r.skip(5).is_none() { return .None }
+        if (head & 4) != 0 && get_var(mut r).is_none() { return .None }
+    }
+    let .Some(secondary) = r.u8() else { return .None }
+    if secondary > 1 || !r.is_empty() { return .None }
+    .Some(hand)
+}
+
+priv fn strike(mut a: Animal, attacker: Pose, age: u64) {
+    a.body.hp -= std.num.min(2, a.body.hp)
+    if a.body.hp == 0 {
+        a.remove_at = age + 20
+        return
+    }
+    let dx = a.body.pose.x - attacker.x
+    let dz = a.body.pose.z - attacker.z
+    let magnitude = std.num.max(0.01, (dx * dx + dz * dz).sqrt())
+    a.body.vx = 0.19 * dx / magnitude
+    a.body.vz = 0.19 * dz / magnitude
+    a.body.vy = 0.22
+    a.body.pose.ground = false
+    a.body.pending = true
+    a.route.left = 0
+    a.route.blocked = false
+    a.target = a.body.pose
+    a.target.x += 4.0 * dx / magnitude
+    a.target.z += 4.0 * dz / magnitude
+    a.hurt_until = age + 8
+    a.calm_until = 0
+    a.decision = age + 50
+}
+
+priv fn animal_name(kind: EntityKind) -> str {
+    match kind {
+        .Sheep => "Sheep"
+        .Cow => "Cow"
+        .Pig => "Pig"
+        .Chicken => "Chicken"
+        .Rabbit => "Rabbit"
+        .Goat => "Goat"
+        _ => "Animal"
+    }
+}
+
+priv fn respond(mut peers: Vec<Peer>, i: u64, a: Animal, attack: bool) {
+    let e: view Body = a.body
+    let target = pose_chunk(e.pose)
+    let data = std.bytes.Bytes.new()
+    if !attack {
+        status_event(mut data, e.id, 18) // hearts
+        message(mut peers[i].out, "${animal_name(e.kind)} | ${e.hp}/${entity_spec(e.kind).health} health")
+    } else if e.hp == 0 {
+        status_event(mut data, e.id, 3) // death
+    } else {
+        // The damage packet drives the client's own hurt sound and animation.
+        hurt_event(mut data, e.id, peers[i].id)
+    }
+    let hp = packet(102)
+    put_var(mut hp, e.id)
+    put_health(mut hp, e.hp)
+    hp.push_byte(255)
+    session_frame(mut data, hp)
+    for player in mut peers {
+        if player.phase == .Play && player.visible.contains(e.id) &&
+            player.view.seen.contains(target) && player.out.len() < MAX_QUEUE - 256 {
+            player.out.push_bytes(data)
+        }
+    }
+}
+
+priv fn animal_target(p: Peer, target: u32, attack: bool, w: World) -> Option<u64> {
+    if target < FIRST_ENTITY || p.phase != .Play || p.waiting || p.travel.is_some() ||
+        w.age < p.load_until || w.age < p.next_entity_action || !p.visible.contains(target) { return .None }
+    for j in 0..w.entities.animals.len() {
+        let a: view Animal = w.entities.animals[j]
+        if a.body.id != target { continue }
+        if a.remove_at != 0 || w.age < a.hurt_until || (!attack && w.age < a.calm_until) ||
+            !p.view.seen.contains(pose_chunk(a.body.pose)) || !can_touch(p, a.body, w) { return .None }
+        return .Some(j)
+    }
+    .None
+}
+
+priv fn soothe(mut a: Animal, age: u64) {
+    a.calm_until = age + 60
+    a.body.vx = 0.0
+    a.body.vz = 0.0
+    a.body.hp = std.num.min(entity_spec(a.body.kind).health, a.body.hp + 1)
+}
+
+pub fn interact_entity(mut peers: Vec<Peer>, i: u64, mut w: World,
+                       id: u32, mut r: std.bytes.Reader) -> bool {
+    let .Some(target) = get_var(mut r) else { return false }
+    let attack = id == 1
+    if !attack {
+        let .Some(hand) = use_hand(mut r) else { return false }
+        if hand != 0 { return true }
+    } else if !r.is_empty() { return false }
+    if interact_boat(mut peers[i], mut w, target, attack) { return true }
+    let .Some(j) = animal_target(peers[i], target, attack, w) else { return true }
+    peers[i].next_entity_action = w.age + 5
+    if attack {
+        peers[i].swing = 1
+        strike(mut w.entities.animals[j], peers[i].pose, w.age)
+    } else {
+        soothe(mut w.entities.animals[j], w.age)
+    }
+    respond(mut peers, i, w.entities.animals[j], attack)
+    true
+}

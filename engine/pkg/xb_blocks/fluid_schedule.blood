@@ -1,0 +1,73 @@
+/// Dimension-local snapshot of a scheduled water or lava update.
+namespace xb_blocks
+
+@derive(Copy)
+pub struct LiveFluidTick {
+    pub pos: xb_math.BlockPos,
+    pub kind: xb_fluids.FluidKind,
+    pub delay: i32,
+    pub priority: i32,
+}
+
+// The scheduler checks individual ticks in their normal insertion order.
+// A small owner index skips unrelated columns on save and avoids walking
+// the whole queue every tick just to keep running timers dirty.
+priv fn track_scheduled_tick(mut counts: Map<i64, u32>, pos: xb_math.BlockPos) {
+    let key = pos.chunk_pos().pack_long()
+    let n = counts.lookup(key) ?? 0u32
+    counts.insert(key, n + 1)
+}
+
+priv fn forget_scheduled_tick(mut counts: Map<i64, u32>, pos: xb_math.BlockPos) {
+    let key = pos.chunk_pos().pack_long()
+    let count = counts.lookup(key) ?? 0u32
+    if count <= 1 {
+        let _ = counts.remove(key)
+    } else {
+        counts.insert(key, count - 1)
+    }
+}
+
+pub fn live_fluid_owners(level: ObuLevel) -> [i64] {
+    level.fluid_counts.keys_view()
+}
+
+pub fn live_fluid_snapshot(level: ObuLevel, key: i64, now: i64) -> Vec<LiveFluidTick> {
+    let .Some(n) = level.fluid_counts.lookup(key) else { return [] }
+    let out: Vec<LiveFluidTick> = Vec.with_capacity(n.to_u64())
+    for t in level.ft {
+        let pos = xb_math.BlockPos.new(t.x, t.y, t.z)
+        if pos.chunk_pos().pack_long() != key { continue }
+        let kind = xb_fluids.fluid_kind_from_name(t.name)
+        if kind == .Empty { continue }
+        let delay = std.num.clamp(t.trigger - now, -2147483648i64, 2147483647i64)
+        out.push(LiveFluidTick { pos, kind, delay: delay.to_i32(), priority: t.priority })
+    }
+    out
+}
+
+// Each position may have one scheduled update per fluid kind. Index a
+// batch in linear time, including existing updates from intervening edits.
+pub fn live_restore_fluid_ticks(mut level: ObuLevel, ticks: [LiveFluidTick]) {
+    if ticks.is_empty() { return }
+    let water = Set.new<i64>()
+    let lava = Set.new<i64>()
+    for t in level.ft {
+        let key = xb_math.BlockPos.new(t.x, t.y, t.z).pack_long()
+        if t.name == "minecraft:water" { let _ = water.insert(key) }
+        if t.name == "minecraft:lava" { let _ = lava.insert(key) }
+    }
+    for row in ticks {
+        if row.kind == .Empty || row.priority < -3 || row.priority > 3 { continue }
+        let p = row.pos
+        let fresh = if row.kind == .Water { water.insert(p.pack_long()) } else { lava.insert(p.pack_long()) }
+        if !fresh { continue }
+        let name = if row.kind == .Water { "minecraft:water" } else { "minecraft:lava" }
+        level.next_order += 1
+        track_scheduled_tick(mut level.fluid_counts, p)
+        level.ft.push(ObuPendingTick {
+            x: p.x, y: p.y, z: p.z, name, trigger: level.time + row.delay.to_i64(),
+            priority: row.priority, order: level.next_order,
+        })
+    }
+}

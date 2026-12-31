@@ -1,0 +1,224 @@
+/// Strongholds grow from a descending stair. Each plan owns all of its
+/// mutable state, including the piece quotas and the pending branch list.
+namespace xb_worldgen
+
+priv const SH_HALL: u64 = 0
+priv const SH_PRISON: u64 = 1
+priv const SH_LEFT: u64 = 2
+priv const SH_RIGHT: u64 = 3
+priv const SH_ROOM: u64 = 4
+priv const SH_FLIGHT: u64 = 5
+priv const SH_SPIRAL: u64 = 6
+priv const SH_CROSS: u64 = 7
+priv const SH_CHEST: u64 = 8
+priv const SH_LIBRARY: u64 = 9
+priv const SH_PORTAL: u64 = 10
+priv const SH_FILL: u64 = 11
+priv const SH_START: u64 = 12
+
+priv const SH_WEIGHT: [i32; 11] = [40,5,20,20,10,5,5,5,5,10,20]
+priv const SH_LIMIT: [i32; 11] = [0,5,0,0,6,5,5,4,4,2,1]
+priv const SH_WIDTH: [i32; 11] = [5,9,5,5,11,5,5,10,5,14,11]
+priv const SH_HEIGHT: [i32; 11] = [5,5,5,5,7,11,11,9,5,11,8]
+priv const SH_LENGTH: [i32; 11] = [7,11,5,5,11,8,5,11,7,15,16]
+priv const SH_DX: [i32; 11] = [-1,-1,-1,-1,-4,-1,-1,-4,-1,-4,-4]
+priv const SH_DY: [i32; 11] = [-1,-1,-1,-1,-1,-7,-7,-3,-1,-1,-1]
+
+@derive(Copy)
+priv struct StrongholdPiece {
+    kind: u64,
+    box: BoundingBox,
+    dir: Direction,
+    depth: i32,
+    door: i32 = 0,
+    flags: i32 = 0,
+}
+
+priv struct StrongholdPlan {
+    pos: xb_math.ChunkPos,
+    bounds: BoundingBox,
+    parts: Vec<StrongholdPiece>,
+}
+
+priv struct StrongholdBuilder {
+    plan: StrongholdPlan,
+    open: Vec<u64> = [],
+    previous: u64 = std.u64.MAX,
+    counts: [i32; 11] = [0; 11],
+}
+
+priv fn sh_collision(parts: [StrongholdPiece], box: BoundingBox) -> Option<BoundingBox> {
+    for p in parts {
+        if p.box.intersects(box) { return .Some(p.box) }
+    }
+    .None
+}
+
+priv fn sh_try(
+    parts: [StrongholdPiece], mut rng: xb_rng.WorldgenRandom, kind: u64, depth: i32,
+    x: i32, y: i32, z: i32, dir: Direction,
+) -> Option<StrongholdPiece> {
+    let box = BoundingBox.orient_box(x,y,z,SH_DX[kind],SH_DY[kind],0,
+        SH_WIDTH[kind],SH_HEIGHT[kind],SH_LENGTH[kind],dir)
+    if box.min_y <= 10 { return .None }
+    if sh_collision(parts, box).is_some() {
+        if kind != SH_LIBRARY { return .None }
+        box.max_y = box.min_y + 5
+        if sh_collision(parts, box).is_some() { return .None }
+    }
+    let p = StrongholdPiece { kind, box, dir, depth }
+    if kind != SH_PORTAL { p.door = std.num.max(0, rng.next_int_bounded(5)-1) }
+    if kind == SH_HALL {
+        if rng.next_int_bounded(2) == 0 { p.flags |= 1 }
+        if rng.next_int_bounded(2) == 0 { p.flags |= 2 }
+    } else if kind == SH_ROOM {
+        p.flags = rng.next_int_bounded(5)
+    } else if kind == SH_CROSS {
+        if rng.next_bool() { p.flags |= 1 }
+        if rng.next_bool() { p.flags |= 2 }
+        if rng.next_bool() { p.flags |= 4 }
+        if rng.next_int_bounded(3) > 0 { p.flags |= 8 }
+    } else if kind == SH_LIBRARY && box.max_y-box.min_y > 5 {
+        p.flags = 1
+    }
+    .Some(p)
+}
+
+priv fn sh_pick(
+    mut s: StrongholdBuilder, mut rng: xb_rng.WorldgenRandom, depth: i32,
+    x: i32, y: i32, z: i32, dir: Direction,
+) -> Option<StrongholdPiece> {
+    let total = 0i32
+    let available = false
+    for i in 0..11u64 {
+        if SH_LIMIT[i] > 0 {
+            if s.counts[i] >= SH_LIMIT[i] { continue }
+            available = true
+        }
+        total += SH_WEIGHT[i]
+    }
+    if !available { return .None }
+    // The first crossing is outside both the quota and repeat rules.
+    if depth == 1 {
+        let imposed = sh_try(s.plan.parts.view_of(),mut rng,SH_CROSS,depth,x,y,z,dir)
+        if imposed.is_some() { return imposed }
+    }
+    for _ in 0..5 {
+        let ticket = rng.next_int_bounded(total)
+        for k in 0..11u64 {
+            if SH_LIMIT[k] > 0 && s.counts[k] >= SH_LIMIT[k] { continue }
+            ticket -= SH_WEIGHT[k]
+            if ticket >= 0 { continue }
+            if k == s.previous || (k == SH_LIBRARY && depth <= 4) || (k == SH_PORTAL && depth <= 5) { break }
+            // A collision falls through to the next eligible room before
+            // another ticket is drawn.
+            let hit = sh_try(s.plan.parts.view_of(),mut rng,k,depth,x,y,z,dir)
+            if hit.is_some() {
+                s.counts[k] += 1
+                s.previous = k
+                return hit
+            }
+        }
+    }
+
+    // Join an existing corridor at the same floor if a short cap fits.
+    let probe = BoundingBox.orient_box(x,y,z,-1,-1,0,5,5,4,dir)
+    let .Some(wall) = sh_collision(s.plan.parts.view_of(),probe) else { return .None }
+    if wall.min_y != probe.min_y || probe.min_y <= 1 { return .None }
+    for n in [2i32,1i32] {
+        if wall.intersects(BoundingBox.orient_box(x,y,z,-1,-1,0,5,5,n,dir)) { continue }
+        let box = BoundingBox.orient_box(x,y,z,-1,-1,0,5,5,n+1,dir)
+        return .Some(StrongholdPiece { kind: SH_FILL, box, dir, depth, flags: n+1 })
+    }
+    .None
+}
+
+// side == 0 uses the far door. Side door offsets run along the
+// world-aligned wall of the parent, even for a reversed corridor.
+priv fn sh_branch(
+    mut s: StrongholdBuilder, mut rng: xb_rng.WorldgenRandom, parent: StrongholdPiece,
+    side: i32, across: i32, rise: i32,
+) {
+    if parent.depth > 50 { return }
+    let b = parent.box
+    let d = parent.dir
+    let ns = d == .North || d == .South
+    let x = b.min_x + across
+    let z = b.min_z + across
+    if side == 0 {
+        if ns { z = if d == .North { b.min_z-1 } else { b.max_z+1 } }
+        else { x = if d == .West { b.min_x-1 } else { b.max_x+1 } }
+    } else if ns {
+        x = if side < 0 { b.min_x-1 } else { b.max_x+1 }
+        d = if side < 0 { .West } else { .East }
+    } else {
+        z = if side < 0 { b.min_z-1 } else { b.max_z+1 }
+        d = if side < 0 { .North } else { .South }
+    }
+    let root = s.plan.parts[0].box
+    if (x-root.min_x).abs() > 112 || (z-root.min_z).abs() > 112 { return }
+    if sh_pick(mut s,mut rng,parent.depth+1,x,b.min_y+rise,z,d) is .Some(part) {
+        s.open.push(s.plan.parts.len())
+        s.plan.bounds = s.plan.bounds.encapsulate(part.box)
+        s.plan.parts.push(part)
+    }
+}
+
+priv fn sh_expand(mut s: StrongholdBuilder, mut rng: xb_rng.WorldgenRandom, p: StrongholdPiece) {
+    let k = p.kind
+    if k == SH_FILL || k == SH_PORTAL || k == SH_LIBRARY { return }
+    if k == SH_LEFT || k == SH_RIGHT {
+        let left = (k == SH_LEFT) == (p.dir == .North || p.dir == .East)
+        sh_branch(mut s,mut rng,p, if left { -1 } else { 1 }, 1,1)
+        return
+    }
+    if k == SH_CROSS {
+        let reverse = p.dir == .West || p.dir == .North
+        let base = if reverse { 5i32 } else { 3i32 }
+        sh_branch(mut s,mut rng,p,0,5,1)
+        if (p.flags & 1) != 0 { sh_branch(mut s,mut rng,p,-1,1,base) }
+        if (p.flags & 2) != 0 { sh_branch(mut s,mut rng,p,-1,7,8-base) }
+        if (p.flags & 4) != 0 { sh_branch(mut s,mut rng,p,1,1,base) }
+        if (p.flags & 8) != 0 { sh_branch(mut s,mut rng,p,1,7,8-base) }
+    } else if k == SH_ROOM {
+        sh_branch(mut s,mut rng,p,0,4,1)
+        sh_branch(mut s,mut rng,p,-1,4,1)
+        sh_branch(mut s,mut rng,p,1,4,1)
+    } else {
+        sh_branch(mut s,mut rng,p,0,1,1)
+        if k == SH_HALL {
+            if (p.flags & 1) != 0 { sh_branch(mut s,mut rng,p,-1,2,1) }
+            if (p.flags & 2) != 0 { sh_branch(mut s,mut rng,p,1,2,1) }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn stronghold_plan(seed: i64, pos: xb_math.ChunkPos, min_y: i32, sea: i32) -> StrongholdPlan {
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
+    let x = pos.x*16+2
+    let z = pos.z*16+2
+    let dirs = [Direction.North,Direction.East,Direction.South,Direction.West]
+    loop (attempt: i64 = 0) {
+        rng.set_large_feature_seed(seed+attempt,pos.x,pos.z)
+        let dir = dirs[rng.next_int_bounded(4).to_u64()]
+        let box = BoundingBox.new(x,64,z,x+4,74,z+4)
+        let root = StrongholdPiece { kind: SH_START, dir, box, depth: 0 }
+        let s = StrongholdBuilder { plan: StrongholdPlan { pos, bounds: box, parts: [root] } }
+        sh_expand(mut s,mut rng,root)
+        while !s.open.is_empty() {
+            let slot = rng.next_int_bounded(s.open.len().to_i32()).to_u64()
+            let i = try { s.open.remove(slot)? } catch { std.NotFound { .. } => break }
+            let child = s.plan.parts[i]
+            sh_expand(mut s,mut rng,child)
+        }
+        if s.counts[SH_PORTAL] == 0 { continue(attempt+1) }
+        let b = s.plan.bounds
+        let top = min_y + b.max_y - b.min_y + 2
+        if top < sea-10 { top += rng.next_int_bounded(sea-10-top) }
+        let dy = top-b.max_y
+        s.plan.bounds = b.moved(0,dy,0)
+        for part in mut s.plan.parts { part.box = part.box.moved(0,dy,0) }
+        return move s.plan
+    }
+}

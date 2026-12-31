@@ -1,0 +1,134 @@
+/// Brief memory of actual damage independent of the red hurt animation.
+/// Only a hurt animal or villager needs a record. No player search is
+/// necessary, even if the attacker is in Creative or has moved away.
+namespace xb_mobs
+
+@derive(Copy)
+priv struct PanicRun {
+    dx: f64,
+    dz: f64,
+    elapsed: u8,
+    retry: u8,
+    following: bool,
+}
+
+pub fn MobWorld.is_panicking(mobs: MobWorld, id: u32) -> bool {
+    !mobs.panic_runs.is_empty() && mobs.panic_runs.contains(id)
+}
+
+priv fn panic_speed(kind: MobKind) -> f64 {
+    match kind {
+        .Cow | .Mooshroom | .Pig | .Sheep | .Goat | .Sniffer => 1.25,
+        .Chicken | .Cat | .Ocelot => 1.4,
+        .Horse | .Donkey | .Mule | .Camel => 1.2,
+        // Travel accelerates with speed squared. A hopping rabbit cannot
+        // sustain its airborne burst speed for an entire ground path.
+        .Rabbit => 1.45,
+        .Fox => 2.2,
+        .Villager | .WanderingTrader => 0.8,
+        _ => 0.0,
+    }
+}
+
+priv fn start_panic(mut mobs: MobWorld, id: u32, kind: MobKind, cause: xb_combat.DamageKind, dx: f64, dz: f64) {
+    if panic_speed(kind) <= 0.0 || mobs.rider_of.contains(id) { return }
+    // Java 26.4.1 panic_causes includes panic_environmental_causes and is_player_attack.
+    let triggers = match cause {
+        .PlayerAttack | .Spear | .MaceSmash | .Arrow | .DragonBreath | .Explosion | .Fireball
+        | .Fireworks | .IndirectMagic | .Magic | .MobAttack | .MobProjectile | .PlayerExplosion
+        | .SonicBoom | .Sting | .Thrown | .Trident | .UnattributedFireball | .WindCharge
+        | .Wither | .WitherSkull | .Cactus | .Freeze | .HotFloor | .SulfurCubeHot
+        | .Fire | .Lava | .LightningBolt | .OnFire => true,
+        _ => false,
+    }
+    if !triggers { return }
+    let _ = mobs.paths.remove(id)
+    let _ = mobs.escape_until.remove(id)
+    let _ = mobs.stroll_targets.remove(id)
+    let _ = mobs.move_intents.remove(id)
+    if mobs.row_of(id) is .Some(row) {
+        let v = mobs.hot.view_of_mut()
+        v.love_ticks[row] = 0
+    }
+    let _ = mobs.courtships.remove(id)
+    mobs.panic_runs.insert(id, PanicRun { dx, dz, elapsed: 0, retry: 0, following: false })
+}
+
+priv fn stop_panic(mut mobs: MobWorld, id: u32) {
+    if mobs.panic_runs.remove(id).is_some() {
+        let _ = mobs.paths.remove(id)
+        let _ = mobs.move_intents.remove(id)
+    }
+}
+
+/// A new route may start during the 40 ticks of damage memory. Let the
+/// current leg finish, but put an upper bound on a route blocked by a mob.
+/// Reuse the ordinary navigator for body clearance, steps and hazards.
+priv fn run_from_hit(
+    mut mobs: MobWorld, world: xb_world_core.WorldMap, nodes: xb_ai.PathNodeTable,
+    id: u32, kind: MobKind, x: f64, y: f64, z: f64, tick: u64, effect: f64, mut budget: u8,
+) -> bool {
+    let .Some(run) = mobs.panic_runs.lookup(id) else { return false }
+    if run.elapsed >= 80 || mobs.rider_of.contains(id) {
+        stop_panic(mut mobs, id)
+        return false
+    }
+    run.elapsed += 1
+    let speed = mob_move_speed(mobs,id,kind) * effect * panic_speed(kind)
+    let width = mob_spec(kind).width
+    if run.following {
+        if follow_path(mut mobs,world,nodes,id,x,y,z,width) is .Some((tx,ty,tz)) {
+            mobs.panic_runs.insert(id,run)
+            mob_walk_to(mut mobs,id,tx,ty,tz,speed)
+            return true
+        }
+        run.following = false
+        // Only the first leg is biased by the impact. Later destinations
+        // can turn back across the previous path as in Java.
+        run.dx = 0.0
+        run.dz = 0.0
+        let _ = mobs.paths.remove(id)
+    }
+    if run.elapsed > 40 {
+        stop_panic(mut mobs,id)
+        return false
+    }
+    // Knockback can move an animal past the first waypoint before it
+    // lands. Do not route it back to its old position.
+    if run.elapsed <= 9 && mobs.row_of(id) is .Some(row) && !mobs.hot.view_of().on_ground[row] {
+        mobs.panic_runs.insert(id,run)
+        return true
+    }
+    if run.retry > 0 || budget == 0 {
+        if run.retry > 0 { run.retry -= 1 }
+        mobs.panic_runs.insert(id,run)
+        return true
+    }
+    // Prefer the side opposite the blow, with alternate bearings if
+    // the first choice is obstructed. Do not chase a bystander.
+    let jitter = (mob_roll(id,tick,101).to_f64()-50.0) * 0.015
+    let bearing = if run.dx*run.dx + run.dz*run.dz > 0.001 {
+        xb_ai.atan2(run.dz,run.dx)
+    } else { mob_roll(id,tick,628).to_f64()*0.01 }
+    let distance = if kind == .Villager { 8.0 } else { 4.0 + mob_roll(id,tick+1,3).to_f64() }
+    let turn = if mob_roll(id,tick+2,2) == 0 { 1.0 } else { -1.0 }
+    for offset in [jitter,turn*1.35,-turn*1.35] {
+        if budget == 0 { break }
+        let angle = bearing + offset
+        let gx = x + angle.cos()*distance
+        let gz = z + angle.sin()*distance
+        let cell = xb_math.BlockPos.new(xb_math.floor_f64(gx), xb_math.floor_f64(y+0.5), xb_math.floor_f64(gz))
+        if !world.contains_chunk(cell.chunk_pos()) { continue }
+        budget -= 1
+        compute_and_store_path(mut mobs,world,nodes,id,x,y,z,gx,cell.y.to_f64(),gz,kind)
+        if follow_path(mut mobs,world,nodes,id,x,y,z,width) is .Some((tx,ty,tz)) {
+            run.following = true
+            mobs.panic_runs.insert(id,run)
+            mob_walk_to(mut mobs,id,tx,ty,tz,speed)
+            return true
+        }
+    }
+    run.retry = 3
+    mobs.panic_runs.insert(id,run)
+    true
+}

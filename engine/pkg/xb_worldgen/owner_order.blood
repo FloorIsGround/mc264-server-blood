@@ -1,0 +1,166 @@
+/// A request becomes visible to neighboring decorators when the server
+/// submits the full chunk. Each 3x3 feature region sees all earlier
+/// overlapping edits. Worker completion order never assigns priority.
+namespace xb_worldgen
+
+priv const STREAM_LIMIT: u64 = 512
+priv const PREPARE_ONLY: u64 = 9
+
+/// Streaming workers share a request sequence. The stateless column API
+/// remains available for independent random-access generation.
+pub fn TerrainMemo.streaming() -> TerrainMemo {
+    let memo = TerrainMemo.new()
+    memo.stream = true
+    memo
+}
+
+priv fn retire_visits(mut m: TerrainMemo) {
+    // Every pending column uses owners at distance one. Those owners
+    // read earlier footprints extending another two columns. Never
+    // retire an input while a worker can still be waiting on it.
+    let budget = m.feature_keys.len()
+    while m.visits.len() > STREAM_LIMIT && budget > 0 {
+        budget -= 1
+        let .Some(key) = m.feature_keys.pop_front() else { break }
+        let q = xb_math.ChunkPos.unpack_long(key)
+        let needed = false
+        for p in m.active {
+            if (p.x-q.x).abs() <= 3 && (p.z-q.z).abs() <= 3 { needed = true; break }
+        }
+        if needed { m.feature_keys.push_back(key) }
+        else {
+            let _ = m.features.remove(key)
+            let _ = m.visits.remove(key)
+            let _ = m.peaceful_owners.remove(key)
+        }
+    }
+}
+
+pub fn TerrainMemo.admit(mut m: TerrainMemo, pos: xb_math.ChunkPos) {
+    if !m.stream || m.active.contains(pos) { return }
+    m.active.push(pos)
+    for s in WAVE_SLOTS {
+        let key = xb_math.ChunkPos.new(pos.x+(s%3).to_i32()-1,pos.z+(s/3).to_i32()-1).pack_long()
+        if m.visits.contains(key) { continue }
+        m.serial += 1
+        // Difficulty belongs to the first request for an owner. Changing it
+        // while other chunks are in flight must not depend on worker timing.
+        if m.peaceful { let _ = m.peaceful_owners.insert(key) }
+        m.visits.insert(key,m.serial)
+        m.feature_keys.push_back(key)
+    }
+    retire_visits(mut m)
+}
+
+priv fn finish_visit(mut m: TerrainMemo, cx:i32, cz:i32) {
+    for i in 0..m.active.len() {
+        if m.active[i].x == cx && m.active[i].z == cz {
+            let _ = try { m.active.swap_remove(i)? } catch { std.NotFound { .. } => { return } }
+            break
+        }
+    }
+    if m.visits.len() > STREAM_LIMIT { retire_visits(mut m) }
+}
+
+priv fn collect_earlier(
+    cache: view std.sync.Mutex<TerrainMemo>, key:i64, dx:i32, dz:i32,
+    mut out: Vec<(u64, Vec<FeatureWrite>)>, mut cages: Vec<xb_math.BlockPos>,
+) -> bool {
+    cache.with { mut m =>
+        let .Some(rec) = m.features.get_view(key) else { return false }
+        // A corridor can extend through three columns. The cage belongs
+        // to the first eligible visit, even across the far footprint.
+        for marker in rec.markers {
+            if marker is .Spawner(pos) { cages.push(pos) }
+        }
+        for s in 0..9u64 {
+            if rec.slots[s].is_empty() { continue }
+            let x = dx+(s%3).to_i32()
+            let z = dz+(s/3).to_i32()
+            if x>=0 && x<3 && z>=0 && z<3 {
+                out.push(((z*3+x).to_u64(),rec.slots[s].clone()))
+            }
+        }
+        true
+    }
+}
+
+priv fn owner_inputs(
+    data: VanillaPipelineData, seed:i64, dim:DimensionKind, mut scratch: VanillaChunkScratch,
+    cache: view std.sync.Mutex<TerrainMemo>, cx:i32, cz:i32,
+    sharing: Option<view TerrainSharing>, mut cages: Vec<xb_math.BlockPos>,
+) -> Vec<(u64,Vec<FeatureWrite>)> {
+    let result: Vec<(u64,Vec<FeatureWrite>)> = []
+    // Read dependencies in their assigned order. A recursive request
+    // always has a smaller ticket and cannot wait back on its caller.
+    let sources = cache.with { mut m => earlier_visits(m,cx,cz) }
+    for (x,z) in sources {
+        let key = xb_math.ChunkPos.new(x,z).pack_long()
+        while !collect_earlier(cache,key,x-cx,z-cz,mut result,mut cages) {
+            let markers: Vec<MineMarker> = []
+            let rooms: Vec<DungeonMarker> = []
+            let mobs: Vec<BastionMob> = []
+            let _ = changes_for_worker(data,seed,dim,mut scratch,cache,x,z,PREPARE_ONLY,sharing,.None,
+                mut markers,mut rooms,mut mobs)
+        }
+    }
+    result
+}
+
+priv fn visit_slots(mut m: TerrainMemo, cx:i32, cz:i32) -> [u64;9] {
+    m.admit(xb_math.ChunkPos.new(cx,cz))
+    let rank: [u64;9] = [0;9]
+    let slots: [u64;9] = [0;9]
+    for i in 0..9u64 {
+        let s = WAVE_SLOTS[i]
+        let key = xb_math.ChunkPos.new(cx+(s%3).to_i32()-1,cz+(s/3).to_i32()-1).pack_long()
+        let k = m.visits.get_cloned(key) ?? std.u64.MAX
+        let j=i
+        while j>0 && rank[j-1]>k {
+            slots[j]=slots[j-1]
+            rank[j]=rank[j-1]
+            j-=1
+        }
+        slots[j]=s
+        rank[j]=k
+    }
+    slots
+}
+
+priv fn earlier_visits(m: TerrainMemo, cx:i32, cz:i32) -> Vec<(i32,i32)> {
+    let found: Vec<(i32,i32)> = []
+    let .Some(me) = m.visits.get_cloned(xb_math.ChunkPos.new(cx,cz).pack_long()) else { return found }
+    let rank: [u64;24] = [0;24]
+    for x in (cx-2)..=(cx+2) {
+        for z in (cz-2)..=(cz+2) {
+            let .Some(other) = m.visits.get_cloned(xb_math.ChunkPos.new(x,z).pack_long()) else { continue }
+            if other>=me { continue }
+            let j=found.len()
+            found.push((x,z))
+            while j>0 && rank[j-1]>other {
+                rank[j]=rank[j-1]
+                found[j]=found[j-1]
+                j-=1
+            }
+            found[j]=(x,z)
+            rank[j]=other
+        }
+    }
+    found
+}
+
+priv fn project_inputs(mut r: Region3x3, inputs: [(u64,Vec<FeatureWrite>)], tags:BlockTagTable) {
+    for (slot,rows) in inputs {
+        for row in rows {
+            let i = (row.local & (OPEN_SPRING_WRITE-1)).to_u64()
+            let old = r.chunks[slot].sections[i>>12].blocks.get_at(i&4095)
+            let host = if (row.local & ORE_TAG_WRITE) == 0 { old == row.previous }
+                else if (row.local & ORE_EXTRA_HOST) != 0 {
+                    old == row.previous>>16 || tags.contains_id(row.previous&65535,old)
+                } else { tags.contains_id(row.previous,old) }
+            if host {
+                let _ = r.chunks[slot].sections[i>>12].set_block(i&15,(i>>8)&15,(i>>4)&15,row.state)
+            }
+        }
+    }
+}

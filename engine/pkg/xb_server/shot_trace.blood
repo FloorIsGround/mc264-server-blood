@@ -1,0 +1,118 @@
+namespace xb_server
+
+// A supporting face and a collision box answer different questions. A
+// chorus flower has full collision and no sturdy face. A bottom slab, pot
+// rim or open trapdoor can fill only part of the traversed cell.
+priv fn shot_box(
+    start: xb_math.Vec3, delta: xb_math.Vec3, box: xb_data.BlockBox,
+) -> Option<(f64, xb_math.Direction)> {
+    let .Some(x) = s8_segment_axis(start.x, delta.x, box.min_x, box.max_x, -std.f64.INFINITY, 1.0) else { return .None }
+    let .Some(y) = s8_segment_axis(start.y, delta.y, box.min_y, box.max_y, -std.f64.INFINITY, 1.0) else { return .None }
+    let .Some(z) = s8_segment_axis(start.z, delta.z, box.min_z, box.max_z, -std.f64.INFINITY, 1.0) else { return .None }
+    let entry = x.0.max(y.0).max(z.0)
+    let exit = x.1.min(y.1).min(z.1)
+    if exit <= 0.0 || entry > exit { return .None }
+    let face = if entry == x.0 {
+        if delta.x > 0.0 { xb_math.Direction.West } else { xb_math.Direction.East }
+    } else if entry == y.0 {
+        if delta.y > 0.0 { xb_math.Direction.Down } else { xb_math.Direction.Up }
+    } else {
+        if delta.z > 0.0 { xb_math.Direction.North } else { xb_math.Direction.South }
+    }
+    .Some((entry.max(0.0), face))
+}
+
+priv fn first_shape_contact(
+    start: xb_math.Vec3, delta: xb_math.Vec3, boxes: [xb_data.BlockBox],
+) -> Option<(f64, xb_math.Direction)> {
+    if boxes.len() == 1 { return shot_box(start, delta, boxes[0]) }
+    let earliest = 2.0f64
+    let hit: Option<(f64, xb_math.Direction)> = .None
+    for i in 0..boxes.len() {
+        if shot_box(start, delta, boxes[i]) is .Some(pair) && pair.0 < earliest {
+            hit = .Some(pair)
+            earliest = pair.0
+        }
+    }
+    hit
+}
+
+priv fn shot_cell(
+    srv: ServerState, cell: xb_math.BlockPos, state: u32, start: xb_math.Vec3, delta: xb_math.Vec3,
+) -> Option<(f64, xb_math.Direction)> {
+    let x = start.x - cell.x.to_f64()
+    let y = start.y - cell.y.to_f64()
+    let z = start.z - cell.z.to_f64()
+    if srv.block_registry is .Some(reg) {
+        let boxes = reg.collision_boxes(state)
+        if boxes.is_empty() { return .None }
+        let (offset_x, offset_z) = reg.shape_offset_delta(state, cell.x, cell.z)
+        return first_shape_contact(xb_math.Vec3.new(x - offset_x, y, z - offset_z), delta, boxes)
+    }
+    if !s8_state_is_solid(srv, state) { return .None }
+    shot_box(xb_math.Vec3.new(x, y, z), delta, xb_data.BlockBox {
+        min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 1.0, max_y: 1.0, max_z: 1.0,
+    })
+}
+
+priv fn shot_step(origin: f64, cell: i32, motion: f64) -> (i32, f64, f64) {
+    if motion == 0.0 { return (0, std.f64.INFINITY, std.f64.INFINITY) }
+    let interval = 1.0 / motion.abs()
+    let offset = origin - cell.to_f64()
+    if motion > 0.0 { (1, (1.0 - offset) * interval, interval) }
+    else { (-1, offset * interval, interval) }
+}
+
+// Visit cells in order of entry. Return the cell together with the exact
+// impact point so a sloping ray near an edge cannot hit the neighbor.
+priv fn trace_projectile(
+    srv: ServerState, x: f64, y: f64, z: f64, dx: f64, dy: f64, dz: f64,
+) -> Option<(f64, f64, f64, xb_math.Direction, xb_math.BlockPos)> {
+    if dx == 0.0 && dy == 0.0 && dz == 0.0 { return .None }
+    let start = xb_math.Vec3.new(x, y, z)
+    let delta = xb_math.Vec3.new(dx, dy, dz)
+    let cell = xb_math.BlockPos.new(floor_to_i32(x), floor_to_i32(y), floor_to_i32(z))
+    let (sx, tx, step_x) = shot_step(x, cell.x, dx)
+    let (sy, ty, step_y) = shot_step(y, cell.y, dy)
+    let (sz, tz, step_z) = shot_step(z, cell.z, dz)
+    for _ in 0..256u64 {
+        let state = s8_phys_block(srv, cell)
+        if state != 0u32 && shot_cell(srv, cell, state, start, delta) is .Some((at, face)) {
+            return .Some((x + at * dx, y + at * dy, z + at * dz, face, cell))
+        }
+        if tx.min(ty).min(tz) > 1.0 { break }
+        if tx < ty && tx < tz {
+            cell.x += sx
+            tx += step_x
+        } else if ty < tz {
+            cell.y += sy
+            ty += step_y
+        } else {
+            cell.z += sz
+            tz += step_z
+        }
+    }
+    .None
+}
+
+priv fn s8_ray_clip(
+    srv: ServerState, x: f64, y: f64, z: f64, dx: f64, dy: f64, dz: f64,
+) -> Option<(f64, f64, f64, xb_math.Direction)> {
+    let .Some((hx, hy, hz, face, _)) = trace_projectile(srv, x, y, z, dx, dy, dz) else { return .None }
+    .Some((hx, hy, hz, face))
+}
+
+test "779 shot crosses only occupied parts of a shape and picks the first box" {
+    let low = xb_data.BlockBox { min_x: 0.0, min_y: 0.0, min_z: 0.0, max_x: 1.0, max_y: 0.5, max_z: 1.0 }
+    let last = xb_data.BlockBox { min_x: 0.0, min_y: 0.0, min_z: 0.75, max_x: 1.0, max_y: 1.0, max_z: 1.0 }
+    let dir = xb_math.Vec3.new(0.0, 0.0, 2.0)
+    let top = xb_math.Vec3.new(0.5, 0.625, -0.5)
+    let bottom = xb_math.Vec3.new(0.5, 0.125, -0.5)
+    assert shot_box(top, dir, low).is_none()
+    assert first_shape_contact(top, dir, [last, low]) == .Some((0.625, xb_math.Direction.North))
+    assert first_shape_contact(bottom, dir, [last, low]) == .Some((0.25, xb_math.Direction.North))
+    assert shot_box(xb_math.Vec3.new(0.5, 0.25, 1.0), dir, last).is_none()
+    assert shot_box(xb_math.Vec3.new(0.5, 0.75, 0.5), xb_math.Vec3.new(0.0, -1.0, 0.0), low)
+        == .Some((0.25, xb_math.Direction.Up))
+    assert shot_step(-0.75, -1, -2.0) == (-1, 0.125, 0.5)
+}

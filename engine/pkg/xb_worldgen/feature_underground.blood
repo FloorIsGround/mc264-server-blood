@@ -1,0 +1,1392 @@
+/// Underground, Nether, End, and top-layer freezing features for MC 26.4.1
+/// Vanilla decoration: ores, scattered ores, disks, lakes, springs, geodes,
+/// speleothems, sculk, fossils, monster rooms, vegetation patches, multiface
+/// growth, glowstone, basalt, deltas, replace blobs, nether vines/fungi,
+/// End spikes/islands/gateways/platform/podium/chorus, and freeze_top_layer.
+/// Pure package (`caps: []`).
+namespace xb_worldgen
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+priv fn ft_ug_set_if_replaceable(mut r: Region3x3, x: i32, y: i32, z: i32, state: u32) -> bool {
+    let cur = r.get_block(x, y, z)
+    if r.is_replaceable_state(cur) && !r.is_cannot_replace_state(cur) {
+        r.set_block(x, y, z, state)
+    } else {
+        false
+    }
+}
+
+priv fn ft_ug_adjacent_to_air(r: Region3x3, x: i32, y: i32, z: i32) -> bool {
+    r.is_air(x + 1, y, z)
+        || r.is_air(x - 1, y, z)
+        || r.is_air(x, y + 1, z)
+        || r.is_air(x, y - 1, z)
+        || r.is_air(x, y, z + 1)
+        || r.is_air(x, y, z - 1)
+}
+
+// ---------------------------------------------------------------------------
+// Ore & Scattered Ore (exact Vanilla sinusoidal capsule + air exposure)
+// ---------------------------------------------------------------------------
+
+priv fn ft_ug_try_place_ore_at(
+    mut r: Region3x3,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    config: OreConfigDef,
+    rule_arena: RuleTestArena,
+    tags: BlockTagTable,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    if !r.is_in_bounds(wx, wy, wz) {
+        return false
+    }
+    ft_ug_try_place_ore_in_bounds(mut r, wx, wy, wz, config, rule_arena, tags, mut rng)
+}
+
+// A neighboring tuff vein can change the matching host rule without
+// changing the ore output. Preserve that equivalence only when the
+// ordered predicates select the same state at this height, with no
+// extra random draws. Stochastic rules keep strict replay semantics.
+priv fn same_tuff_output(
+    config: OreConfigDef, rules: RuleTestArena, tags: BlockTagTable,
+    y: i32, tuff: u32, state: u32, rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let probe = rng
+    for other in config.targets {
+        let hit = rules.test(other.rule_test_idx, tuff, y, tags, mut probe)
+        if probe.count != rng.count { return false }
+        if hit { return other.state_id == state }
+    }
+    false
+}
+
+priv fn ft_ug_try_place_ore_in_bounds(
+    mut r: Region3x3,
+    wx: i32,
+    wy: i32,
+    wz: i32,
+    config: OreConfigDef,
+    rule_arena: RuleTestArena,
+    tags: BlockTagTable,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let cur = r.get_block(wx, wy, wz)
+    if r.is_cannot_replace_state(cur) {
+        return false
+    }
+    for ti in 0..config.targets.len() {
+        let tgt = config.targets[ti]
+        if rule_arena.test(tgt.rule_test_idx, cur, wy, tags, mut rng) {
+            // The exposure test itself is sampled. A buried target still
+            // advances the stream at probabilities strictly between 0 and 1.
+            let chance = config.discard_chance_on_air_exposure
+            if chance > 0.0f32 && (chance >= 1.0f32 || rng.next_float() < chance) &&
+               ft_ug_adjacent_to_air(r, wx, wy, wz) { return false }
+            let changed = r.set_block(wx, wy, wz, tgt.state_id)
+            // A neighboring origin may change stone to granite or another
+            // eligible host before replay. Remember the selected target
+            // tag, preserving the specific output and all shape/RNG draws.
+            if changed && !r.journal.is_empty() &&
+               rule_arena.nodes[tgt.rule_test_idx.to_u64()] is .TagMatch(tag) {
+                let slot = r.chunk_slot(wx, wz).to_u64()
+                let last = r.journal[slot].len() - 1
+                r.journal[slot][last].local |= ORE_TAG_WRITE
+                r.journal[slot][last].previous = tag
+                let tuff = r.resolver.tuff
+                if config.targets.len() > 1 && cur != tuff && tag <= 0xffff && tuff <= 0xffff &&
+                    same_tuff_output(config, rule_arena, tags, wy, tuff, tgt.state_id, rng) {
+                    r.journal[slot][last].local |= ORE_EXTRA_HOST
+                    r.journal[slot][last].previous |= tuff << 16
+                }
+            }
+            // A matched host is a success even when its replacement
+            // has the same state. A sequence relies on this result to
+            // choose the next vein. Do not journal an unchanged host.
+            return true
+        }
+    }
+    false
+}
+
+// A rejected attempt consumes the orientation and two endpoint draws,
+// but none of the per-sphere radii. One occupied column anywhere in the
+// horizontal envelope can admit the vein, including in adjacent chunks.
+priv fn ft_ug_ore_reaches_floor(
+    mut r: Region3x3, origin: xb_math.BlockPos, half: i32, low: i32,
+) -> bool {
+    if low <= r.min_y { return true }
+    if low > r.max_y { return false }
+    let base_x = (r.center_cx - 1) * 16
+    let base_z = (r.center_cz - 1) * 16
+    let x0 = std.num.max(base_x, origin.x - half)
+    let x1 = std.num.min(base_x + 48, origin.x + half)
+    let z0 = std.num.max(base_z, origin.z - half)
+    let z1 = std.num.min(base_z + 48, origin.z + half)
+    let required = (low - r.min_y + 1).to_u16()
+    for wz in z0..z1 {
+        let row = (wz - base_z).to_u64() * 48
+        for wx in x0..x1 {
+            let key = row + (wx - base_x).to_u64()
+            if r.ore_floor[key] == 0 {
+                let y = r.get_heightmap(.OceanFloorWg, wx, wz)
+                r.ore_floor[key] = (y - r.min_y + 1).to_u16()
+            }
+            if r.ore_floor[key] >= required { return true }
+        }
+    }
+    false
+}
+
+/// Exact Vanilla sinusoidal-capsule `ore` generator with air-exposure discard.
+pub fn place_ore_feature(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    config: OreConfigDef,
+    rule_arena: RuleTestArena,
+    tags: BlockTagTable,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    if config.size < 0 || config.size > 64 {
+        return false
+    }
+    let pi = 3.1415927f32
+    let angle = (rng.next_float()*pi).to_f64()
+    let size_f = config.size.to_f64()
+    let spread = size_f / 8.0
+    let sy = (origin.y + rng.next_int_bounded(3) - 2).to_f64()
+    let ey = (origin.y + rng.next_int_bounded(3) - 2).to_f64()
+    let max_rad = xb_math.ceil_f64(size_f / 16.0 + 0.5)
+    let half = xb_math.ceil_f64(spread) + max_rad
+    if !ft_ug_ore_reaches_floor(mut r, origin, half, origin.y - 2 - max_rad) {
+        return false
+    }
+    let sin_a = std.f64.sin(angle)
+    let cos_a = std.f64.cos(angle)
+    let sx = origin.x.to_f64() + sin_a * spread
+    let ex = origin.x.to_f64() - sin_a * spread
+    let sz = origin.z.to_f64() + cos_a * spread
+    let ez = origin.z.to_f64() - cos_a * spread
+    let reg_min_x = (r.center_cx - 1) << 4
+    let reg_max_x = ((r.center_cx + 2) << 4) - 1
+    let reg_min_z = (r.center_cz - 1) << 4
+    let reg_max_z = ((r.center_cz + 2) << 4) - 1
+    let reg_min_y = r.min_y
+    let reg_max_y = r.max_y - 1
+
+    let count = config.size.to_u64()
+    // The 779 codec permits up to 64 spheres. The largest envelope is
+    // 26 columns wide, with both vertical endpoints within eight of Y.
+    // Merge the vertical intervals first. Rechecking overlaps would draw
+    // exposure rolls too early and move the next origin in the stream.
+    let spans: [u16; 676] = [0; 676]
+    let floor_y = origin.y-8
+    let min_x = 13i32
+    let max_x = -13i32
+    let min_z = 13i32
+    let max_z = -13i32
+    for i in 0..count {
+        let f = i.to_f32()/count.to_f32()
+        let t = f.to_f64()
+        let cx = sx+(ex-sx)*t
+        let cy = sy+(ey-sy)*t-0.5
+        let cz = sz+(ez-sz)*t
+        let scale = rng.next_double()*size_f/16.0
+        let rad = ((xb_math.sin_f32(pi*f)+1.0f32).to_f64()*scale+1.0)*0.5
+        let x0 = std.num.max(reg_min_x, xb_math.floor_f64(cx-rad))
+        let x1 = std.num.min(reg_max_x, xb_math.floor_f64(cx+rad))
+        let z0 = std.num.max(reg_min_z, xb_math.floor_f64(cz-rad))
+        let z1 = std.num.min(reg_max_z, xb_math.floor_f64(cz+rad))
+        for x in x0..=x1 {
+            let dx = x.to_f64()+0.5-cx
+            let r2 = rad*rad-dx*dx
+            if r2 <= 0.0 { continue }
+            for z in z0..=z1 {
+                let dz = z.to_f64()+0.5-cz
+                let left = r2-dz*dz
+                if left <= 0.0 { continue }
+                let dy = left.sqrt()
+                let lo = std.num.max(reg_min_y,xb_math.floor_f64(cy-dy)+1)
+                let hi = std.num.min(reg_max_y,xb_math.ceil_f64(cy+dy)-1)
+                if hi < lo { continue }
+                let u = x-origin.x
+                let v = z-origin.z
+                min_x = std.num.min(min_x,u)
+                min_z = std.num.min(min_z,v)
+                max_x = std.num.max(max_x,u)
+                max_z = std.num.max(max_z,v)
+                let k = ((u+13)*26+v+13).to_u64()
+                let prior = spans[k]
+                let a = (lo-floor_y).to_u16()
+                let b = (hi-floor_y).to_u16()
+                if prior != 0 {
+                    a = std.num.min(a,prior & 255)
+                    b = std.num.max(b,prior >> 8)
+                }
+                spans[k] = a | (b << 8)
+            }
+        }
+    }
+    let placed = false
+    for dx in min_x..=max_x {
+        for dz in min_z..=max_z {
+            let span = spans[((dx+13)*26+dz+13).to_u64()]
+            if span == 0 { continue }
+            let start = floor_y+(span & 255).to_i32()
+            let top = floor_y+(span >> 8).to_i32()
+            for y in start..=top {
+                if ft_ug_try_place_ore_in_bounds(mut r,origin.x+dx,y,origin.z+dz,config,rule_arena,tags,mut rng) {
+                    placed = true
+                }
+            }
+        }
+    }
+    placed
+}
+
+// A pair of independent single-precision draws gives a centered
+// triangular offset. Round to the nearest block with ties toward positive
+// infinity, including for negative coordinates.
+@inline
+priv fn scatter_offset(mut rng: xb_rng.WorldgenRandom, spread: f32) -> i32 {
+    let a = rng.next_float()
+    let b = rng.next_float()
+    xb_math.floor_f64(((a - b) * spread).to_f64() + 0.5)
+}
+
+/// Vanilla `scattered_ore` (used for ancient debris & small ore pockets).
+pub fn place_scattered_ore_feature(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    config: OreConfigDef,
+    rule_arena: RuleTestArena,
+    tags: BlockTagTable,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    if config.size < 0 || config.size == std.i32.MAX || config.targets.is_empty() {
+        return false
+    }
+    // Size bounds the number of attempts. A valid stream can yield
+    // none at all. Even attempt zero consumes all six coordinate draws.
+    let attempts = rng.next_int_bounded(config.size + 1)
+    for i in 0..attempts {
+        let spread = std.num.min(i, 7).to_f32()
+        let ox = scatter_offset(mut rng, spread)
+        let oy = scatter_offset(mut rng, spread)
+        let oz = scatter_offset(mut rng, spread)
+        let _ = ft_ug_try_place_ore_at(mut r, origin.x + ox, origin.y + oy, origin.z + oz, config, rule_arena, tags, mut rng)
+    }
+    // A scattered feature succeeds even with no eligible positions.
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Disk, Lake, Spring, Geode
+// ---------------------------------------------------------------------------
+
+pub fn place_disk_feature(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    config: DiskConfigDef,
+    int_arena: IntProviderArena,
+    state_arena: StateProviderArena,
+    pred_arena: BlockPredicateArena,
+    tags: BlockTagTable,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let rad = xb_math.clamp_i32(int_arena.sample(config.radius_ip, mut rng), 1, 8)
+    let r2 = rad * rad
+    let hh = std.num.max(0, config.half_height)
+    let placed = false
+    loop (wx: i32 = origin.x - rad) {
+        if wx > origin.x + rad { break }
+        loop (wz: i32 = origin.z - rad) {
+            if wz > origin.z + rad { break }
+            let dx = wx - origin.x
+            let dz = wz - origin.z
+            if dx * dx + dz * dz <= r2 {
+                loop (wy: i32 = origin.y + hh) {
+                    if wy < origin.y - hh { break }
+                    if pred_arena.test(config.target_pred_idx, r, tags, wx, wy, wz) {
+                        let provider = config.state_provider_idx
+                        for j in config.rule_first..config.rule_stop {
+                            let (predicate, result) = state_arena.disk_rules[j.to_u64()]
+                            if pred_arena.test(predicate,r,tags,wx,wy,wz) {
+                                provider = result
+                                break
+                            }
+                        }
+                        let st = state_arena.get_state(provider, mut rng, wx, wy, wz)
+                        if r.set_block(wx, wy, wz, st) {
+                            placed = true
+                        }
+                    }
+                    continue(wy - 1)
+                }
+            }
+            continue(wz + 1)
+        }
+        continue(wx + 1)
+    }
+    placed
+}
+
+pub fn place_lake_feature(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    config: LakeConfigDef,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let pack = FeatureDataPack.empty(r.resolver)
+    lake_with_rules(mut r, origin, config, pack, mut rng)
+}
+
+priv fn lake_with_rules(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    config: LakeConfigDef,
+    pack: FeatureDataPack,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    if origin.y <= r.min_y + 4 { return false }
+    // The reservoir and rim fit within sixteen columns along each
+    // horizontal axis. A byte stores the eight vertical occupancy bits.
+    let shape: [u8; 256] = [0; 256]
+    let count = 4 + rng.next_int_bounded(4)
+    for _ in 0..count.to_u64() {
+        let rx = 1.5 + 3.0 * rng.next_double()
+        let ry = 1.0 + 2.0 * rng.next_double()
+        let rz = 1.5 + 3.0 * rng.next_double()
+        let cx = 1.0 + rx + (14.0 - 2.0 * rx) * rng.next_double()
+        let cy = 2.0 + ry + (4.0 - 2.0 * ry) * rng.next_double()
+        let cz = 1.0 + rz + (14.0 - 2.0 * rz) * rng.next_double()
+        for x in 1..15u64 {
+            let dx = (x.to_f64() - cx) / rx
+            if dx * dx >= 1.0 { continue }
+            for z in 1..15u64 {
+                let dz = (z.to_f64() - cz) / rz
+                let limit = 1.0 - dx * dx - dz * dz
+                if limit <= 0.0 { continue }
+                let mask = 0u8
+                for y in 1..7u64 {
+                    let dy = (y.to_f64() - cy) / ry
+                    if dy * dy < limit { mask |= 1u8 << y.to_u8() }
+                }
+                shape[x * 16 + z] |= mask
+            }
+        }
+    }
+
+    // Check the outer faces before carving anything. Neighbor masks
+    // identify the rim without a second pass over the solid interior.
+    let rim: [u8; 256] = [0; 256]
+    for i in 0..256u64 {
+        let m = shape[i]
+        let neighbors = (m << 1) | (m >> 1)
+        if i >= 16 { neighbors |= shape[i - 16] }
+        if i < 240 { neighbors |= shape[i + 16] }
+        if (i & 15) != 0 { neighbors |= shape[i - 1] }
+        if (i & 15) != 15 { neighbors |= shape[i + 1] }
+        let border = neighbors & ~m
+        if border == 0 { continue }
+        rim[i] = border
+        let x = origin.x + (i >> 4).to_i32() - 8
+        let z = origin.z + (i & 15).to_i32() - 8
+        for y in 0..8u64 {
+            if (border & (1u8 << y.to_u8())) == 0 { continue }
+            let wy = origin.y + y.to_i32() - 4
+            let host = r.get_block(x, wy, z)
+            if y >= 4 {
+                if r.resolver.is_liquid_block(host) { return false }
+            } else if !patch_support(pack.tags,r,host,6) && host != config.fluid_state { return false }
+            if !pack.pred_arena.test(config.rim_predicate, r, pack.tags, x, wy, z) { return false }
+        }
+    }
+    let add_rim = config.barrier_state != r.resolver.blocks.air
+    for i in 0..256u64 {
+        if (shape[i] | rim[i]) == 0 { continue }
+        let x = origin.x + (i >> 4).to_i32() - 8
+        let z = origin.z + (i & 15).to_i32() - 8
+        for level in 0..8u64 {
+            let bit = 1u8 << level.to_u8()
+            let y = origin.y + level.to_i32() - 4
+            let above = level >= 4
+            if (shape[i] & bit) != 0 {
+                if pack.pred_arena.test(config.pool_predicate, r, pack.tags, x, y, z) {
+                    let fill = if above { r.resolver.cave_air } else { config.fluid_state }
+                    let _ = r.set_block(x, y, z, fill)
+                }
+            } else if add_rim && (rim[i] & bit) != 0 && (!above || rng.next_int_bounded(2) != 0) {
+                let host = r.get_block(x, y, z)
+                if patch_support(pack.tags,r,host,6) && pack.pred_arena.test(config.barrier_predicate, r, pack.tags, x, y, z) {
+                    let _ = r.set_block(x, y, z, config.barrier_state)
+                }
+            }
+        }
+    }
+    // The freeze pass considers the whole footprint, including adjacent water.
+    if config.fluid_state == r.resolver.blocks.water {
+        let y = origin.y
+        for i in 0..256i32 {
+            let x = origin.x + (i >> 4) - 8
+            let z = origin.z + (i & 15) - 8
+            if r.get_block(x,y,z) != r.resolver.blocks.water { continue }
+            let biome = r.feature_biome(x,y,z)
+            let climate = match pack.biome_data(biome) {
+                .Some(data) => data.climate,
+                .None => BiomeClimate.default_for_biome(biome),
+            }
+            if ft_cold_at(pack,climate,x,y,z,r.dim.sea_level())
+                && pack.pred_arena.test(config.pool_predicate,r,pack.tags,x,y,z) {
+                let _ = r.set_block(x,y,z,r.resolver.blocks.ice)
+            }
+        }
+    }
+    true
+}
+
+priv fn ft_ug_is_valid_spring_block(config: SpringConfigDef, state: u32) -> bool {
+    if config.valid_blocks.is_empty() {
+        return true
+    }
+    for i in 0..config.valid_blocks.len() {
+        if config.valid_blocks[i] == state {
+            return true
+        }
+    }
+    false
+}
+
+pub fn place_spring_feature(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    config: SpringConfigDef,
+) -> bool {
+    if !ft_ug_is_valid_spring_block(config, r.get_block(origin.x, origin.y + 1, origin.z)) {
+        return false
+    }
+    if config.requires_block_below && !ft_ug_is_valid_spring_block(config, r.get_block(origin.x, origin.y - 1, origin.z)) {
+        return false
+    }
+    let cur = r.get_block(origin.x, origin.y, origin.z)
+    if !r.resolver.is_air(cur) && !ft_ug_is_valid_spring_block(config, cur) {
+        return false
+    }
+    let rocks: i32 = 0
+    let holes: i32 = 0
+    let offsets_x: [i32; 5] = [-1i32, 1i32, 0i32, 0i32, 0i32]
+    let offsets_y: [i32; 5] = [0i32, 0i32, -1i32, 0i32, 0i32]
+    let offsets_z: [i32; 5] = [0i32, 0i32, 0i32, -1i32, 1i32]
+    for i in 0..5 {
+        let nb = r.get_block(origin.x + offsets_x[i], origin.y + offsets_y[i], origin.z + offsets_z[i])
+        if ft_ug_is_valid_spring_block(config, nb) {
+            rocks += 1
+        } else if r.resolver.is_air(nb) {
+            holes += 1
+        }
+    }
+    if rocks == config.rock_count && holes == config.hole_count {
+        let changed = r.set_block(origin.x, origin.y, origin.z, config.state_id)
+        // Closed springs have no outlet. Only a successful, open write
+        // needs one scheduled fluid tick after the first view is ready.
+        if changed && holes > 0 && !r.journal.is_empty() {
+            let slot = r.chunk_slot(origin.x, origin.z).to_u64()
+            let last = r.journal[slot].len() - 1
+            r.journal[slot][last].local |= OPEN_SPRING_WRITE
+        }
+        changed
+    } else {
+        false
+    }
+}
+
+pub fn place_geode_feature(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    config: GeodeConfigDef,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let tags = BlockTagTable.default_fallback(r.resolver)
+    ft_geode_seeded(mut r, origin, config, 0, tags, mut rng)
+}
+
+// The 26.4.1 geode profile combines three or four centers on the
+// positive side of the placement origin. A single seeded noise field
+// perturbs all layers, independently of placement RNG consumption.
+priv fn ft_geode_seeded(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    config: GeodeConfigDef,
+    seed: i64,
+    tags: BlockTagTable,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let n = 3 + rng.next_int_bounded(2)
+    let weight = n.to_f64() / config.max_wall.to_f64()
+    let core = 1.0 / std.f64.sqrt(1.7)
+    let inner = 1.0 / std.f64.sqrt(2.2 + weight)
+    let mid = 1.0 / std.f64.sqrt(3.2 + weight)
+    let outside = 1.0 / std.f64.sqrt(4.2 + weight)
+    let gap = 1.0 / std.f64.sqrt(2.0 + rng.next_double() * 0.5 + if n > 3 { weight } else { 0.0 })
+    let cracked = rng.next_float().to_f64() < config.crack_chance
+    let anchors: [(i32, i32, i32, i32); 4] = [(0, 0, 0, 0); 4]
+    let invalid = tags.find_tag("minecraft:geode_invalid_blocks") ?? 0xffffffffu32
+    let rejected = 0i32
+    let span = config.max_wall - config.min_wall + 1
+    for i in 0..n.to_u64() {
+        let dx = config.min_wall + rng.next_int_bounded(span)
+        let dy = config.min_wall + rng.next_int_bounded(span)
+        let dz = config.min_wall + rng.next_int_bounded(span)
+        let host = r.get_block(origin.x + dx, origin.y + dy, origin.z + dz)
+        if r.resolver.is_air(host) || tags.contains_id(invalid, host) {
+            rejected += 1
+            if rejected > config.invalid_blocks_threshold { return false }
+        }
+        anchors[i] = (dx, dy, dz, 1 + rng.next_int_bounded(2))
+    }
+    let seam = if cracked { rng.next_int_bounded(4) } else { -1 }
+    let edge = 2 * n + 1
+    let seam_x = if seam == 0 || seam == 2 { edge } else { 0 }
+    let seam_z = if seam == 1 || seam == 2 { edge } else { 0 }
+    let source = xb_rng.RandomSource.legacy(seed)
+    let params = xb_worldgen_noise.NoiseParameters263 {
+        base_amplitude: 1.0, base_octave: -4, octave_count: 1, normalize: .Legacy, amplitude_modifiers: [],
+    }
+    let noise = xb_worldgen_noise.NormalNoise263.new(move params).create(mut source)
+    let growth: Vec<xb_math.BlockPos> = []
+    let changed = false
+    for dz in (-16i32)..=16i32 {
+        for dy in (-16i32)..=16i32 {
+            for dx in (-16i32)..=16i32 {
+                let x = origin.x + dx
+                let y = origin.y + dy
+                let z = origin.z + dz
+                let distortion = noise.get(x.to_f64(), y.to_f64(), z.to_f64()).to_f64() * 0.05
+                let density = distortion * n.to_f64()
+                for i in 0..n.to_u64() {
+                    let a = anchors[i]
+                    let u = dx - a.0
+                    let v = dy - a.1
+                    let w = dz - a.2
+                    density += 1.0 / std.f64.sqrt((u*u + v*v + w*w + a.3).to_f64())
+                }
+                if density < outside { continue }
+                let hollow = density >= core
+                if cracked && !hollow {
+                    let u = dx - seam_x
+                    let w = dz - seam_z
+                    let bias = u*u + w*w + 2
+                    let channel = 3.0 * distortion
+                    for level in [1i32, 5, 7] {
+                        let h = dy - level
+                        channel += 1.0 / std.f64.sqrt((h*h + bias).to_f64())
+                    }
+                    hollow = channel >= gap
+                }
+                let state = config.outer_layer_state
+                if hollow {
+                    state = config.filling_state
+                } else if density >= inner {
+                    if rng.next_float().to_f64() < config.use_alternate_layer0_chance {
+                        state = config.alternate_inner_state
+                        if rng.next_float() < 0.35f32 {
+                            growth.push(xb_math.BlockPos.new(x, y, z))
+                        }
+                    } else { state = config.inner_layer_state }
+                } else if density >= mid { state = config.middle_layer_state }
+                if r.is_in_bounds(x, y, z) && !r.is_cannot_replace_state(r.get_block(x, y, z)) &&
+                    r.set_block(x, y, z, state) { changed = true }
+            }
+        }
+    }
+
+    // Orientation is selected after the cavity is complete. Resolve
+    // every dry/wet facing once, when parsing the registry.
+    let variants = config.inner_states.len() / 12
+    if variants != 0 {
+        for p in growth {
+            let index = rng.next_int_bounded(variants.to_i32()).to_u64() * 12
+            for dir in 0..6u64 {
+                let sx = p.x + if dir == 4 { -1 } else if dir == 5 { 1 } else { 0 }
+                let sy = p.y + if dir == 0 { -1 } else if dir == 1 { 1 } else { 0 }
+                let sz = p.z + if dir == 2 { -1 } else if dir == 3 { 1 } else { 0 }
+                if !r.is_in_bounds(sx, sy, sz) { continue }
+                let state = r.get_block(sx, sy, sz)
+                let wet = state == r.resolver.blocks.water
+                if wet || r.resolver.is_air(state) {
+                    let offset = index + dir + if wet { 6u64 } else { 0u64 }
+                    let _ = r.set_block(sx, sy, sz, config.inner_states[offset])
+                    break
+                }
+            }
+        }
+    }
+    changed
+}
+
+// ---------------------------------------------------------------------------
+// Speleothems (Dripstone), Sculk, Fossil, Monster Room, Patches, Multiface
+// ---------------------------------------------------------------------------
+
+priv fn ft_ug_is_rock_host(r: Region3x3, state: u32) -> bool {
+    state == r.resolver.blocks.stone
+        || state == r.resolver.blocks.deepslate
+        || state == r.resolver.tuff
+        || state == r.resolver.granite
+        || state == r.resolver.diorite
+        || state == r.resolver.andesite
+        || state == r.resolver.dripstone_block
+        || state == r.resolver.calcite
+}
+
+pub fn place_speleothem_cluster_feature(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    config: SpeleothemConfigDef,
+    int_arena: IntProviderArena,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    // Only generate inside an enclosed cave air pocket (never open sky).
+    if !r.is_in_bounds(origin.x, origin.y, origin.z) || !r.is_air(origin.x, origin.y, origin.z) {
+        return false
+    }
+    let rad = xb_math.clamp_i32(int_arena.sample(config.radius_ip, mut rng), 1, 8)
+    let sr = xb_math.clamp_i32(config.floor_to_ceiling_search_range, 4, 24)
+    // Require a rock ceiling above origin so clusters never spawn on the open surface.
+    let origin_ceil = origin.y
+    let has_origin_ceil = for _ in 0..sr.to_u64() {
+        if origin_ceil + 1 >= r.max_y { break false }
+        let st = r.get_block(origin.x, origin_ceil + 1, origin.z)
+        if !r.resolver.is_air(st) {
+            break ft_ug_is_rock_host(r, st)
+        }
+        origin_ceil += 1
+    } else {
+        false
+    }
+    if !has_origin_ceil {
+        return false
+    }
+    let placed = false
+    loop (dz: i32 = -rad) {
+        if dz > rad { break }
+        loop (dx: i32 = -rad) {
+            if dx > rad { break }
+            if dx * dx + dz * dz > rad * rad {
+                continue(dx + 1)
+            }
+            let wx = origin.x + dx
+            let wz = origin.z + dz
+            if !r.is_in_bounds(wx, origin.y, wz) || !r.is_air(wx, origin.y, wz) {
+                continue(dx + 1)
+            }
+            // Scan up for rock ceiling and down for rock floor within search range.
+            let cy = origin.y
+            let found_ceil = for _ in 0..sr.to_u64() {
+                if cy + 1 >= r.max_y { break false }
+                let st = r.get_block(wx, cy + 1, wz)
+                if !r.resolver.is_air(st) {
+                    break ft_ug_is_rock_host(r, st)
+                }
+                cy += 1
+            } else {
+                false
+            }
+            if !found_ceil {
+                continue(dx + 1)
+            }
+            let fy = origin.y
+            let found_floor = for _ in 0..sr.to_u64() {
+                if fy - 1 < r.min_y { break false }
+                let st = r.get_block(wx, fy - 1, wz)
+                if !r.resolver.is_air(st) {
+                    break ft_ug_is_rock_host(r, st)
+                }
+                fy -= 1
+            } else {
+                false
+            }
+            if found_floor && rng.next_float() < 0.45f32 {
+                let h = xb_math.clamp_i32(int_arena.sample(config.height_ip, mut rng), 1, 5)
+                let _ = r.set_block(wx, fy - 1, wz, config.base_block)
+                for s in 0..h.to_u64() {
+                    if fy + s.to_i32() < cy && r.is_air(wx, fy + s.to_i32(), wz) {
+                        let _ = r.set_block(wx, fy + s.to_i32(), wz, config.pointed_block)
+                        placed = true
+                    } else {
+                        break
+                    }
+                }
+            }
+            if rng.next_float() < 0.45f32 {
+                let h = xb_math.clamp_i32(int_arena.sample(config.height_ip, mut rng), 1, 5)
+                let _ = r.set_block(wx, cy + 1, wz, config.base_block)
+                for s in 0..h.to_u64() {
+                    if cy - s.to_i32() > fy && r.is_air(wx, cy - s.to_i32(), wz) {
+                        let _ = r.set_block(wx, cy - s.to_i32(), wz, config.pointed_block)
+                        placed = true
+                    } else {
+                        break
+                    }
+                }
+            }
+            continue(dx + 1)
+        }
+        continue(dz + 1)
+    }
+    placed
+}
+
+pub fn place_fossil_feature(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    max_empty_corners: i32,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let _ = max_empty_corners
+    let bone = r.resolver.bone_block
+    let coal = r.resolver.blocks.coal_ore
+    let len = 5 + rng.next_int_bounded(4)
+    let placed = false
+    for i in 0..len.to_u64() {
+        let z = origin.z + i.to_i32()
+        if !r.is_cannot_replace_state(r.get_block(origin.x, origin.y, z)) {
+            let st = if rng.next_int_bounded(10) == 0 { coal } else { bone }
+            let _ = r.set_block(origin.x, origin.y, z, st)
+            placed = true
+        }
+        // Rib arcs every 2 blocks.
+        if (i & 1) == 0 {
+            let _ = r.set_block(origin.x - 1, origin.y + 1, z, bone)
+            let _ = r.set_block(origin.x + 1, origin.y + 1, z, bone)
+            let _ = r.set_block(origin.x - 2, origin.y + 2, z, bone)
+            let _ = r.set_block(origin.x + 2, origin.y + 2, z, bone)
+        }
+    }
+    placed
+}
+
+pub fn place_underwater_magma_feature(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    floor_search_range: i32,
+    radius: i32,
+    probability: f32,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    magma_with_faces(mut r, origin, floor_search_range, radius, probability, [], mut rng)
+}
+
+priv fn magma_water(rs: BlockStateResolver, state: u32) -> bool {
+    let (first, last) = rs.layer_fluids[0]
+    state >= first && state <= last
+}
+
+priv fn magma_enclosed(r: Region3x3, p: xb_math.BlockPos, faces: [u8]) -> bool {
+    for side in [0u8, 2u8, 3u8, 4u8, 5u8] {
+        let q = sc_side(p, side)
+        let state = r.get_block(q.x, q.y, q.z)
+        if state.to_u64() < faces.len() {
+            if (faces[state.to_u64()] & (1u8 << (side ^ 1))) == 0 { return false }
+        } else if !r.is_solid_state(state) { return false }
+    }
+    true
+}
+
+priv fn magma_with_faces(
+    mut r: Region3x3, origin: xb_math.BlockPos, floor_search_range: i32, radius: i32,
+    probability: f32, faces: [u8], mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let depth = xb_math.clamp_i32(floor_search_range, 1, 64)
+    let rad = xb_math.clamp_i32(radius, 0, 8)
+    if !magma_water(r.resolver, r.get_block(origin.x, origin.y, origin.z)) { return false }
+    let floor = origin.y - 1
+    while floor > origin.y - depth && magma_water(r.resolver, r.get_block(origin.x, floor, origin.z)) { floor -= 1 }
+    if floor <= origin.y - depth { return false }
+
+    // Draw once per position, including rejected hosts.
+    let changed = false
+    for z in (origin.z - rad)..=(origin.z + rad) {
+        for y in (floor - rad)..=(floor + rad) {
+            for x in (origin.x - rad)..=(origin.x + rad) {
+                if rng.next_float() >= probability { continue }
+                let host = r.get_block(x, y, z)
+                if magma_water(r.resolver, host) || r.resolver.is_air(host) { continue }
+                if !magma_enclosed(r, xb_math.BlockPos.new(x, y, z), faces) { continue }
+                if r.set_block(x, y, z, r.resolver.magma_block) { changed = true }
+            }
+        }
+    }
+    changed
+}
+
+// ---------------------------------------------------------------------------
+// Nether Features
+// ---------------------------------------------------------------------------
+
+pub fn place_glowstone_blob_feature(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    if !r.is_air(origin.x, origin.y, origin.z) {
+        return false
+    }
+    let above = r.get_block(origin.x, origin.y + 1, origin.z)
+    if above != r.resolver.blocks.netherrack && above != r.resolver.blocks.basalt && above != r.resolver.blocks.blackstone {
+        return false
+    }
+    let glow = r.resolver.blocks.glowstone
+    let _ = r.set_block(origin.x, origin.y, origin.z, glow)
+    for _ in 0..1500 {
+        let wx = origin.x + rng.next_int_bounded(8) - rng.next_int_bounded(8)
+        let wy = origin.y - rng.next_int_bounded(12)
+        let wz = origin.z + rng.next_int_bounded(8) - rng.next_int_bounded(8)
+        if !r.is_air(wx, wy, wz) {
+            continue
+        }
+        let adj: i32 = 0
+        if r.get_block(wx + 1, wy, wz) == glow { adj += 1 }
+        if r.get_block(wx - 1, wy, wz) == glow { adj += 1 }
+        if r.get_block(wx, wy + 1, wz) == glow { adj += 1 }
+        if r.get_block(wx, wy - 1, wz) == glow { adj += 1 }
+        if r.get_block(wx, wy, wz + 1) == glow { adj += 1 }
+        if r.get_block(wx, wy, wz - 1) == glow { adj += 1 }
+        if adj == 1 {
+            let _ = r.set_block(wx, wy, wz, glow)
+        }
+    }
+    true
+}
+
+pub fn place_basalt_columns_feature(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    reach_ip: u32,
+    height_ip: u32,
+    int_arena: IntProviderArena,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let reach = xb_math.clamp_i32(int_arena.sample(reach_ip, mut rng), 1, 3)
+    let basalt = r.resolver.blocks.basalt
+    let placed = false
+    loop (dz: i32 = -reach) {
+        if dz > reach { break }
+        loop (dx: i32 = -reach) {
+            if dx > reach { break }
+            let h = xb_math.clamp_i32(int_arena.sample(height_ip, mut rng), 1, 10)
+            let wx = origin.x + dx
+            let wz = origin.z + dz
+            for dy in 0..h.to_u64() {
+                if ft_ug_set_if_replaceable(mut r, wx, origin.y + dy.to_i32(), wz, basalt) {
+                    placed = true
+                }
+            }
+            continue(dx + 1)
+        }
+        continue(dz + 1)
+    }
+    placed
+}
+
+pub fn place_basalt_pillar_feature(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    if !r.is_air(origin.x, origin.y, origin.z) {
+        return false
+    }
+    let basalt = r.resolver.blocks.basalt
+    let cy = origin.y
+    while cy > r.min_y + 1 && r.is_air(origin.x, cy, origin.z) {
+        let _ = r.set_block(origin.x, cy, origin.z, basalt)
+        if rng.next_int_bounded(3) == 0 {
+            let _ = r.set_block(origin.x + (rng.next_int_bounded(3) - 1), cy, origin.z + (rng.next_int_bounded(3) - 1), basalt)
+        }
+        cy -= 1
+    }
+    true
+}
+
+priv fn ft_delta_site(r: Region3x3, x: i32, y: i32, z: i32, contents: u32) -> bool {
+    let old = r.get_block(x, y, z)
+    let blocks = r.resolver.blocks
+    if old == contents || old == blocks.bedrock || old == blocks.nether_bricks || old == blocks.spawner { return false }
+    let lava = r.resolver.layer_fluids[1]
+    if contents == blocks.lava && old >= lava.0 && old <= lava.1 { return false }
+    for (low, high) in r.resolver.delta_protected {
+        if old >= low && old <= high { return false }
+    }
+    r.is_air(x, y + 1, z) && !r.is_air(x, y - 1, z) &&
+        !r.is_air(x - 1, y, z) && !r.is_air(x + 1, y, z) &&
+        !r.is_air(x, y, z - 1) && !r.is_air(x, y, z + 1)
+}
+
+pub fn place_delta_feature(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    contents: u32,
+    rim: u32,
+    size_ip: u32,
+    rim_size_ip: u32,
+    int_arena: IntProviderArena,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let shifted = rng.next_double() < 0.9
+    let sx = if shifted { std.num.clamp(int_arena.sample(rim_size_ip, mut rng), 0, 16) } else { 0 }
+    let sz = if shifted { std.num.clamp(int_arena.sample(rim_size_ip, mut rng), 0, 16) } else { 0 }
+    let rx = std.num.clamp(int_arena.sample(size_ip, mut rng), 0, 16)
+    let rz = std.num.clamp(int_arena.sample(size_ip, mut rng), 0, 16)
+    let placed = false
+    let y = origin.y
+    // Evaluate successive rings so earlier lava protects its own cells.
+    // A shifted pool has an exposed rim only when both offsets are nonzero.
+    for dist in 0..=std.num.max(rx, rz) {
+        let width = std.num.min(dist, rx)
+        for dx in (-width)..=width {
+            let dz = dist - dx.abs()
+            if dz > rz { continue }
+            let x = origin.x + dx
+            for side in [1i32, -1i32] {
+                if dz == 0 && side == -1 { break }
+                let z = origin.z + side * dz
+                if !ft_delta_site(r, x, y, z, contents) { continue }
+                if sx > 0 && sz > 0 && r.set_block(x, y, z, rim) { placed = true }
+                if ft_delta_site(r, x + sx, y, z + sz, contents) &&
+                    r.set_block(x + sx, y, z + sz, contents) { placed = true }
+            }
+        }
+    }
+    placed
+}
+
+pub fn place_netherrack_replace_blobs_feature(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    target_state: u32,
+    replace_state: u32,
+    radius_ip: u32,
+    int_arena: IntProviderArena,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    // Locate a solid anchor before consuming the radius draws. Earlier
+    // blobs in this stream have already removed some potential anchors.
+    let y = std.num.clamp(origin.y, r.min_y + 1, r.max_y - 1)
+    while y > r.min_y + 1 {
+        if !depleted_host(r, origin.x, y, origin.z) &&
+            r.get_block(origin.x, y, origin.z) == target_state { break }
+        y -= 1
+    }
+    if y <= r.min_y + 1 { return false }
+    let rx = std.num.clamp(int_arena.sample(radius_ip, mut rng), 0, 16)
+    let ry = std.num.clamp(int_arena.sample(radius_ip, mut rng), 0, 16)
+    let rz = std.num.clamp(int_arena.sample(radius_ip, mut rng), 0, 16)
+    let reach = std.num.max(rx, std.num.max(ry, rz))
+    if r.tracing_blobs {
+        mark_depleted(mut r, origin.x, y, origin.z, rx, ry, rz, reach)
+        return true
+    }
+    let any = false
+    for dy in (-ry)..=ry {
+        let rem = reach - dy.abs()
+        let depth = std.num.min(rz, rem)
+        for dz in (-depth)..=depth {
+            let span = std.num.min(rx, rem - dz.abs())
+            for x in (origin.x - span)..=(origin.x + span) {
+                let z = origin.z + dz
+                if r.get_block(x, y + dy, z) == target_state && r.set_block(x, y + dy, z, replace_state) { any = true }
+            }
+        }
+    }
+    any
+}
+
+pub fn place_twisting_vines_feature(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    spread_width: i32,
+    spread_height: i32,
+    max_height: i32,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let vine = r.resolver.twisting_vines_plant
+    let sw = xb_math.clamp_i32(spread_width, 1, 8)
+    let sh = xb_math.clamp_i32(spread_height, 1, 4)
+    let mh = xb_math.clamp_i32(max_height, 2, 16)
+    let placed = false
+    for _ in 0..(sw * sw).to_u64() {
+        let wx = origin.x + rng.next_int_bounded(sw * 2 + 1) - sw
+        let wy = origin.y + rng.next_int_bounded(sh * 2 + 1) - sh
+        let wz = origin.z + rng.next_int_bounded(sw * 2 + 1) - sw
+        if r.is_air(wx, wy, wz) && r.is_solid_state(r.get_block(wx, wy - 1, wz)) {
+            let h = 1 + rng.next_int_bounded(mh)
+            for s in 0..h.to_u64() {
+                if r.is_air(wx, wy + s.to_i32(), wz) {
+                    let _ = r.set_block(wx, wy + s.to_i32(), wz, vine)
+                    placed = true
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    placed
+}
+
+pub fn place_weeping_vines_feature(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let vine = r.resolver.weeping_vines_plant
+    let placed = false
+    for _ in 0..20 {
+        let wx = origin.x + rng.next_int_bounded(7) - 3
+        let wy = origin.y + rng.next_int_bounded(5) - 2
+        let wz = origin.z + rng.next_int_bounded(7) - 3
+        if r.is_air(wx, wy, wz) && r.is_solid_state(r.get_block(wx, wy + 1, wz)) {
+            let h = 1 + rng.next_int_bounded(8)
+            for s in 0..h.to_u64() {
+                if r.is_air(wx, wy - s.to_i32(), wz) {
+                    let _ = r.set_block(wx, wy - s.to_i32(), wz, vine)
+                    placed = true
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    placed
+}
+
+// ---------------------------------------------------------------------------
+// End Features (exact LegacyRandom shuffled 10-pillar sequence)
+// ---------------------------------------------------------------------------
+
+/// Computes the exact Vanilla 10 End obsidian pillars using `LegacyRandom`
+/// Fisher-Yates shuffle on the radius-42 ring around `(0, 0)`.
+pub fn end_spikes_vanilla(seed: i64) -> Vec<EndSpikeDef> {
+    let base_rng = xb_rng.LegacyRandom.new(seed)
+    let key = base_rng.next_long() & 65535
+    let rng = xb_rng.LegacyRandom.new(key)
+    let sizes: [i32; 10] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    loop (i: u64 = 10) {
+        if i <= 1 { break }
+        let swap_to = rng.next_int_bounded(i.to_i32()).to_u64()
+        let tmp = sizes[i - 1]
+        sizes[i - 1] = sizes[swap_to]
+        sizes[swap_to] = tmp
+        continue(i - 1)
+    }
+    let out: Vec<EndSpikeDef> = Vec.with_capacity(10)
+    for i in 0..10 {
+        let angle = 2.0 * (-3.141592653589793 + 0.3141592653589793 * i.to_f64())
+        let x = xb_math.floor_f64(42.0 * std.f64.cos(angle))
+        let z = xb_math.floor_f64(42.0 * std.f64.sin(angle))
+        let sz = sizes[i]
+        out.push(EndSpikeDef {
+            center_x: x,
+            center_z: z,
+            radius: 2 + sz / 3,
+            height: 76 + sz * 3,
+            guarded: sz == 1 || sz == 2,
+        })
+    }
+    out
+}
+
+/// Center position `(x, z)`, radius, and top height for one of the 10 End obsidian pillars.
+@derive(Copy, Eq, Show)
+pub struct EndPillarSpec {
+    pub x: i32,
+    pub z: i32,
+    pub radius: i32,
+    pub top_y: i32,
+}
+
+/// Returns all 10 End central-island obsidian pillars derived directly from `end_spikes_vanilla(seed)`.
+pub fn end_obsidian_pillars(seed: i64) -> Vec<EndPillarSpec> {
+    let spikes = end_spikes_vanilla(seed)
+    let pillars: Vec<EndPillarSpec> = Vec.with_capacity(spikes.len())
+    for i in 0..spikes.len() {
+        let s = spikes[i]
+        pillars.push(EndPillarSpec {
+            x: s.center_x,
+            z: s.center_z,
+            radius: s.radius,
+            top_y: s.height,
+        })
+    }
+    pillars
+}
+
+pub fn place_end_spike_feature(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    spikes: [EndSpikeDef],
+    seed: i64,
+) -> bool {
+    let f=end_fixtures(r.resolver)
+    let rng=xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(seed))
+    end_spikes(mut r,origin,spikes,seed,f,mut rng)
+}
+
+priv fn end_spikes(
+    mut r:Region3x3, origin:xb_math.BlockPos, spikes:[EndSpikeDef], seed:i64,
+    f:EndFixtures, mut rng:xb_rng.WorldgenRandom,
+) -> bool {
+    let list: Vec<EndSpikeDef> = if spikes.is_empty() {
+        end_spikes_vanilla(seed)
+    } else {
+        let tmp: Vec<EndSpikeDef> = Vec.with_capacity(spikes.len())
+        for i in 0..spikes.len() { tmp.push(spikes[i]) }
+        tmp
+    }
+    let obsidian = r.resolver.blocks.obsidian
+    let air = r.resolver.blocks.air
+    let ocx = origin.x >> 4
+    let ocz = origin.z >> 4
+    let placed = false
+    for i in 0..list.len() {
+        let sp = list[i]
+        if (sp.center_x >> 4) != ocx || (sp.center_z >> 4) != ocz {
+            continue
+        }
+        let rad = sp.radius
+        let r2 = rad * rad + 1
+        loop (dz: i32 = -rad) {
+            if dz > rad { break }
+            loop (dx: i32 = -rad) {
+                if dx > rad { break }
+                let d2 = dx * dx + dz * dz
+                loop (wy: i32 = r.min_y) {
+                    if wy > sp.height + 10 { break }
+                    if d2 <= r2 && wy < sp.height {
+                        let _ = r.set_block(sp.center_x + dx, wy, sp.center_z + dz, obsidian)
+                        placed = true
+                    } else if wy > 65 {
+                        let _ = r.set_block(sp.center_x + dx, wy, sp.center_z + dz, air)
+                    }
+                    continue(wy + 1)
+                }
+                continue(dx + 1)
+            }
+            continue(dz + 1)
+        }
+        if sp.guarded {
+            loop (dx: i32 = -2) {
+                if dx > 2 { break }
+                loop (dz: i32 = -2) {
+                    if dz > 2 { break }
+                    loop (dy: i32 = 0) {
+                        if dy > 3 { break }
+                        let adx = if dx < 0 { -dx } else { dx }
+                        let adz = if dz < 0 { -dz } else { dz }
+                        if adx == 2 || adz == 2 || dy == 3 {
+                            let _ = r.set_block(sp.center_x + dx, sp.height + dy, sp.center_z + dz, cage_bar(f,dx,dy,dz))
+                        }
+                        continue(dy + 1)
+                    }
+                    continue(dz + 1)
+                }
+                continue(dx + 1)
+            }
+        }
+        let p=xb_math.BlockPos.new(sp.center_x,sp.height+1,sp.center_z)
+        let crystal=scatter_resident(p,PILLAR_CRYSTAL)
+        crystal.yaw=rng.next_float()*360.0f32
+        r.locals.push(crystal)
+        let _ = r.set_block(sp.center_x, sp.height, sp.center_z, r.resolver.blocks.bedrock)
+        let _ = r.set_block(p.x,p.y,p.z,f.fire)
+    }
+    placed
+}
+
+pub fn place_end_island_feature(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    let f = (rng.next_int_bounded(3) + 4).to_f32()
+    let end_stone = r.resolver.blocks.end_stone
+    let dy: i32 = 0
+    while f > 0.5f32 {
+        let lo = xb_math.floor_f32(-f)
+        let hi = xb_math.ceil_f64(f.to_f64())
+        loop (dx: i32 = lo) {
+            if dx > hi { break }
+            loop (dz: i32 = lo) {
+                if dz > hi { break }
+                if (dx * dx + dz * dz).to_f32() <= (f + 1.0f32) * (f + 1.0f32) {
+                    let _ = r.set_block(origin.x + dx, origin.y + dy, origin.z + dz, end_stone)
+                }
+                continue(dz + 1)
+            }
+            continue(dx + 1)
+        }
+        f -= (rng.next_int_bounded(2)).to_f32() + 0.5f32
+        dy -= 1
+    }
+    true
+}
+
+pub fn place_end_gateway_feature(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+) -> bool {
+    let bedrock = r.resolver.blocks.bedrock
+    let gateway = r.resolver.end_gateway
+    let air = r.resolver.blocks.air
+    loop (dy: i32 = -2) {
+        if dy > 2 { break }
+        loop (dz: i32 = -1) {
+            if dz > 1 { break }
+            loop (dx: i32 = -1) {
+                if dx > 1 { break }
+                let ady = if dy < 0 { -dy } else { dy }
+                let is_axis = dx == 0 && dz == 0
+                let wx = origin.x + dx
+                let wy = origin.y + dy
+                let wz = origin.z + dz
+                if is_axis && dy == 0 {
+                    let _ = r.set_block(wx, wy, wz, gateway)
+                } else if is_axis && ady == 2 {
+                    let _ = r.set_block(wx, wy, wz, bedrock)
+                } else if ady == 1 && (dx == 0 || dz == 0) {
+                    let _ = r.set_block(wx, wy, wz, bedrock)
+                } else {
+                    let _ = r.set_block(wx, wy, wz, air)
+                }
+                continue(dx + 1)
+            }
+            continue(dz + 1)
+        }
+        continue(dy + 1)
+    }
+    true
+}
+
+pub fn place_end_platform_feature(mut r: Region3x3, origin: xb_math.BlockPos) -> bool {
+    let obs = r.resolver.blocks.obsidian
+    let air = r.resolver.blocks.air
+    loop (dz: i32 = -2) {
+        if dz > 2 { break }
+        loop (dx: i32 = -2) {
+            if dx > 2 { break }
+            let _ = r.set_block(origin.x + dx, origin.y - 1, origin.z + dz, obs)
+            let _ = r.set_block(origin.x + dx, origin.y, origin.z + dz, air)
+            let _ = r.set_block(origin.x + dx, origin.y + 1, origin.z + dz, air)
+            let _ = r.set_block(origin.x + dx, origin.y + 2, origin.z + dz, air)
+            continue(dx + 1)
+        }
+        continue(dz + 1)
+    }
+    true
+}
+
+pub fn place_end_podium_feature(mut r: Region3x3, origin: xb_math.BlockPos, active: bool) -> bool {
+    let f=end_fixtures(r.resolver)
+    end_fountain(mut r,origin,active,f)
+}
+
+pub fn place_void_start_platform_feature(mut r: Region3x3, origin: xb_math.BlockPos) -> bool {
+    let stone = r.resolver.blocks.stone
+    let cobble = r.resolver.blocks.cobblestone
+    loop (dz: i32 = -16) {
+        if dz > 16 { break }
+        loop (dx: i32 = -16) {
+            if dx > 16 { break }
+            let st = if dx == 0 && dz == 0 { cobble } else { stone }
+            let _ = r.set_block(origin.x + dx, origin.y, origin.z + dz, st)
+            continue(dx + 1)
+        }
+        continue(dz + 1)
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Freeze Top Layer (ice + snow layers with snowy=true on grass/podzol/mycelium)
+// ---------------------------------------------------------------------------
+
+/// Applies Vanilla `freeze_top_layer` over the center 16x16 chunk columns
+/// using biome height-adjusted temperature.
+pub fn place_freeze_top_layer_feature(
+    mut r: Region3x3,
+    origin: xb_math.BlockPos,
+    pack: FeatureDataPack,
+) -> bool {
+    let sea_level = r.dim.sea_level()
+    let min_bx = (origin.x >> 4) << 4
+    let min_bz = (origin.z >> 4) << 4
+    let ice = r.resolver.blocks.ice
+    let snow = r.resolver.snow
+    let water = r.resolver.blocks.water
+    let grass_block = r.resolver.blocks.grass_block
+    let podzol = r.resolver.podzol
+    let mycelium = r.resolver.mycelium
+    let snowy_grass = r.resolver.snowy_grass_block
+    let snowy_podzol = r.resolver.snowy_podzol
+    let snowy_mycelium = r.resolver.snowy_mycelium
+    let last_bid: u32 = 0xffffffffu32
+    let last_climate = BiomeClimate.default_for_biome(BIOME_PLAINS)
+    let placed = false
+
+    for lz in 0..16 {
+        for lx in 0..16 {
+            let wx = min_bx + lx.to_i32()
+            let wz = min_bz + lz.to_i32()
+            let top_y = r.get_heightmap(.MotionBlocking, wx, wz)
+            let below_y = top_y - 1
+            if top_y <= r.min_y || top_y >= r.max_y {
+                continue
+            }
+            let bid = r.feature_biome(wx, top_y, wz)
+            if bid != last_bid {
+                last_bid = bid
+                last_climate = match pack.biome_data(bid) {
+                    .Some(bd) => bd.climate,
+                    .None => BiomeClimate.default_for_biome(bid),
+                }
+            }
+            let cold = ft_cold_at(pack, last_climate, wx, top_y, wz, sea_level)
+            if !cold && top_y <= sea_level + 17 { continue }
+            let ground = r.get_block(wx, below_y, wz)
+            let freeze = ground == water && (if top_y <= sea_level + 17 { cold } else {
+                ft_cold_at(pack, last_climate, wx, below_y, wz, sea_level)
+            })
+            if freeze {
+                if r.set_block(wx, below_y, wz, ice) {
+                    placed = true
+                }
+            }
+            // Place snow layer + set snowy=true on supported soil blocks (lazy resolve).
+            if cold && last_climate.has_precipitation && !freeze {
+                let cover = r.get_block(wx,top_y,wz)
+                let previous = if cover.to_u64() < pack.tags.default_by_state.len() {
+                    pack.tags.default_by_state[cover.to_u64()]
+                } else { cover }
+                // Placed village snow may be several layers thick. Its
+                // support and snowy soil flag are evaluated again here.
+                if (r.resolver.is_air(cover) || previous == snow) && snow_allowed(pack.state_arena, r, ground) {
+                    if r.set_block(wx, top_y, wz, snow) {
+                        placed = true
+                    }
+                    if ground == grass_block {
+                        let _ = r.set_block(wx, below_y, wz, snowy_grass)
+                    } else if ground == podzol {
+                        let _ = r.set_block(wx, below_y, wz, snowy_podzol)
+                    } else if ground == mycelium {
+                        let _ = r.set_block(wx, below_y, wz, snowy_mycelium)
+                    }
+                }
+            }
+        }
+    }
+    placed
+}

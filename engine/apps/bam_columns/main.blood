@@ -1,0 +1,114 @@
+/// Offline correctness probe. Writes only terrain packets selected in the
+/// input file, with internal biome IDs for independent reference mapping.
+namespace bam_columns
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let stored = args.len() == 6 && args[5] == "stages-stored"
+        let scattered = args.len() == 6 && args[5] == "scattered"
+        let layouts = args.len() == 6 && (args[5] == "layouts" || args[5] == "landmarks")
+        let density = args.len() == 6 && args[5] == "density"
+        let inputs = args.len() == 6 && args[5] == "materials"
+        let rings = args.len() == 6 && args[5] == "rings"
+        let lab = args.len() == 6 && args[5] == "isolate"
+        let stages = args.len() == 6 && (args[5] == "stages" || args[5] == "stages-normal" || scattered || layouts || rings || inputs || lab || density || stored)
+        let jump = args.len() == 6 && args[5] == "jump"
+        let wave = jump || (args.len() == 6 && args[5] == "wave")
+        let pool = wave || (args.len() == 6 && args[5] == "pool")
+        let crowns = args.len() == 6 && args[5] == "crowns"
+        let stream = crowns || pool || (args.len() == 6 && args[5] == "stream")
+        if args.len() != 4 && args.len() != 5 && !stages && !stream {
+            std.sys.Stdio.eprintln("Usage: bam-columns RUNTIME SEED COORDINATES OUTPUT [overworld|the_nether|the_end] [stages|stages-normal|stages-stored|scattered|layouts|landmarks|rings|materials|density|isolate|stream|pool|wave|jump|crowns]")
+            return 2
+        }
+        let dimension: xb_worldgen.DimensionKind = if args.len() == 4 || args[4] == "overworld" { .Overworld }
+            else if args[4] == "the_nether" { .Nether }
+            else if args[4] == "the_end" { .TheEnd }
+            else { return 2 }
+        if args[1] == "reefs" || args[1] == "flowers" || args[1] == "trees" || args[1] == "features" || args[1] == "ores" {
+            let .Ok(registry) = try xb_data.BlockRegistry.load(args[0]) else { return 3 }
+            let vanilla = xb_worldgen.WorldgenConfig.vanilla()
+            let resolver = xb_worldgen.BlockStateResolver.from_registry(move registry)
+            let .Ok(world) = try xb_worldgen.VanillaPipelineData.load(
+                args[0], 34, .Overworld, vanilla, move resolver) else { return 4 }
+            let rows = if args[1] == "flowers" { xb_worldgen.flower_samples(world) }
+                else if args[1] == "trees" { xb_worldgen.tree_samples(world) }
+                else if args[1] == "reefs" { xb_worldgen.reef_samples(world) }
+                else if args[1] == "ores" { xb_worldgen.sample_ore_features(world) }
+                else { xb_worldgen.direct_feature_samples(world) }
+            let .Ok(_) = try std.sys.Fs.write_durable(args[3], rows, .Stable) else { return 5 }
+            return 0
+        }
+        let raw_seed: Option<i64> = try std.num.parse_i64(args[1])
+        let .Some(seed) = raw_seed else { return 2 }
+        let width = if stored { 9u64 } else { 8u64 }
+        let limit = if lab { 128u64*1024*1024 } else if stream { 65536u64 } else { 512u64 * width }
+        let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow(args[2], limit) else { return 2 }
+        if bytes.is_empty() || (!lab && bytes.len()%width != 0) { return 2 }
+        let .Ok(reg) = try xb_data.BlockRegistry.load(args[0]) else { return 3 }
+        let cfg = xb_worldgen.WorldgenConfig.vanilla()
+        let resolve = xb_worldgen.BlockStateResolver.from_registry(move reg)
+        let .Ok(data) = try xb_worldgen.VanillaPipelineData.load(
+            args[0], seed, dimension, cfg, move resolve) else { return 4 }
+        if pool {
+            let shared = std.sync.Shared.new(move data)
+            let packets = std.bytes.Bytes.new()
+            provide { std.tasks.PoolTasks } {
+                run_pool(shared, seed, dimension, cfg, bytes.view_of(), wave, jump, mut packets)
+            }
+            std.sync.Shared.release(move shared)
+            let .Ok(_) = try std.sys.Fs.write_durable(args[3], packets, .Stable) else { return 5 }
+            return 0
+        }
+        let scratch = xb_worldgen.VanillaChunkScratch.new(data)
+        let memo = if stream { xb_worldgen.TerrainMemo.streaming() } else { xb_worldgen.TerrainMemo.new() }
+        memo.peaceful = !(args.len() == 6 && args[5] == "stages-normal")
+        let cache = std.sync.Mutex.new(move memo)
+        let output = std.bytes.Bytes.new()
+        let col = std.bytes.Bytes.new()
+        let keys = bytes.view_of()
+        let positions: Vec<xb_math.ChunkPos> = []
+        let restored: Vec<u8> = []
+        let n = if lab { 0u64 } else { bytes.len()/width }
+        for i in 0..n {
+            let x = std.bytes.load_u32_be(keys, width * i).cast_signed()
+            let z = std.bytes.load_u32_be(keys, width * i + 4).cast_signed()
+            if stored { restored.push(keys[width*i+8]) }
+            if stages {
+                positions.push(xb_math.ChunkPos.new(x,z))
+                continue
+            }
+            let result = xb_worldgen.generate_with_neighbors(data, seed, dimension, cfg, mut scratch, cache, x, z)
+            if crowns {
+                output.push_u32_be(result.crowns.len().to_u32())
+                for value in result.crowns { output.push_u64_be(value.cast_unsigned()) }
+                continue
+            }
+            col.clear()
+            xb_world_core.encode_level_chunk_with_light_body(result.chunk, mut col)
+            output.push_u32_be(col.len().to_u32())
+            output.push_bytes(col)
+        }
+        let complete = if lab {
+            xb_worldgen.sample_feature_inputs(data,seed,dimension,mut scratch,cache,keys,mut output)
+        } else if density {
+            xb_worldgen.sample_densities(data, mut scratch, positions.view_of(), mut output)
+        } else if inputs {
+            xb_worldgen.sample_material_inputs(data,seed,dimension,mut scratch,cache,positions.view_of(),mut output)
+        } else if rings {
+            xb_worldgen.sample_strongholds(data, positions.view_of(), mut output)
+        } else if scattered {
+            xb_worldgen.sample_scattered(data,mut scratch,positions.view_of(),mut output)
+        } else if layouts {
+            xb_worldgen.sample_structure_layouts(data, mut scratch, positions.view_of(), args[5] == "landmarks", mut output)
+        } else {
+            !stages || xb_worldgen.sample_generation_stages(data, seed, dimension,
+                mut scratch, cache, positions.view_of(), restored.view_of(), mut output)
+        }
+        let _ = std.sync.Mutex.into_inner(move cache)
+        if !complete { return 6 }
+        let .Ok(_) = try std.sys.Fs.write_durable(args[3], output, .Stable) else { return 5 }
+        0u8
+    }
+}

@@ -1,0 +1,168 @@
+/// Each accepted monument has one shell. Its room graph and layouts
+/// are fixed at the start. Only room details use the owner chunk's
+/// decoration stream, even when several chunks share one sponge room.
+namespace xb_worldgen
+
+priv struct SeaMasonry {
+    shell: Vec<i32> = [],
+    rooms: Vec<Vec<i32>> = [],
+    gray:u32 = 0,
+    light:u32 = 0,
+    sponge:u32 = 0,
+    lichen:u32 = 0,
+}
+
+priv fn sea_load(root:str,reg:xb_data.BlockRegistry) -> SeaMasonry
+    needs { std.sys.Fs } fails { xb_worldgen_noise.WorldgenDataError } {
+    let path=std.path.join(root,"worldgen/monument-index.json")
+    let available=try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => fail xb_worldgen_noise.WorldgenDataError.Io("cannot read $path"),
+    }
+    if !available { return SeaMasonry {} }
+    let blob=st_read_file_bytes(path,1024*1024)?
+    let parts=bast_field(std.json.Cursor.new(blob.view_of()),"parts")?
+    let .Some(shell)=village_next(mut parts)? else { fail scatter_error("monument shell") }
+    let .Some(rooms)=village_next(mut parts)? else { fail scatter_error("monument rooms") }
+    let lib=SeaMasonry { shell:st_parse_i32_array(shell),gray:site_block(reg,"prismarine"),
+        light:site_block(reg,"prismarine_bricks"),sponge:site_block(reg,"wet_sponge"),
+        lichen:site_first(reg,"glow_lichen") }
+    if lib.shell.len()!=14372 || lib.gray==0 || lib.light==0 || lib.sponge==0 {
+        fail scatter_error("monument materials")
+    }
+    for i in 0..lib.shell.len()/2 {
+        let key=lib.shell[2*i]
+        let id=lib.shell[2*i+1]
+        if key<4096 || (key&63)>=58 || ((key>>6)&63)>=58 || (key>>12)>32 ||
+            id<=0 || id.to_u64()>=reg.state_count() { fail scatter_error("monument exterior") }
+    }
+    loop () {
+        let .Some(row)=village_next(mut rooms)? else { break }
+        let rules=st_parse_i32_array(row)
+        if rules.is_empty() || rules.len()%4!=0 || rules.len()>4096 || lib.rooms.len()>=28 {
+            fail scatter_error("monument layout")
+        }
+        for i in 0..rules.len()/4 {
+            let key=rules[4*i]
+            let mask=rules[4*i+1]
+            if key<0 || key>=131072 || (key&63)>31 || ((key>>6)&63)>31 || mask<0 || mask>=16777216 {
+                fail scatter_error("monument rule")
+            }
+            for j in 2..4u64 {
+                let id=rules[4*i+j]
+                if id< -2 || (id>0 && id.to_u64()>=reg.state_count()) { fail scatter_error("monument state") }
+            }
+        }
+        lib.rooms.push(move rules)
+        continue()
+    }
+    if lib.rooms.len()!=28 { fail scatter_error("monument catalog") }
+    lib
+}
+
+priv fn sea_flood(mut r:Region3x3,p:xb_math.BlockPos) {
+    let state=sc_read(r,p)
+    let b=r.resolver.blocks
+    if (state>=b.water && state<b.water+16) || state==b.ice || state==b.packed_ice || state==r.resolver.blue_ice { return }
+    let _=r.set_block(p.x,p.y,p.z,if p.y>=63 { b.air } else { b.water })
+}
+
+priv fn sea_shell(mut r:Region3x3,lib:SeaMasonry,part:ScatterPart) {
+    // Sweep only the owner's 256 columns. The stepped perimeter has
+    // five retaining rings and is clipped to chunks touching the shell.
+    for wz in r.center_cz*16..r.center_cz*16+16 {
+        for wx in r.center_cx*16..r.center_cx*16+16 {
+            let a=wx-part.base.x
+            let b=wz-part.base.z
+            let x=if (part.direction&1)==0 { a } else { b }
+            let z=match part.direction { 0 => 57-b, 1 => a, 2 => b, _ => 57-a }
+            let radius=std.num.max(std.num.max(-x,x-57),std.num.max(-z,z-57))
+            if radius>5 { continue }
+            let inside=x>=0 && x<=58 && z>=0 && z<=58
+            let start=if inside { 39i32 } else { 37+2*radius }
+            let end=if inside { 64i32 } else { 62i32 }
+            for y in start..=end { sea_flood(mut r,xb_math.BlockPos.new(wx,y,wz)) }
+            if radius<=0 && x%9<4 && z%9<4 {
+                let i=x/9
+                let j=z/9
+                if i==0 || i==6 || j==6 || (j==0 && i!=3) {
+                    temple_support(mut r,xb_math.BlockPos.new(wx,38,wz),lib.light,lib.lichen)
+                }
+            }
+        }
+    }
+    for i in 0..lib.shell.len()/2 {
+        let key=lib.shell[2*i]
+        let p=sea_position(part,key&63,(key>>12)-1,(key>>6)&63)
+        if scatter_owns(r,p) { let _=r.set_block(p.x,p.y,p.z,lib.shell[2*i+1].to_u32()) }
+    }
+}
+
+priv fn sea_detail(mut r:Region3x3,part:ScatterPart,room:SeaChamber,x:i32,y:i32,z:i32,state:u32) {
+    let p=sea_position(part,room.x+x,room.y+y,room.z+z)
+    if scatter_owns(r,p) { let _=r.set_block(p.x,p.y,p.z,state) }
+}
+
+priv fn sea_decorate(
+    mut r:Region3x3,lib:SeaMasonry,part:ScatterPart,room:SeaChamber,mut rng:xb_rng.WorldgenRandom,
+) {
+    let kind=room.design
+    let option=2*kind+(if room.slot>=25 { 1u64 } else { 0u64 })
+    let pattern=lib.rooms[option]
+    let bits=room.ports&0xf7df7d
+    // Upward links can be closed while the upper room still exists.
+    // A stone cap depends on absence, not on a closed stairwell.
+    for i in 0u32..4u32 {
+        if (room.caps&(1u32<<i))!=0 { bits |= 2u32<<(i*6) }
+    }
+    for j in 0..pattern.len()/4 {
+        let i=4*j
+        let key=pattern[i]
+        let mask=pattern[i+1].to_u32()
+        let id=pattern[i+(if (bits&mask)==mask { 3u64 } else { 2u64 })]
+        if id==0 { continue }
+        let p=sea_position(part,room.x+(key&63),room.y+(key>>12)-1,room.z+((key>>6)&63))
+        if !scatter_owns(r,p) { continue }
+        if id== -1 { sea_flood(mut r,p) }
+        else if id== -2 {
+            if sc_read(r,p)==r.resolver.blocks.water { let _=r.set_block(p.x,p.y,p.z,lib.gray) }
+        } else { let _=r.set_block(p.x,p.y,p.z,id.to_u32()) }
+    }
+    if kind==7 {
+        for x in 1i32..=6i32 {
+            for z in 1i32..=6i32 {
+                if rng.next_int_bounded(3)==0 { continue }
+                if rng.next_int_bounded(4)==0 { sea_detail(mut r,part,room,x,2,z,lib.sponge) }
+                sea_detail(mut r,part,room,x,3,z,lib.sponge)
+            }
+        }
+    } else if kind==9 || kind==10 {
+        if rng.next_bool() && room.ports>0 && (room.ports&3)==0 && (room.ports&(room.ports-1))!=0 {
+            for x in 3i32..=4i32 {
+                for z in 3i32..=4i32 {
+                    for y in 1i32..=3i32 {
+                        sea_detail(mut r,part,room,x,y,z,if y==2 { lib.gray } else { lib.light })
+                    }
+                }
+            }
+        }
+    } else if kind>=11 {
+        let (x,y,z)=match kind {
+            11 => (11i32,2i32,16i32),
+            12 => (11i32,5i32,13i32),
+            _ => (6i32,1i32,6i32),
+        }
+        let p=sea_position(part,room.x+x,room.y+y,room.z+z)
+        if scatter_owns(r,p) { r.locals.push(scatter_resident(p,RESIDENT_ELDER)) }
+    }
+}
+
+priv fn sea_draw(mut r:Region3x3,lib:SeaMasonry,layout:ScatterLayout,mut rng:xb_rng.WorldgenRandom) {
+    if lib.rooms.is_empty() || layout.pieces.is_empty() { return }
+    let part=layout.pieces[0]
+    sea_shell(mut r,lib,part)
+    for room in layout.chambers {
+        if room.box.is_close_to_chunk(r.center_cx,r.center_cz,0) {
+            sea_decorate(mut r,lib,part,room,mut rng)
+        }
+    }
+}

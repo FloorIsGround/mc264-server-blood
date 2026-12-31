@@ -1,0 +1,116 @@
+namespace xb_server
+
+test "lava riders require exposed lava without requiring a solid bottom" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let rng = xb_rng.LegacyRandom.new(15)
+    let cp = xb_math.ChunkPos.new(-1, 0)
+    let feet = xb_math.BlockPos.new(-1, 31, 5)
+    let lake = srv.stage6.fluids.table.lava_state_for_level(0)
+    let flow = srv.stage6.fluids.table.lava_state_for_level(4)
+    let water = srv.stage6.fluids.table.water_state_for_level(0)
+    let air = 0u32
+    for below in [0i32, 1, 8] {
+        for above in [0i32, 1, 2, 41] {
+            for fluid in [lake, flow] {
+                for roof in [air, water, DEFAULT_STONE_STATE_ID] {
+                    let col = xb_world_core.ChunkColumn.empty(cp, 0, 16, 0)
+                    let _ = col.set_block(15, feet.y - below - 1, 5, DEFAULT_STONE_STATE_ID)
+                    for y in (feet.y - below)..=(feet.y + above) {
+                        let _ = col.set_block(15, y, 5, fluid)
+                    }
+                    let _ = col.set_block(15, feet.y + above + 1, 5, roof)
+                    srv.stage10.nether_world.insert_chunk(move col)
+                    assert ns_spawn_position_ok(srv, 1, .Strider, feet)
+                    assert ns_check_spawn_rules(mut rng, srv, 1, .Strider, feet, false) == (roof == air)
+                    assert ns_check_spawn_rules(mut rng, srv, 1, .Strider, feet, true) == (roof == air)
+                }
+            }
+        }
+    }
+    assert !ns_spawn_position_ok(srv, 1, .Strider, feet.offset(0, -10, 0))
+    assert !ns_spawn_position_ok(srv, 2, .Strider, feet)
+}
+
+test "779 Nether spawning produces tracked riders inside deep lava" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let .Ok(synced) = try xb_synced_reg.SyncedRegistries.load(root) else { assert false; return }
+        let .Some(biome) = synced.entry_index("minecraft:worldgen/biome", "minecraft:nether_wastes") else { assert false; return }
+        let .Some(tid) = data.entities.id_by_name("minecraft:strider") else { assert false; return }
+        let cfg = ServerConfig.default()
+        cfg.vanilla_data_dir = .Some(root)
+        cfg.view_distance = 4
+        let srv = ServerState.new_live(move cfg, move synced, .Some(move data))
+        ns_ensure_spawn_data(mut srv)
+        // The supplied 26.4.1 placement and spawn predicates agree
+        // for both lava levels and for all 144 combinations below.
+        let sample = xb_math.BlockPos.new(-1, 31, 5)
+        let surfaces: [str; 6] = ["air", "stone", "water", "cave_air", "short_grass", "torch"]
+        let dice = xb_rng.LegacyRandom.new(15)
+        for name in surfaces {
+            let .Some(roof) = resolve_block_state_arg(srv, name) else { assert false; continue }
+            for depth in [0i32, 1, 8] {
+                for height in [0i32, 1, 2, 41] {
+                    for level in [0u8, 4] {
+                        let lava = srv.stage6.fluids.table.lava_state_for_level(level)
+                        let c = xb_world_core.ChunkColumn.empty(sample.chunk_pos(), 0, 16, biome)
+                        let _ = c.set_block(15, sample.y - depth - 1, 5, srv.stage10.netherrack_state_id)
+                        for y in (sample.y - depth)..=(sample.y + height) { let _ = c.set_block(15, y, 5, lava) }
+                        let _ = c.set_block(15, sample.y + height + 1, 5, roof)
+                        srv.stage10.nether_world.insert_chunk(move c)
+                        assert ns_spawn_position_ok(srv, 1, .Strider, sample)
+                        let accepted = ns_check_spawn_rules(mut dice, srv, 1, .Strider, sample, false)
+                        assert accepted == (name == "air" || name == "cave_air")
+                    }
+                }
+            }
+        }
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(lay) } {
+            let cid = xb_net.client_connect(hub, "127.0.0.1:46010")
+            let cp = xb_math.ChunkPos.new(2, 0)
+            let c = xb_world_core.ChunkColumn.empty(cp, 0, 16, biome)
+            let lava = srv.stage6.fluids.table.lava_state_for_level(0)
+            c.sections[1] = xb_world_core.ChunkSection.uniform(lava, biome)
+            c.world_surface.set_uniform(32)
+            srv.stage10.nether_world.insert_chunk(move c)
+            let player = Session.new(cid, "loopback")
+            player.vitals.gamemode = .Survival
+            player.phase = .Play
+            player.loaded = true
+            player.x = 8.0
+            player.y = 32.0
+            player.z = 8.0
+            player.entity_id = 1
+            srv.next_entity_id = 2
+            srv.sessions.insert(cid.raw, move player)
+            let _ = srv.play_conns.insert(cid.raw)
+            srv.stage10.player_dims.insert(cid.raw, .Nether)
+            let entered: Vec<xb_math.ChunkPos> = []
+            srv.stage10.dim_streamer.add_player(cid.raw, xb_math.ChunkPos.new(0, 0), 4, mut entered)
+            srv.stage10.dim_streamer.restore_loaded_keys(cid.raw, [cp.pack_long()])
+            let ps: [xb_mobs.PlayerSnapshot; 1] = [xb_mobs.PlayerSnapshot.new(1, 8.0, 32.0, 8.0)]
+            let rng = xb_rng.LegacyRandom.new(932)
+            ns_census(mut srv, 1, ps)
+            s8_sync_next_id_in(mut srv)
+            ns_spawn_category_for_position(mut srv, mut rng, 1, .Creature, cp, xb_math.BlockPos.new(40, 31, 8), ps, false)
+            s8_sync_next_id_out(mut srv)
+            let found = false
+            for frame in drain_s2c(hub, cid) {
+                let .Ok((pid, reader)) = try read_pkt_id(frame.view_of()) else { assert false; continue }
+                if pid != xb_proto.PLAY_CB_ADD_ENTITY { continue }
+                let .Ok(add) = try xb_proto.AddEntity.decode(mut reader) else { assert false; continue }
+                if add.entity_type != tid.cast_signed() { continue }
+                assert s8_entity_dim_u8(srv, add.id) == 1
+                assert tr_is_tracked(srv, cid.raw, add.id)
+                assert srv.stage8.mobs.kind_of(add.id.cast_unsigned()) == .Some(.Strider)
+                found = true
+            }
+            assert found
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}

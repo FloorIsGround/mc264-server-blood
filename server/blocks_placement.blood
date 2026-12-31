@@ -1,0 +1,108 @@
+// Directions use the protocol's paired down/up, north/south, west/east IDs.
+priv const DIRECTION_KEYS: [str; 6] = ["down", "up", "north", "south", "west", "east"]
+
+priv fn horizontal_face(yaw: f32) -> u32 {
+    let turns = (yaw.rem_euclid(360.0) / 90.0 + 0.5).floor().to_u64() & 3
+    [3u32, 4, 2, 5][turns]
+}
+
+priv fn nearest_face(horizontal: u32, yaw: f32, pitch: f32) -> u32 {
+    let elevation = pitch.abs() * 0.01745329252
+    let azimuth = yaw.rem_euclid(360.0) * 0.01745329252
+    let lateral = elevation.cos() * std.num.max(azimuth.sin().abs(), azimuth.cos().abs())
+    if elevation.sin() < lateral { horizontal } else if pitch > 0.0 { 0 } else { 1 }
+}
+
+priv fn placed_facing(name: str, face: u32, yaw: f32, pitch: f32, horizontal: u32) -> u32 {
+    if name == "hopper" { return if face < 2 { 0 } else { face ^ 1 } }
+    if name == "observer" { return nearest_face(horizontal, yaw, pitch) }
+    if name == "piston" || name == "sticky_piston" || name == "dispenser" || name == "dropper" ||
+       name == "barrel" || name.ends_with("command_block") {
+        return nearest_face(horizontal, yaw, pitch) ^ 1
+    }
+    if name == "anvil" || name.ends_with("_anvil") { return horizontal_face(yaw + 90.0) }
+    if name == "cocoa" || name == "bell" { return if face >= 2 { face ^ 1 } else { horizontal } }
+    if name == "lever" || name == "grindstone" || name.ends_with("_button") {
+        return if face >= 2 { face } else { horizontal }
+    }
+    if name.contains("_wall_") || name.starts_with("wall_") || name == "ladder" ||
+       name == "tripwire_hook" || name == "shelf_mushroom" || name.ends_with("_trapdoor") {
+        return if face >= 2 { face } else { horizontal ^ 1 }
+    }
+    if name.ends_with("shulker_box") || name.ends_with("lightning_rod") || name == "end_rod" ||
+       name.ends_with("amethyst_cluster") || name.ends_with("amethyst_bud") || name == "ice_crystal" {
+        return face
+    }
+    if name.ends_with("_stairs") || name.ends_with("_door") || name.ends_with("_fence_gate") ||
+       name.ends_with("_bed") || name.ends_with("campfire") || name == "decorated_pot" ||
+       name == "calibrated_sculk_sensor" {
+        return horizontal
+    }
+    horizontal ^ 1
+}
+
+/// Place an inventory state with the clicked face and the player's look angles.
+/// World-dependent connections, survival requirements and companion blocks
+/// belong to the caller.
+pub fn placement_state(id: u16, face: u32, yaw: f32, pitch: f32, hit_y: f32, wet: bool) -> u16 {
+    if face > 5 || !yaw.is_finite() || !pitch.is_finite() || !hit_y.is_finite() { return id }
+    let wall = WALL_STATES[state_block(id).to_u64()]
+    let result = if face >= 2 && wall != 0 { wall } else { id }
+    let block = state_block(result).to_u64()
+    if FIELD_COUNTS[block] == 0 { return result }
+    let name = BLOCK_NAMES[block]
+    let upper = face == 0 || (face >= 2 && hit_y > 0.5)
+    let horizontal = horizontal_face(yaw)
+    let begin = FIELD_OFFSETS[block].to_u64()
+    for field in begin..begin + FIELD_COUNTS[block].to_u64() {
+        let key = STATE_FIELDS[field].0
+        let option: str = match key {
+            "axis" => if face < 2 { "y" } else if face < 4 { "z" } else { "x" }
+            "facing" => DIRECTION_KEYS[placed_facing(name, face, yaw, pitch, horizontal).to_u64()].clone()
+            "face" => if face == 1 { "floor" } else if face == 0 { "ceiling" } else { "wall" }
+            "attachment" if name == "bell" => if face == 1 { "floor" } else if face == 0 { "ceiling" } else { "single_wall" }
+            "rotation" => {
+                let angle = if name.ends_with("_skull") || name.ends_with("_head") { yaw } else { yaw + 180.0 }
+                let segment = (angle.rem_euclid(360.0) / 22.5 + 0.5).floor().to_u64() & 15
+                "$segment"
+            }
+            "vertical_direction" => if face == 0 { "down" } else { "up" }
+            "type" if name.ends_with("_slab") => if upper { "top" } else { "bottom" }
+            "half" if name.ends_with("_stairs") || name.ends_with("_trapdoor") => if upper { "top" } else { "bottom" }
+            "half" => "lower"
+            "part" if name.ends_with("_bed") => "foot"
+            "shape" if name.ends_with("rail") => if horizontal >= 4 { "east_west" } else { "north_south" }
+            "waterlogged" => if wet { "true" } else { "false" }
+            "lit" if wet && name.ends_with("campfire") => "false"
+            "hanging" if name.ends_with("lantern") => if face == 0 { "true" } else { "false" }
+            "persistent" => "true"
+            _ => ""
+        }
+        if !option.is_empty() { result = change_field(result, block, field, option) ?? result }
+    }
+    if name == "glow_lichen" || name == "sculk_vein" || name == "resin_clump" || name == "vine" {
+        result = with_property(result, DIRECTION_KEYS[(face ^ 1).to_u64()], "true") ?? result
+    }
+    result
+}
+
+/// Single-block state transitions. Do not synthesize inventories, scheduled
+/// ticks or changes to adjacent blocks here.
+pub fn toggle_state(id: u16) -> Option<u16> {
+    let name = BLOCK_NAMES[state_block(id).to_u64()]
+    if name == "iron_door" || name == "iron_trapdoor" { return .None }
+    if name.ends_with("_button") { return with_property(id, "powered", "true") }
+    let key: str = if name.ends_with("_door") || name.ends_with("_trapdoor") ||
+                      name.ends_with("_fence_gate") { "open" }
+        else if name == "lever" { "powered" }
+        else if name == "daylight_detector" { "inverted" }
+        else if name == "repeater" { "delay" }
+        else if name == "comparator" { "mode" }
+        else if name == "note_block" { "note" }
+        else { return .None }
+    let block = state_block(id).to_u64()
+    let .Some(field) = property_index(block, key) else { return .None }
+    let (_, _, first, count) = STATE_FIELDS[field]
+    let next = (field_ordinal(id, block, field) + 1) % count.to_u64()
+    change_field(id, block, field, FIELD_VALUES[first.to_u64() + next])
+}

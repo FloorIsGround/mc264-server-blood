@@ -1,0 +1,154 @@
+namespace xb_worldgen
+
+test "each dimension supplies only its own decoration biomes" {
+    let overworld = xb_worldgen_noise.BiomeSource264.overworld().climate_biomes()
+    let nether = xb_worldgen_noise.BiomeSource264.nether().climate_biomes()
+    let end = xb_worldgen_noise.BiomeSource264.the_end().climate_biomes()
+    assert overworld.len() == 57 && nether.len() == 5 && end.len() == 5
+    assert end[0] == "minecraft:the_end"
+    assert end[1] == "minecraft:end_highlands"
+    assert end[2] == "minecraft:end_midlands"
+    assert end[3] == "minecraft:small_end_islands"
+    assert end[4] == "minecraft:end_barrens"
+    for name in end { assert !overworld.contains(name) && !nether.contains(name) }
+    for name in nether { assert !overworld.contains(name) }
+}
+
+test "a generated End decoration graph excludes leaves and includes chorus plants" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = generation_test_root()
+        if !std.sys.Fs.exists(std.path.join(root, "worldgen/worldgen/biome"))? { return }
+        let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+        let names = xb_worldgen_noise.BiomeSource264.the_end().climate_biomes()
+        let .Ok(pack) = try FeatureDataPack.load_for_biomes(root, resolver, names.view_of()) else { assert false; return }
+        assert pack.step_sort_ok
+        assert pack.step_features[9].len() == 1
+        let chorus = pack.step_features[9][0]
+        assert pack.placed[chorus.to_u64()].id == "minecraft:chorus_plant"
+        assert pack.biome_has_feature(BIOME_END_HIGHLANDS, chorus)
+        assert !pack.biome_has_feature(BIOME_PLAINS, chorus)
+    }
+}
+
+test "temperature noise uses centered simplex coordinates and single precision layers" {
+    let info = PerlinSimplex2D.single_zero(2345)
+    let frozen = PerlinSimplex2D.frozen_temp(3456)
+    assert info.sample(0.0, 0.0) == 0.0
+    assert frozen.sample(0.0, 0.0) == 0.0
+    assert info.sample(0.131, -0.483).to_f32() == -0.512813f32
+    assert frozen.sample(0.262, -0.966).to_f32() == -0.28924373f32
+    assert info.sample(0.655, -2.415).to_f32() == 0.20943613f32
+}
+
+test "frozen water and snow respond to biome, altitude and surface cover" {
+    let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let pack = FeatureDataPack.empty(resolver)
+    // The eight strips test water, grass, ice, packed ice, and solid covers.
+    let b = resolver.blocks
+    let cover = [b.water, b.grass_block, b.ice, b.packed_ice, b.packed_ice, b.stone, b.snow_block, b.oak_leaves]
+    let cases: [(u32, i32, i32, i32); 9] = [
+        (BIOME_FROZEN_OCEAN, 63, 24, 191),
+        (BIOME_FROZEN_OCEAN, 119, 24, 191),
+        (BIOME_FROZEN_OCEAN, 161, 32, 192),
+        (BIOME_DEEP_FROZEN_OCEAN, 63, 0, 0),
+        (BIOME_DEEP_FROZEN_OCEAN, 161, 8, 1),
+        (BIOME_DESERT, 161, 0, 0),
+        (BIOME_WINDSWEPT_HILLS, 63, 0, 0),
+        (BIOME_WINDSWEPT_HILLS, 119, 6, 97),
+        (BIOME_SNOWY_PLAINS, 63, 32, 192),
+    ]
+    for (biome, y, expected_ice, expected_snow) in cases {
+        let r = Region3x3.empty(0, 0, .Overworld, biome, move resolver.without_registry())
+        for x in 0..16 {
+            for z in 0..16 { let _ = r.set_block(x.to_i32(), y - 1, z.to_i32(), cover[x & 7]) }
+        }
+        let _ = place_freeze_top_layer_feature(mut r, xb_math.BlockPos.new(0, -64, 0), pack)
+        let ice: i32 = 0
+        let snow: i32 = 0
+        for x in 0..16 {
+            for z in 0..16 {
+                if (x & 7) == 0 && r.get_block(x.to_i32(), y - 1, z.to_i32()) == b.ice { ice += 1 }
+                if r.get_block(x.to_i32(), y, z.to_i32()) == resolver.snow { snow += 1 }
+            }
+        }
+        assert ice == expected_ice
+        assert snow == expected_snow
+    }
+}
+
+test "biome-noise patch counts preserve placement factors and may exceed 64" {
+    let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+    let pack = FeatureDataPack.empty(resolver)
+    let r = Region3x3.empty(1, -1, .Overworld, BIOME_PLAINS, move resolver.without_registry())
+    let origin = xb_math.BlockPos.new(16, 0, -16)
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(88))
+    let cases: [(f64, f64, f64, u64); 3] = [
+        (120.0, 80.0, 0.0, 47), (160.0, 80.0, 0.3, 111), (20.0, 400.0, 0.0, 4),
+    ]
+    for (ratio, factor, offset, expected) in cases {
+        let positions: Vec<xb_math.BlockPos> = []
+        eval_placement_chain([.NoiseBasedCount(ratio, factor, offset)], pack.fixed_positions, pack.int_arena,
+            pack.height_arena, pack.pred_arena, pack.tags, r, mut rng, origin, 0, true, 88, mut positions)
+        assert positions.len() == expected
+    }
+}
+
+test "terrain and surface extensions cover deserts, badlands and cold peaks" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = generation_test_root()
+        if !std.sys.Fs.exists(std.path.join(root, "worldgen/worldgen/noise_settings"))? { return }
+        let .Ok(pack) = try xb_worldgen_noise.NoisePack264.load_from_vanilla_data(root) else { assert false; return }
+        let resolver = BlockStateResolver.from_fallback(move WorldgenBlocks.default_fallback())
+        let b = resolver.blocks
+        // Quart coordinates sample the biome. Heights count the first free cell.
+        let sites: [(i64, i32, i32, i32, u32, i32, i32); 6] = [
+            (1, 1510, 16, -2678, BIOME_DESERT, 69, 69),
+            (1, -2727, 6, -435, BIOME_ERODED_BADLANDS, 110, 110),
+            (1, 1473, 16, 215, BIOME_STONY_PEAKS, 168, 168),
+            (1, -2958, 16, -3768, BIOME_FROZEN_PEAKS, 198, 198),
+            (1, -2369, 2, -2770, BIOME_DEEP_FROZEN_OCEAN, 63, 39),
+            (37083339128, 48, 16, 4082, BIOME_JAGGED_PEAKS, 141, 141),
+        ]
+        for seed in [1i64, -903298721i64, 37083339128i64] {
+            let .Ok(rs) = try xb_worldgen_noise.RandomState264.create(pack, "minecraft:overworld", seed) else { assert false; return }
+            let bs = xb_worldgen_noise.BiomeSource264.overworld()
+            let picker = FluidPicker.new(rs.sea_level, b.water, b.water, b.lava, b.air)
+            let sc = NoiseChunkScratch.new(picker, rs.aquifer_random)
+            let veins = OreVeinBlocks.from_worldgen(b)
+            let beard = BeardifierGrid264.none()
+            for (world, x, y, z, biome, surface, floor) in sites {
+                if world != seed { continue }
+                assert biome_id_from_name(bs.get_noise_biome_name(x, y, z, rs)) == biome
+                let column = fill_chunk_vanilla_264(rs, x >> 2, z >> 2, b.stone, b.water,
+                    b.water, b.lava, b.air, veins, beard, mut sc)
+                let top_y = rs.min_y
+                let dry_y = rs.min_y
+                for i in 0..rs.height.to_u64() {
+                    let by = rs.min_y + i.to_i32()
+                    let state = column.get_block(((x & 3) << 2).to_u64(), by, ((z & 3) << 2).to_u64())
+                    if state == b.air { continue }
+                    top_y = by + 1
+                    if state != b.water && state != b.lava { dry_y = by + 1 }
+                }
+                assert top_y == surface && dry_y == floor
+            }
+            if seed == 37083339128 { continue }
+            let sys = SurfaceSystem264.from_random_state(mut rs, b.stone, resolver)
+            let index: i32 = if seed == 1 { 13 } else { 93 }
+            let bx = (index * 631 % 4093 - 2046) * 16
+            let bz = (index * 879 % 4013 - 2006) * 16
+            let col = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(bx >> 4, bz >> 4), -64, 24, BIOME_FROZEN_OCEAN)
+            for y in 31..63 { let _ = col.set_block(0, y.to_i32(), 0, b.water) }
+            sys.frozen_ocean_extension(35, BIOME_FROZEN_OCEAN, mut col, bx, bz, 63)
+            let ice: i32 = 0
+            let snow: i32 = 0
+            for y in 35..170 {
+                let state = col.get_block(0, y.to_i32(), 0)
+                if state == b.packed_ice { ice += 1 }
+                if state == b.snow_block { snow += 1 }
+            }
+            if seed == 1 { assert ice == 45 && snow == 1 }
+            else { assert ice == 51 && snow == 6 }
+        }
+    }
+}

@@ -1,0 +1,199 @@
+/// A decorator samples its position set in bucket order. Low bits of
+/// adjacent x/y/z hashes often coincide on sloped cave ceilings. On the
+/// ninth collision a small table grows early, and a large one balances
+/// the bucket. Moving the new root to the front changes which cell gets
+/// each vegetation roll. The tree is for ordering only, never lookup.
+namespace xb_worldgen
+
+@derive(Copy)
+priv struct CellLink {
+    hash: i32 = 0,
+    next: u64 = 0,
+    parent: u64 = 0,
+    kids: [u64;2] = [0;2],
+    red: bool = false,
+}
+
+@derive(Copy)
+priv struct CellBin {
+    first: u64 = 0,
+    last: u64 = 0,
+    count: u64 = 0,
+    root: u64 = 0,
+}
+
+// Nodes are numbered from one. Zero is the black sentinel.
+priv fn cell_turn(mut links: Vec<CellLink>, mut bin: CellBin, at: u64, side: u64) {
+    let pivot = links[at].kids[side]
+    let inner = links[pivot].kids[side^1]
+    let up = links[at].parent
+    links[at].kids[side] = inner
+    if inner != 0 { links[inner].parent = at }
+    if up == 0 { bin.root = pivot }
+    else if links[up].kids[0] == at { links[up].kids[0] = pivot }
+    else { links[up].kids[1] = pivot }
+    links[pivot].parent = up
+    links[pivot].kids[side^1] = at
+    links[at].parent = pivot
+}
+
+priv fn cell_balance(mut links: Vec<CellLink>, mut bin: CellBin, start: u64) {
+    let at = start
+    while links[links[at].parent].red {
+        let p = links[at].parent
+        let g = links[p].parent
+        let side = if links[g].kids[0] == p { 0u64 } else { 1u64 }
+        let other = links[g].kids[side^1]
+        if links[other].red {
+            links[other].red = false
+            links[p].red = false
+            links[g].red = true
+            at = g
+        } else {
+            if links[p].kids[side^1] == at {
+                cell_turn(mut links,mut bin,p,side^1)
+                at = p
+            }
+            let top = links[at].parent
+            links[top].red = false
+            links[g].red = true
+            cell_turn(mut links,mut bin,g,side)
+            break
+        }
+    }
+    links[bin.root].red = false
+}
+
+priv fn cell_insert(mut links: Vec<CellLink>, mut bin: CellBin, node: u64, splice: bool) {
+    links[node].kids = [0;2]
+    links[node].parent = 0
+    links[node].red = bin.root != 0
+    if bin.root == 0 { bin.root = node; return }
+    let p = bin.root
+    loop {
+        let side = if links[node].hash < links[p].hash { 0u64 } else { 1u64 }
+        let child = links[p].kids[side]
+        if child == 0 {
+            links[node].parent = p
+            links[p].kids[side] = node
+            if splice {
+                let after = links[p].next
+                links[node].next = after
+                links[p].next = node
+                if after == 0 { bin.last = node }
+            }
+            break
+        }
+        p = child
+    }
+    cell_balance(mut links,mut bin,node)
+}
+
+priv fn cell_promote(mut links: Vec<CellLink>, mut bin: CellBin) {
+    let top = bin.root
+    if top == 0 || top == bin.first { return }
+    let p = bin.first
+    while p != 0 && links[p].next != top { p = links[p].next }
+    if p == 0 { return }
+    let next = links[top].next
+    links[p].next = next
+    if next == 0 { bin.last = p }
+    links[top].next = bin.first
+    bin.first = top
+}
+
+priv fn cell_tree(mut links: Vec<CellLink>, mut bin: CellBin) {
+    let i = bin.first
+    while i != 0 {
+        cell_insert(mut links,mut bin,i,false)
+        i = links[i].next
+    }
+    cell_promote(mut links,mut bin)
+}
+
+priv fn cell_append(mut links: Vec<CellLink>, mut bin: CellBin, i: u64) {
+    if bin.first == 0 { bin.first = i } else { links[bin.last].next = i }
+    bin.last = i
+    bin.count += 1
+    links[i].next = 0
+}
+
+priv fn cell_resize(mut links: Vec<CellLink>, bins: [CellBin]) -> Vec<CellBin> {
+    let size = bins.len()
+    let wide = Vec.filled<CellBin>(2*size,CellBin {})
+    for k in 0..size {
+        let old = bins[k]
+        let i = old.first
+        while i != 0 {
+            let next = links[i].next
+            let j = k | (links[i].hash.cast_unsigned().to_u64() & size)
+            let half = wide[j]
+            cell_append(mut links,mut half,i)
+            wide[j] = half
+            i = next
+        }
+        if old.root == 0 { continue }
+        for j in [k,k+size] {
+            let half = wide[j]
+            if half.count <= 6 { continue }
+            if half.count == old.count { half.root = old.root }
+            else { cell_tree(mut links,mut half) }
+            wide[j] = half
+        }
+    }
+    wide
+}
+
+priv fn crowded_cells(positions: [xb_math.BlockPos]) -> Vec<u64> {
+    let bins = Vec.filled<CellBin>(16,CellBin {})
+    let links = Vec.filled<CellLink>(positions.len()+1,CellLink {})
+    for i in 1..=positions.len() {
+        let hash = tree_position_hash(positions[i-1])
+        links[i].hash = hash.cast_signed()
+        let key = hash.to_u64() & (bins.len()-1)
+        let bin = bins[key]
+        let early = false
+        if bin.root == 0 {
+            cell_append(mut links,mut bin,i)
+            if bin.count >= 9 {
+                if bins.len() < 64 { early = true }
+                else { cell_tree(mut links,mut bin) }
+            }
+        } else {
+            bin.count += 1
+            cell_insert(mut links,mut bin,i,true)
+            cell_promote(mut links,mut bin)
+        }
+        bins[key] = bin
+        if early || i > bins.len()*3/4 { bins = cell_resize(mut links,bins.view_of()) }
+    }
+    let indices = Vec.with_capacity<u64>(positions.len())
+    for bin in bins {
+        let i = bin.first
+        while i != 0 {
+            indices.push(i-1)
+            i = links[i].next
+        }
+    }
+    indices
+}
+
+// Most sets can use a single integer sort. Look for overfull chains
+// only among the keys present before each resize, including its trigger.
+priv fn crowded_bucket(positions: [xb_math.BlockPos], final_size: u64) -> bool {
+    if positions.len() < 9 { return false }
+    let size = 16u64
+    let counts = Vec.filled<u8>(final_size,0)
+    while size <= final_size {
+        let limit = std.num.min(positions.len(),3*size/4+1)
+        for i in 0..limit {
+            let k = tree_position_hash(positions[i]).to_u64() & (size-1)
+            counts[k] += 1
+            if counts[k] >= 9 { return true }
+        }
+        if size == final_size { break }
+        for i in 0..size { counts[i] = 0 }
+        size *= 2
+    }
+    false
+}

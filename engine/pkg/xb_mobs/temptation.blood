@@ -1,0 +1,85 @@
+/// A player's hands are sampled once per tick. The separate list keeps
+/// creative players out of combat target selection.
+namespace xb_mobs
+
+@derive(Copy)
+pub struct FarmLure {
+    pub player: u32,
+    pub dim: u8,
+    pub food: u8,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+pub fn farm_food_bit(kind: MobKind) -> u8 {
+    match kind {
+        .Cow | .Mooshroom => 1,
+        .Sheep => 2,
+        .Pig => 4,
+        .Chicken => 8,
+        _ => 0,
+    }
+}
+
+priv fn farm_follow(
+    mut mobs: MobWorld, world: xb_world_core.WorldMap, table: xb_ai.PathNodeTable,
+    row: u64, eid: u32, kind: MobKind, dim: u8, x: f64, y: f64, z: f64,
+    modifier: f64, tick: u64, mut routes: u8,
+) -> bool {
+    let bit = farm_food_bit(kind)
+    if bit == 0 || mobs.leashed_to.contains(eid) || mobs.rider_of.contains(eid) { return false }
+    let nearest: Option<FarmLure> = .None
+    let best = 100.0f64
+    for lure in mobs.farm_lures {
+        if lure.dim != dim || (lure.food & bit) == 0 { continue }
+        let dx = lure.x - x
+        let dy = lure.y - y
+        let dz = lure.z - z
+        let d = dx * dx + dy * dy + dz * dz
+        if d > best || (d == best && nearest is .Some(other) && other.player < lure.player) { continue }
+        nearest = .Some(lure)
+        best = d
+    }
+    let .Some(goal) = nearest else { return false }
+    let dx = goal.x - x
+    let dz = goal.z - z
+    let flat = dx * dx + dz * dz
+    let _ = mobs.stroll_targets.remove(eid)
+    if best <= 6.25 || flat < 0.0001 {
+        let _ = mobs.paths.remove(eid)
+        let _ = mobs.move_intents.remove(eid)
+        if flat > 0.0001 {
+            let v = mobs.hot.view_of_mut()
+            let direction = (xb_ai.atan2(dz, dx) * xb_ai.RAD_TO_DEG_F64).to_f32() - 90.0f32
+            v.yaw[row] = xb_ai.rotlerp(v.yaw[row], direction, 30.0f32)
+        }
+        return true
+    }
+    let pace = match kind {
+        .Cow | .Mooshroom => 1.25f64,
+        .Sheep => 1.1f64,
+        .Pig => 1.2f64,
+        _ => 1.0f64,
+    }
+    let speed = mob_move_speed(mobs, eid, kind) * modifier * pace
+    let spec = mob_spec(kind)
+    let inv = 1.0 / flat.sqrt()
+    let ahead = xb_math.BlockPos.new(xb_math.floor_f64(x + dx * inv), xb_math.floor_f64(y + 0.5), xb_math.floor_f64(z + dz * inv))
+    // Avoid a path search across an open pasture. Check support ahead as
+    // well as sight, so a player across a gap can't lure a herd off a cliff.
+    if (goal.y - y).abs() < 0.6 && xb_ai.classify_block_pos(world, table, ahead, spec.height.ceil().to_i32()) == .Walkable
+        && xb_ai.has_line_of_sight(world, table, x, y + 0.5, z, goal.x, goal.y + 0.5, goal.z) {
+        let _ = mobs.paths.remove(eid)
+        mob_walk_to(mut mobs, eid, goal.x, goal.y, goal.z, speed)
+    } else {
+        // Share the existing path arena and limit detours per dimension.
+        if routes > 0 && (tick + eid.to_u64()) % PATH_RECOMPUTE_INTERVAL == 0 {
+            routes -= 1
+            compute_and_store_path(mut mobs, world, table, eid, x, y, z, goal.x, goal.y, goal.z, kind)
+        }
+        mob_follow_or_direct(mut mobs, world, table, eid, kind, spec.width, x, y, z,
+            goal.x, goal.y, goal.z, false, false, speed)
+    }
+    true
+}

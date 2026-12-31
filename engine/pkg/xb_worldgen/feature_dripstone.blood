@@ -1,0 +1,243 @@
+namespace xb_worldgen
+
+// Four sets of five thickness states, grouped by waterlogging and
+// direction. Resolve the state IDs while loading the material registry.
+@derive(Copy)
+pub struct DripProfile {
+    priv support: u32,
+    priv replaceable: u32,
+    priv spikes: [u32; 20],
+}
+
+pub struct DripCluster {
+    priv shape: SpeleothemConfigDef,
+    priv material: DripProfile,
+    priv depth: u32,
+    priv density: FloatProvider,
+    priv moisture: FloatProvider,
+    priv deviation: f32,
+    priv difference: i32,
+    priv edge_width: i32,
+    priv falloff: i32,
+    priv edge_chance: f64,
+}
+
+priv fn drip_profile(c: std.json.Cursor, r: BlockStateResolver, tags: BlockTagTable) -> Option<DripProfile> {
+    let .Some(reg) = r.registry else { return .None }
+    let .Some(name) = ft_cursor_str_or_opt(c, "pointed_block") else { return .None }
+    if name != "minecraft:pointed_dripstone" && name != "minecraft:sulfur_spike" { return .None }
+    let .Some(base) = ft_cursor_str_or_opt(c, "base_block") else { return .None }
+    let .Some(repl) = ft_cursor_str_or_opt(c, "replaceable_blocks") else { return .None }
+    let .Some(tag) = tags.find_tag(repl) else { return .None }
+    let states: [u32; 20] = [0; 20]
+    let props: Map<str, str> = Map.new()
+    let shapes = ["tip", "frustum", "middle", "base", "tip_merge"]
+    for i in 0..20u64 {
+        props.insert("thickness", shapes[i % 5].clone())
+        props.insert("vertical_direction", if (i / 5) % 2 == 0 { "up" } else { "down" })
+        props.insert("waterlogged", if i >= 10 { "true" } else { "false" })
+        let .Some(id) = reg.state_from_name_and_props(name, props) else { return .None }
+        states[i] = id
+    }
+    .Some(DripProfile { support: r.resolve(base), replaceable: tag, spikes: states })
+}
+
+priv fn drip_float(c: std.json.Cursor, field: str, fallback: f64) -> f64 {
+    try { c.f64_or(field, fallback)? } catch { std.json.Bad { .. } => fallback }
+}
+
+priv fn drip_cluster(
+    c: std.json.Cursor, material: DripProfile, shape: SpeleothemConfigDef, mut ints: IntProviderArena,
+) -> Option<DripCluster> {
+    let .Some(depth) = (try { c.opt_field("speleothem_block_layer_thickness")? } catch { std.json.Bad { .. } => .None }) else { return .None }
+    let .Some(density) = (try { c.opt_field("density")? } catch { std.json.Bad { .. } => .None }) else { return .None }
+    let .Some(wet) = (try { c.opt_field("wetness")? } catch { std.json.Bad { .. } => .None }) else { return .None }
+    // A dry sulfur cluster supplies a scalar and consumes no Gaussian.
+    let moisture: FloatProvider = if (try wet.as_f64()) is .Ok(value) {
+        .Constant(value.to_f32())
+    } else {
+        .ClampedNormal(drip_float(wet,"mean",0.0).to_f32(), drip_float(wet,"deviation",0.0).to_f32(),
+            drip_float(wet,"min",0.0).to_f32(), drip_float(wet,"max",1.0).to_f32())
+    }
+    .Some(DripCluster {
+        shape, material, depth: ft_parse_int_provider(depth, mut ints),
+        density: .Uniform(drip_float(density, "min_inclusive", 0.0).to_f32(), drip_float(density, "max_exclusive", 1.0).to_f32()),
+        moisture,
+        deviation: drip_float(c, "height_deviation", 0.0).to_f32(),
+        difference: std.num.clamp(drip_float(c, "max_stalagmite_stalactite_height_diff", 1.0).to_i32(), 0, 64),
+        edge_width: std.num.clamp(drip_float(c, "max_distance_from_edge_affecting_chance_of_speleothem", 1.0).to_i32(), 1, 64),
+        falloff: std.num.clamp(drip_float(c, "max_distance_from_center_affecting_height_bias", 1.0).to_i32(), 1, 64),
+        edge_chance: drip_float(c, "chance_of_speleothem_at_max_distance_from_center", 0.0),
+    })
+}
+
+@inline
+priv fn drip_open(r: Region3x3, p: xb_math.BlockPos) -> bool {
+    let old = r.get_block(p.x, p.y, p.z)
+    r.resolver.is_air(old) || old == r.resolver.blocks.water
+}
+
+priv fn drip_support(r: Region3x3, p: xb_math.BlockPos, cfg: DripProfile, tags: BlockTagTable) -> bool {
+    let old = r.get_block(p.x, p.y, p.z)
+    old == cfg.support || tags.contains_id(cfg.replaceable, old)
+}
+
+priv fn drip_coat(mut r: Region3x3, p: xb_math.BlockPos, cfg: DripProfile, tags: BlockTagTable) -> bool {
+    if !tags.contains_id(cfg.replaceable, r.get_block(p.x, p.y, p.z)) { return false }
+    // A matching base still allows the coating to extend one cell deeper.
+    let _ = r.set_block(p.x, p.y, p.z, cfg.support)
+    true
+}
+
+priv fn drip_tip(
+    mut r: Region3x3, p: xb_math.BlockPos, cfg: DripProfile, dir: i32, length: i32, merge: bool,
+) {
+    if length <= 0 || r.get_block(p.x, p.y, p.z) != cfg.support { return }
+    for i in 0..length {
+        let remaining = length - i
+        let shape: u64 = if remaining == 1 { if merge { 4 } else { 0 } }
+            else if remaining == 2 { 1 } else if i == 0 { 3 } else { 2 }
+        let y = p.y + dir * (1 + i)
+        let old = r.get_block(p.x, y, p.z)
+        let wet = old == r.resolver.blocks.water
+        if !wet && !r.resolver.is_air(old) { break }
+        let index = shape + (if dir < 0 { 5u64 } else { 0u64 }) + (if wet { 10u64 } else { 0u64 })
+        let _ = r.set_block(p.x, y, p.z, cfg.spikes[index])
+    }
+}
+
+priv fn drip_single(
+    mut r: Region3x3, p: xb_math.BlockPos, cfg: DripProfile, tags: BlockTagTable, mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    if !drip_open(r, p) { return false }
+    let above = drip_support(r, p.offset(0, 1, 0), cfg, tags)
+    let below = drip_support(r, p.offset(0, -1, 0), cfg, tags)
+    if !above && !below { return false }
+    let dir = if above && (!below || rng.next_bool()) { -1i32 } else { 1i32 }
+    let base = p.offset(0, -dir, 0)
+    let _ = drip_coat(mut r, base, cfg, tags)
+    for face in [xb_math.Direction.North, xb_math.Direction.East, xb_math.Direction.South, xb_math.Direction.West] {
+        if rng.next_float() >= 0.7f32 { continue }
+        let q = base.offset_dir(face, 1)
+        let _ = drip_coat(mut r, q, cfg, tags)
+        for _ in 0..2 {
+            if rng.next_float() >= 0.5f32 { break }
+            let toward = xb_math.Direction.from_index(rng.next_int_bounded(6).to_u8()) ?? xb_math.Direction.Up
+            q = q.offset_dir(toward, 1)
+            let _ = drip_coat(mut r, q, cfg, tags)
+        }
+    }
+    let long = rng.next_float() < 0.2f32 && drip_open(r, p.offset(0, dir, 0))
+    drip_tip(mut r, base, cfg, dir, if long { 2 } else { 1 }, false)
+    true
+}
+
+priv fn drip_puddle(
+    mut r: Region3x3, p: xb_math.BlockPos, cfg: DripProfile, tags: BlockTagTable,
+) -> bool {
+    let old = r.get_block(p.x, p.y, p.z)
+    if old == cfg.support || !r.is_air(p.x, p.y+1, p.z) { return false }
+    for spike in cfg.spikes { if old == spike { return false } }
+    for i in [0u8, 2u8, 3u8, 4u8, 5u8] {
+        let dir = xb_math.Direction.from_index(i) ?? xb_math.Direction.Down
+        let q = p.offset_dir(dir, 1)
+        let st = r.get_block(q.x, q.y, q.z)
+        if st == r.resolver.blocks.water || tags.contains_id(cfg.replaceable, st) { continue }
+        let wet = false
+        for j in 10..20u64 {
+            if st == cfg.spikes[j] { wet = true; break }
+        }
+        if !wet { return false }
+    }
+    r.set_block(p.x, p.y, p.z, r.resolver.blocks.water)
+}
+
+priv fn drip_anchor(r: Region3x3, p: xb_math.BlockPos, dir: i32, limit: i32) -> Option<i32> {
+    for step in 1..limit {
+        let q = p.offset(0, dir*step, 0)
+        if q.y < r.min_y || q.y >= r.max_y { break }
+        if !drip_open(r, q) { return .Some(q.y) }
+    }
+    .None
+}
+
+priv fn drip_length(
+    mut r: Region3x3, mut rng: xb_rng.WorldgenRandom, cfg: DripCluster, limit: i32, offset: i32, density: f32,
+) -> i32 {
+    if rng.next_float() > density { return 0 }
+    let slope = 1.0f32 - std.num.min(offset, cfg.falloff).to_f32() / cfg.falloff.to_f32()
+    let value = 0.5f32 * limit.to_f32() * slope + cfg.deviation * ice_deviation(mut r, mut rng)
+    std.num.clamp(value.to_i32(), 0, limit)
+}
+
+priv fn drip_pocket(
+    mut r: Region3x3, base: xb_math.BlockPos, dir: i32, cfg: DripCluster, pack: FeatureDataPack, mut rng: xb_rng.WorldgenRandom,
+) {
+    let n = std.num.clamp(pack.int_arena.sample(cfg.depth, mut rng), 0, 32)
+    for i in 0..n {
+        if !drip_coat(mut r, base.offset(0, dir*i, 0), cfg.material, pack.tags) { break }
+    }
+}
+
+priv fn place_drip_cluster(
+    mut r: Region3x3, origin: xb_math.BlockPos, cfg: DripCluster, pack: FeatureDataPack, mut rng: xb_rng.WorldgenRandom,
+) -> bool {
+    if !drip_open(r, origin) { return false }
+    let h = std.num.clamp(pack.int_arena.sample(cfg.shape.height_ip, mut rng), 0, 64)
+    let wet = match cfg.moisture {
+        .ClampedNormal(mean, dev, lo, hi) => std.num.clamp(mean + dev * ice_deviation(mut r, mut rng), lo, hi),
+        _ => cfg.moisture.sample(mut rng),
+    }
+    let density = cfg.density.sample(mut rng)
+    let rx = std.num.clamp(pack.int_arena.sample(cfg.shape.radius_ip, mut rng), 0, 16)
+    let rz = std.num.clamp(pack.int_arena.sample(cfg.shape.radius_ip, mut rng), 0, 16)
+    let search = std.num.clamp(cfg.shape.floor_to_ceiling_search_range, 1, 64)
+    let count = r.modified_blocks
+    for x in (-rx)..=rx {
+        for z in (-rz)..=rz {
+            let p = origin.offset(x, 0, z)
+            if !r.is_in_bounds(p.x, p.y, p.z) || !drip_open(r, p) { continue }
+            let ceiling = drip_anchor(r, p, 1, search)
+            let floor = drip_anchor(r, p, -1, search)
+            if ceiling.is_none() && floor.is_none() { continue }
+            let distance = x.abs() + z.abs()
+            let edge = std.num.min(rx-x.abs(), rz-z.abs())
+            let weight = std.num.min(edge, cfg.edge_width).to_f64()/cfg.edge_width.to_f64()
+            let chance = cfg.edge_chance + (1.0 - cfg.edge_chance)*weight
+            if rng.next_float() < wet && floor is .Some(fy) &&
+                drip_puddle(mut r, xb_math.BlockPos.new(p.x, fy, p.z), cfg.material, pack.tags) { floor = .Some(fy-1) }
+            let up = 0i32
+            let down = 0i32
+            if rng.next_double() < chance && ceiling is .Some(y) && r.get_block(p.x, y, p.z) != r.resolver.blocks.lava {
+                drip_pocket(mut r, xb_math.BlockPos.new(p.x, y, p.z), 1, cfg, pack, mut rng)
+                let cap = if floor is .Some(bottom) { std.num.min(h, y-bottom) } else { h }
+                down = drip_length(mut r, mut rng, cfg, cap, distance, density)
+            }
+            if rng.next_double() < chance && floor is .Some(y) && r.get_block(p.x, y, p.z) != r.resolver.blocks.lava {
+                drip_pocket(mut r, xb_math.BlockPos.new(p.x, y, p.z), -1, cfg, pack, mut rng)
+                up = if ceiling.is_some() {
+                    std.num.max(0, down + rng.next_int_bounded(2*cfg.difference+1) - cfg.difference)
+                } else { drip_length(mut r, mut rng, cfg, h, distance, density) }
+            }
+            // When tips would overlap, split the remaining open gap once.
+            let span = (ceiling ?? r.max_y) - (floor ?? r.min_y) - 1
+            if ceiling.is_some() && floor.is_some() && up + down > span {
+                let low = std.num.max(0, span-down)
+                up = low + rng.next_int_bounded(std.num.min(up,span)-low+1)
+                down = std.num.max(0, span-up)
+            }
+            let joined = rng.next_bool() && down > 0 && up > 0 && up + down == span
+            if ceiling is .Some(y) { drip_tip(mut r, xb_math.BlockPos.new(p.x, y, p.z), cfg.material, -1, down, joined) }
+            if floor is .Some(y) { drip_tip(mut r, xb_math.BlockPos.new(p.x, y, p.z), cfg.material, 1, up, joined) }
+        }
+    }
+    r.modified_blocks != count
+}
+
+priv fn cluster_offset(mut r: Region3x3, ints: IntProviderArena, id: u32, mut rng: xb_rng.WorldgenRandom) -> i32 {
+    if id.to_u64() < ints.nodes.len() && ints.nodes[id.to_u64()] is .ClampedNormal(mean, dev, lo, hi) {
+        let value = mean.to_f32() + dev.to_f32()*ice_deviation(mut r, mut rng)
+        return std.num.clamp(value.to_i32(), lo, hi)
+    }
+    ints.sample(id, mut rng)
+}

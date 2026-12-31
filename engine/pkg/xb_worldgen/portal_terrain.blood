@@ -1,0 +1,176 @@
+namespace xb_worldgen
+
+priv fn portal_wet_states(reg:xb_data.BlockRegistry) -> Vec<u32> {
+    let water = Vec.with_capacity<u32>(reg.state_count())
+    for i in 0..reg.states.len() { water.push(i.to_u32()) }
+    for b in reg.blocks {
+        let stride = 1u32
+        let j = b.property_keys.len()
+        while j>0 {
+            j-=1
+            let values = b.property_values[j]
+            if b.property_keys[j]=="waterlogged" && values.len()==2 && values[0]=="true" {
+                for id in b.min_state_id..=b.max_state_id {
+                    let offset = id-b.min_state_id
+                    if b.name.ends_with("_slab") && offset>=4 { continue }
+                    if ((offset/stride)&1)==1 { water[id.to_u64()] = id-stride }
+                }
+                break
+            }
+            stride *= values.len().to_u32()
+        }
+    }
+    water
+}
+
+priv fn portal_black_states(reg:xb_data.BlockRegistry) -> Vec<u32> {
+    let table = Vec.with_capacity<u32>(reg.state_count())
+    for i in 0..reg.states.len() { table.push(i.to_u32()) }
+    for (old,new) in [
+        ("stone","polished_blackstone"),("stone_bricks","polished_blackstone_bricks"),
+        ("mossy_stone_bricks","polished_blackstone_bricks"),("chiseled_stone_bricks","chiseled_polished_blackstone"),
+        ("cracked_stone_bricks","cracked_polished_blackstone_bricks"),
+        ("stone_brick_stairs","polished_blackstone_brick_stairs"),("mossy_stone_brick_stairs","polished_blackstone_brick_stairs"),
+        ("stone_slab","polished_blackstone_slab"),("smooth_stone_slab","polished_blackstone_slab"),
+        ("stone_brick_slab","polished_blackstone_brick_slab"),("mossy_stone_brick_slab","polished_blackstone_brick_slab"),
+        ("stone_brick_wall","polished_blackstone_brick_wall"),("mossy_stone_brick_wall","polished_blackstone_brick_wall"),
+        ("iron_bars","iron_chain"),
+    ] {
+        let .Some(left) = reg.block_by_name("minecraft:$old") else { continue }
+        let .Some(right) = reg.block_by_name("minecraft:$new") else { continue }
+        for i in left.min_state_id..=left.max_state_id {
+            let delta = i-left.min_state_id
+            table[i.to_u64()] = if old.ends_with("_stairs") { right.min_state_id+(delta/10)*10+1 }
+                else if old.ends_with("_slab") { right.min_state_id+(delta/2)*2+1 }
+                else { right.default_state_id }
+        }
+    }
+    table
+}
+
+priv fn portal_can_spread(r:Region3x3,tags:BlockTagTable,protect:u32,part:ScatterPart,p:xb_math.BlockPos) -> bool {
+    let old = sc_read(r,p)
+    old!=r.resolver.blocks.air && old!=r.resolver.blocks.obsidian && !tags.contains_id(protect,old) &&
+        (part.portal.black || old!=r.resolver.blocks.lava)
+}
+
+priv fn portal_stone(
+    mut r:Region3x3,pack:FeatureDataPack,protect:u32,part:ScatterPart,p:xb_math.BlockPos,mut rng:xb_rng.WorldgenRandom,
+) {
+    if !portal_can_spread(r,pack.tags,protect,part,p) { return }
+    let state = if !part.portal.cold && rng.next_float()<0.07f32 { r.resolver.magma_block } else { r.resolver.blocks.netherrack }
+    let _ = r.set_block(p.x,p.y,p.z,state)
+}
+
+priv fn portal_drip(
+    mut r:Region3x3,pack:FeatureDataPack,protect:u32,part:ScatterPart,p:xb_math.BlockPos,mut rng:xb_rng.WorldgenRandom,
+) {
+    portal_stone(mut r,pack,protect,part,p,mut rng)
+    for k in 1i32..=8i32 {
+        if rng.next_float()>=0.5f32 { break }
+        portal_stone(mut r,pack,protect,part,p.offset(0,-k,0),mut rng)
+    }
+}
+
+priv fn portal_leaf(mut r:Region3x3,b:PortalBlocks,p:xb_math.BlockPos,mut rng:xb_rng.WorldgenRandom) {
+    if rng.next_float()<0.5f32 && sc_read(r,p)==r.resolver.blocks.netherrack && r.is_air(p.x,p.y+1,p.z) {
+        let _ = r.set_block(p.x,p.y+1,p.z,b.leaves)
+    }
+}
+
+priv fn portal_garden(
+    mut r:Region3x3,pack:FeatureDataPack,b:PortalBlocks,part:ScatterPart,mut rng:xb_rng.WorldgenRandom,
+) {
+    if !part.portal.vines && !part.portal.overgrown { return }
+    let dirs: [u8;4] = [2,5,3,4]
+    let box = part.box
+    for z in box.min_z..=box.max_z {
+        for y in box.min_y..=box.max_y {
+            for x in box.min_x..=box.max_x {
+                let p = xb_math.BlockPos.new(x,y,z)
+                let old = sc_read(r,p)
+                if part.portal.vines && !r.resolver.is_air(old) && !r.resolver.is_vine(old) {
+                    let idx = rng.next_int_bounded(4).to_u64()
+                    let face = dirs[idx]
+                    let q = sc_side(p,face)
+                    if r.is_air(q.x,q.y,q.z) && multiface_contact(pack.tags,r,old,face) {
+                        let _ = r.set_block(q.x,q.y,q.z,b.vines[idx])
+                    }
+                }
+                if part.portal.overgrown { portal_leaf(mut r,b,p,mut rng) }
+            }
+        }
+    }
+}
+
+priv fn portal_ground(
+    mut r:Region3x3,pack:FeatureDataPack,b:PortalBlocks,part:ScatterPart,protect:u32,mut rng:xb_rng.WorldgenRandom,
+) {
+    let box = part.box
+    let (cx,_,cz) = box.center()
+    let span = (box.max_x-box.min_x+box.max_z-box.min_z+2)/2
+    let offset = rng.next_int_bounded(std.num.max(1,8-span/2))
+    let chances: [f32;14] = [1.0f32,1.0f32,1.0f32,1.0f32,1.0f32,1.0f32,1.0f32,0.9f32,0.9f32,0.8f32,0.7f32,0.6f32,0.4f32,0.2f32]
+    let map = if part.portal.ocean { HeightmapKind.OceanFloorWg } else { HeightmapKind.WorldSurfaceWg }
+    for x in (cx-14)..=(cx+14) {
+        for z in (cz-14)..=(cz+14) {
+            let dist = (x-cx).abs()+(z-cz).abs()+offset
+            if dist>=14 || rng.next_double()>=chances[dist.to_u64()].to_f64() { continue }
+            let h = r.get_heightmap(map,x,z)-1
+            let y = if part.portal.surface || part.portal.ocean { h } else { std.num.min(h,box.min_y) }
+            if (y-box.min_y).abs()>3 { continue }
+            let p = xb_math.BlockPos.new(x,y,z)
+            if !portal_can_spread(r,pack.tags,protect,part,p) { continue }
+            portal_stone(mut r,pack,protect,part,p,mut rng)
+            if part.portal.overgrown { portal_leaf(mut r,b,p,mut rng) }
+            portal_drip(mut r,pack,protect,part,p.offset(0,-1,0),mut rng)
+        }
+    }
+    for x in (box.min_x+1)..box.max_x {
+        for z in (box.min_z+1)..box.max_z {
+            if r.get_block(x,box.min_y,z)==r.resolver.blocks.netherrack {
+                portal_drip(mut r,pack,protect,part,xb_math.BlockPos.new(x,box.min_y-1,z),mut rng)
+            }
+        }
+    }
+}
+
+priv fn portal_draw(mut r:Region3x3,pack:FeatureDataPack,part:ScatterPart,mut rng:xb_rng.WorldgenRandom) {
+    let (x,_,z) = part.box.center()
+    if (x>>4)!=r.center_cx || (z>>4)!=r.center_cz { return }
+    let lib = pack.scattered
+    let .Some(b) = lib.portal else { return }
+    let protect = pack.tags.find_tag("minecraft:features_cannot_replace") ?? 0xffffffffu32
+    let signs:Vec<ScatterPixel> = []
+    let cells = scatter_pixels(r,lib,part,part.pos.y,false,mut signs)
+    let rows:Vec<ScatterPixel> = []
+    for cell in cells {
+        let .Some(item) = portal_cell(r,pack,b,part,cell,protect) else { continue }
+        let p = item.p
+        let _ = r.set_block(p.x,p.y,p.z,item.state)
+        rows.push(item)
+    }
+    fill_template_water(mut r,rows.view_of(),true)
+    template_edges(mut r,pack,rows.view_of(),true)
+    // Neighboring water can change the chest's state after placement.
+    // Keep the original draw order while recording its settled state.
+    for item in rows {
+        if item.label!=0 && item.state>=lib.chest_min && item.state<=lib.chest_max {
+            let value = rng.next_long()
+            let actual = sc_read(r,item.p)
+            if actual>=lib.chest_min && actual<=lib.chest_max {
+                r.dungeon_markers.push(.Loot(item.p,actual,value,lib.labels[item.label].clone()))
+            }
+        }
+    }
+    // A connector's final state is applied after processors, including
+    // an explicit air opening in an otherwise solid template.
+    for marker in signs {
+        if lib.labels[marker.label]=="jigsaw" {
+            let p = marker.p
+            let _ = r.set_block(p.x,p.y,p.z,marker.state)
+        }
+    }
+    portal_ground(mut r,pack,b,part,protect,mut rng)
+    portal_garden(mut r,pack,b,part,mut rng)
+}

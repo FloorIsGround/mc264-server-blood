@@ -1,0 +1,68 @@
+namespace xb_worldgen
+
+@overflow(wrap)
+priv fn icicle_digest(r: Region3x3) -> u64 {
+    let hash = 14695981039346656037u64
+    for i in 0..13u64 {
+        for j in 0..13u64 {
+            for y in 20..41u64 {
+                let state = r.get_block(r.center_cx * 16 + i.to_i32() - 6, y.to_i32(), r.center_cz * 16 + j.to_i32() - 6)
+                if r.resolver.is_air(state) || state == r.resolver.blocks.water ||
+                    state == r.resolver.blocks.stone || state == r.resolver.blocks.packed_ice { continue }
+                hash = (hash ^ (i + j * 13 + (y - 20) * 169)) * 1099511628211u64
+                hash = (hash ^ state.to_u64()) * 1099511628211u64
+            }
+        }
+    }
+    hash
+}
+
+// Isolate the configured feature on matching synthetic chambers. Varying
+// only the support material must leave the rest of the random stream intact.
+test "ceiling clusters preserve support, attachment, taper and random draws" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = generation_test_root()
+        if !std.sys.Fs.exists(std.path.join(root, "worldgen/worldgen/biome"))? { return }
+        let .Ok(blocks) = try xb_data.BlockRegistry.load(root) else { assert false; return }
+        let resolver = BlockStateResolver.from_registry(move blocks)
+        let names = xb_worldgen_noise.BiomeSource264.overworld().climate_biomes()
+        let .Ok(pack) = try FeatureDataPack.load_for_biomes(root, resolver, names.view_of()) else { assert false; return }
+        let cases: [(i64, i32, i32, i32, i32, u64); 7] = [
+            (0, 0, 0, 0, 1270, 14695981039346656037u64),
+            (0, 0, 0, 1, 1270, 4777501790709580479u64),
+            (0, 0, 0, 3, 6, 14695981039346656037u64),
+            (34, 6, -8, 1, 1302, 1513303637941032816u64),
+            (-3214, -56, 39, 1, 1398, 12471782575716381387u64),
+            (-7394, 1154, -217, 5, 1274, 13820069662631260052u64),
+            (5555, -11, 14, 5, 1286, 7872787891993919228u64),
+        ]
+        for (seed, cx, cz, profile, draws, expected) in cases {
+            let r = Region3x3.empty(cx, cz, .Overworld, BIOME_PLAINS, move resolver.without_registry())
+            for i in (-6i32)..7i32 {
+                for j in (-6i32)..7i32 {
+                    let x = cx * 16 + i
+                    let z = cz * 16 + j
+                    let floor = if profile == 5 { 8 + (x & 7) } else { 20 }
+                    let ceiling = if profile == 5 { 33 + (z & 7) } else { 36 }
+                    for y in 0..48i32 {
+                        if y <= floor || y >= ceiling {
+                            let rock = profile == 0 || (profile == 5 && ((z + x * 3) & 3) == 1)
+                            let state = if rock { resolver.blocks.stone } else { resolver.blocks.packed_ice }
+                            let _ = r.set_block(x, y, z, state)
+                        } else if profile == 3 && y < 32 {
+                            let _ = r.set_block(x, y, z, resolver.blocks.water)
+                        }
+                    }
+                }
+            }
+            let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.xoroshiro(0))
+            let decoration = rng.set_decoration_seed(seed, cx * 16, cz * 16)
+            rng.set_feature_seed(decoration, 2, 7)
+            let idx = pack.step_features[7][2].to_u64()
+            let origin = xb_math.BlockPos.new(cx * 16, 30, cz * 16)
+            let _ = execute_configured_feature(pack, pack.placed[idx].feature_idx, mut r, origin, mut rng, seed, 0)
+            assert rng.count == draws
+            assert icicle_digest(r) == expected
+        }
+    }
+}
