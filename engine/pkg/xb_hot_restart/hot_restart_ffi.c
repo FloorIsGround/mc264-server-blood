@@ -1,4 +1,153 @@
+#ifndef _WIN32
 #define _GNU_SOURCE
+#endif
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef _WIN32
+#include <errno.h>
+#include <windows.h>
+#ifndef ENOSYS
+#define ENOSYS 38
+#endif
+
+/* Hot restart depends on Unix SCM_RIGHTS descriptor passing, memfd_create,
+ * fork/exec and POSIX signals. The Windows secondary target keeps every
+ * exported symbol linkable and fails closed with -ENOSYS for unsupported
+ * operations. Boolean poll helpers must return 0 so the server event loop
+ * does not treat a missing signal source as an immediate shutdown. */
+
+int32_t xb_hr_socketpair(int32_t *sv, size_t sv_len) {
+    (void)sv;
+    (void)sv_len;
+    return -ENOSYS;
+}
+
+int64_t xb_hr_send_fds(int32_t sock, const uint8_t *data, size_t data_len,
+                       const int32_t *fds, size_t nfds) {
+    (void)sock;
+    (void)data;
+    (void)data_len;
+    (void)fds;
+    (void)nfds;
+    return -ENOSYS;
+}
+
+int64_t xb_hr_recv_fds(int32_t sock, uint8_t *buf, size_t len,
+                       int32_t *fds, size_t max_fds) {
+    (void)sock;
+    (void)buf;
+    (void)len;
+    (void)fds;
+    (void)max_fds;
+    return -ENOSYS;
+}
+
+int64_t xb_hr_write_all(int32_t fd, const uint8_t *data, size_t len) {
+    (void)fd;
+    (void)data;
+    (void)len;
+    return -ENOSYS;
+}
+
+int64_t xb_hr_read_exact(int32_t fd, uint8_t *buf, size_t len) {
+    (void)fd;
+    (void)buf;
+    (void)len;
+    return -ENOSYS;
+}
+
+int32_t xb_hr_memfd_create(const char *name) {
+    (void)name;
+    return -ENOSYS;
+}
+
+int64_t xb_hr_lseek(int32_t fd, int64_t off, int32_t whence) {
+    (void)fd;
+    (void)off;
+    (void)whence;
+    return -ENOSYS;
+}
+
+int32_t xb_hr_close(int32_t fd) {
+    (void)fd;
+    return -ENOSYS;
+}
+
+int32_t xb_hr_set_cloexec(int32_t fd, int32_t on) {
+    (void)fd;
+    (void)on;
+    return -ENOSYS;
+}
+
+int32_t xb_hr_dup(int32_t fd) {
+    (void)fd;
+    return -ENOSYS;
+}
+
+int32_t xb_hr_install_worker_signals(void) { return -ENOSYS; }
+int32_t xb_hr_install_supervisor_signals(void) { return -ENOSYS; }
+int32_t xb_hr_request_restart(void) { return -ENOSYS; }
+int32_t xb_hr_take_restart_flag(void) { return 0; }
+int32_t xb_hr_take_stop_flag(void) { return 0; }
+int32_t xb_hr_take_forward_signal(void) { return 0; }
+int32_t xb_hr_set_subreaper(void) { return -ENOSYS; }
+int32_t xb_hr_getpid(void) { return (int32_t)GetCurrentProcessId(); }
+
+int32_t xb_hr_exit(int32_t code) {
+    (void)code;
+    return -ENOSYS;
+}
+
+int32_t xb_hr_kill(int32_t pid, int32_t sig) {
+    (void)pid;
+    (void)sig;
+    return -ENOSYS;
+}
+
+int32_t xb_hr_pid_alive(int32_t pid) {
+    (void)pid;
+    return 0;
+}
+
+int32_t xb_hr_sleep_ms(int32_t ms) {
+    if (ms <= 0) return 0;
+    Sleep((DWORD)ms);
+    return 0;
+}
+
+int32_t xb_hr_wait_readable(int32_t fd, int32_t timeout_ms) {
+    (void)fd;
+    (void)timeout_ms;
+    return -ENOSYS;
+}
+
+int32_t xb_hr_wait_any(int32_t *out_pid, size_t pid_len,
+                       int32_t *out_status, size_t status_len) {
+    (void)out_pid;
+    (void)pid_len;
+    (void)out_status;
+    (void)status_len;
+    return -ENOSYS;
+}
+
+int32_t xb_hr_reap(int32_t pid, int32_t *out_status, size_t status_len) {
+    (void)pid;
+    (void)out_status;
+    (void)status_len;
+    return -ENOSYS;
+}
+
+int32_t xb_hr_spawn_worker(int32_t sock_fd, int32_t strip_supervised,
+                           int32_t *out_pid, size_t pid_len) {
+    (void)sock_fd;
+    (void)strip_supervised;
+    (void)out_pid;
+    (void)pid_len;
+    return -ENOSYS;
+}
+
+#else
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -411,3 +560,5 @@ int32_t xb_hr_spawn_worker(int32_t sock_fd, int32_t strip_supervised,
                            int32_t *out_pid, size_t pid_len) {
     return xb_hr_spawn_impl(sock_fd, strip_supervised, out_pid, pid_len);
 }
+
+#endif /* _WIN32 */

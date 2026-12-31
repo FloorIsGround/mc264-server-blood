@@ -1,3 +1,18 @@
+#ifdef _WIN32
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <process.h>
+#else
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <dlfcn.h>
@@ -7,14 +22,16 @@
 #include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+#endif
+#include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <sys/time.h>
-#include <unistd.h>
 
 typedef uint32_t (*xb_hot_abi_fn)(void);
 typedef int32_t (*xb_hot_on_event_fn)(uint64_t ctx_handle);
@@ -27,6 +44,17 @@ typedef int32_t (*xb_hot_on_event_fn)(uint64_t ctx_handle);
 #define XB_PACK_SHA1_BUF_LEN      65u
 
 static _Thread_local char g_xb_hot_last_error[512];
+
+static void xb_hot_set_error(const char *msg) {
+    snprintf(g_xb_hot_last_error, sizeof(g_xb_hot_last_error), "%s",
+             (msg && msg[0] != '\0') ? msg : "unknown dynamic loader error");
+}
+
+static void xb_hot_clear_error(void) {
+    g_xb_hot_last_error[0] = '\0';
+}
+
+#ifndef _WIN32
 static _Thread_local sigjmp_buf g_xb_trap_jmp;
 static _Thread_local volatile sig_atomic_t g_xb_in_plugin_call = 0;
 static _Thread_local volatile sig_atomic_t g_xb_caught_sig = 0;
@@ -40,15 +68,6 @@ static const int g_xb_trap_sigs[] = {
     SIGTRAP,
 };
 #define XB_TRAP_SIG_COUNT (sizeof(g_xb_trap_sigs) / sizeof(g_xb_trap_sigs[0]))
-
-static void xb_hot_set_error(const char *msg) {
-    snprintf(g_xb_hot_last_error, sizeof(g_xb_hot_last_error), "%s",
-             (msg && msg[0] != '\0') ? msg : "unknown dynamic loader error");
-}
-
-static void xb_hot_clear_error(void) {
-    g_xb_hot_last_error[0] = '\0';
-}
 
 static const char *xb_signal_name(int sig) {
     switch (sig) {
@@ -154,6 +173,55 @@ static int xb_hot_call_abi_guarded(xb_hot_abi_fn fn, uint32_t *out_ver) {
     }
     return trapped;
 }
+#else
+static int32_t xb_hot_call_guarded(xb_hot_on_event_fn fn, uint64_t ctx_handle) {
+    return fn(ctx_handle);
+}
+
+static int xb_hot_call_abi_guarded(xb_hot_abi_fn fn, uint32_t *out_ver) {
+    *out_ver = fn();
+    return 0;
+}
+
+static void xb_hot_set_win32_error(const char *prefix, DWORD code) {
+    if (code == 0u) {
+        xb_hot_set_error(prefix);
+        return;
+    }
+    char sys[384];
+    DWORD n = FormatMessageA(
+        FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+        NULL,
+        code,
+        0,
+        sys,
+        (DWORD)sizeof(sys),
+        NULL);
+    if (n == 0u) {
+        snprintf(sys, sizeof(sys), "windows error %lu", (unsigned long)code);
+    } else {
+        while (n > 0u &&
+               (sys[n - 1u] == '\r' || sys[n - 1u] == '\n' ||
+                sys[n - 1u] == ' ' || sys[n - 1u] == '\t' ||
+                sys[n - 1u] == '.')) {
+            sys[--n] = '\0';
+        }
+    }
+    char msg[512];
+    snprintf(msg, sizeof(msg), "%s: %s", prefix ? prefix : "win32 error", sys);
+    xb_hot_set_error(msg);
+}
+
+static int xb_hot_probe_symbol(uint64_t lib_handle, const char *name, void **out) {
+    *out = NULL;
+    FARPROC fp = GetProcAddress((HMODULE)(uintptr_t)lib_handle, name);
+    if (!fp) {
+        return 0;
+    }
+    *out = (void *)(uintptr_t)fp;
+    return 1;
+}
+#endif
 
 uint64_t xb_hot_open(const char *path) {
     xb_hot_clear_error();
@@ -161,6 +229,15 @@ uint64_t xb_hot_open(const char *path) {
         xb_hot_set_error("empty plugin path");
         return 0;
     }
+#ifdef _WIN32
+    SetLastError(0);
+    HMODULE h = LoadLibraryA(path);
+    if (!h) {
+        xb_hot_set_win32_error("LoadLibraryA failed", GetLastError());
+        return 0;
+    }
+    return (uint64_t)(uintptr_t)h;
+#else
     dlerror();
     void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!h) {
@@ -168,6 +245,7 @@ uint64_t xb_hot_open(const char *path) {
         return 0;
     }
     return (uint64_t)(uintptr_t)h;
+#endif
 }
 
 uint32_t xb_hot_abi_version(uint64_t lib_handle) {
@@ -176,6 +254,27 @@ uint32_t xb_hot_abi_version(uint64_t lib_handle) {
         xb_hot_set_error("null library handle");
         return 0;
     }
+#ifdef _WIN32
+    void *sym = NULL;
+    if (xb_hot_probe_symbol(lib_handle, "xb_plugin_abi_version", &sym)) {
+        xb_hot_abi_fn fn = (xb_hot_abi_fn)(uintptr_t)sym;
+        uint32_t ver = 0;
+        if (xb_hot_call_abi_guarded(fn, &ver) != 0) {
+            return 0;
+        }
+        if (ver == 0) {
+            xb_hot_set_error("xb_plugin_abi_version returned 0");
+        }
+        return ver;
+    }
+    /* Blood --emit dylib roots a single @export entry: probe via ctx_handle == 0
+       which must return HOT_ABI_VERSION (0x58420002) or HOT_ABI_VERSION_SCHEMA (0x58420102). */
+    void *ev_sym = NULL;
+    if (!xb_hot_probe_symbol(lib_handle, "xb_plugin_on_event", &ev_sym)) {
+        xb_hot_set_error("missing symbol xb_plugin_on_event");
+        return 0;
+    }
+#else
     dlerror();
     void *sym = dlsym((void *)(uintptr_t)lib_handle, "xb_plugin_abi_version");
     const char *err = dlerror();
@@ -199,6 +298,7 @@ uint32_t xb_hot_abi_version(uint64_t lib_handle) {
         xb_hot_set_error(ev_err ? ev_err : "missing symbol xb_plugin_on_event");
         return 0;
     }
+#endif
     xb_hot_on_event_fn ev_fn = (xb_hot_on_event_fn)(uintptr_t)ev_sym;
     int32_t probed = xb_hot_call_guarded(ev_fn, 0);
     if (probed <= -100) {
@@ -218,6 +318,14 @@ uint64_t xb_hot_resolve_on_event(uint64_t lib_handle) {
         xb_hot_set_error("null library handle");
         return 0;
     }
+#ifdef _WIN32
+    void *sym = NULL;
+    if (!xb_hot_probe_symbol(lib_handle, "xb_plugin_on_event", &sym)) {
+        xb_hot_set_error("missing symbol xb_plugin_on_event");
+        return 0;
+    }
+    return (uint64_t)(uintptr_t)sym;
+#else
     dlerror();
     void *sym = dlsym((void *)(uintptr_t)lib_handle, "xb_plugin_on_event");
     const char *err = dlerror();
@@ -226,6 +334,7 @@ uint64_t xb_hot_resolve_on_event(uint64_t lib_handle) {
         return 0;
     }
     return (uint64_t)(uintptr_t)sym;
+#endif
 }
 
 int32_t xb_hot_invoke_on_event(uint64_t fn_ptr, uint64_t ctx_handle) {
@@ -256,12 +365,20 @@ int32_t xb_hot_close(uint64_t lib_handle) {
     if (!lib_handle) {
         return 0;
     }
+#ifdef _WIN32
+    if (!FreeLibrary((HMODULE)(uintptr_t)lib_handle)) {
+        xb_hot_set_win32_error("FreeLibrary failed", GetLastError());
+        return -1;
+    }
+    return 0;
+#else
     dlerror();
     int rc = dlclose((void *)(uintptr_t)lib_handle);
     if (rc != 0) {
         xb_hot_set_error(dlerror());
     }
     return (int32_t)rc;
+#endif
 }
 
 uint64_t xb_hot_last_error(uint8_t *out, size_t out_len) {
@@ -282,14 +399,58 @@ uint64_t xb_hot_last_error(uint8_t *out, size_t out_len) {
 /* Lightweight loopback Resource Pack HTTP/1.1 server                        */
 /* ------------------------------------------------------------------------- */
 
+#ifdef _WIN32
+typedef SOCKET xb_sock_t;
+typedef SRWLOCK xb_mutex_t;
+typedef HANDLE xb_thread_t;
+#define XB_SOCK_INVALID INVALID_SOCKET
+#define XB_MUTEX_INIT SRWLOCK_INIT
+#define XB_POLLIN POLLRDNORM
+static void xb_mutex_lock(xb_mutex_t *m) { AcquireSRWLockExclusive(m); }
+static void xb_mutex_unlock(xb_mutex_t *m) { ReleaseSRWLockExclusive(m); }
+static void xb_sock_close(xb_sock_t s) {
+    if (s != XB_SOCK_INVALID) {
+        closesocket(s);
+    }
+}
+static int xb_sock_interrupted(void) { return WSAGetLastError() == WSAEINTR; }
+static INIT_ONCE g_xb_pack_wsa_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK xb_pack_wsa_init(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once;
+    (void)param;
+    (void)ctx;
+    WSADATA wsa;
+    return WSAStartup(MAKEWORD(2, 2), &wsa) == 0 ? TRUE : FALSE;
+}
+static int xb_pack_wsa_ensure(void) {
+    return InitOnceExecuteOnce(&g_xb_pack_wsa_once, xb_pack_wsa_init, NULL, NULL) ? 1 : 0;
+}
+#else
+typedef int xb_sock_t;
+typedef pthread_mutex_t xb_mutex_t;
+typedef pthread_t xb_thread_t;
+#define XB_SOCK_INVALID (-1)
+#define XB_MUTEX_INIT PTHREAD_MUTEX_INITIALIZER
+#define XB_POLLIN POLLIN
+static void xb_mutex_lock(xb_mutex_t *m) { pthread_mutex_lock(m); }
+static void xb_mutex_unlock(xb_mutex_t *m) { pthread_mutex_unlock(m); }
+static void xb_sock_close(xb_sock_t s) {
+    if (s >= 0) {
+        close(s);
+    }
+}
+static int xb_sock_interrupted(void) { return errno == EINTR; }
+static int xb_pack_wsa_ensure(void) { return 1; }
+#endif
+
 typedef struct {
     int active;
     int stopping;
     int stop_flag;
-    int listen_fd;
+    xb_sock_t listen_fd;
     uint16_t port;
     uint64_t handle;
-    pthread_t thread;
+    xb_thread_t thread;
     uint8_t *pack_bytes;
     size_t pack_len;
     uint8_t *manifest_bytes;
@@ -298,7 +459,7 @@ typedef struct {
     char sha1_path[XB_PACK_SHA1_BUF_LEN + 16];
 } xb_pack_http_slot_t;
 
-static pthread_mutex_t g_pack_http_mu = PTHREAD_MUTEX_INITIALIZER;
+static xb_mutex_t g_pack_http_mu = XB_MUTEX_INIT;
 static xb_pack_http_slot_t g_pack_http_slots[XB_PACK_HTTP_MAX_SLOTS];
 
 static int xb_is_hex_char(char c) {
@@ -349,13 +510,17 @@ static uint8_t *xb_read_file_capped(const char *path, size_t max_bytes, size_t *
     return buf;
 }
 
-static int xb_send_all(int fd, const void *data, size_t len) {
+static int xb_send_all(xb_sock_t fd, const void *data, size_t len) {
     const uint8_t *p = (const uint8_t *)data;
     size_t off = 0;
     while (off < len) {
+#ifdef _WIN32
+        int n = send(fd, (const char *)(p + off), (int)(len - off), 0);
+#else
         ssize_t n = send(fd, p + off, len - off, MSG_NOSIGNAL);
+#endif
         if (n < 0) {
-            if (errno == EINTR) {
+            if (xb_sock_interrupted()) {
                 continue;
             }
             return -1;
@@ -368,7 +533,7 @@ static int xb_send_all(int fd, const void *data, size_t len) {
     return 0;
 }
 
-static void xb_send_text_resp(int fd, const char *status, const char *ctype, const char *body) {
+static void xb_send_text_resp(xb_sock_t fd, const char *status, const char *ctype, const char *body) {
     size_t blen = strlen(body);
     char hdr[384];
     int hlen = snprintf(
@@ -383,7 +548,7 @@ static void xb_send_text_resp(int fd, const char *status, const char *ctype, con
 }
 
 static void xb_send_bytes_resp(
-    int fd,
+    xb_sock_t fd,
     const char *ctype,
     const char *etag_opt,
     const uint8_t *body,
@@ -409,19 +574,29 @@ static void xb_send_bytes_resp(
     }
 }
 
-static void xb_pack_http_handle_client(xb_pack_http_slot_t *slot, int cfd) {
+static void xb_pack_http_handle_client(xb_pack_http_slot_t *slot, xb_sock_t cfd) {
+#ifdef _WIN32
+    DWORD tv_ms = 2000;
+    (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv_ms, sizeof(tv_ms));
+    (void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, (const char *)&tv_ms, sizeof(tv_ms));
+#else
     struct timeval tv;
     tv.tv_sec = 2;
     tv.tv_usec = 0;
     (void)setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     (void)setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+#endif
 
     char req[XB_PACK_REQ_MAX_BYTES + 1];
     size_t got = 0;
     while (got < XB_PACK_REQ_MAX_BYTES) {
+#ifdef _WIN32
+        int n = recv(cfd, req + got, (int)(XB_PACK_REQ_MAX_BYTES - got), 0);
+#else
         ssize_t n = recv(cfd, req + got, XB_PACK_REQ_MAX_BYTES - got, 0);
+#endif
         if (n < 0) {
-            if (errno == EINTR) {
+            if (xb_sock_interrupted()) {
                 continue;
             }
             return;
@@ -472,17 +647,24 @@ static void xb_pack_http_handle_client(xb_pack_http_slot_t *slot, int cfd) {
     }
 }
 
-static void *xb_pack_http_thread(void *arg) {
-    xb_pack_http_slot_t *slot = (xb_pack_http_slot_t *)arg;
+static void xb_pack_http_thread_body(xb_pack_http_slot_t *slot) {
+#ifdef _WIN32
+    WSAPOLLFD pfd;
+#else
     struct pollfd pfd;
+#endif
     pfd.fd = slot->listen_fd;
-    pfd.events = POLLIN;
+    pfd.events = XB_POLLIN;
 
     while (!__atomic_load_n(&slot->stop_flag, __ATOMIC_ACQUIRE)) {
         pfd.revents = 0;
+#ifdef _WIN32
+        int prc = WSAPoll(&pfd, 1, 50);
+#else
         int prc = poll(&pfd, 1, 50);
+#endif
         if (prc < 0) {
-            if (errno == EINTR) {
+            if (xb_sock_interrupted()) {
                 continue;
             }
             break;
@@ -490,23 +672,43 @@ static void *xb_pack_http_thread(void *arg) {
         if (prc == 0) {
             continue;
         }
-        if (pfd.revents & POLLIN) {
+        if (pfd.revents & XB_POLLIN) {
             struct sockaddr_in caddr;
+#ifdef _WIN32
+            int clen = (int)sizeof(caddr);
+            xb_sock_t cfd = accept(slot->listen_fd, (struct sockaddr *)&caddr, &clen);
+#else
             socklen_t clen = sizeof(caddr);
-            int cfd = accept(slot->listen_fd, (struct sockaddr *)&caddr, &clen);
-            if (cfd >= 0) {
+            xb_sock_t cfd = accept(slot->listen_fd, (struct sockaddr *)&caddr, &clen);
+#endif
+            if (cfd != XB_SOCK_INVALID) {
                 xb_pack_http_handle_client(slot, cfd);
-                close(cfd);
+                xb_sock_close(cfd);
             }
         }
     }
+}
+
+#ifdef _WIN32
+static DWORD WINAPI xb_pack_http_thread(LPVOID arg) {
+    xb_pack_http_thread_body((xb_pack_http_slot_t *)arg);
+    return 0;
+}
+#else
+static void *xb_pack_http_thread(void *arg) {
+    xb_pack_http_thread_body((xb_pack_http_slot_t *)arg);
     return NULL;
 }
+#endif
 
 uint64_t xb_hot_pack_http_start(const char *pack_dir, const char *sha1_hex, uint16_t port) {
     xb_hot_clear_error();
     if (!pack_dir || pack_dir[0] == '\0') {
         xb_hot_set_error("pack_http_start: empty pack_dir");
+        return 0;
+    }
+    if (!xb_pack_wsa_ensure()) {
+        xb_hot_set_error("pack_http_start: WSAStartup failed");
         return 0;
     }
 
@@ -559,8 +761,8 @@ uint64_t xb_hot_pack_http_start(const char *pack_dir, const char *sha1_hex, uint
         return 0;
     }
 
-    int lfd = socket(AF_INET, SOCK_STREAM, 0);
-    if (lfd < 0) {
+    xb_sock_t lfd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (lfd == XB_SOCK_INVALID) {
         free(pack_bytes);
         free(manifest_bytes);
         xb_hot_set_error("pack_http_start: socket() failed");
@@ -568,7 +770,11 @@ uint64_t xb_hot_pack_http_start(const char *pack_dir, const char *sha1_hex, uint
     }
 
     int reuse = 1;
+#ifdef _WIN32
+    (void)setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, (const char *)&reuse, sizeof(reuse));
+#else
     (void)setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+#endif
 
     struct sockaddr_in addr;
     memset(&addr, 0, sizeof(addr));
@@ -576,24 +782,28 @@ uint64_t xb_hot_pack_http_start(const char *pack_dir, const char *sha1_hex, uint
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = htons(port);
 
-    if (bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
-        close(lfd);
+    if (bind(lfd, (struct sockaddr *)&addr, (int)sizeof(addr)) != 0) {
+        xb_sock_close(lfd);
         free(pack_bytes);
         free(manifest_bytes);
         xb_hot_set_error("pack_http_start: bind() failed");
         return 0;
     }
     if (listen(lfd, 16) != 0) {
-        close(lfd);
+        xb_sock_close(lfd);
         free(pack_bytes);
         free(manifest_bytes);
         xb_hot_set_error("pack_http_start: listen() failed");
         return 0;
     }
 
+#ifdef _WIN32
+    int alen = (int)sizeof(addr);
+#else
     socklen_t alen = sizeof(addr);
+#endif
     if (getsockname(lfd, (struct sockaddr *)&addr, &alen) != 0) {
-        close(lfd);
+        xb_sock_close(lfd);
         free(pack_bytes);
         free(manifest_bytes);
         xb_hot_set_error("pack_http_start: getsockname() failed");
@@ -601,7 +811,7 @@ uint64_t xb_hot_pack_http_start(const char *pack_dir, const char *sha1_hex, uint
     }
     uint16_t actual_port = ntohs(addr.sin_port);
 
-    pthread_mutex_lock(&g_pack_http_mu);
+    xb_mutex_lock(&g_pack_http_mu);
     int found = -1;
     for (int i = 0; i < XB_PACK_HTTP_MAX_SLOTS; i++) {
         if (!g_pack_http_slots[i].active) {
@@ -610,8 +820,8 @@ uint64_t xb_hot_pack_http_start(const char *pack_dir, const char *sha1_hex, uint
         }
     }
     if (found < 0) {
-        pthread_mutex_unlock(&g_pack_http_mu);
-        close(lfd);
+        xb_mutex_unlock(&g_pack_http_mu);
+        xb_sock_close(lfd);
         free(pack_bytes);
         free(manifest_bytes);
         xb_hot_set_error("pack_http_start: no free server slots");
@@ -637,17 +847,30 @@ uint64_t xb_hot_pack_http_start(const char *pack_dir, const char *sha1_hex, uint
     uint64_t handle = XB_PACK_HTTP_HANDLE_TAG | ((uint64_t)actual_port << 32) | (uint64_t)slot_id;
     slot->handle = handle;
 
-    int rc = pthread_create(&slot->thread, NULL, xb_pack_http_thread, slot);
-    if (rc != 0) {
-        close(lfd);
+#ifdef _WIN32
+    slot->thread = CreateThread(NULL, 0, xb_pack_http_thread, slot, 0, NULL);
+    if (!slot->thread) {
+        xb_sock_close(lfd);
         free(pack_bytes);
         free(manifest_bytes);
         memset(slot, 0, sizeof(*slot));
-        pthread_mutex_unlock(&g_pack_http_mu);
+        xb_mutex_unlock(&g_pack_http_mu);
+        xb_hot_set_error("pack_http_start: CreateThread() failed");
+        return 0;
+    }
+#else
+    int rc = pthread_create(&slot->thread, NULL, xb_pack_http_thread, slot);
+    if (rc != 0) {
+        xb_sock_close(lfd);
+        free(pack_bytes);
+        free(manifest_bytes);
+        memset(slot, 0, sizeof(*slot));
+        xb_mutex_unlock(&g_pack_http_mu);
         xb_hot_set_error("pack_http_start: pthread_create() failed");
         return 0;
     }
-    pthread_mutex_unlock(&g_pack_http_mu);
+#endif
+    xb_mutex_unlock(&g_pack_http_mu);
     return handle;
 }
 
@@ -664,27 +887,34 @@ int32_t xb_hot_pack_http_stop(uint64_t handle) {
     }
     int idx = (int)(slot_id - 1);
 
-    pthread_mutex_lock(&g_pack_http_mu);
+    xb_mutex_lock(&g_pack_http_mu);
     xb_pack_http_slot_t *slot = &g_pack_http_slots[idx];
     if (!slot->active || slot->stopping || slot->handle != handle) {
-        pthread_mutex_unlock(&g_pack_http_mu);
+        xb_mutex_unlock(&g_pack_http_mu);
         xb_hot_set_error("pack_http_stop: handle not active");
         return -1;
     }
     slot->stopping = 1;
     __atomic_store_n(&slot->stop_flag, 1, __ATOMIC_RELEASE);
-    pthread_t tid = slot->thread;
-    pthread_mutex_unlock(&g_pack_http_mu);
+    xb_thread_t tid = slot->thread;
+    xb_mutex_unlock(&g_pack_http_mu);
 
+#ifdef _WIN32
+    (void)WaitForSingleObject(tid, INFINITE);
+    (void)CloseHandle(tid);
+#else
     (void)pthread_join(tid, NULL);
+#endif
 
-    pthread_mutex_lock(&g_pack_http_mu);
-    if (slot->listen_fd >= 0) {
-        close(slot->listen_fd);
-    }
+    xb_mutex_lock(&g_pack_http_mu);
+#ifdef _WIN32
+    slot->thread = NULL;
+#endif
+    xb_sock_close(slot->listen_fd);
+    slot->listen_fd = XB_SOCK_INVALID;
     free(slot->pack_bytes);
     free(slot->manifest_bytes);
     memset(slot, 0, sizeof(*slot));
-    pthread_mutex_unlock(&g_pack_http_mu);
+    xb_mutex_unlock(&g_pack_http_mu);
     return 0;
 }

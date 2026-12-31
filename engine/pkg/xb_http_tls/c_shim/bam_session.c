@@ -1,8 +1,23 @@
 /* Blood & Metal dedicated-session transport. All secrets stay in the
  * OpenSSL boundary. Network requests run on a bounded pair of workers. */
+#ifdef _WIN32
+#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0601
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#else
 #include <arpa/inet.h>
-#include <limits.h>
 #include <pthread.h>
+#endif
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -48,16 +63,66 @@ typedef struct {
     char proof[BAM_DIGEST + 1];
 } Request;
 
+#ifdef _WIN32
+typedef SRWLOCK bam_mutex_t;
+typedef CONDITION_VARIABLE bam_cond_t;
+typedef HANDLE bam_thread_t;
+#define BAM_MUTEX_INIT SRWLOCK_INIT
+#define BAM_COND_INIT CONDITION_VARIABLE_INIT
+
+static void bam_mutex_lock(bam_mutex_t *m) { AcquireSRWLockExclusive(m); }
+static void bam_mutex_unlock(bam_mutex_t *m) { ReleaseSRWLockExclusive(m); }
+static void bam_cond_wait(bam_cond_t *c, bam_mutex_t *m) {
+    (void)SleepConditionVariableSRW(c, m, INFINITE, 0);
+}
+static void bam_cond_signal(bam_cond_t *c) { WakeConditionVariable(c); }
+static void bam_cond_broadcast(bam_cond_t *c) { WakeAllConditionVariable(c); }
+static void bam_thread_join(bam_thread_t *t) {
+    if (*t) {
+        (void)WaitForSingleObject(*t, INFINITE);
+        (void)CloseHandle(*t);
+        *t = NULL;
+    }
+}
+static INIT_ONCE g_bam_wsa_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK bam_wsa_init_once(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once;
+    (void)param;
+    (void)ctx;
+    WSADATA wsa;
+    return WSAStartup(MAKEWORD(2, 2), &wsa) == 0 ? TRUE : FALSE;
+}
+static int bam_net_init(void) {
+    return InitOnceExecuteOnce(&g_bam_wsa_once, bam_wsa_init_once, NULL, NULL) ? 1 : 0;
+}
+#else
+typedef pthread_mutex_t bam_mutex_t;
+typedef pthread_cond_t bam_cond_t;
+typedef pthread_t bam_thread_t;
+#define BAM_MUTEX_INIT PTHREAD_MUTEX_INITIALIZER
+#define BAM_COND_INIT PTHREAD_COND_INITIALIZER
+
+static void bam_mutex_lock(bam_mutex_t *m) { (void)pthread_mutex_lock(m); }
+static void bam_mutex_unlock(bam_mutex_t *m) { (void)pthread_mutex_unlock(m); }
+static void bam_cond_wait(bam_cond_t *c, bam_mutex_t *m) {
+    (void)pthread_cond_wait(c, m);
+}
+static void bam_cond_signal(bam_cond_t *c) { (void)pthread_cond_signal(c); }
+static void bam_cond_broadcast(bam_cond_t *c) { (void)pthread_cond_broadcast(c); }
+static void bam_thread_join(bam_thread_t *t) { (void)pthread_join(*t, NULL); }
+static int bam_net_init(void) { return 1; }
+#endif
+
 static struct {
-    pthread_mutex_t mutex;
-    pthread_cond_t pending;
-    pthread_t workers[BAM_WORKERS];
+    bam_mutex_t mutex;
+    bam_cond_t pending;
+    bam_thread_t workers[BAM_WORKERS];
     unsigned count, head, queued;
     int exit_hook, stopping;
     uint64_t serial;
     Session sessions[BAM_SESSIONS];
     Request queue[BAM_QUEUE];
-} pool = {.mutex = PTHREAD_MUTEX_INITIALIZER, .pending = PTHREAD_COND_INITIALIZER};
+} pool = {.mutex = BAM_MUTEX_INIT, .pending = BAM_COND_INIT};
 
 static Session *lookup(uint64_t token) {
     Session *s = &pool.sessions[token % BAM_SESSIONS];
@@ -72,14 +137,13 @@ static void release_session(Session *s) {
     OPENSSL_cleanse(s, sizeof(*s));
 }
 
-static void *verify_worker(void *unused) {
-    (void)unused;
+static void verify_worker_body(void) {
     for (;;) {
-        pthread_mutex_lock(&pool.mutex);
-        while (!pool.stopping && !pool.queued) pthread_cond_wait(&pool.pending, &pool.mutex);
+        bam_mutex_lock(&pool.mutex);
+        while (!pool.stopping && !pool.queued) bam_cond_wait(&pool.pending, &pool.mutex);
         if (pool.stopping) {
-            pthread_mutex_unlock(&pool.mutex);
-            return NULL;
+            bam_mutex_unlock(&pool.mutex);
+            return;
         }
         Request job = pool.queue[pool.head];
         OPENSSL_cleanse(&pool.queue[pool.head], sizeof(job));
@@ -87,13 +151,13 @@ static void *verify_worker(void *unused) {
         --pool.queued;
         Session *s = lookup(job.token);
         int needed = s && s->state == WAITING;
-        pthread_mutex_unlock(&pool.mutex);
+        bam_mutex_unlock(&pool.mutex);
 
         /* A completed response must never be delivered to a reused slot. */
         if (needed) {
             uint8_t *body = OPENSSL_malloc(BAM_PROFILE_MAX);
             int n = body ? bam_check_profile(job.name, job.proof, job.address, body, BAM_PROFILE_MAX) : -2;
-            pthread_mutex_lock(&pool.mutex);
+            bam_mutex_lock(&pool.mutex);
             s = lookup(job.token);
             if (!pool.stopping && s && s->state == WAITING) {
                 if (body && n > 0 && n <= (int)BAM_PROFILE_MAX) {
@@ -105,25 +169,39 @@ static void *verify_worker(void *unused) {
                     s->state = n == -1 ? REJECTED : UNAVAILABLE;
                 }
             }
-            pthread_mutex_unlock(&pool.mutex);
+            bam_mutex_unlock(&pool.mutex);
             if (body) OPENSSL_clear_free(body, BAM_PROFILE_MAX);
         }
         OPENSSL_cleanse(&job, sizeof(job));
     }
 }
 
+#ifdef _WIN32
+static DWORD WINAPI verify_worker(LPVOID unused) {
+    (void)unused;
+    verify_worker_body();
+    return 0;
+}
+#else
+static void *verify_worker(void *unused) {
+    (void)unused;
+    verify_worker_body();
+    return NULL;
+}
+#endif
+
 static void stop_workers(void) {
-    pthread_mutex_lock(&pool.mutex);
+    bam_mutex_lock(&pool.mutex);
     pool.stopping = 1;
-    pthread_cond_broadcast(&pool.pending);
-    pthread_mutex_unlock(&pool.mutex);
-    for (unsigned i = 0; i < pool.count; ++i) pthread_join(pool.workers[i], NULL);
-    pthread_mutex_lock(&pool.mutex);
+    bam_cond_broadcast(&pool.pending);
+    bam_mutex_unlock(&pool.mutex);
+    for (unsigned i = 0; i < pool.count; ++i) bam_thread_join(&pool.workers[i]);
+    bam_mutex_lock(&pool.mutex);
     for (unsigned i = 0; i < BAM_SESSIONS; ++i) {
         if (pool.sessions[i].token) release_session(&pool.sessions[i]);
     }
     OPENSSL_cleanse(pool.queue, sizeof(pool.queue));
-    pthread_mutex_unlock(&pool.mutex);
+    bam_mutex_unlock(&pool.mutex);
 }
 
 /* Called under the mutex, after OpenSSL has initialized. The exit hook runs
@@ -135,7 +213,13 @@ static int enqueue(Session *s, const char *proof) {
         pool.exit_hook = 1;
     }
     while (pool.count < BAM_WORKERS) {
+#ifdef _WIN32
+        HANDLE th = CreateThread(NULL, 0, verify_worker, NULL, 0, NULL);
+        if (!th) break;
+        pool.workers[pool.count] = th;
+#else
         if (pthread_create(&pool.workers[pool.count], NULL, verify_worker, NULL)) break;
+#endif
         ++pool.count;
     }
     if (!pool.count) return 0;
@@ -146,7 +230,7 @@ static int enqueue(Session *s, const char *proof) {
     memcpy(r->proof, proof, sizeof(r->proof));
     ++pool.queued;
     s->state = WAITING;
-    pthread_cond_signal(&pool.pending);
+    bam_cond_signal(&pool.pending);
     return 1;
 }
 
@@ -183,9 +267,10 @@ static int valid_address(const uint8_t *address, size_t len) {
 uint64_t bam_session_start(const uint8_t *name, size_t len, const uint8_t *address, size_t addr_len,
                            uint8_t *out, size_t size) {
     if (!valid_name(name, len) || !out || size != sizeof(pool.sessions[0].hello)) return 0;
+    if (!bam_net_init()) return 0;
     if (!valid_address(address, addr_len)) return 0;
     uint64_t token = 0;
-    pthread_mutex_lock(&pool.mutex);
+    bam_mutex_lock(&pool.mutex);
     if (!pool.stopping) for (unsigned i = 0; i < BAM_SESSIONS; ++i) {
         uint64_t next = ++pool.serial;
         if (!next) next = ++pool.serial;
@@ -208,7 +293,7 @@ uint64_t bam_session_start(const uint8_t *name, size_t len, const uint8_t *addre
         }
         break;
     }
-    pthread_mutex_unlock(&pool.mutex);
+    bam_mutex_unlock(&pool.mutex);
     return token;
 }
 
@@ -348,21 +433,21 @@ done:
 int32_t bam_session_key(uint64_t token, const uint8_t *key, size_t len,
                         const uint8_t *signature, size_t size) {
     if (!key || !signature || len != BAM_PUBLIC || size != 32) return 0;
-    pthread_mutex_lock(&pool.mutex);
+    bam_mutex_lock(&pool.mutex);
     Session *s = lookup(token);
     int ok = 0;
     if (s && s->state == SENT_KEY) {
         if (accept_peer(s, key, signature)) ok = 1;
         else s->state = REJECTED;
     }
-    pthread_mutex_unlock(&pool.mutex);
+    bam_mutex_unlock(&pool.mutex);
     return ok;
 }
 
 /* Zero is pending, positive is the exact length of the JSON profile.
  * Query its length before allocating so waiting logins need no buffer. */
 int32_t bam_session_result(uint64_t token, uint8_t *out, size_t size) {
-    pthread_mutex_lock(&pool.mutex);
+    bam_mutex_lock(&pool.mutex);
     Session *s = lookup(token);
     int result = -2;
     if (s && s->state == WAITING) result = 0;
@@ -377,13 +462,13 @@ int32_t bam_session_result(uint64_t token, uint8_t *out, size_t size) {
             s->state = CONFIGURING;
         }
     }
-    pthread_mutex_unlock(&pool.mutex);
+    bam_mutex_unlock(&pool.mutex);
     return result;
 }
 
 int32_t bam_session_stream(uint64_t token, uint8_t outgoing, uint8_t *bytes, size_t size) {
     if ((size && !bytes) || size > INT_MAX || outgoing > 1) return 0;
-    pthread_mutex_lock(&pool.mutex);
+    bam_mutex_lock(&pool.mutex);
     Session *s = lookup(token);
     int ok = 0;
     if (s && s->state == CONFIGURING) {
@@ -392,14 +477,14 @@ int32_t bam_session_stream(uint64_t token, uint8_t outgoing, uint8_t *bytes, siz
         ok = !size || (EVP_CipherUpdate(ctx, bytes, &n, bytes, (int)size) == 1 && n == (int)size);
         if (!ok) s->state = REJECTED;
     }
-    pthread_mutex_unlock(&pool.mutex);
+    bam_mutex_unlock(&pool.mutex);
     return ok;
 }
 
 int32_t bam_session_release(uint64_t token) {
-    pthread_mutex_lock(&pool.mutex);
+    bam_mutex_lock(&pool.mutex);
     Session *s = lookup(token);
     if (s) release_session(s);
-    pthread_mutex_unlock(&pool.mutex);
+    bam_mutex_unlock(&pool.mutex);
     return 0;
 }

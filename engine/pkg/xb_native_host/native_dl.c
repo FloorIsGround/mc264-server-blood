@@ -8,7 +8,11 @@
 // the direct-invocation response buffers live in small thread-local depth
 // stacks. Outer response bytes are never clobbered by inner calls.
 
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -24,6 +28,7 @@
 // Blood @c_fn entrypoints defined by dispatch.blood / events.blood
 // ---------------------------------------------------------------------------
 
+#ifndef _WIN32
 __attribute__((weak))
 extern int32_t xb_nat_host_trampoline_c(
     uint64_t host_ctx,
@@ -33,6 +38,15 @@ extern int32_t xb_nat_host_trampoline_c(
 
 __attribute__((weak))
 extern int32_t xb_nat_dispatch_envelope_c(uint64_t env_box);
+#else
+extern int32_t xb_nat_host_trampoline_c(
+    uint64_t host_ctx,
+    uint32_t op,
+    const uint8_t *req_ptr,
+    size_t req_len);
+
+extern int32_t xb_nat_dispatch_envelope_c(uint64_t env_box);
+#endif
 
 // ---------------------------------------------------------------------------
 // C-ABI types (must match xb_native_abi.HostHandle / AddonVtable)
@@ -147,6 +161,37 @@ static void xb_set_error(const char *msg) {
              (msg && msg[0] != '\0') ? msg : "unknown native loader error");
 }
 
+#ifdef _WIN32
+static void xb_set_win32_error(const char *prefix, DWORD code) {
+    if (code == 0u) {
+        xb_set_error(prefix);
+        return;
+    }
+    char sys[384];
+    DWORD n = FormatMessageA(
+        FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+        NULL,
+        code,
+        0,
+        sys,
+        (DWORD)sizeof(sys),
+        NULL);
+    if (n == 0u) {
+        snprintf(sys, sizeof(sys), "windows error %lu", (unsigned long)code);
+    } else {
+        while (n > 0u &&
+               (sys[n - 1u] == '\r' || sys[n - 1u] == '\n' ||
+                sys[n - 1u] == ' ' || sys[n - 1u] == '\t' ||
+                sys[n - 1u] == '.')) {
+            sys[--n] = '\0';
+        }
+    }
+    char msg[512];
+    snprintf(msg, sizeof(msg), "%s: %s", prefix ? prefix : "win32 error", sys);
+    xb_set_error(msg);
+}
+#endif
+
 static int xb_resp_assign(XbNatRespBuf *b, const uint8_t *data, size_t len) {
     if (!b) {
         return 0;
@@ -237,9 +282,13 @@ int32_t c_host_call_trampoline(
         rlen = 0u;
     }
 
+#ifdef _WIN32
+    int32_t rc = xb_nat_host_trampoline_c((uint64_t)(uintptr_t)host_ctx, op, req, rlen);
+#else
     int32_t rc = xb_nat_host_trampoline_c
         ? xb_nat_host_trampoline_c((uint64_t)(uintptr_t)host_ctx, op, req, rlen)
         : -1;
+#endif
 
     g_host_depth = idx;
 
@@ -270,6 +319,15 @@ uint64_t xb_nat_open(const char *path) {
         xb_set_error("empty addon path");
         return 0u;
     }
+#ifdef _WIN32
+    SetLastError(0);
+    HMODULE h = LoadLibraryA(path);
+    if (!h) {
+        xb_set_win32_error("LoadLibraryA failed", GetLastError());
+        return 0u;
+    }
+    return (uint64_t)(uintptr_t)h;
+#else
     dlerror();
     void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
     if (!h) {
@@ -278,6 +336,7 @@ uint64_t xb_nat_open(const char *path) {
         return 0u;
     }
     return (uint64_t)(uintptr_t)h;
+#endif
 }
 
 int32_t xb_nat_close(uint64_t lib) {
@@ -285,6 +344,13 @@ int32_t xb_nat_close(uint64_t lib) {
     if (!lib) {
         return 0;
     }
+#ifdef _WIN32
+    if (!FreeLibrary((HMODULE)(uintptr_t)lib)) {
+        xb_set_win32_error("FreeLibrary failed", GetLastError());
+        return -1;
+    }
+    return 0;
+#else
     dlerror();
     int rc = dlclose((void *)(uintptr_t)lib);
     if (rc != 0) {
@@ -292,6 +358,7 @@ int32_t xb_nat_close(uint64_t lib) {
         xb_set_error(err ? err : "dlclose failed");
     }
     return (int32_t)rc;
+#endif
 }
 
 uint64_t xb_nat_last_error(uint8_t *out, size_t len) {
@@ -322,6 +389,15 @@ uint64_t xb_nat_init_addon(
         xb_set_error("null library handle");
         return 0u;
     }
+#ifdef _WIN32
+    SetLastError(0);
+    void *sym = (void *)(uintptr_t)GetProcAddress(
+        (HMODULE)(uintptr_t)lib_handle, "beichen_native_addon_init");
+    if (!sym) {
+        xb_set_win32_error("missing symbol beichen_native_addon_init", GetLastError());
+        return 0u;
+    }
+#else
     dlerror();
     void *sym = dlsym((void *)(uintptr_t)lib_handle, "beichen_native_addon_init");
     const char *derr = dlerror();
@@ -329,6 +405,7 @@ uint64_t xb_nat_init_addon(
         xb_set_error(derr ? derr : "missing symbol beichen_native_addon_init");
         return 0u;
     }
+#endif
     AddonInitFn init_fn = (AddonInitFn)(uintptr_t)sym;
 
     AddonVtable vt;
@@ -564,7 +641,11 @@ int32_t xb_nat_destroy(uint64_t slot_raw) {
         slot->vt.destroy(slot->vt.addon_ctx);
     }
     if (slot->lib_handle) {
+#ifdef _WIN32
+        (void)FreeLibrary((HMODULE)(uintptr_t)slot->lib_handle);
+#else
         dlclose((void *)(uintptr_t)slot->lib_handle);
+#endif
     }
     free(slot);
     return 0;
