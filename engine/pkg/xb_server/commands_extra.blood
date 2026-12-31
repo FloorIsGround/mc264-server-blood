@@ -1082,6 +1082,392 @@ priv fn extra_block_state(mut srv: ServerState, dim_code: u8, x: i32, y: i32, z:
     0u32
 }
 
+priv fn extra_locate_dim(pdim: xb_survival.SurvivalDim) -> xb_worldgen.DimensionKind {
+    let dcode = s8_dim_to_u8(pdim)
+    if dcode == 1u8 {
+        xb_worldgen.DimensionKind.Nether
+    } else if dcode == 2u8 {
+        xb_worldgen.DimensionKind.TheEnd
+    } else {
+        xb_worldgen.DimensionKind.Overworld
+    }
+}
+
+priv fn extra_fallback_structure_kind(id: str) -> Option<xb_worldgen.StructureKind> {
+    let s = if id.starts_with("minecraft:") { id[10u64..id.len()].clone() } else { id.clone() }
+    match s {
+        "village" | "village_plains" | "village_desert" | "village_savanna" | "village_snowy" | "village_taiga" => .Some(.Village),
+        "stronghold" => .Some(.Stronghold),
+        "fortress" | "nether_fortress" => .Some(.NetherFortress),
+        "bastion_remnant" => .Some(.BastionRemnant),
+        "ancient_city" => .Some(.AncientCity),
+        "trial_chambers" => .Some(.TrialChamber),
+        "end_city" => .Some(.EndCity),
+        _ => .None,
+    }
+}
+
+priv fn extra_fallback_known_structure(id: str) -> bool {
+    let s = if id.starts_with("minecraft:") { id[10u64..id.len()].clone() } else { id.clone() }
+    if extra_fallback_structure_kind(id).is_some() {
+        return true
+    }
+    if s.starts_with("abandoned_camp_") {
+        return true
+    }
+    if s.starts_with("ruined_portal_") {
+        return true
+    }
+    match s {
+        "abandoned_camp" | "ancient_city" | "bastion_remnant" | "buried_treasure" | "desert_pyramid"
+        | "end_city" | "fortress" | "igloo" | "jungle_pyramid" | "mansion" | "mineshaft"
+        | "mineshaft_mesa" | "monument" | "nether_fossil" | "ocean_ruin_cold" | "ocean_ruin_warm"
+        | "pillager_outpost" | "ruined_portal" | "shipwreck" | "shipwreck_beached" | "stronghold"
+        | "swamp_hut" | "trail_ruins" | "trial_chambers" | "village_plains" | "village_desert"
+        | "village_savanna" | "village_snowy" | "village_taiga" => true,
+        _ => false,
+    }
+}
+
+priv fn extra_fallback_known_structure_tag(tag_short: str) -> bool {
+    if tag_short == "village" || tag_short == "eye_of_ender_located" || tag_short == "mineshaft"
+        || tag_short == "ocean_ruin" || tag_short == "ruined_portal" || tag_short == "shipwreck"
+        || tag_short == "abandoned_camp" || tag_short.contains("_located")
+    {
+        return true
+    }
+    tag_short.starts_with("on_") || tag_short.starts_with("cats_spawn") || tag_short.starts_with("dolphin")
+}
+
+priv fn extra_locate_structure_fallback(
+    srv: ServerState,
+    dim: xb_worldgen.DimensionKind,
+    target: str,
+    origin_x: i32,
+    origin_z: i32,
+) -> Result<Option<(xb_math.BlockPos, str)>, str> {
+    let seed = srv.level_dat.seed
+    let ox = origin_x
+    let oz = origin_z
+    if target.starts_with("#") {
+        let raw = target[1u64..target.len()].clone()
+        let short = if raw.starts_with("minecraft:") { raw[10u64..raw.len()].clone() } else { raw.clone() }
+        if !extra_fallback_known_structure_tag(short.clone()) {
+            return .Err("There is no structure with type \"$target\"")
+        }
+        if short == "village" {
+            if xb_worldgen.locate_nearest_structure(seed, dim, .Village, ox >> 4, oz >> 4, 100) is .Some(cp) {
+                return .Ok(.Some((xb_math.BlockPos.new(cp.x << 4, 0, cp.z << 4), "minecraft:village_plains")))
+            }
+            return .Ok(.None)
+        }
+        if short == "eye_of_ender_located" {
+            if xb_worldgen.locate_nearest_structure(seed, dim, .Stronghold, ox >> 4, oz >> 4, 100) is .Some(cp) {
+                return .Ok(.Some((xb_math.BlockPos.new(cp.x << 4, 0, cp.z << 4), "minecraft:stronghold")))
+            }
+            return .Ok(.None)
+        }
+        return .Ok(.None)
+    }
+    let id = if target.contains(":") { target.clone() } else { "minecraft:$target" }
+    if !extra_fallback_known_structure(id.clone()) {
+        return .Err("There is no structure with type \"$target\"")
+    }
+    let .Some(kind) = extra_fallback_structure_kind(id.clone()) else {
+        return .Ok(.None)
+    }
+    if xb_worldgen.locate_nearest_structure(seed, dim, kind, ox >> 4, oz >> 4, 100) is .Some(cp) {
+        return .Ok(.Some((xb_math.BlockPos.new(cp.x << 4, 0, cp.z << 4), id)))
+    }
+    .Ok(.None)
+}
+
+priv fn extra_flat_biome_name(srv: ServerState) -> str {
+    let idx = srv.flat_spec.biome_id.to_u64()
+    if idx < srv.biome_names.len() {
+        return srv.biome_names[idx].clone()
+    }
+    if srv.biome_names.len() > 0 {
+        return srv.biome_names[0].clone()
+    }
+    "minecraft:plains"
+}
+
+priv fn extra_locate_biome_fallback(
+    srv: ServerState,
+    target: str,
+    origin_x: i32,
+    origin_y: i32,
+    origin_z: i32,
+) -> Result<Option<(xb_math.BlockPos, str)>, str> {
+    let flat_name = extra_flat_biome_name(srv)
+    let flat_canonical = if flat_name.contains(":") { flat_name.clone() } else { "minecraft:$flat_name" }
+    let flat_id = xb_worldgen.biome_id_from_name(flat_canonical.clone())
+    if target.starts_with("#") {
+        let tags_view: Option<view xb_data.TagRegistry> = match srv.tags {
+            .Some(t) => .Some(t),
+            .None => .None,
+        }
+        let ids = match xb_worldgen.locate_resolve_biome_target(
+            target.clone(), tags_view, srv.biome_names.view_of(),
+        ) {
+            .Ok(v) => v,
+            .Err(msg) => return .Err(msg),
+        }
+        for i in 0..ids.len() {
+            if ids[i] == flat_id {
+                return .Ok(.Some((xb_math.BlockPos.new(origin_x, origin_y, origin_z), flat_canonical)))
+            }
+        }
+        return .Ok(.None)
+    }
+    if !xb_worldgen.locate_is_known_biome_name(target) {
+        return .Err("Unknown biome \"$target\"")
+    }
+    let want = if target.contains(":") { target.clone() } else { "minecraft:$target" }
+    if want == flat_canonical {
+        return .Ok(.Some((xb_math.BlockPos.new(origin_x, origin_y, origin_z), flat_canonical)))
+    }
+    .Ok(.None)
+}
+
+priv fn extra_known_poi_type(id: str) -> Option<str> {
+    let s = if id.starts_with("minecraft:") { id[10u64..id.len()].clone() } else { id.clone() }
+    match s {
+        "armorer" | "bee_nest" | "beehive" | "butcher" | "cartographer" | "cleric" | "farmer"
+        | "fisherman" | "fletcher" | "home" | "leatherworker" | "librarian" | "lightning_rod"
+        | "lodestone" | "mason" | "meeting" | "nether_portal" | "shepherd" | "test_instance"
+        | "toolsmith" | "weaponsmith" => .Some("minecraft:$s"),
+        _ => .None,
+    }
+}
+
+priv fn extra_poi_builtin_tag_ids(raw: str) -> Option<Vec<str>> {
+    let key = if raw.starts_with("#") {
+        raw[1u64..raw.len()].clone()
+    } else {
+        raw.clone()
+    }
+    let s = if key.starts_with("minecraft:") { key[10u64..key.len()].clone() } else { key.clone() }
+    match s {
+        "acquirable_job_site" => .Some([
+            "minecraft:armorer", "minecraft:butcher", "minecraft:cartographer", "minecraft:cleric",
+            "minecraft:farmer", "minecraft:fisherman", "minecraft:fletcher", "minecraft:leatherworker",
+            "minecraft:librarian", "minecraft:mason", "minecraft:shepherd", "minecraft:toolsmith",
+            "minecraft:weaponsmith",
+        ]),
+        "bee_home" => .Some(["minecraft:beehive", "minecraft:bee_nest"]),
+        "village" => .Some([
+            "minecraft:armorer", "minecraft:butcher", "minecraft:cartographer", "minecraft:cleric",
+            "minecraft:farmer", "minecraft:fisherman", "minecraft:fletcher", "minecraft:leatherworker",
+            "minecraft:librarian", "minecraft:mason", "minecraft:shepherd", "minecraft:toolsmith",
+            "minecraft:weaponsmith", "minecraft:home", "minecraft:meeting",
+        ]),
+        _ => .None,
+    }
+}
+
+priv fn extra_poi_ids_contains(list: Vec<str>, id: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn extra_poi_type_for_name(name: str) -> str {
+    if name.ends_with("_bed") {
+        return "minecraft:home"
+    }
+    match name {
+        "minecraft:bell" => "minecraft:meeting",
+        "minecraft:blast_furnace" => "minecraft:armorer",
+        "minecraft:smoker" => "minecraft:butcher",
+        "minecraft:cartography_table" => "minecraft:cartographer",
+        "minecraft:brewing_stand" => "minecraft:cleric",
+        "minecraft:composter" => "minecraft:farmer",
+        "minecraft:barrel" => "minecraft:fisherman",
+        "minecraft:fletching_table" => "minecraft:fletcher",
+        "minecraft:cauldron" | "minecraft:water_cauldron" | "minecraft:lava_cauldron"
+        | "minecraft:powder_snow_cauldron" => "minecraft:leatherworker",
+        "minecraft:lectern" => "minecraft:librarian",
+        "minecraft:stonecutter" => "minecraft:mason",
+        "minecraft:loom" => "minecraft:shepherd",
+        "minecraft:smithing_table" => "minecraft:toolsmith",
+        "minecraft:grindstone" => "minecraft:weaponsmith",
+        "minecraft:bee_nest" => "minecraft:bee_nest",
+        "minecraft:beehive" => "minecraft:beehive",
+        "minecraft:nether_portal" => "minecraft:nether_portal",
+        "minecraft:lodestone" => "minecraft:lodestone",
+        "minecraft:test_instance_block" | "minecraft:test_instance" => "minecraft:test_instance",
+        _ => {
+            if name.contains("lightning_rod") {
+                "minecraft:lightning_rod"
+            } else {
+                ""
+            }
+        },
+    }
+}
+
+priv fn extra_poi_bed_is_head(reg: xb_data.BlockRegistry, st: u32) -> bool {
+    if reg.state_props(st) is .Some(props) {
+        for i in 0..props.len() {
+            if props[i].0 == "part" {
+                return props[i].1 == "head"
+            }
+        }
+    }
+    false
+}
+
+priv fn extra_poi_matching_states(
+    srv: ServerState,
+    target_ids: Vec<str>,
+) -> Map<u32, str> {
+    let out: Map<u32, str> = Map.new()
+    let .Some(reg) = srv.block_registry else {
+        return out
+    }
+    for bi in 0..reg.blocks.len() {
+        let b = reg.blocks[bi]
+        let ptype = extra_poi_type_for_name(b.name.clone())
+        if ptype.is_empty() || !extra_poi_ids_contains(target_ids, ptype.clone()) {
+            continue
+        }
+        let is_bed = b.name.ends_with("_bed")
+        loop (sid: u64 = b.min_state_id.to_u64()) {
+            if sid > b.max_state_id.to_u64() { break }
+            if !is_bed || extra_poi_bed_is_head(reg, sid.to_u32()) {
+                out.insert(sid.to_u32(), ptype.clone())
+            }
+            continue(sid + 1u64)
+        }
+    }
+    out
+}
+
+priv fn extra_dim_chunk_view(
+    srv: ServerState,
+    code: u8,
+    pos: xb_math.ChunkPos,
+) -> Option<view xb_world_core.ChunkColumn> {
+    if code == srv.active_dim {
+        return srv.world.get_chunk_view(pos)
+    }
+    if code == 1u8 || (code == 0u8 && srv.active_dim == 1u8) {
+        return srv.stage10.nether_world.get_chunk_view(pos)
+    }
+    srv.stage10.end_world.get_chunk_view(pos)
+}
+
+priv fn extra_locate_poi(
+    srv: ServerState,
+    dim_code: u8,
+    target: str,
+    origin_x: i32,
+    origin_y: i32,
+    origin_z: i32,
+) -> Result<Option<(xb_math.BlockPos, str)>, str> {
+    let target_ids: Vec<str> = []
+    if target.starts_with("#") {
+        let raw = target[1u64..target.len()].clone()
+        if extra_poi_builtin_tag_ids(raw) is .Some(ids) {
+            for i in 0..ids.len() {
+                target_ids.push(ids[i].clone())
+            }
+        } else {
+            return .Err("There is no point of interest with type \"$target\"")
+        }
+    } else {
+        let .Some(canonical) = extra_known_poi_type(target.clone()) else {
+            return .Err("There is no point of interest with type \"$target\"")
+        }
+        target_ids.push(canonical)
+    }
+    let matching = extra_poi_matching_states(srv, target_ids)
+    if matching.len() == 0u64 {
+        return .Ok(.None)
+    }
+    let radius = 256i32
+    let radius_sq = 256i64 * 256i64
+    let min_cx = (origin_x - radius) >> 4
+    let max_cx = (origin_x + radius) >> 4
+    let min_cz = (origin_z - radius) >> 4
+    let max_cz = (origin_z + radius) >> 4
+    let best_pos: Option<xb_math.BlockPos> = .None
+    let best_id = ""
+    let best_d2: i64 = std.i64.MAX
+    loop (cz: i32 = min_cz) {
+        if cz > max_cz { break }
+        loop (cx: i32 = min_cx) {
+            if cx > max_cx { break }
+            let min_bx = cx << 4
+            let max_bx = min_bx + 15
+            let min_bz = cz << 4
+            let max_bz = min_bz + 15
+            let near_x = if origin_x < min_bx { min_bx } else if origin_x > max_bx { max_bx } else { origin_x }
+            let near_z = if origin_z < min_bz { min_bz } else if origin_z > max_bz { max_bz } else { origin_z }
+            let min_dx = (near_x - origin_x).to_i64()
+            let min_dz = (near_z - origin_z).to_i64()
+            let min_d2 = min_dx * min_dx + min_dz * min_dz
+            if min_d2 > best_d2 {
+                continue(cx + 1)
+            }
+            let cp = xb_math.ChunkPos.new(cx, cz)
+            if extra_dim_chunk_view(srv, dim_code, cp) is .Some(col) {
+                for si in 0..col.sections.len() {
+                    let sec = col.sections[si]
+                    if sec.has_only_air() {
+                        continue
+                    }
+                    let maybe_match = match sec.blocks {
+                        .SingleValue { state } => matching.contains(state),
+                        .Indirect { palette, .. } => {
+                            let found = false
+                            for pi in 0..palette.len() {
+                                if matching.contains(palette[pi]) {
+                                    found = true
+                                    break
+                                }
+                            }
+                            found
+                        },
+                        .Direct { .. } => true,
+                    }
+                    if !maybe_match {
+                        continue
+                    }
+                    for n in 0..4096u64 {
+                        let st = sec.blocks.get_at(n)
+                        if matching.get_view(st) is .Some(ptype) {
+                            let bx = (cx << 4) + (n & 15u64).to_i32()
+                            let bz = (cz << 4) + ((n >> 4u64) & 15u64).to_i32()
+                            let by = col.min_y + 16 * si.to_i32() + (n >> 8u64).to_i32()
+                            let dx = bx.to_i64() - origin_x.to_i64()
+                            let dy = by.to_i64() - origin_y.to_i64()
+                            let dz = bz.to_i64() - origin_z.to_i64()
+                            let d2 = dx * dx + dy * dy + dz * dz
+                            if d2 <= radius_sq && d2 < best_d2 {
+                                best_d2 = d2
+                                best_pos = .Some(xb_math.BlockPos.new(bx, by, bz))
+                                best_id = ptype.to_owned()
+                            }
+                        }
+                    }
+                }
+            }
+            continue(cx + 1)
+        }
+        continue(cz + 1)
+    }
+    if best_pos is .Some(p) {
+        return .Ok(.Some((p, best_id.clone())))
+    }
+    .Ok(.None)
+}
+
 /// `SpreadPlayersCommand.Position.getSpawnY`: the standing height above the first
 /// solid block with two air blocks above it, scanning down from `maxHeight + 1`.
 priv fn extra_spawn_y(mut srv: ServerState, dim_code: u8, x: i32, z: i32, max_height: i32) -> i32 needs { std.sys.Fs, xb_net.NetTransport } {
@@ -1173,17 +1559,6 @@ priv fn extra_fs_exists(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-priv fn extra_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
-    try {
-        .Some(std.sys.Fs.read_text(path)?)
-    } catch {
-        err => {
-            let _ = err
-            .None
-        }
-    }
-}
-
 priv fn extra_unquote(raw: str) -> str {
     let t = raw.trim()
     if t.len() >= 2u64 {
@@ -1196,55 +1571,263 @@ priv fn extra_unquote(raw: str) -> str {
     t.clone()
 }
 
-priv fn extra_world_datapacks_dir(srv: ServerState) -> str {
-    match srv.config.world_dir {
-        .Some(d) => std.path.join(d, "datapacks"),
-        .None => "",
+priv fn extra_str_list_contains(list: Vec<str>, target: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn extra_load_pack_state(mut srv: ServerState) needs { std.sys.Fs } {
+    let .Some(dir) = srv.config.world_dir else {
+        return
+    }
+    if dir.is_empty() {
+        return
+    }
+    // Read vanilla `level.dat` DataPacks.Disabled when present.
+    let level_path = std.path.join(dir.clone(), "level.dat")
+    if xb_anvil.read_named_root_file(level_path) is .Some(named) {
+        if named.root.get_compound("Data") is .Some(data) {
+            if data.get_compound("DataPacks") is .Some(dp) {
+                if dp.get_list("Disabled") is .Some(list) {
+                    for i in 0..list.len() {
+                        if list.get_str(i) is .Some(id) {
+                            if id.starts_with("file/") {
+                                let _ = srv.extra.pack_enabled.remove(id.clone())
+                                let _ = srv.extra.pack_disabled.insert(id)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Server-owned sidecar preserves enabled/disabled state across restarts.
+    // Explicit sidecar entries override stale `level.dat` DataPacks.Disabled.
+    if xb_anvil.read_saved_data(dir, "data/bam/datapacks.dat") is .Some(data) {
+        if data.get_list("disabled") is .Some(list) {
+            for i in 0..list.len() {
+                if list.get_str(i) is .Some(id) {
+                    let _ = srv.extra.pack_enabled.remove(id.clone())
+                    let _ = srv.extra.pack_disabled.insert(id)
+                }
+            }
+        }
+        if data.get_list("enabled") is .Some(list) {
+            for i in 0..list.len() {
+                if list.get_str(i) is .Some(id) {
+                    let _ = srv.extra.pack_disabled.remove(id.clone())
+                    let _ = srv.extra.pack_enabled.insert(id)
+                }
+            }
+        }
+    }
+}
+
+priv fn extra_collect_sorted_names(set: Set<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let items = set.items_view()
+    for i in 0..items.len() {
+        out.push(items[i].clone())
+    }
+    out.sort()
+    out
+}
+
+priv fn extra_persist_pack_state(srv: ServerState) needs { std.sys.Fs } {
+    let .Some(dir) = srv.config.world_dir else {
+        return
+    }
+    if dir.is_empty() {
+        return
+    }
+    let en_items: Vec<str> = []
+    let enabled_all = extra_collect_sorted_names(srv.extra.pack_enabled)
+    for i in 0..enabled_all.len() {
+        let id = enabled_all[i].clone()
+        if !srv.extra.pack_disabled.contains(id.clone()) {
+            en_items.push(id)
+        }
+    }
+    let dis_items: Vec<str> = []
+    let disabled_all = extra_collect_sorted_names(srv.extra.pack_disabled)
+    for i in 0..disabled_all.len() {
+        let id = disabled_all[i].clone()
+        if !srv.extra.pack_enabled.contains(id.clone()) {
+            dis_items.push(id)
+        }
+    }
+    let en = xb_nbt.NbtList.new()
+    for i in 0..en_items.len() {
+        en.push(.String(en_items[i].clone()))
+    }
+    let dis = xb_nbt.NbtList.new()
+    for i in 0..dis_items.len() {
+        dis.push(.String(dis_items[i].clone()))
+    }
+    let data = xb_nbt.NbtCompound.new()
+    data.put_list("enabled", move en)
+    data.put_list("disabled", move dis)
+    xb_anvil.write_saved_data(dir.clone(), "data/bam/datapacks.dat", move data, 5141) catch {
+        err => {
+            let _ = err
+        },
+    }
+    // Keep `level.dat` DataPacks.Disabled/Enabled aligned with the live state too.
+    let level_path = std.path.join(dir.clone(), "level.dat")
+    if xb_anvil.read_named_root_file(level_path.clone()) is .Some(named) {
+        let root = named.root
+        if root.get_compound("Data") is .Some(data_compound) {
+            let dp = data_compound.get_compound("DataPacks") ?? xb_nbt.NbtCompound.new()
+            let seen_dis: Vec<str> = []
+            let new_dis = xb_nbt.NbtList.new()
+            if dp.get_list("Disabled") is .Some(old_dis) {
+                for i in 0..old_dis.len() {
+                    if old_dis.get_str(i) is .Some(s) {
+                        if !s.starts_with("file/") && !extra_str_list_contains(seen_dis, s.clone()) {
+                            seen_dis.push(s.clone())
+                            new_dis.push(.String(s))
+                        }
+                    }
+                }
+            }
+            for i in 0..dis_items.len() {
+                let s = dis_items[i].clone()
+                if !extra_str_list_contains(seen_dis, s.clone()) {
+                    seen_dis.push(s.clone())
+                    new_dis.push(.String(s))
+                }
+            }
+            let seen_en: Vec<str> = []
+            let new_en = xb_nbt.NbtList.new()
+            if dp.get_list("Enabled") is .Some(old_en) {
+                for i in 0..old_en.len() {
+                    if old_en.get_str(i) is .Some(s) {
+                        if !s.starts_with("file/") && !extra_str_list_contains(seen_en, s.clone()) {
+                            seen_en.push(s.clone())
+                            new_en.push(.String(s))
+                        }
+                    }
+                }
+            }
+            for i in 0..en_items.len() {
+                let s = en_items[i].clone()
+                if !extra_str_list_contains(seen_en, s.clone()) {
+                    seen_en.push(s.clone())
+                    new_en.push(.String(s))
+                }
+            }
+            dp.put_list("Disabled", move new_dis)
+            dp.put_list("Enabled", move new_en)
+            data_compound.put_compound("DataPacks", move dp)
+            root.put_compound("Data", move data_compound)
+            xb_anvil.write_named_gzip_atomic(level_path, named.name, root) catch {
+                err => {
+                    let _ = err
+                },
+            }
+        }
     }
 }
 
 /// On world open: enable every world pack that is not explicitly disabled.
 pub fn extra_on_world_open(mut srv: ServerState) needs { std.sys.Fs } {
     let _ = srv.extra.pack_enabled.insert("vanilla")
+    extra_load_pack_state(mut srv)
     srv.extra.packs_scanned = true
     extra_refresh_packs(mut srv, true)
 }
 
-pub fn extra_refresh_packs(mut srv: ServerState, enable_discovered: bool) needs { std.sys.Fs } {
-    let root = extra_world_datapacks_dir(srv)
-    let packs: Vec<ExtraPack> = Vec.new()
-    let van_en = srv.extra.pack_enabled.contains("vanilla")
-        && !srv.extra.pack_disabled.contains("vanilla")
-    packs.push(ExtraPack { id: "vanilla", path: "", enabled: van_en, is_builtin: true })
+priv fn extra_prepare_pack_config(
+    mut srv: ServerState,
+    root: str,
+    enable_discovered: bool,
+) -> xb_datapack.LoadConfig needs { std.sys.Fs } {
+    let cfg = xb_datapack.LoadConfig.default()
+    let dis_all = extra_collect_sorted_names(srv.extra.pack_disabled)
+    for i in 0..dis_all.len() {
+        let id = dis_all[i].clone()
+        if !cfg.disabled.contains(id.clone()) {
+            cfg.disabled.push(id)
+        }
+    }
     if !root.is_empty() && extra_fs_exists(root) {
         let entries = std.sys.Fs.list(root) catch {
             err => {
                 let _ = err
-                return
-            }
+                return cfg
+            },
         }
-        for entry in entries.view_of() {
-            match entry.kind {
-                .Dir => {
-                    let id = "file/${entry.name}"
-                    let path = std.path.join(root, entry.name)
-                    let en = if srv.extra.pack_disabled.contains(id.clone()) {
-                        false
-                    } else if srv.extra.pack_enabled.contains(id.clone()) {
-                        true
-                    } else if enable_discovered {
-                        let _ = srv.extra.pack_enabled.insert(id.clone())
-                        true
-                    } else {
-                        false
-                    }
-                    packs.push(ExtraPack { id: id.clone(), path, enabled: en, is_builtin: false })
-                },
-                _ => {},
+        for i in 0..entries.len() {
+            let entry = entries[i]
+            let is_dir = match entry.kind {
+                .Dir => true,
+                _ => false,
+            }
+            let is_zip = match entry.kind {
+                .File => entry.name.ends_with(".zip"),
+                _ => false,
+            }
+            if !is_dir && !is_zip {
+                continue
+            }
+            let id = "file/${entry.name}"
+            let en = if srv.extra.pack_disabled.contains(id.clone()) {
+                false
+            } else if srv.extra.pack_enabled.contains(id.clone()) {
+                true
+            } else if enable_discovered {
+                true
+            } else {
+                false
+            }
+            if !en && !cfg.disabled.contains(id.clone()) {
+                cfg.disabled.push(id)
             }
         }
     }
+    cfg
+}
+
+pub fn extra_refresh_packs(mut srv: ServerState, enable_discovered: bool) needs { std.sys.Fs } {
+    let root = ops_resolve_datapacks_dir(srv)
+    let exists = !root.is_empty() && extra_fs_exists(root)
+    let cfg = extra_prepare_pack_config(mut srv, root.clone(), enable_discovered)
+    let ov = if exists {
+        xb_datapack.DatapackOverlay.load_dir(root.clone(), cfg)
+    } else {
+        xb_datapack.DatapackOverlay.empty()
+    }
+    let packs: Vec<ExtraPack> = Vec.new()
+    let van_en = srv.extra.pack_enabled.contains("vanilla")
+        && !srv.extra.pack_disabled.contains("vanilla")
+    packs.push(ExtraPack { id: "vanilla", path: "", enabled: van_en, is_builtin: true })
+    let infos = ov.all_packs()
+    for i in 0..infos.len() {
+        let p = infos[i]
+        let pid = p.id.clone()
+        let enabled = p.status == .Enabled
+        if enabled {
+            if enable_discovered {
+                let _ = srv.extra.pack_disabled.remove(pid.clone())
+                let _ = srv.extra.pack_enabled.insert(pid.clone())
+            }
+        } else if p.status == .Incompatible || p.status == .Invalid {
+            let _ = srv.extra.pack_enabled.remove(pid.clone())
+        }
+        let path = if root.is_empty() {
+            "".clone()
+        } else {
+            std.path.join(root.clone(), p.name.clone())
+        }
+        packs.push(ExtraPack { id: pid, path, enabled, is_builtin: false })
+    }
     srv.extra.packs = move packs
+    srv.ops_state.datapacks_loaded = exists || !ov.all_packs().is_empty()
+    srv.ops_state.datapacks = move ov
     extra_rebuild_functions(mut srv)
 }
 
@@ -1278,149 +1861,32 @@ priv fn extra_split_lines(text: str) -> Vec<str> {
     out
 }
 
-priv fn extra_load_functions_dir(
-    mut srv: ServerState,
-    dir_path: str,
-    rel_prefix: str,
-    ns: str,
-) needs { std.sys.Fs } {
-    let entries = std.sys.Fs.list(dir_path) catch {
-        err => {
-            let _ = err
-            return
-        }
-    }
-    for entry in entries.view_of() {
-        let full = std.path.join(dir_path, entry.name)
-        let rel = if rel_prefix.is_empty() {
-            entry.name.clone()
-        } else {
-            "$rel_prefix/${entry.name}"
-        }
-        match entry.kind {
-            .Dir => extra_load_functions_dir(mut srv, full, rel, ns),
-            .File => {
-                if entry.name.ends_with(".mcfunction") {
-                    let stem_len = rel.len() - 11u64
-                    let stem = rel[0u64..stem_len].clone()
-                    let fid = "$ns:$stem"
-                    if extra_read_text_opt(full) is .Some(text) {
-                        let lines = extra_split_lines(text)
-                        srv.extra.funcs.insert(fid, move lines)
-                    }
-                }
-            },
-            _ => {},
-        }
-    }
-}
-
-priv fn extra_parse_tag_values(text: str) -> Vec<str> {
-    let out: Vec<str> = Vec.new()
-    let val = std.json.Value.parse(text) catch {
-        err => {
-            let _ = err
-            return out
-        }
-    }
-    if val.get_view("values") is .Some(v) {
-        match v {
-            .List { items } => {
-                for i in 0..items.len() {
-                    let item = items[i]
-                    if item.as_str() is .Some(s) {
-                        out.push(s.clone())
-                    } else if item.get_view("id") is .Some(iv) {
-                        if iv.as_str() is .Some(s2) {
-                            out.push(s2.clone())
-                        }
-                    }
-                }
-            },
-            _ => {},
-        }
-    }
-    out
-}
-
-priv fn extra_load_tags_dir(
-    mut srv: ServerState,
-    dir_path: str,
-    rel_prefix: str,
-    ns: str,
-) needs { std.sys.Fs } {
-    let entries = std.sys.Fs.list(dir_path) catch {
-        err => {
-            let _ = err
-            return
-        }
-    }
-    for entry in entries.view_of() {
-        let full = std.path.join(dir_path, entry.name)
-        let rel = if rel_prefix.is_empty() {
-            entry.name.clone()
-        } else {
-            "$rel_prefix/${entry.name}"
-        }
-        match entry.kind {
-            .Dir => extra_load_tags_dir(mut srv, full, rel, ns),
-            .File => {
-                if entry.name.ends_with(".json") {
-                    let stem_len = rel.len() - 5u64
-                    let stem = rel[0u64..stem_len].clone()
-                    let tid = "#$ns:$stem"
-                    if extra_read_text_opt(full) is .Some(text) {
-                        let vals = extra_parse_tag_values(text)
-                        srv.extra.func_tags.insert(tid, move vals)
-                    }
-                }
-            },
-            _ => {},
-        }
-    }
-}
-
-priv fn extra_load_pack_functions(mut srv: ServerState, pack_path: str) needs { std.sys.Fs } {
-    let data_dir = std.path.join(pack_path, "data")
-    if !extra_fs_exists(data_dir) {
-        return
-    }
-    let entries = std.sys.Fs.list(data_dir) catch {
-        err => {
-            let _ = err
-            return
-        }
-    }
-    for entry in entries.view_of() {
-        match entry.kind {
-            .Dir => {
-                let ns = entry.name.clone()
-                let ns_dir = std.path.join(data_dir, ns.clone())
-                let fdir = std.path.join(ns_dir.clone(), "function")
-                if extra_fs_exists(fdir) {
-                    extra_load_functions_dir(mut srv, fdir, "", ns.clone())
-                }
-                let tags = std.path.join(std.path.join(ns_dir, "tags"), "function")
-                if extra_fs_exists(tags) {
-                    extra_load_tags_dir(mut srv, tags, "", ns.clone())
-                }
-            },
-            _ => {},
-        }
-    }
-}
-
 priv fn extra_rebuild_functions(mut srv: ServerState) needs { std.sys.Fs } {
     srv.extra.funcs.clear()
     srv.extra.func_tags.clear()
-    for i in 0..srv.extra.packs.len() {
-        let en = srv.extra.packs[i].enabled
-        let builtin = srv.extra.packs[i].is_builtin
-        let path = srv.extra.packs[i].path.clone()
-        if !en || builtin || path.is_empty() {
-            continue
+    let ov = srv.ops_state.datapacks
+    let fids = ov.function_ids()
+    for i in 0..fids.len() {
+        let fid = fids[i].clone()
+        if ov.get_function(fid.clone()) is .Some(func) {
+            let lines: Vec<str> = Vec.with_capacity(func.lines.len())
+            for li in 0..func.lines.len() {
+                lines.push(func.lines[li].raw.clone())
+            }
+            srv.extra.funcs.insert(fid, move lines)
         }
-        extra_load_pack_functions(mut srv, path)
+    }
+    let tids = ov.tag_ids(.Function)
+    for i in 0..tids.len() {
+        let tid = tids[i].clone()
+        let resolved: Vec<str> = []
+        let res: Option<Vec<str>> = try {
+            Option.Some(ov.resolve_tag(.Function, tid.clone())?)
+        } catch {
+            _ => Option.None,
+        }
+        let members = if res is .Some(v) { v } else { resolved }
+        srv.extra.func_tags.insert("#$tid", move members)
     }
 }
 
@@ -3745,55 +4211,95 @@ pub fn handle_extra_command(
             if extra_op_level(srv, conn_id.raw) < 2u8 {
                 return "You do not have permission to use this command"
             }
-            if kind != "structure" {
-                return "Could not find a $kind of type \"$target\" nearby"
-            }
-            if target.starts_with("#") {
-                return "Structure tags are not supported by this server"
-            }
-            let sk: Option<xb_worldgen.StructureKind> = .None
-            if target == "minecraft:village" || target.starts_with("minecraft:village_") || target == "minecraft:village_plains" {
-                sk = .Some(.Village)
-            } else if target == "minecraft:stronghold" {
-                sk = .Some(.Stronghold)
-            } else if target == "minecraft:fortress" || target == "minecraft:nether_fortress" {
-                sk = .Some(.NetherFortress)
-            } else if target == "minecraft:bastion_remnant" {
-                sk = .Some(.BastionRemnant)
-            } else if target == "minecraft:ancient_city" {
-                sk = .Some(.AncientCity)
-            } else if target == "minecraft:trial_chambers" {
-                sk = .Some(.TrialChamber)
-            } else if target == "minecraft:end_city" {
-                sk = .Some(.EndCity)
-            }
-            let .Some(struct_kind) = sk else {
-                return "Could not find a structure of type $target nearby"
-            }
             let pdim = stage10_player_dim(srv.stage10, conn_id.raw)
             let dcode = s8_dim_to_u8(pdim)
-            let dim = if dcode == 1u8 {
-                xb_worldgen.DimensionKind.Nether
-            } else if dcode == 2u8 {
-                xb_worldgen.DimensionKind.TheEnd
-            } else {
-                xb_worldgen.DimensionKind.Overworld
-            }
-            let seed = srv.level_dat.seed
+            let dim = extra_locate_dim(pdim)
             let ox = xb_math.floor_f64(px)
+            let oy = xb_math.floor_f64(py)
             let oz = xb_math.floor_f64(pz)
-            let found = if struct_kind == .Stronghold && dim == .Overworld && srv.stage9.vanilla_gen is .Some(vgen) {
-                xb_worldgen.nearest_stronghold(vgen.data, mut srv.stage9.ring_lookup, ox, oz)
-            } else { xb_worldgen.locate_nearest_structure(seed, dim, struct_kind, ox >> 4, oz >> 4, 100) }
-            let .Some(cp) = found else {
-                return "Could not find a structure of type $target nearby"
+            if kind == "structure" {
+                let result: Result<Option<(xb_math.BlockPos, str)>, str> =
+                    if srv.stage9.vanilla_gen is .Some(vgen) {
+                        if !vgen.data.generate_structures {
+                            .Ok(.None)
+                        } else {
+                            xb_worldgen.locate_vanilla_structure(
+                                vgen.data, mut srv.stage9.ring_lookup, dim, target.clone(), ox, oz, 100,
+                            )
+                        }
+                    } else if !srv.config.generate_structures {
+                        .Ok(.None)
+                    } else {
+                        extra_locate_structure_fallback(srv, dim, target.clone(), ox, oz)
+                    }
+                match result {
+                    .Err(msg) => return msg,
+                    .Ok(.None) => return "Could not find a structure of type \"$target\" nearby",
+                    .Ok(.Some((pos, matched))) => {
+                        let fx = pos.x
+                        let fz = pos.z
+                        let dx = (fx - ox).to_f64()
+                        let dz = (fz - oz).to_f64()
+                        let dist = (dx * dx + dz * dz).sqrt().floor().to_i64()
+                        let label = if target.starts_with("#") {
+                            "$target ($matched)"
+                        } else {
+                            target.clone()
+                        }
+                        return "The nearest $label is at [$fx, ~, $fz] ($dist blocks away)"
+                    },
+                }
             }
-            let fx = cp.x << 4
-            let fz = cp.z << 4
-            let dx = (fx - ox).to_f64()
-            let dz = (fz - oz).to_f64()
-            let dist = (dx * dx + dz * dz).sqrt().floor().to_i64()
-            "The nearest $target is at [$fx, ~, $fz] ($dist blocks away)"
+            if kind == "biome" {
+                let result: Result<Option<(xb_math.BlockPos, str)>, str> =
+                    if srv.stage9.vanilla_gen is .Some(vgen) {
+                        let tags_view: Option<view xb_data.TagRegistry> = match srv.tags {
+                            .Some(t) => .Some(t),
+                            .None => .None,
+                        }
+                        xb_worldgen.locate_vanilla_biome(
+                            vgen.data, dim, target.clone(), ox, oy, oz, 6400, 32, 64,
+                            tags_view, srv.biome_names.view_of(),
+                        )
+                    } else {
+                        extra_locate_biome_fallback(srv, target.clone(), ox, oy, oz)
+                    }
+                match result {
+                    .Err(msg) => return msg,
+                    .Ok(.None) => return "Could not find a biome of type \"$target\" within a reasonable distance",
+                    .Ok(.Some((pos, matched))) => {
+                        let dx = (pos.x - ox).to_f64()
+                        let dy = (pos.y - oy).to_f64()
+                        let dz = (pos.z - oz).to_f64()
+                        let dist = (dx * dx + dy * dy + dz * dz).sqrt().floor().to_i64()
+                        let label = if target.starts_with("#") {
+                            "$target ($matched)"
+                        } else {
+                            target.clone()
+                        }
+                        return "The nearest $label is at [${pos.x}, ${pos.y}, ${pos.z}] ($dist blocks away)"
+                    },
+                }
+            }
+            if kind == "poi" {
+                let result = extra_locate_poi(srv, dcode, target.clone(), ox, oy, oz)
+                match result {
+                    .Err(msg) => return msg,
+                    .Ok(.None) => return "Could not find a point of interest of type \"$target\" within a reasonable distance",
+                    .Ok(.Some((pos, matched))) => {
+                        let dx = (pos.x - ox).to_f64()
+                        let dz = (pos.z - oz).to_f64()
+                        let dist = (dx * dx + dz * dz).sqrt().floor().to_i64()
+                        let label = if target.starts_with("#") {
+                            "$target ($matched)"
+                        } else {
+                            target.clone()
+                        }
+                        return "The nearest $label is at [${pos.x}, ~, ${pos.z}] ($dist blocks away)"
+                    },
+                }
+            }
+            "Unknown locate kind '$kind'"
         },
         .Spreadplayers { cx, cz, spread, max_range, under, respect_teams, targets } => {
             if extra_op_level(srv, conn_id.raw) < 2u8 {
@@ -4523,9 +5029,15 @@ pub fn handle_extra_command(
                 return "${en_part}${av_part}"
             }
             let target = extra_unquote(name)
+            let target_alt = if target == "vanilla" || target.starts_with("file/") {
+                target.clone()
+            } else {
+                "file/$target"
+            }
             let found_idx: i64 = -1i64
             for i in 0..srv.extra.packs.len() {
-                if srv.extra.packs[i].id == target {
+                let pid_i = srv.extra.packs[i].id
+                if pid_i == target || pid_i == target_alt {
                     found_idx = i.to_i64()
                 }
             }
@@ -4544,6 +5056,7 @@ pub fn handle_extra_command(
                 let _ = srv.extra.pack_disabled.remove(pid.clone())
                 let _ = srv.extra.pack_enabled.insert(pid.clone())
                 extra_refresh_packs(mut srv, false)
+                extra_persist_pack_state(srv)
                 return "Enabling data pack [$pid ($src)]"
             }
             if !enabled {
@@ -4552,6 +5065,7 @@ pub fn handle_extra_command(
             let _ = srv.extra.pack_enabled.remove(pid.clone())
             let _ = srv.extra.pack_disabled.insert(pid.clone())
             extra_refresh_packs(mut srv, false)
+            extra_persist_pack_state(srv)
             "Disabling data pack [$pid ($src)]"
         },
         .Stopwatch { action, id, scale } => {

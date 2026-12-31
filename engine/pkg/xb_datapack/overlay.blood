@@ -884,11 +884,15 @@ priv fn walk_pack_dir(
     mut files: Map<str, Vec<u8>>,
     pack_name: str,
     mut diags: Vec<Diagnostic>,
-) needs { std.sys.Fs } {
+    max_entry_bytes: u64,
+    max_total_bytes: u64,
+    total_bytes: u64,
+) -> u64 needs { std.sys.Fs } {
+    let total = total_bytes
     let entries = try { std.sys.Fs.list(abs_dir)? } catch {
         std.sys.IoError { .. } => {
             diags.push(Diagnostic { severity: .Error, pack_name: pack_name.clone(), path: rel_prefix.clone(), code: "io", message: "failed to list directory $abs_dir" })
-            return
+            return total
         },
     }
     let ordered: Vec<u64> = Vec.with_capacity(entries.len())
@@ -908,20 +912,35 @@ priv fn walk_pack_dir(
         }
         match entry.kind {
             .Dir => {
-                walk_pack_dir(full, rel, mut files, pack_name, mut diags)
+                total = walk_pack_dir(full, rel, mut files, pack_name, mut diags,
+                    max_entry_bytes, max_total_bytes, total)
             },
             .File => {
-                let bytes = try { std.sys.Fs.read(full)? } catch {
-                    std.sys.IoError { .. } => {
-                        diags.push(Diagnostic { severity: .Error, pack_name: pack_name.clone(), path: rel.clone(), code: "io", message: "failed to read $full" })
+                if total >= max_total_bytes {
+                    diags.push(Diagnostic { severity: .Error, pack_name: pack_name.clone(), path: rel.clone(), code: "zip_too_large", message: "pack exceeds $max_total_bytes bytes" })
+                    continue
+                }
+                let remaining = max_total_bytes - total
+                let limit = if max_entry_bytes < remaining { max_entry_bytes } else { remaining }
+                let raw = try { std.sys.Fs.read_regular_bounded(full, limit)? } catch {
+                    err => {
+                        let _ = err
+                        diags.push(Diagnostic { severity: .Error, pack_name: pack_name.clone(), path: rel.clone(), code: "io", message: "failed to read bounded regular file $full" })
                         continue
                     },
+                }
+                let view = raw.view_of()
+                total += view.len()
+                let bytes: Vec<u8> = Vec.with_capacity(view.len())
+                for bi in 0..view.len() {
+                    bytes.push(view[bi])
                 }
                 files.insert(rel, move bytes)
             },
             _ => {},
         }
     }
+    total
 }
 
 /// Scans `datapacks_dir` for directory packs and `.zip` packs, validates `pack.mcmeta`,
@@ -967,13 +986,17 @@ pub fn DatapackOverlay.load_dir(
         match entry.kind {
             .Dir => {
                 let files: Map<str, Vec<u8>> = Map.new()
-                walk_pack_dir(full, "", mut files, entry.name, mut pre_diags)
+                let _ = walk_pack_dir(full, "", mut files, entry.name, mut pre_diags,
+                    config.zip_limits.max_entry_bytes, config.zip_limits.max_total_bytes, 0u64)
                 packs.push(InMemoryPack { name: entry.name.clone(), source: .Directory, files })
             },
             .File if entry.name.ends_with(".zip") => {
-                let raw_zip = try { std.sys.Fs.read(full)? } catch {
-                    std.sys.IoError { .. } => {
-                        pre_diags.push(Diagnostic { severity: .Error, pack_name: entry.name.clone(), path: entry.name.clone(), code: "io", message: "failed to read zip pack" })
+                let raw_zip = try {
+                    std.sys.Fs.read_regular_bounded(full, config.zip_limits.max_total_bytes)?
+                } catch {
+                    err => {
+                        let _ = err
+                        pre_diags.push(Diagnostic { severity: .Error, pack_name: entry.name.clone(), path: entry.name.clone(), code: "io", message: "failed to read bounded zip pack" })
                         pre_invalid.push(PackInfo {
                             name: entry.name.clone(),
                             id: "file/${entry.name}",

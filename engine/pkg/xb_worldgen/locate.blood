@@ -1,0 +1,653 @@
+/// Full Vanilla 26.4.1 `/locate` structure, biome, and tag helpers.
+///
+/// Structures follow each structure set's `RandomSpread` placement
+/// (frequency/exclusion/biome/weighted selection) and use the biome-snapped
+/// stronghold rings for `ConcentricRings`. Biomes use the native climate
+/// sampler with MC 26.4.1's `(6400, 32, 64)` defaults and landscape tags.
+namespace xb_worldgen
+
+priv const LOCATE_MAX_STRUCTURE_RADIUS_CHUNKS: i32 = 100
+priv const LOCATE_BIOME_SAMPLE_BUDGET: u64 = 250000u64
+
+fn locate_vec_contains(list: Vec<str>, item: str) -> bool {
+    for i in 0..list.len() {
+        if list[i] == item {
+            return true
+        }
+    }
+    false
+}
+
+fn locate_ids_contains(list: Vec<u32>, id: u32) -> bool {
+    for i in 0..list.len() {
+        if list[i] == id {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` iff `name` (with or without the `minecraft:` namespace) is a known vanilla biome.
+pub fn locate_is_known_biome_name(name: str) -> bool {
+    let canonical = if name.contains(":") { name.clone() } else { "minecraft:$name" }
+    let names = vanilla_biome_names()
+    for i in 0..names.len() {
+        if names[i] == canonical {
+            return true
+        }
+    }
+    false
+}
+
+/// Built-in fallback biome tag membership used when no worldgen data pack is loaded.
+pub fn locate_builtin_biome_tag_ids(raw_tag: str) -> Option<Vec<u32>> {
+    let key = if raw_tag.starts_with("#") {
+        normalize_mc_id(raw_tag[1u64..raw_tag.len()].clone())
+    } else {
+        normalize_mc_id(raw_tag)
+    }
+    let short = strip_mc_prefix(key)
+    let names: Vec<str> = match short {
+        "is_badlands" => ["minecraft:badlands", "minecraft:eroded_badlands", "minecraft:wooded_badlands"],
+        "is_beach" => ["minecraft:beach", "minecraft:snowy_beach"],
+        "is_cave" => ["minecraft:lush_caves", "minecraft:deep_dark", "minecraft:dripstone_caves", "minecraft:sulfur_caves", "minecraft:ice_caves"],
+        "is_deep_ocean" => ["minecraft:deep_frozen_ocean", "minecraft:deep_cold_ocean", "minecraft:deep_ocean", "minecraft:deep_lukewarm_ocean"],
+        "is_end" => ["minecraft:the_end", "minecraft:end_highlands", "minecraft:end_midlands", "minecraft:small_end_islands", "minecraft:end_barrens"],
+        "is_forest" => ["minecraft:forest", "minecraft:flower_forest", "minecraft:birch_forest", "minecraft:old_growth_birch_forest", "minecraft:dappled_forest", "minecraft:dark_forest", "minecraft:pale_garden", "minecraft:grove"],
+        "is_hill" => ["minecraft:windswept_hills", "minecraft:windswept_forest", "minecraft:windswept_gravelly_hills"],
+        "is_jungle" => ["minecraft:bamboo_jungle", "minecraft:jungle", "minecraft:sparse_jungle"],
+        "is_mountain" => ["minecraft:meadow", "minecraft:frozen_peaks", "minecraft:jagged_peaks", "minecraft:stony_peaks", "minecraft:snowy_slopes", "minecraft:cherry_grove"],
+        "is_nether" => ["minecraft:nether_wastes", "minecraft:soul_sand_valley", "minecraft:crimson_forest", "minecraft:warped_forest", "minecraft:basalt_deltas"],
+        "is_ocean" => ["minecraft:deep_frozen_ocean", "minecraft:deep_cold_ocean", "minecraft:deep_ocean", "minecraft:deep_lukewarm_ocean", "minecraft:frozen_ocean", "minecraft:ocean", "minecraft:cold_ocean", "minecraft:lukewarm_ocean", "minecraft:warm_ocean"],
+        "is_overworld" => [
+            "minecraft:mushroom_fields", "minecraft:deep_frozen_ocean", "minecraft:frozen_ocean", "minecraft:deep_cold_ocean",
+            "minecraft:cold_ocean", "minecraft:deep_ocean", "minecraft:ocean", "minecraft:deep_lukewarm_ocean",
+            "minecraft:lukewarm_ocean", "minecraft:warm_ocean", "minecraft:stony_shore", "minecraft:swamp",
+            "minecraft:mangrove_swamp", "minecraft:snowy_slopes", "minecraft:snowy_plains", "minecraft:snowy_beach",
+            "minecraft:windswept_gravelly_hills", "minecraft:grove", "minecraft:windswept_hills", "minecraft:snowy_taiga",
+            "minecraft:windswept_forest", "minecraft:taiga", "minecraft:plains", "minecraft:meadow",
+            "minecraft:beach", "minecraft:forest", "minecraft:old_growth_spruce_taiga", "minecraft:flower_forest",
+            "minecraft:birch_forest", "minecraft:dark_forest", "minecraft:pale_garden", "minecraft:savanna_plateau",
+            "minecraft:savanna", "minecraft:jungle", "minecraft:badlands", "minecraft:desert",
+            "minecraft:wooded_badlands", "minecraft:jagged_peaks", "minecraft:stony_peaks", "minecraft:frozen_river",
+            "minecraft:river", "minecraft:ice_spikes", "minecraft:dappled_forest", "minecraft:old_growth_pine_taiga",
+            "minecraft:sunflower_plains", "minecraft:old_growth_birch_forest", "minecraft:sparse_jungle",
+            "minecraft:bamboo_jungle", "minecraft:eroded_badlands", "minecraft:windswept_savanna",
+            "minecraft:cherry_grove", "minecraft:frozen_peaks", "minecraft:dripstone_caves", "minecraft:lush_caves",
+            "minecraft:sulfur_caves", "minecraft:deep_dark", "minecraft:ice_caves",
+        ],
+        "is_river" => ["minecraft:river", "minecraft:frozen_river"],
+        "is_savanna" => ["minecraft:savanna", "minecraft:savanna_plateau", "minecraft:windswept_savanna"],
+        "is_taiga" => ["minecraft:taiga", "minecraft:snowy_taiga", "minecraft:old_growth_pine_taiga", "minecraft:old_growth_spruce_taiga"],
+        _ => return .None,
+    }
+    let out: Vec<u32> = []
+    for i in 0..names.len() {
+        let id = biome_id_from_name(names[i])
+        if id != 0u32 && !locate_ids_contains(out, id) {
+            out.push(id)
+        }
+    }
+    .Some(move out)
+}
+
+/// Loads the target dimension's `VanillaPipelineData` when the primary loaded
+/// generator belongs to another dimension. Overworld loads must never evaluate
+/// their `RandomState264` against a Nether or End `BiomeSource264`.
+pub fn locate_load_dimension_data(
+    data: VanillaPipelineData,
+    dim: DimensionKind,
+) -> Result<VanillaPipelineData, str> needs { std.sys.Fs } {
+    if data.dim == dim {
+        return .Ok(data.clone())
+    }
+    let root = data.vanilla_root.clone()
+    if root.is_empty() {
+        return .Err("Cannot locate in another dimension without vanilla data")
+    }
+    let cfg = WorldgenConfig.vanilla()
+    cfg.preset = data.preset
+    cfg.single_biome_id = data.single_biome_id
+    cfg.generate_structures = data.generate_structures
+    let seed = data.structure_state.level_seed
+    let resolver = match data.resolver.registry {
+        .Some(reg) => BlockStateResolver.from_registry(reg.clone()),
+        .None => BlockStateResolver.from_fallback(data.blocks.duplicate()),
+    }
+    let loaded = try {
+        VanillaPipelineData.load(root, seed, dim, cfg, move resolver)?
+    } catch {
+        err => return .Err("Failed to load ${dim} worldgen data: ${std.text.show(err)}"),
+    }
+    .Ok(move loaded)
+}
+
+/// Translates `TagRegistry` biome protocol IDs into `xb_worldgen` canonical IDs
+/// through the synced biome-name table.
+pub fn locate_translate_tag_biome_ids(
+    raw_ids: [u32],
+    biome_names: [str],
+) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in 0..raw_ids.len() {
+        let raw = raw_ids[i].to_u64()
+        if raw >= biome_names.len() {
+            continue
+        }
+        let name = biome_names[raw]
+        if !locate_is_known_biome_name(name) {
+            continue
+        }
+        let bid = biome_id_from_name(name)
+        if bid != 0u32 && !locate_ids_contains(out, bid) {
+            out.push(bid)
+        }
+    }
+    out
+}
+
+/// Resolves a single biome ID or `#tag` using built-ins and an optional synced tag registry.
+pub fn locate_resolve_biome_target(
+    target: str,
+    biome_tags: Option<view xb_data.TagRegistry>,
+    biome_names: [str],
+) -> Result<Vec<u32>, str> {
+    if target.starts_with("#") {
+        let raw = target[1u64..target.len()].clone()
+        let key = normalize_mc_id(raw.clone())
+        if locate_builtin_biome_tag_ids(key.clone()) is .Some(ids) {
+            return .Ok(ids)
+        }
+        if biome_tags is .Some(tags) {
+            if tags.tag_ids("minecraft:worldgen/biome", key.clone()) is .Some(ids) {
+                let copied = locate_translate_tag_biome_ids(ids.view_of(), biome_names)
+                return .Ok(move copied)
+            }
+        }
+        return .Err("Unknown biome tag \"$target\"")
+    }
+    if !locate_is_known_biome_name(target) {
+        return .Err("Unknown biome \"$target\"")
+    }
+    let canonical = if target.contains(":") { target.clone() } else { "minecraft:$target" }
+    let id = biome_id_from_name(canonical)
+    .Ok([id])
+}
+
+fn locate_resolve_structure_target(
+    pack: StructureDataPack,
+    target: str,
+) -> Result<Vec<str>, str> {
+    if target.starts_with("#") {
+        let key = normalize_mc_id(target[1u64..target.len()].clone())
+        if pack.structure_tags.get_cloned(key) is .Some(ids) {
+            return .Ok(ids)
+        }
+        return .Err("There is no structure with type \"$target\"")
+    }
+    let id = normalize_mc_id(target)
+    if pack.structure_index_by_id.contains(id.clone()) {
+        return .Ok([id])
+    }
+    .Err("There is no structure with type \"$target\"")
+}
+
+fn locate_biome_source_for(data: VanillaPipelineData, dim: DimensionKind) -> xb_worldgen_noise.BiomeSource264 {
+    if data.dim == dim {
+        return data.biome_source.clone()
+    }
+    match dim {
+        .Overworld => xb_worldgen_noise.BiomeSource264.overworld(),
+        .Nether => xb_worldgen_noise.BiomeSource264.nether(),
+        .TheEnd => xb_worldgen_noise.BiomeSource264.the_end(),
+    }
+}
+
+
+
+fn locate_default_probe_y(dim: DimensionKind) -> i32 {
+    match dim {
+        .Overworld => 64i32,
+        .Nether => 32i32,
+        .TheEnd => 64i32,
+    }
+}
+
+fn locate_probe_y(dim: DimensionKind, def: StructureDef) -> i32 {
+    if def.project_start_to_heightmap.is_empty() {
+        match def.start_height {
+            .ConstantAbsolute(y) => {
+                if y != 0 {
+                    return y
+                }
+            },
+            _ => {},
+        }
+    }
+    locate_default_probe_y(dim)
+}
+
+fn locate_dim_bit(dim: DimensionKind) -> u8 {
+    match dim {
+        .Overworld => 1u8,
+        .Nether => 2u8,
+        .TheEnd => 4u8,
+    }
+}
+
+/// Locates the nearest eligible vanilla structure matching `target` (single ID or `#tag`).
+///
+/// Returns `.Err` for unknown structure IDs/tags and `.Ok(.None)` when no eligible
+/// structure generates within `max_radius_chunks` (capped to vanilla's 100 chunks).
+pub fn locate_vanilla_structure(
+    data: VanillaPipelineData,
+    mut ring_lookup: StrongholdLookup,
+    dim: DimensionKind,
+    target: str,
+    origin_x: i32,
+    origin_z: i32,
+    max_radius_chunks: i32,
+) -> Result<Option<(xb_math.BlockPos, str)>, str> needs { std.sys.Fs } {
+    let data = locate_load_dimension_data(data, dim)?
+    let pack = data.structure_pack
+    let ids = locate_resolve_structure_target(pack, target.clone())?
+    if !data.generate_structures {
+        return .Ok(.None)
+    }
+    if max_radius_chunks < 0 {
+        return .Ok(.None)
+    }
+    let seed = data.structure_state.level_seed
+    let radius = if max_radius_chunks > LOCATE_MAX_STRUCTURE_RADIUS_CHUNKS {
+        LOCATE_MAX_STRUCTURE_RADIUS_CHUNKS
+    } else {
+        max_radius_chunks
+    }
+    let dim_bit = locate_dim_bit(dim)
+    let origin_cx = origin_x >> 4
+    let origin_cz = origin_z >> 4
+
+    let best_pos: Option<xb_math.BlockPos> = .None
+    let best_id = ""
+    let best_dist: i64 = std.i64.MAX
+    let bsrc = locate_biome_source_for(data, dim)
+    let rs_state = data.rs
+    let dim_biomes: Vec<u32> = []
+    let dim_names = bsrc.climate_biomes()
+    for i in 0..dim_names.len() {
+        let bid = biome_id_from_name(dim_names[i])
+        if bid != 0u32 && !locate_ids_contains(dim_biomes, bid) {
+            dim_biomes.push(bid)
+        }
+    }
+    let any_possible = false
+    for i in 0..ids.len() {
+        let .Some(sidx) = pack.structure_idx(ids[i].clone()) else { continue }
+        for bi in 0..dim_biomes.len() {
+            if pack.is_biome_allowed_by_idx(sidx, dim_biomes[bi]) {
+                any_possible = true
+                break
+            }
+        }
+        if any_possible { break }
+    }
+    if !any_possible {
+        return .Ok(.None)
+    }
+
+    for si in 0..pack.structure_sets.len() {
+        let sset = pack.structure_sets[si]
+        if (st_set_dim_mask(sset.id.clone()) & dim_bit) == 0u8 {
+            continue
+        }
+        let set_matches = false
+        for ei in 0..sset.structures.len() {
+            if locate_vec_contains(ids, sset.structures[ei].structure.clone()) {
+                set_matches = true
+                break
+            }
+        }
+        if !set_matches {
+            continue
+        }
+        match sset.placement {
+            .ConcentricRings(_) => {
+                if dim == .Overworld && data.dim == .Overworld && locate_vec_contains(ids, "minecraft:stronghold") {
+                    if nearest_stronghold(data, mut ring_lookup, origin_x, origin_z) is .Some(cp) {
+                        let lp = sset.placement.get_locate_pos(cp.x, cp.z)
+                        let dx = lp.x.to_i64() - origin_x.to_i64()
+                        let dz = lp.z.to_i64() - origin_z.to_i64()
+                        let d2 = dx * dx + dz * dz
+                        if d2 < best_dist {
+                            best_dist = d2
+                            best_pos = .Some(lp)
+                            best_id = "minecraft:stronghold"
+                        }
+                    }
+                }
+            },
+            .RandomSpread(rs) => {
+                if rs.spacing <= 0 {
+                    continue
+                }
+                // Probe at the first structure definition's start height.
+                let probe_y = if sset.structures.len() > 0 {
+                    let sid0 = sset.structures[0].structure.clone()
+                    if pack.structure_idx(sid0) is .Some(idx0) {
+                        locate_probe_y(dim, pack.structures[idx0])
+                    } else {
+                        locate_default_probe_y(dim)
+                    }
+                } else {
+                    locate_default_probe_y(dim)
+                }
+                let base = rs.base
+                let base_gx = st_floor_div_i32(origin_cx, rs.spacing)
+                let base_gz = st_floor_div_i32(origin_cz, rs.spacing)
+                let set_found = false
+                let ring: i32 = 0
+                let off_x_abs = if rs.base.locate_offset_x < 0 { -rs.base.locate_offset_x } else { rs.base.locate_offset_x }
+                let off_z_abs = if rs.base.locate_offset_z < 0 { -rs.base.locate_offset_z } else { rs.base.locate_offset_z }
+                let locate_margin = 16i64 + std.num.max(off_x_abs, off_z_abs).to_i64()
+                loop () {
+                    if ring > radius {
+                        break
+                    }
+                    if set_found && ring > 0 {
+                        let min_chunk_dist = (ring - 1) * rs.spacing + 1
+                        let raw_min = min_chunk_dist.to_i64() * 16i64
+                        let min_block_dist = if raw_min > locate_margin { raw_min - locate_margin } else { 0i64 }
+                        if best_dist <= min_block_dist * min_block_dist {
+                            break
+                        }
+                    }
+                    loop (dz: i32 = -ring) {
+                        if dz > ring { break }
+                        loop (dx: i32 = -ring) {
+                            if dx > ring { break }
+                            let on_ring = dx.abs() == ring || dz.abs() == ring
+                            if !on_ring {
+                                continue(dx + 1)
+                            }
+                            let gx = base_gx + dx
+                            let gz = base_gz + dz
+                            let cand = rs.potential_chunk_in_grid(seed, gx, gz)
+                            let cont = !(base.frequency < 1.0f32
+                                && !base.frequency_reduction_method.should_generate(
+                                    seed, base.salt, cand.x, cand.z, base.frequency,
+                                ))
+                            if cont && base.exclusion_zone is .Some(ez) {
+                                if data.structure_state.has_structure_chunk_in_range(
+                                    ez.other_set.clone(), cand.x, cand.z, ez.chunk_count,
+                                ) {
+                                    cont = false
+                                }
+                            }
+                            if cont {
+                                let biome = if data.dim == dim && data.single_biome_id != 0u32 {
+                                    data.single_biome_id
+                                } else {
+                                    let probe_x = (cand.x << 4) + 8
+                                    let probe_z = (cand.z << 4) + 8
+                                    let bname = bsrc.get_noise_biome_name(
+                                        probe_x >> 2, probe_y >> 2, probe_z >> 2, rs_state,
+                                    )
+                                    biome_id_from_name(bname)
+                                }
+                                let order = select_weighted_structure_order(sset.structures, seed, cand.x, cand.z)
+                                let chosen_id = ""
+                                let chosen = false
+                                for oi in 0..order.len() {
+                                    let sid = order[oi].clone()
+                                    let .Some(sidx) = pack.structure_idx(sid.clone()) else {
+                                        continue
+                                    }
+                                    if !pack.is_biome_allowed_by_idx(sidx, biome) {
+                                        continue
+                                    }
+                                    if locate_vec_contains(ids, sid.clone()) {
+                                        chosen_id = sid
+                                        chosen = true
+                                    }
+                                    break
+                                }
+                                if chosen {
+                                    let lp = sset.placement.get_locate_pos(cand.x, cand.z)
+                                    let dxb = lp.x.to_i64() - origin_x.to_i64()
+                                    let dzb = lp.z.to_i64() - origin_z.to_i64()
+                                    let d2 = dxb * dxb + dzb * dzb
+                                    let better = if d2 < best_dist {
+                                        true
+                                    } else if d2 == best_dist {
+                                        if best_pos is .Some(bp) {
+                                            lp.x < bp.x || (lp.x == bp.x && lp.z < bp.z)
+                                        } else {
+                                            true
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                    if better {
+                                        best_dist = d2
+                                        best_pos = .Some(lp)
+                                        best_id = chosen_id
+                                        set_found = true
+                                    }
+                                }
+                            }
+                            continue(dx + 1)
+                        }
+                        continue(dz + 1)
+                    }
+                    ring += 1
+                    continue()
+                }
+            },
+        }
+    }
+    match best_pos {
+        .Some(p) => .Ok(.Some((p, best_id.clone()))),
+        .None => .Ok(.None),
+    }
+}
+
+/// Locates the nearest biome matching `target` (single biome ID or `#biome_tag`).
+///
+/// Uses MC 26.4.1 `LocateCommand` sampling defaults when called with
+/// `(6400, 32, 64)`, stops early on the first spiral hit, and bounds worst-case
+/// not-found work with a sample budget. `SingleBiome` presets resolve immediately
+/// at the origin when the forced biome matches.
+pub fn locate_vanilla_biome(
+    data: VanillaPipelineData,
+    dim: DimensionKind,
+    target: str,
+    origin_x: i32,
+    origin_y: i32,
+    origin_z: i32,
+    max_radius_blocks: i32,
+    horizontal_step: i32,
+    vertical_step: i32,
+    biome_tags: Option<view xb_data.TagRegistry>,
+    biome_names: [str],
+) -> Result<Option<(xb_math.BlockPos, str)>, str> needs { std.sys.Fs } {
+    let data = locate_load_dimension_data(data, dim)?
+    let ids: Vec<u32> = if target.starts_with("#") {
+        let key = normalize_mc_id(target[1u64..target.len()].clone())
+        if data.structure_pack.biome_tags.get_cloned(key) is .Some(found) {
+            found
+        } else {
+            locate_resolve_biome_target(target.clone(), biome_tags, biome_names)?
+        }
+    } else {
+        locate_resolve_biome_target(target.clone(), biome_tags, biome_names)?
+    }
+    let single = if data.dim == dim { data.single_biome_id } else { 0u32 }
+    if single != 0u32 {
+        if locate_ids_contains(ids, single) {
+            return .Ok(.Some((xb_math.BlockPos.new(origin_x, origin_y, origin_z), biome_name_from_id(single))))
+        }
+        return .Ok(.None)
+    }
+    if max_radius_blocks < 0 {
+        return .Ok(.None)
+    }
+    let hstep = if horizontal_step <= 0 { 1 } else { horizontal_step }
+    let vstep = if vertical_step <= 0 { 1 } else { vertical_step }
+    let bsrc_mut = locate_biome_source_for(data, dim)
+    let possible_names = bsrc_mut.climate_biomes()
+    let any_possible = false
+    for i in 0..possible_names.len() {
+        let pid = biome_id_from_name(possible_names[i])
+        if locate_ids_contains(ids, pid) {
+            any_possible = true
+            break
+        }
+    }
+    if !any_possible {
+        return .Ok(.None)
+    }
+    let min_y = dim.min_y()
+    let max_y = min_y + dim.height() - 1
+    let base_y = if origin_y < min_y + 1 {
+        min_y + 1
+    } else if origin_y > max_y {
+        max_y
+    } else {
+        origin_y
+    }
+    let ys: Vec<i32> = []
+    ys.push(base_y)
+    let k: i32 = 1
+    let more = true
+    while more {
+        let mut_any = false
+        let yp = base_y + k * vstep
+        if yp <= max_y {
+            ys.push(yp)
+            mut_any = true
+        }
+        let ym = base_y - k * vstep
+        if ym >= min_y {
+            ys.push(ym)
+            mut_any = true
+        }
+        if !mut_any {
+            more = false
+        } else {
+            k += 1
+        }
+    }
+    let radius_steps = st_floor_div_i32(max_radius_blocks, hstep)
+    let samples: u64 = 0u64
+    let done = false
+    let found_pos: Option<(xb_math.BlockPos, str)> = .None
+    let rs = data.rs
+    if bsrc_mut.is_end {
+        loop (r: i32 = 0) {
+            if r > radius_steps || done { break }
+            loop (dz: i32 = -r) {
+                if dz > r || done { break }
+                loop (dx: i32 = -r) {
+                    if dx > r || done { break }
+                    let on_ring = dx.abs() == r || dz.abs() == r
+                    if on_ring {
+                        let bx = origin_x + dx * hstep
+                        let bz = origin_z + dz * hstep
+                        if samples >= LOCATE_BIOME_SAMPLE_BUDGET {
+                            done = true
+                        }
+                        if !done {
+                            samples += 1u64
+                            let yi = 0u64
+                            while yi < ys.len() && !done {
+                                let by = ys[yi]
+                                let bname = bsrc_mut.get_noise_biome_name(bx >> 2, by >> 2, bz >> 2, rs)
+                                let bid = biome_id_from_name(bname)
+                                if locate_ids_contains(ids, bid) {
+                                    found_pos = .Some((xb_math.BlockPos.new(bx, by, bz), bname))
+                                    done = true
+                                    break
+                                }
+                                yi += 1u64
+                            }
+                        }
+                    }
+                    continue(dx + 1)
+                }
+                continue(dz + 1)
+            }
+            continue(r + 1)
+        }
+    } else {
+        let .Some(list) = std.mem.replace(mut bsrc_mut.params, Option.None) else {
+            return .Ok(.None)
+        }
+        let cache = xb_worldgen_noise.DfEvalCache264.new(512)
+        loop (r: i32 = 0) {
+            if r > radius_steps || done { break }
+            loop (dz: i32 = -r) {
+                if dz > r || done { break }
+                loop (dx: i32 = -r) {
+                    if dx > r || done { break }
+                    let on_ring = dx.abs() == r || dz.abs() == r
+                    if on_ring {
+                        let bx = origin_x + dx * hstep
+                        let bz = origin_z + dz * hstep
+                        if samples >= LOCATE_BIOME_SAMPLE_BUDGET {
+                            done = true
+                        }
+                        if !done {
+                            samples += 1u64
+                            let temp = locate_climate_channel_cached(rs, "temperature", bx, bz, mut cache)
+                            let veg = locate_climate_channel_cached(rs, "vegetation", bx, bz, mut cache)
+                            let cont = locate_climate_channel_cached(rs, "continents", bx, bz, mut cache)
+                            let eros = locate_climate_channel_cached(rs, "erosion", bx, bz, mut cache)
+                            let ridg = locate_climate_channel_cached(rs, "ridges", bx, bz, mut cache)
+                            let opt_depth = rs.router_fields.get_view("depth")
+                            if opt_depth is .Some(_) {
+                                cache.reset_graph()
+                            }
+                            for yi in 0..ys.len() {
+                                if done { break }
+                                let by = ys[yi]
+                                let depth = match opt_depth {
+                                    .Some(ddf) => ddf.compute_cached(bx, by, bz, 0.0f32, mut cache),
+                                    .None => 0.0f32,
+                                }
+                                let target_pt = xb_worldgen_noise.TargetPoint264.target(
+                                    temp, veg, cont, eros, depth, ridg,
+                                )
+                                let idx = list.find_value_idx(target_pt)
+                                let bname_view = list.name_at(idx)
+                                let bid = biome_id_from_name(bname_view)
+                                if locate_ids_contains(ids, bid) {
+                                    found_pos = .Some((xb_math.BlockPos.new(bx, by, bz), bname_view.to_owned()))
+                                    done = true
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    continue(dx + 1)
+                }
+                continue(dz + 1)
+            }
+            continue(r + 1)
+        }
+    }
+    .Ok(found_pos)
+}
+
+priv fn locate_climate_channel_cached(
+    rs: xb_worldgen_noise.RandomState264,
+    field: str,
+    bx: i32,
+    bz: i32,
+    mut cache: xb_worldgen_noise.DfEvalCache264,
+) -> f32 {
+    if rs.router_fields.get_view(field) is .Some(df) {
+        cache.reset_graph()
+        return df.compute_cached(bx, 0, bz, 0.0f32, mut cache)
+    }
+    0.0f32
+}

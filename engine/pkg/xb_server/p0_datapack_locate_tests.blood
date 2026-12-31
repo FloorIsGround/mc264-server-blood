@@ -1,0 +1,519 @@
+namespace xb_server
+
+priv fn p0_locate_root() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("XBEICHEN_VANILLA_DATA") is .Some(root) {
+        let ok = try { std.sys.Fs.exists(std.path.join(root, "data/blocks.json"))? } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if ok { return .Some(root) }
+    }
+    let candidates: [str; 4] = [
+        "../.tools/reference/beichen-full-779",
+        ".tools/reference/beichen-full-779",
+        "../../.tools/reference/beichen-full-779",
+        "vanilla-data",
+    ]
+    for i in 0..candidates.len() {
+        let root = candidates[i]
+        let ok = try { std.sys.Fs.exists(std.path.join(root, "data/blocks.json"))? } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if ok { return .Some(root.clone()) }
+    }
+    .None
+}
+
+priv fn x01_write_text_file(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let slash_opt: Option<u64> = try { .Some(std.text.rfind(path, "/")?) } catch {
+        NotFound => .None,
+    }
+    if slash_opt is .Some(idx) {
+        let parent = path[0..idx].clone()
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent)?
+        }
+    }
+    std.sys.write_text(path, body)?
+}
+
+priv fn x01_pack_entries(
+    compress_body: bool,
+) -> Vec<xb_datapack.ZipInput> {
+    let meta = r#"{"pack":{"min_format":1,"max_format":200,"description":"X01"}}"#
+    let func = "say x01 hello\n"
+    let load_tag = r#"{"replace":false,"values":["demo:hello"]}"#
+    let tick_tag = r#"{"replace":false,"values":["demo:hello"]}"#
+    let recipe = r#"{"type":"minecraft:crafting_shapeless","result":{"id":"minecraft:diamond","count":1}}"#
+    let loot = r#"{"type":"minecraft:chest","pools":[{"rolls":1}]}"#
+    let pred = r#"{"condition":"minecraft:weather_check","raining":true}"#
+    let adv = r#"{"parent":"minecraft:story/root","criteria":{"done":{"trigger":"minecraft:impossible"}}}"#
+    [
+        xb_datapack.zip_text_input("pack.mcmeta", meta, compress_body),
+        xb_datapack.zip_text_input("data/demo/function/hello.mcfunction", func, compress_body),
+        xb_datapack.zip_text_input("data/minecraft/tags/function/load.json", load_tag, false),
+        xb_datapack.zip_text_input("data/minecraft/tags/function/tick.json", tick_tag, false),
+        xb_datapack.zip_text_input("data/demo/recipe/gem.json", recipe, compress_body),
+        xb_datapack.zip_text_input("data/demo/loot_table/box.json", loot, compress_body),
+        xb_datapack.zip_text_input("data/demo/predicate/rain.json", pred, compress_body),
+        xb_datapack.zip_text_input("data/demo/advancement/first.json", adv, compress_body),
+    ].to_vec()
+}
+
+priv fn x01_install_pack(
+    world_dir: str,
+    pack_name: str,
+    as_zip: bool,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dp = std.path.join(world_dir, "datapacks")
+    std.sys.Fs.make_dir_all(dp.clone())?
+    let entries = x01_pack_entries(true)
+    if as_zip {
+        let bytes = xb_datapack.build_zip(entries)
+        std.sys.Fs.write(std.path.join(dp, pack_name), bytes)?
+        return
+    }
+    let root = std.path.join(dp, pack_name)
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let text = try { std.text.from_utf8_slice(e.data.view_of())? } catch { _ => "" }
+        x01_write_text_file(std.path.join(root, e.name), text)?
+    }
+}
+
+priv fn x01_pack_summary(srv: ServerState) -> str {
+    let ov = srv.ops_state.datapacks
+    let f = std.text.join(ov.function_ids(), ",")
+    let r = std.text.join(ov.recipe_ids(), ",")
+    let l = std.text.join(ov.loot_table_ids(), ",")
+    let p = std.text.join(ov.predicate_ids(), ",")
+    let a = std.text.join(ov.advancement_ids(), ",")
+    let lf = std.text.join(ov.load_functions(), ",")
+    let tf = std.text.join(ov.tick_functions(), ",")
+    "f=$f|r=$r|l=$l|p=$p|a=$a|lf=$lf|tf=$tf"
+}
+
+priv fn x01_exercise_world(
+    world_dir: str,
+    pack_name: str,
+    as_zip: bool,
+) -> str needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let installed = try {
+        x01_install_pack(world_dir, pack_name.clone(), as_zip)?
+        true
+    } catch {
+        _ => false
+    }
+    assert installed
+    if !installed { return "" }
+    let cfg = ServerConfig.default()
+    cfg.world_dir = .Some(world_dir.clone())
+    cfg.work_dir = "/x01_unused_work"
+    let srv = ServerState.minimal(cfg.clone())
+    extra_on_world_open(mut srv)
+    let pid = "file/$pack_name"
+    let summary = x01_pack_summary(srv)
+    assert srv.extra.packs.len() == 2u64
+    assert srv.extra.funcs.contains("demo:hello")
+    let load_ok = match srv.extra.func_tags.get_view("#minecraft:load") {
+        .Some(ms) => ms.contains("demo:hello"),
+        .None => false,
+    }
+    assert load_ok
+    assert srv.ops_state.datapacks.get_function("demo:hello") is .Some(_)
+    assert srv.ops_state.datapacks.get_recipe("demo:gem") is .Some(_)
+    assert srv.ops_state.datapacks.get_loot_table("demo:box") is .Some(_)
+    assert srv.ops_state.datapacks.get_predicate("demo:rain") is .Some(_)
+    assert srv.ops_state.datapacks.get_advancement("demo:first") is .Some(_)
+    assert srv.ops_state.datapacks.load_functions() == ["demo:hello"]
+    assert srv.ops_state.datapacks.tick_functions() == ["demo:hello"]
+
+    let (list0, _) = handle_rcon_command(mut srv, "datapack list")
+    assert list0.contains("[$pid (world)]")
+    let (fn_out, _) = handle_rcon_command(mut srv, "function demo:hello")
+    assert fn_out.contains("Running function demo:hello")
+    let (load_out, _) = handle_rcon_command(mut srv, "function #minecraft:load")
+    assert load_out.contains("Running function demo:hello")
+    let (tick_out, _) = handle_rcon_command(mut srv, "function #minecraft:tick")
+    assert tick_out.contains("Running function demo:hello")
+
+    let (dis, _) = handle_rcon_command(mut srv, "datapack disable $pid")
+    assert dis.starts_with("Disabling data pack [$pid (world)]")
+    assert srv.extra.funcs.get_view("demo:hello") is .None
+    assert srv.ops_state.datapacks.get_function("demo:hello") is .None
+    assert srv.ops_state.datapacks.get_recipe("demo:gem") is .None
+    assert srv.ops_state.datapacks.disabled_packs().len() == 1u64
+
+    let (en, _) = handle_rcon_command(mut srv, "datapack enable $pack_name")
+    assert en.starts_with("Enabling data pack [$pid (world)]")
+    assert srv.extra.funcs.contains("demo:hello")
+    assert srv.ops_state.datapacks.get_function("demo:hello") is .Some(_)
+    assert srv.ops_state.datapacks.get_recipe("demo:gem") is .Some(_)
+
+    let _ = handle_rcon_command(mut srv, "datapack disable $pid")
+    let _ = handle_rcon_command(mut srv, "reload")
+    assert srv.ops_state.datapacks.get_function("demo:hello") is .None
+    assert srv.ops_state.datapacks.disabled_packs().len() == 1u64
+    assert srv.extra.funcs.get_view("demo:hello") is .None
+    let _ = handle_rcon_command(mut srv, "datapack enable $pid")
+    let _ = handle_rcon_command(mut srv, "reload")
+    assert srv.ops_state.datapacks.get_function("demo:hello") is .Some(_)
+    assert srv.ops_state.datapacks.get_recipe("demo:gem") is .Some(_)
+
+    // Disabled state survives a fresh server reopen from persisted world state.
+    let _ = handle_rcon_command(mut srv, "datapack disable $pid")
+    let srv2 = ServerState.minimal(cfg.clone())
+    extra_on_world_open(mut srv2)
+    assert srv2.ops_state.datapacks.disabled_packs().len() == 1u64
+    assert srv2.ops_state.datapacks.get_function("demo:hello") is .None
+    assert srv2.extra.funcs.get_view("demo:hello") is .None
+    let _ = handle_rcon_command(mut srv2, "datapack enable $pid")
+    assert srv2.ops_state.datapacks.get_function("demo:hello") is .Some(_)
+    summary
+}
+
+test "P0 x01 zip and folder datapacks match listing lifecycle overlay and persistence" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let shared = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(shared), xb_plugins.HotLoader.Noop } {
+        let folder_summary = x01_exercise_world("/x01_folder_world", "demo", false)
+        let zip_summary = x01_exercise_world("/x01_zip_world", "demo.zip", true)
+        assert folder_summary == zip_summary
+        assert folder_summary.contains("f=demo:hello")
+        assert folder_summary.contains("r=demo:gem")
+        assert folder_summary.contains("l=demo:box")
+        assert folder_summary.contains("p=demo:rain")
+        assert folder_summary.contains("a=demo:first")
+        assert folder_summary.contains("lf=demo:hello")
+        assert folder_summary.contains("tf=demo:hello")
+    }
+    std.sync.Shared.release_mutex(move shared)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn x01_level_dat_disabled_case() needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let world_dir = "/x01_ld_world"
+    let installed = try {
+        x01_install_pack(world_dir, "demo", false)?
+        true
+    } catch {
+        _ => false
+    }
+    assert installed
+    if !installed { return }
+    let ld = xb_anvil.LevelDat.default_flat("world", 0i64)
+    let root = xb_anvil.encode_level_dat_nbt(ld)
+    if root.get_compound("Data") is .Some(data) {
+        let dp = data.get_compound("DataPacks") ?? xb_nbt.NbtCompound.new()
+        let dis = xb_nbt.NbtList.new()
+        dis.push(.String("file/demo"))
+        dp.put_list("Disabled", move dis)
+        data.put_compound("DataPacks", move dp)
+        root.put_compound("Data", move data)
+    }
+    xb_anvil.write_named_gzip_atomic(std.path.join(world_dir, "level.dat"), "", root) catch {
+        err => {
+            let _ = err
+            assert false
+            return
+        },
+    }
+    let cfg = ServerConfig.default()
+    cfg.world_dir = .Some(world_dir.clone())
+    cfg.work_dir = "/x01_unused_work"
+    let srv = ServerState.minimal(cfg.clone())
+    extra_on_world_open(mut srv)
+    let pid = "file/demo"
+    let initially_disabled = false
+    for i in 0..srv.extra.packs.len() {
+        if srv.extra.packs[i].id == pid && !srv.extra.packs[i].enabled {
+            initially_disabled = true
+        }
+    }
+    assert initially_disabled
+    assert srv.ops_state.datapacks.get_function("demo:hello") is .None
+
+    let (en, _) = handle_rcon_command(mut srv, "datapack enable demo")
+    assert en.starts_with("Enabling data pack [$pid (world)]")
+    assert srv.extra.funcs.contains("demo:hello")
+    assert srv.ops_state.datapacks.get_function("demo:hello") is .Some(_)
+
+    let srv2 = ServerState.minimal(cfg.clone())
+    extra_on_world_open(mut srv2)
+    let enabled_after = false
+    for i in 0..srv2.extra.packs.len() {
+        if srv2.extra.packs[i].id == pid && srv2.extra.packs[i].enabled {
+            enabled_after = true
+        }
+    }
+    assert enabled_after
+    assert srv2.extra.funcs.contains("demo:hello")
+    assert srv2.ops_state.datapacks.get_function("demo:hello") is .Some(_)
+}
+
+test "P0 x01 datapack enable overrides level.dat disabled across restart" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let shared = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(shared), xb_plugins.HotLoader.Noop } {
+        x01_level_dat_disabled_case()
+    }
+    std.sync.Shared.release_mutex(move shared)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn p0_locate_server_case(
+    root: str,
+) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let vd_opt: Option<xb_data.VanillaData> = try {
+        Option.Some(xb_data.VanillaData.load(root.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    let vd = match vd_opt {
+        .Some(v) => v,
+        .None => { assert false; return },
+    }
+    let synced_opt: Option<xb_synced_reg.SyncedRegistries> = try {
+        Option.Some(xb_synced_reg.SyncedRegistries.load(root.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    let synced = match synced_opt {
+        .Some(s) => s,
+        .None => { assert false; return },
+    }
+    let cfg = ServerConfig.default()
+    cfg.vanilla_data_dir = .Some(root.clone())
+    cfg.generator_mode = .Vanilla
+    cfg.world_seed = 0i64
+    cfg.view_distance = 1u8
+    cfg.world_dir = .None
+    let srv = ServerState.new_live(cfg, move synced, .Some(vd))
+    s9_load_vanilla_generator(mut srv)
+    assert srv.stage9.vanilla_gen is .Some(_)
+    srv.spawn_y = 64.0
+
+    let (village, _) = handle_rcon_command(mut srv, "locate structure minecraft:village_plains")
+    assert village.starts_with("The nearest minecraft:village_plains is at [")
+    assert village.contains("~") && village.contains("blocks away")
+    let (tagged, _) = handle_rcon_command(mut srv, "locate structure #minecraft:village")
+    assert tagged.starts_with("The nearest #minecraft:village (minecraft:village_")
+    let (pyramid, _) = handle_rcon_command(mut srv, "locate structure minecraft:desert_pyramid")
+    assert pyramid.starts_with("The nearest minecraft:desert_pyramid is at [")
+    let (wrong_dim, _) = handle_rcon_command(mut srv, "locate structure minecraft:fortress")
+    assert wrong_dim.contains("Could not find a structure of type \"minecraft:fortress\"")
+    let (unknown_struct, _) = handle_rcon_command(mut srv, "locate structure minecraft:bogus")
+    assert unknown_struct == "There is no structure with type \"minecraft:bogus\""
+
+    let (desert, _) = handle_rcon_command(mut srv, "locate biome minecraft:desert")
+    assert desert.starts_with("The nearest minecraft:desert is at [")
+    assert desert.contains("blocks away")
+    let (forest_tag, _) = handle_rcon_command(mut srv, "locate biome #minecraft:is_forest")
+    assert forest_tag.starts_with("The nearest #minecraft:is_forest (minecraft:")
+    let (unknown_biome, _) = handle_rcon_command(mut srv, "locate biome minecraft:bogus_biome")
+    assert unknown_biome.contains("Unknown biome")
+
+    // Permission gate: a non-op player cannot use /locate.
+    let guest = Session.new(xb_net.ConnId { raw: 7u64 }, "Guest")
+    guest.name = "Guest"
+    guest.uuid = xb_proto.Uuid.offline_player("Guest")
+    guest.op_level = 0u8
+    srv.sessions.insert(7u64, move guest)
+    let denied = handle_extra_command(
+        mut srv,
+        xb_net.ConnId { raw: 7u64 },
+        "Guest",
+        0.0, 64.0, 0.0,
+        0.0f32, 0.0f32,
+        xb_commands.ExtraCommand.Locate { kind: "structure", target: "minecraft:village_plains" },
+    )
+    assert denied == "You do not have permission to use this command"
+    let denied_poi = handle_extra_command(
+        mut srv,
+        xb_net.ConnId { raw: 7u64 },
+        "Guest",
+        0.0, 64.0, 0.0,
+        0.0f32, 0.0f32,
+        xb_commands.ExtraCommand.Locate { kind: "poi", target: "minecraft:home" },
+    )
+    assert denied_poi == "You do not have permission to use this command"
+}
+
+priv fn p0_locate_poi_case(
+    root: str,
+) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let vd_opt: Option<xb_data.VanillaData> = try {
+        Option.Some(xb_data.VanillaData.load(root.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    let vd = match vd_opt {
+        .Some(v) => v,
+        .None => { assert false; return },
+    }
+    let synced_opt: Option<xb_synced_reg.SyncedRegistries> = try {
+        Option.Some(xb_synced_reg.SyncedRegistries.load(root.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    let synced = match synced_opt {
+        .Some(s) => s,
+        .None => { assert false; return },
+    }
+    let cfg = ServerConfig.default()
+    cfg.generator_mode = .Flat
+    cfg.world_seed = 0i64
+    cfg.view_distance = 1u8
+    cfg.world_dir = .None
+    let srv = ServerState.new(cfg, move synced, .Some(vd))
+    srv.spawn_y = 70.0
+
+    // Default bed state is the foot half; only the head registers as a home POI.
+    let _ = handle_rcon_command(mut srv, "setblock 2 70 5 minecraft:red_bed")
+    let .Some(reg) = srv.block_registry else { assert false; return }
+    let foot_props: Map<str, str> = Map.new()
+    foot_props.insert("part", "foot")
+    let .Some(bed_foot) = reg.state_from_name_and_props("minecraft:red_bed", foot_props) else { assert false; return }
+    let head_props: Map<str, str> = Map.new()
+    head_props.insert("part", "head")
+    let .Some(bed_head) = reg.state_from_name_and_props("minecraft:red_bed", head_props) else { assert false; return }
+    let _ = handle_rcon_command(mut srv, "xsetblock 5 70 6 $bed_foot")
+    let _ = handle_rcon_command(mut srv, "xsetblock 5 70 5 $bed_head")
+    let _ = handle_rcon_command(mut srv, "setblock -7 70 9 minecraft:lectern")
+    let _ = handle_rcon_command(mut srv, "setblock 10 70 -4 minecraft:nether_portal")
+    let _ = handle_rcon_command(mut srv, "setblock 20 70 20 minecraft:composter")
+    let _ = handle_rcon_command(mut srv, "setblock 260 70 0 minecraft:lodestone")
+
+    let (home, _) = handle_rcon_command(mut srv, "locate poi minecraft:home")
+    assert home == "The nearest minecraft:home is at [5, ~, 5] (7 blocks away)"
+    let (lib, _) = handle_rcon_command(mut srv, "locate poi minecraft:librarian")
+    assert lib.starts_with("The nearest minecraft:librarian is at [-7, ~, 9]")
+    let (portal, _) = handle_rcon_command(mut srv, "locate poi minecraft:nether_portal")
+    assert portal.starts_with("The nearest minecraft:nether_portal is at [10, ~, -4]")
+    let (job_tag, _) = handle_rcon_command(mut srv, "locate poi #minecraft:acquirable_job_site")
+    assert job_tag.starts_with("The nearest #minecraft:acquirable_job_site (minecraft:librarian) is at [-7, ~, 9]")
+    let (far, _) = handle_rcon_command(mut srv, "locate poi minecraft:lodestone")
+    assert far == "Could not find a point of interest of type \"minecraft:lodestone\" within a reasonable distance"
+    let (none_poi, _) = handle_rcon_command(mut srv, "locate poi #minecraft:bee_home")
+    assert none_poi == "Could not find a point of interest of type \"#minecraft:bee_home\" within a reasonable distance"
+    let (unknown_poi, _) = handle_rcon_command(mut srv, "locate poi minecraft:bogus")
+    assert unknown_poi.contains("There is no point of interest with type")
+
+    let (flat_biome, _) = handle_rcon_command(mut srv, "locate biome minecraft:plains")
+    assert flat_biome.starts_with("The nearest minecraft:plains is at [0, 70, 0]")
+    let (no_biome, _) = handle_rcon_command(mut srv, "locate biome minecraft:desert")
+    assert no_biome == "Could not find a biome of type \"minecraft:desert\" within a reasonable distance"
+    let (flat_tag, _) = handle_rcon_command(mut srv, "locate biome #minecraft:is_overworld")
+    assert flat_tag.starts_with("The nearest #minecraft:is_overworld (minecraft:plains) is at [0, 70, 0]")
+
+    let (fallback_village, _) = handle_rcon_command(mut srv, "locate structure minecraft:village")
+    assert fallback_village.starts_with("The nearest minecraft:village is at [")
+    let (fallback_tag, _) = handle_rcon_command(mut srv, "locate structure #minecraft:village")
+    assert fallback_tag.starts_with("The nearest #minecraft:village (minecraft:village_plains) is at [")
+    let (fallback_unknown, _) = handle_rcon_command(mut srv, "locate structure minecraft:bogus")
+    assert fallback_unknown == "There is no structure with type \"minecraft:bogus\""
+    let (fallback_wrong_dim, _) = handle_rcon_command(mut srv, "locate structure minecraft:fortress")
+    assert fallback_wrong_dim.contains("Could not find a structure of type \"minecraft:fortress\"")
+}
+
+test "P0 locate structure biome and poi with tags dimensions and permission" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let shared = hub.share()
+    provide { std.sys.SystemFs, std.sys.SystemEnv, xb_net.NetTransport.Loopback(shared), xb_plugins.HotLoader.Noop } {
+        match p0_locate_root() {
+            .Some(root) => p0_locate_server_case(root),
+            .None => {},
+        }
+    }
+    std.sync.Shared.release_mutex(move shared)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 locate poi live blocks tags range and flat biome fallback" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let shared = hub.share()
+    provide { std.sys.SystemFs, std.sys.SystemEnv, xb_net.NetTransport.Loopback(shared), xb_plugins.HotLoader.Noop } {
+        match p0_locate_root() {
+            .Some(root) => p0_locate_poi_case(root),
+            .None => {},
+        }
+    }
+    std.sync.Shared.release_mutex(move shared)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn p0_locate_cross_dim_case(
+    root: str,
+) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let vd_opt: Option<xb_data.VanillaData> = try {
+        Option.Some(xb_data.VanillaData.load(root.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    let vd = match vd_opt {
+        .Some(v) => v,
+        .None => { assert false; return },
+    }
+    let synced_opt: Option<xb_synced_reg.SyncedRegistries> = try {
+        Option.Some(xb_synced_reg.SyncedRegistries.load(root.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    let synced = match synced_opt {
+        .Some(s) => s,
+        .None => { assert false; return },
+    }
+    let cfg = ServerConfig.default()
+    cfg.vanilla_data_dir = .Some(root.clone())
+    cfg.generator_mode = .Vanilla
+    cfg.world_seed = 0i64
+    cfg.world_preset = .SingleBiome
+    cfg.single_biome = "minecraft:plains"
+    cfg.single_biome_id = xb_worldgen.BIOME_PLAINS
+    cfg.view_distance = 1u8
+    cfg.world_dir = .None
+    let srv = ServerState.new_live(cfg, move synced, .Some(vd))
+    s9_load_vanilla_generator(mut srv)
+    assert srv.stage9.vanilla_gen is .Some(_)
+    let .Some(vgen) = srv.stage9.vanilla_gen else { assert false; return }
+    assert vgen.data.dim == .Overworld
+    assert vgen.data.single_biome_id == xb_worldgen.BIOME_PLAINS
+    srv.spawn_y = 64.0
+
+    // Nether: locates use the Nether density graph and never the Overworld
+    // SingleBiome(plains) override.
+    srv.stage10.player_dims.insert(0u64, .Nether)
+    let (nether_tag, _) = handle_rcon_command(mut srv, "locate biome #minecraft:is_nether")
+    assert nether_tag.starts_with("The nearest #minecraft:is_nether (minecraft:")
+    assert !nether_tag.contains("minecraft:plains")
+    let (nether_plains, _) = handle_rcon_command(mut srv, "locate biome minecraft:plains")
+    assert nether_plains == "Could not find a biome of type \"minecraft:plains\" within a reasonable distance"
+    let (fortress, _) = handle_rcon_command(mut srv, "locate structure minecraft:fortress")
+    assert fortress.starts_with("The nearest minecraft:fortress is at [")
+    let (nether_stronghold, _) = handle_rcon_command(mut srv, "locate structure minecraft:stronghold")
+    assert nether_stronghold.contains("Could not find a structure of type \"minecraft:stronghold\"")
+
+    // End: locates use End erosion/density and End structures.
+    srv.stage10.player_dims.insert(0u64, .TheEnd)
+    let (end_tag, _) = handle_rcon_command(mut srv, "locate biome #minecraft:is_end")
+    assert end_tag.starts_with("The nearest #minecraft:is_end (minecraft:")
+    assert !end_tag.contains("minecraft:plains")
+    let (end_plains, _) = handle_rcon_command(mut srv, "locate biome minecraft:plains")
+    assert end_plains == "Could not find a biome of type \"minecraft:plains\" within a reasonable distance"
+    let (end_city, _) = handle_rcon_command(mut srv, "locate structure minecraft:end_city")
+    assert end_city.starts_with("The nearest minecraft:end_city is at [")
+    let (end_stronghold, _) = handle_rcon_command(mut srv, "locate structure minecraft:stronghold")
+    assert end_stronghold.contains("Could not find a structure of type \"minecraft:stronghold\"")
+}
+
+test "P0 locate cross-dimension nether and end use target dimension state" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let shared = hub.share()
+    provide { std.sys.SystemFs, std.sys.SystemEnv, xb_net.NetTransport.Loopback(shared), xb_plugins.HotLoader.Noop } {
+        match p0_locate_root() {
+            .Some(root) => p0_locate_cross_dim_case(root),
+            .None => {},
+        }
+    }
+    std.sync.Shared.release_mutex(move shared)
+    std.sync.Shared.release_mutex(move hub)
+}

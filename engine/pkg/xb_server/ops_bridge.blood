@@ -54,12 +54,34 @@ priv fn ops_recompute_any_active(st: OpsState) -> bool {
     st.profiler_active || st.replay_active || st.metrics_http.is_some()
 }
 
-priv fn ops_datapacks_dir(work_dir: str) -> str {
+priv fn ops_work_datapacks_dir(work_dir: str) -> str {
     if work_dir.is_empty() || work_dir == "." {
         "datapacks"
     } else {
         std.path.join(work_dir, "datapacks")
     }
+}
+
+/// Resolves the active datapacks directory: `<world_dir>/datapacks` when that
+/// directory exists, otherwise `<work_dir>/datapacks` for standalone/ops setups.
+pub fn ops_resolve_datapacks_dir(srv: ServerState) -> str needs { std.sys.Fs } {
+    match srv.config.world_dir {
+        .Some(d) => {
+            if !d.is_empty() {
+                let wdp = std.path.join(d, "datapacks")
+                let exists = try {
+                    std.sys.Fs.exists(wdp)?
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if exists {
+                    return wdp
+                }
+            }
+        },
+        .None => {},
+    }
+    ops_work_datapacks_dir(srv.config.work_dir)
 }
 
 priv fn ops_default_replay_config(srv: ServerState) -> xb_replay.ReplayConfig {
@@ -201,17 +223,11 @@ pub fn ops_startup_live(
 ) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net } {
     srv.ops_state.worldgen_profile = ops_normalize_worldgen_profile(srv.config.worldgen_profile)
 
-    let dp_dir = ops_datapacks_dir(srv.config.work_dir)
-    let dp_exists = try {
-        std.sys.Fs.exists(dp_dir)?
-    } catch {
-        std.sys.IoError { .. } => false,
+    if !srv.extra.packs_scanned {
+        extra_on_world_open(mut srv)
     }
-    if dp_exists {
-        let ov = xb_datapack.DatapackOverlay.load_dir(dp_dir, xb_datapack.LoadConfig.default())
-        let summary = ops_datapack_summary_line(ov)
-        srv.ops_state.datapacks = move ov
-        srv.ops_state.datapacks_loaded = true
+    if srv.ops_state.datapacks_loaded {
+        let summary = ops_datapack_summary_line(srv.ops_state.datapacks)
         srv.log_line(summary)
     }
 
@@ -544,19 +560,18 @@ priv fn handle_xdatapack_cmd(mut srv: ServerState, toks: [str]) -> str needs { s
     }
     let sub = ops_ascii_lower(toks[1])
     if sub == "list" {
+        if !srv.extra.packs_scanned {
+            extra_on_world_open(mut srv)
+        }
         return ops_xdatapack_list(srv)
     }
     if sub == "reload" {
-        let dp_dir = ops_datapacks_dir(srv.config.work_dir)
-        let dp_exists = try {
-            std.sys.Fs.exists(dp_dir)?
-        } catch {
-            std.sys.IoError { .. } => false,
+        if !srv.extra.packs_scanned {
+            extra_on_world_open(mut srv)
+        } else {
+            extra_refresh_packs(mut srv, true)
         }
-        let ov = xb_datapack.DatapackOverlay.reload(dp_dir, xb_datapack.LoadConfig.default())
-        let summary = ops_datapack_summary_line(ov)
-        srv.ops_state.datapacks_loaded = dp_exists || !ov.all_packs().is_empty()
-        srv.ops_state.datapacks = move ov
+        let summary = ops_datapack_summary_line(srv.ops_state.datapacks)
         srv.log_line(summary)
         return summary
     }
