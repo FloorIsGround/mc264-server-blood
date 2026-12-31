@@ -1,0 +1,885 @@
+/// L01 condition reconciliation tests: loader/eval vs oracle table parser/eval and vanilla corpus.
+namespace xb_loot
+
+priv fn rc_loader_eval(cond_json: str, ctx: LootContext, seed: i64) -> bool {
+    let table_json = "{\"pools\":[{\"rolls\":1,\"entries\":[{\"type\":\"minecraft:item\",\"name\":\"minecraft:stone\",\"conditions\":[${cond_json}]}]}]}"
+    let bytes = std.bytes.of_str(table_json)
+    let table_opt = parse_loot_table_json("minecraft:test/reconcile", bytes.view_of())
+    let .Some(table) = table_opt else { return false }
+    let rng = xb_rng.RandomSource.legacy(seed)
+    match table.pools[0].entries[0] {
+        .Item { conditions, .. } => {
+            if conditions.len() == 0u64 { return false }
+            eval_condition(conditions[0], ctx, mut rng)
+        },
+        _ => false,
+    }
+}
+
+priv fn rc_olp_ctx(lc: LootContext) -> OlpLCtx {
+    OlpLCtx {
+        luck: lc.luck,
+        looting: lc.looting_level.to_i32(),
+        fortune: lc.fortune_level.to_i32(),
+        silk: lc.silk_touch,
+        tool_ench: lc.tool_enchantments.clone(),
+        killed_by_player: lc.killed_by_player,
+        on_fire: lc.on_fire,
+        explosion_radius: lc.explosion_radius,
+        tool_name: lc.tool_name.clone(),
+        block_name: lc.block_name.clone(),
+        block_props: lc.block_props.clone(),
+        this_type: lc.this_type.clone(),
+        this_is_living: false,
+        this_is_baby: lc.this_is_baby,
+        this_components: lc.this_components.clone(),
+        this_has_cube_size: lc.this_cube_size != 0i32,
+        this_cube_size: lc.this_cube_size,
+        this_has_vehicle: !lc.this_vehicle_type.is_empty(),
+        this_vehicle_type: lc.this_vehicle_type.clone(),
+        sheep_color: "",
+        sheep_sheared: lc.this_sheared,
+        has_sheep: false,
+        open_water: lc.open_water || lc.this_open_water,
+        attacker_type: lc.attacker_type.clone(),
+        attacker_is_living: !lc.attacker_type.is_empty(),
+        direct_attacker_is_living: !lc.direct_attacker_type.is_empty(),
+        direct_attacker_ench: [],
+        direct_attacker_type: lc.direct_attacker_type.clone(),
+        source_entity_type: lc.source_entity_type.clone(),
+        direct_attacker_enchantments: lc.direct_attacker_enchantments.clone(),
+        attacker_enchantments: lc.attacker_enchantments.clone(),
+        raining: lc.raining,
+        thundering: lc.thundering,
+        day_time: lc.day_time,
+        biome: lc.biome.clone(),
+        dimension: lc.dimension.clone(),
+        block_tags: lc.block_tags.clone(),
+        fluid_name: lc.fluid_name.clone(),
+        fluid: lc.fluid.clone(),
+        smokey: lc.smokey,
+        light: lc.light,
+        can_see_sky: lc.can_see_sky,
+        position: lc.position,
+        pos_x: lc.pos_x,
+        pos_y: lc.pos_y,
+        pos_z: lc.pos_z,
+        has_pos: lc.has_pos,
+        origin_x: lc.origin_x,
+        origin_y: lc.origin_y,
+        origin_z: lc.origin_z,
+        damage_tags: lc.damage_tags.clone(),
+        damage_is_direct: lc.damage_is_direct,
+        has_damage_source: lc.has_damage_source,
+        attacker_flags: lc.attacker_flags.clone(),
+        direct_attacker_flags: lc.direct_attacker_flags.clone(),
+        source_entity_flags: lc.source_entity_flags.clone(),
+        attacker_components: lc.attacker_components.clone(),
+        direct_attacker_components: lc.direct_attacker_components.clone(),
+        source_entity_components: lc.source_entity_components.clone(),
+        tool_count: lc.tool_count,
+        tool_tags: lc.tool_tags.clone(),
+        this_flags: lc.this_flags.clone(),
+        this_effects: lc.this_effects.clone(),
+        this_equipment: lc.this_equipment.clone(),
+        direct_attacker_equipment: lc.direct_attacker_equipment.clone(),
+        attacker_equipment: lc.attacker_equipment.clone(),
+        this_sheared: lc.this_sheared,
+        this_open_water: lc.this_open_water,
+        is_sneaking: lc.is_sneaking,
+        is_sprinting: lc.is_sprinting,
+        is_swimming: lc.is_swimming,
+        is_baby: lc.is_baby,
+        is_on_ground: lc.is_on_ground,
+        is_flying: lc.is_flying,
+        is_fall_flying: lc.is_fall_flying,
+        is_in_water: lc.is_in_water,
+        this_has_raid: lc.this_has_raid,
+        this_is_captain: lc.this_is_captain,
+        lightning_blocks_set_on_fire: lc.lightning_blocks_set_on_fire,
+        enchantment_active: lc.enchantment_active,
+        has_enchantment_active: lc.has_enchantment_active,
+        scores: lc.scores.clone(),
+        entity_tags: lc.entity_tags.clone(),
+        tool_has: lc.has_tool,
+        predicates: lc.predicates.clone(),
+    }
+}
+
+priv fn rc_table_eval(cond_json: str, ctx: LootContext, seed: i64) -> bool {
+    let bytes = std.bytes.of_str(cond_json)
+    let p = std.json.Pull.new(bytes.view_of())
+    let cond = try { olp_p_cond(mut p)? } catch { std.json.Bad { .. } => return false }
+    let octx = rc_olp_ctx(ctx)
+    let rng = xb_rng.RandomSource.legacy(seed)
+    olp_cond_eval(cond, octx, mut rng)
+}
+
+priv fn rc_assert_agrees(cond_json: str, ctx: LootContext, expected: bool) needs { std.test.Asserts } {
+    let a = rc_loader_eval(cond_json, ctx, 42i64)
+    let b = rc_table_eval(cond_json, ctx, 42i64)
+    if a != expected || b != expected || a != b {
+        std.test.fail_msg("condition disagreement for ${cond_json}: loader=${a} table=${b} expected=${expected}")
+    }
+}
+
+priv fn rc_base_ctx() -> LootContext {
+    let ctx = LootContext.default()
+    ctx.killed_by_player = true
+    ctx.on_fire = true
+    ctx.silk_touch = true
+    ctx.tool_name = "minecraft:diamond_pickaxe"
+    ctx.tool_enchantments.push(("minecraft:silk_touch", 1i32))
+    ctx.tool_enchantments.push(("minecraft:fortune", 3i32))
+    ctx.raining = true
+    ctx.thundering = false
+    ctx.day_time = 1000i64
+    ctx.biome = "minecraft:swamp"
+    ctx.dimension = "minecraft:overworld"
+    ctx.block_name = "minecraft:composter"
+    ctx.block_props.push(("level", "8"))
+    ctx.fluid_name = "minecraft:water"
+    ctx.smokey = true
+    ctx.light = 7i32
+    ctx.can_see_sky = true
+    ctx.position = .Some((1.0, 64.0, 2.0))
+    ctx.has_pos = true
+    ctx.damage_tags.push("minecraft:is_projectile")
+    ctx.attacker_type = "minecraft:frog"
+    ctx.direct_attacker_type = "minecraft:fireball"
+    ctx.damage_is_direct = true
+    ctx.this_type = "minecraft:sheep"
+    ctx.this_flags.push(("is_sneaking", true))
+    ctx.this_flags.push(("is_baby", true))
+    ctx.this_components.push(("minecraft:sheep/color", "white"))
+    ctx.this_effects.push(("minecraft:speed", 1i32, 100i32, false, true))
+    ctx.this_equipment.push(("mainhand", "minecraft:diamond_pickaxe"))
+    ctx.this_sheared = false
+    ctx.this_open_water = true
+    ctx.this_vehicle_type = "minecraft:camel_husk"
+    ctx.this_cube_size = 2i32
+    ctx.enchantment_active = true
+    ctx.has_enchantment_active = true
+    ctx.scores.push(("kills", 5i64))
+    ctx
+}
+
+test "loader evaluator and oracle table evaluator agree on all supported conditions" {
+    let ctx = rc_base_ctx()
+    rc_assert_agrees("{\"type\":\"minecraft:survives_explosion\"}", ctx, true)
+    rc_assert_agrees("{\"type\":\"minecraft:killed_by_player\"}", ctx, true)
+    rc_assert_agrees("{\"type\":\"minecraft:random_chance\",\"chance\":1.0}", ctx, true)
+    rc_assert_agrees("{\"type\":\"minecraft:random_chance\",\"chance\":0.0}", ctx, false)
+    rc_assert_agrees("{\"type\":\"minecraft:random_chance_with_enchanted_bonus\",\"unenchanted_chance\":0.0,\"enchanted_chance\":{\"type\":\"minecraft:linear\",\"base\":0.0,\"per_level_above_first\":0.0},\"enchantment\":\"minecraft:looting\"}", ctx, false)
+    rc_assert_agrees("{\"type\":\"minecraft:random_chance_with_enchanted_bonus\",\"unenchanted_chance\":0.0,\"enchanted_chance\":{\"type\":\"minecraft:constant\",\"value\":1.0},\"enchantment\":\"minecraft:silk_touch\"}", ctx, true)
+    rc_assert_agrees("{\"type\":\"minecraft:table_bonus\",\"enchantment\":\"minecraft:fortune\",\"chances\":[0.0,0.0,0.0,1.0]}", ctx, true)
+    rc_assert_agrees("{\"type\":\"minecraft:match_tool\",\"predicate\":{\"items\":\"minecraft:shears\"}}", ctx, false)
+    rc_assert_agrees("{\"type\":\"minecraft:match_tool\",\"predicate\":{\"items\":\"#minecraft:pickaxes\"}}", ctx, true)
+    rc_assert_agrees("{\"type\":\"minecraft:match_block\",\"blocks\":\"minecraft:composter\",\"state\":{\"level\":\"8\"}}", ctx, true)
+    rc_assert_agrees("{\"type\":\"minecraft:match_block\",\"blocks\":\"minecraft:stone\",\"state\":{\"level\":\"8\"}}", ctx, false)
+    rc_assert_agrees("{\"type\":\"minecraft:block_state_property\",\"block\":\"minecraft:composter\",\"properties\":{\"level\":{\"min\":7,\"max\":8}}}", ctx, true)
+    rc_assert_agrees("{\"type\":\"minecraft:block_state_property\",\"block\":\"minecraft:composter\",\"properties\":{\"level\":{\"min\":1,\"max\":7}}}", ctx, false)
+    rc_assert_agrees("{\"type\":\"minecraft:entity_properties\",\"entity\":\"this\",\"predicate\":{\"minecraft:entity_type\":\"minecraft:sheep\",\"minecraft:flags\":{\"is_sneaking\":true,\"is_baby\":true},\"minecraft:components\":{\"minecraft:sheep/color\":\"white\"},\"minecraft:effects\":{\"minecraft:speed\":{\"amplifier\":{\"min\":1}}}}}", ctx, true)
+    rc_assert_agrees("{\"type\":\"minecraft:entity_properties\",\"entity\":\"this\",\"predicate\":{\"minecraft:flags\":{\"is_on_fire\":true}}}", ctx, true)
+    rc_assert_agrees("{\"type\":\"minecraft:entity_properties\",\"entity\":\"this\",\"predicate\":{\"minecraft:flags\":{\"is_on_fire\":false}}}", ctx, false)
+    rc_assert_agrees("{\"type\":\"minecraft:entity_properties\",\"entity\":\"this\",\"predicate\":{\"minecraft:location\":{\"biomes\":\"minecraft:swamp\"}}}", ctx, true)
+    rc_assert_agrees("{\"type\":\"minecraft:entity_properties\",\"entity\":\"this\",\"predicate\":{\"minecraft:vehicle\":{\"minecraft:entity_type\":\"minecraft:camel_husk\"}}}", ctx, true)
+    rc_assert_agrees("{\"type\":\"minecraft:damage_source_properties\",\"predicate\":{\"direct_entity\":{\"minecraft:entity_type\":\"minecraft:fireball\"},\"source_entity\":{\"minecraft:entity_type\":\"minecraft:frog\"},\"is_direct\":true,\"tags\":[{\"id\":\"#minecraft:is_projectile\",\"expected\":true}]}}", ctx, true)
+    rc_assert_agrees("{\"type\":\"minecraft:damage_source_properties\",\"predicate\":{\"tags\":[{\"id\":\"#minecraft:is_lightning\",\"expected\":true}]}}", ctx, false)
+    rc_assert_agrees("{\"type\":\"minecraft:location_check\",\"predicate\":{\"biomes\":[\"minecraft:swamp\"],\"dimension\":\"minecraft:overworld\",\"block\":{\"blocks\":\"minecraft:composter\",\"state\":{\"level\":\"8\"}},\"fluid\":\"minecraft:water\",\"smokey\":true,\"light\":{\"min\":7},\"can_see_sky\":true,\"position\":{\"x\":{\"min\":0.5},\"y\":64,\"z\":2}}}", ctx, true)
+    rc_assert_agrees("{\"type\":\"minecraft:weather_check\",\"raining\":true,\"thundering\":false}", ctx, true)
+    rc_assert_agrees("{\"type\":\"minecraft:weather_check\",\"raining\":false}", ctx, false)
+    rc_assert_agrees("{\"type\":\"minecraft:time_check\",\"value\":{\"min\":1000,\"max\":1000},\"period\":24000}", ctx, true)
+    rc_assert_agrees("{\"type\":\"minecraft:time_check\",\"value\":2000,\"period\":24000}", ctx, false)
+    rc_assert_agrees("{\"type\":\"minecraft:value_check\",\"value\":5,\"range\":{\"min\":1,\"max\":10}}", ctx, true)
+    rc_assert_agrees("{\"type\":\"minecraft:value_check\",\"value\":15,\"range\":{\"min\":1,\"max\":10}}", ctx, false)
+    rc_assert_agrees("{\"type\":\"minecraft:int_value_check\",\"value\":{\"type\":\"minecraft:constant\",\"value\":5},\"range\":{\"min\":5,\"max\":5}}", ctx, true)
+    rc_assert_agrees("{\"type\":\"minecraft:entity_scores\",\"entity\":\"this\",\"scores\":{\"kills\":{\"min\":5,\"max\":5}}}", ctx, true)
+    rc_assert_agrees("{\"type\":\"minecraft:entity_scores\",\"entity\":\"this\",\"scores\":{\"kills\":{\"min\":6}}}", ctx, false)
+    rc_assert_agrees("{\"type\":\"minecraft:enchantment_active_check\",\"active\":true}", ctx, true)
+    rc_assert_agrees("{\"type\":\"minecraft:enchantment_active_check\",\"active\":false}", ctx, false)
+    rc_assert_agrees("{\"type\":\"minecraft:reference\",\"name\":\"minecraft:tool/can_silk_touch\"}", ctx, true)
+    rc_assert_agrees("{\"type\":\"minecraft:reference\",\"name\":\"minecraft:tool/can_shear\"}", ctx, false)
+    rc_assert_agrees("{\"type\":\"minecraft:reference\",\"name\":\"minecraft:block/fast_cooking\"}", ctx, false)
+    rc_assert_agrees("\"minecraft:tool/can_silk_touch\"", ctx, true)
+    rc_assert_agrees("\"minecraft:tool/can_shear\"", ctx, false)
+    rc_assert_agrees("\"minecraft:block/fast_cooking\"", ctx, false)
+    rc_assert_agrees("{\"type\":\"minecraft:all_of\",\"terms\":[{\"type\":\"minecraft:weather_check\",\"raining\":true},{\"type\":\"minecraft:time_check\",\"value\":1000}]}", ctx, true)
+    rc_assert_agrees("{\"type\":\"minecraft:any_of\",\"terms\":[{\"type\":\"minecraft:weather_check\",\"raining\":false},{\"type\":\"minecraft:random_chance\",\"chance\":1.0}]}", ctx, true)
+    rc_assert_agrees("{\"type\":\"minecraft:inverted\",\"term\":{\"type\":\"minecraft:weather_check\",\"raining\":false}}", ctx, true)
+    let ref_ctx = rc_base_ctx()
+    ref_ctx.predicates.push(("custom:rain", "{\"type\":\"minecraft:weather_check\",\"raining\":true}"))
+    rc_assert_agrees("{\"type\":\"minecraft:reference\",\"name\":\"custom:rain\"}", ref_ctx, true)
+}
+
+test "inverted semantics distinguish valid false from unknown unsupported" {
+    let default_ctx = LootContext.default()
+    rc_assert_agrees("{\"type\":\"minecraft:inverted\",\"term\":{\"type\":\"minecraft:killed_by_player\"}}", default_ctx, true)
+    rc_assert_agrees("{\"type\":\"minecraft:inverted\",\"term\":{\"type\":\"minecraft:entity_properties\",\"entity\":\"this\",\"predicate\":{\"minecraft:flags\":{\"is_on_fire\":true}}}}", default_ctx, true)
+    rc_assert_agrees("{\"type\":\"minecraft:inverted\",\"term\":{\"type\":\"minecraft:totally_unknown_condition\"}}", default_ctx, false)
+    rc_assert_agrees("{\"type\":\"minecraft:totally_unknown_condition\"}", default_ctx, false)
+    // Loader must not retain an Unsupported term inside inversion.
+    let cond = try {
+        let bytes = std.bytes.of_str("{\"type\":\"minecraft:inverted\",\"term\":{\"type\":\"minecraft:totally_unknown_condition\"}}")
+        let p = std.json.Pull.new(bytes.view_of())
+        parse_single_condition(mut p, 0u32)?
+    } catch { std.json.Bad { .. } => .AlwaysTrue }
+    let rng = xb_rng.RandomSource.legacy(1i64)
+    assert !eval_condition(cond, default_ctx, mut rng)
+}
+
+priv fn rc_bad_unsupported(c: view LootCondition) -> bool {
+    match c {
+        .Unsupported => true,
+        .AllOf(ts) => {
+            for i in 0..ts.len() { if rc_bad_unsupported(ts[i]) { return true } }
+            false
+        },
+        .AnyOf(ts) => {
+            for i in 0..ts.len() { if rc_bad_unsupported(ts[i]) { return true } }
+            false
+        },
+        .Inverted(ts) => {
+            for i in 0..ts.len() { if rc_bad_unsupported(ts[i]) { return true } }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn rc_check_conds(conds: [LootCondition]) -> bool {
+    for i in 0..conds.len() {
+        if rc_bad_unsupported(conds[i]) { return true }
+    }
+    false
+}
+
+priv fn rc_check_funcs(funcs: [LootFunction]) -> bool {
+    for i in 0..funcs.len() {
+        match funcs[i] {
+            .Conditional { conditions, inner } => {
+                if rc_check_conds(conditions.view_of()) { return true }
+                if rc_check_funcs(inner.view_of()) { return true }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+priv fn rc_check_entries(entries: [LootEntry]) -> bool {
+    for i in 0..entries.len() {
+        match entries[i] {
+            .Item { conditions, functions, .. } => {
+                if rc_check_conds(conditions.view_of()) { return true }
+                if rc_check_funcs(functions.view_of()) { return true }
+            },
+            .Empty { conditions, .. } => {
+                if rc_check_conds(conditions.view_of()) { return true }
+            },
+            .Alternatives { children, conditions } => {
+                if rc_check_conds(conditions.view_of()) { return true }
+                if rc_check_entries(children.view_of()) { return true }
+            },
+            .Sequence { children, conditions } => {
+                if rc_check_conds(conditions.view_of()) { return true }
+                if rc_check_entries(children.view_of()) { return true }
+            },
+            .Group { children, conditions } => {
+                if rc_check_conds(conditions.view_of()) { return true }
+                if rc_check_entries(children.view_of()) { return true }
+            },
+            .LootTableRef { conditions, .. } => {
+                if rc_check_conds(conditions.view_of()) { return true }
+            },
+        }
+    }
+    false
+}
+
+
+priv fn rc_olp_cond_bad(c: OlpCond) -> bool {
+    match c {
+        .Unsupported => true,
+        .AnyOf(ts) => {
+            for i in 0..ts.len() { if rc_olp_cond_bad(ts[i]) { return true } }
+            false
+        },
+        .AllOf(ts) => {
+            for i in 0..ts.len() { if rc_olp_cond_bad(ts[i]) { return true } }
+            false
+        },
+        .Inverted(ts) => {
+            for i in 0..ts.len() { if rc_olp_cond_bad(ts[i]) { return true } }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn rc_olp_conds_bad(cs: Vec<OlpCond>) -> bool {
+    for i in 0..cs.len() { if rc_olp_cond_bad(cs[i]) { return true } }
+    false
+}
+
+priv fn rc_olp_funcs_bad(fs: Vec<OlpFunc>) -> bool {
+    for i in 0..fs.len() {
+        match fs[i] {
+            .Conditional { conds, inner } => {
+                if rc_olp_conds_bad(conds) { return true }
+                if rc_olp_funcs_bad(inner) { return true }
+            },
+            _ => {},
+        }
+    }
+    false
+}
+
+priv fn rc_olp_entries_bad(es: Vec<OlpEntry>) -> bool {
+    for i in 0..es.len() {
+        match es[i] {
+            .Item { conds, funcs, .. } => {
+                if rc_olp_conds_bad(conds) { return true }
+                if rc_olp_funcs_bad(funcs) { return true }
+            },
+            .Empty { conds, .. } => {
+                if rc_olp_conds_bad(conds) { return true }
+            },
+            .Alt { children, conds } | .Group { children, conds } | .Seq { children, conds } => {
+                if rc_olp_conds_bad(conds) { return true }
+                if rc_olp_entries_bad(children) { return true }
+            },
+            .Table { conds, funcs, .. } => {
+                if rc_olp_conds_bad(conds) { return true }
+                if rc_olp_funcs_bad(funcs) { return true }
+            },
+            .InlineTable { pools, conds, funcs, funcs_inner, .. } => {
+                if rc_olp_conds_bad(conds) { return true }
+                if rc_olp_funcs_bad(funcs) { return true }
+                if rc_olp_funcs_bad(funcs_inner) { return true }
+                for j in 0..pools.len() {
+                    if rc_olp_conds_bad(pools[j].conds) { return true }
+                    if rc_olp_funcs_bad(pools[j].funcs) { return true }
+                    if rc_olp_entries_bad(pools[j].entries) { return true }
+                }
+            },
+        }
+    }
+    false
+}
+
+priv fn rc_olp_table_bad(t: OlpTable) -> bool {
+    if rc_olp_funcs_bad(t.funcs) { return true }
+    for i in 0..t.pools.len() {
+        let pool = t.pools[i]
+        if rc_olp_conds_bad(pool.conds) { return true }
+        if rc_olp_funcs_bad(pool.funcs) { return true }
+        if rc_olp_entries_bad(pool.entries) { return true }
+    }
+    false
+}
+
+priv fn rc_walk_loot_dir(
+    dir: str,
+    root_prefix: str,
+    mut files: u64,
+    mut bad: u64,
+    mut bad_file: str,
+) needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => {
+        bad += 1u64
+        if bad_file.is_empty() { bad_file = "list:${dir}".clone() }
+        return
+    } }
+    for i in 0..entries.len() {
+        let name = entries[i].name.clone()
+        let kind = entries[i].kind
+        let full = "${dir}/$name"
+        if kind is .Dir {
+            rc_walk_loot_dir(full, root_prefix, mut files, mut bad, mut bad_file)
+        } else if kind is .File && name.ends_with(".json") {
+            let bytes = try { std.sys.Fs.read(full)? } catch { std.sys.IoError { .. } => {
+                bad += 1u64
+                if bad_file.is_empty() { bad_file = "read:${full}".clone() }
+                continue
+            } }
+            if root_prefix.contains("predicate/") || full.contains("/predicate/") {
+                files += 1u64
+            } else {
+                let kind_opt: Option<std.json.Kind> = try {
+                    let c = std.json.Cursor.new(bytes.view_of())
+                    .Some(c.kind()?)
+                } catch { std.json.Bad { .. } => .None }
+                let .Some(parsed_kind) = kind_opt else {
+                    bad += 1u64
+                    if bad_file.is_empty() { bad_file = "json:${full}".clone() }
+                    continue
+                }
+                // Valid non-object JSON is an auxiliary resource, not a loot table.
+                if !(parsed_kind is .Object) { continue }
+                files += 1u64
+            }
+            if root_prefix.contains("predicate/") || full.contains("/predicate/") {
+                let p = std.json.Pull.new(bytes.view_of())
+                let cond = try { parse_single_condition(mut p, 0u32)? } catch { std.json.Bad { .. } => LootCondition.Unsupported }
+                if rc_bad_unsupported(cond) && bad_file.is_empty() {
+                    bad += 1u64
+                    bad_file = full.clone()
+                }
+            } else {
+                let parsed = parse_loot_table_json("minecraft:test/corpus", bytes.view_of())
+                let .Some(table) = parsed else {
+                    bad += 1u64
+                    if bad_file.is_empty() { bad_file = "parse:${full}".clone() }
+                    continue
+                }
+                if rc_check_funcs(table.functions.view_of()) && bad_file.is_empty() {
+                    bad += 1u64
+                    bad_file = full.clone()
+                }
+                for pi in 0..table.pools.len() {
+                    let pool = table.pools[pi]
+                    if rc_check_conds(pool.conditions.view_of()) && bad_file.is_empty() {
+                        bad += 1u64
+                        bad_file = full.clone()
+                    }
+                    if rc_check_funcs(pool.functions.view_of()) && bad_file.is_empty() {
+                        bad += 1u64
+                        bad_file = full.clone()
+                    }
+                    if rc_check_entries(pool.entries.view_of()) && bad_file.is_empty() {
+                        bad += 1u64
+                        bad_file = full.clone()
+                    }
+                }
+                if olp_parse_table("minecraft:test/corpus", bytes.view_of()) is .Some(ot) {
+                    if rc_olp_table_bad(ot) && bad_file.is_empty() {
+                        bad += 1u64
+                        bad_file = "olp:${full}".clone()
+                    }
+                } else if bad_file.is_empty() {
+                    bad += 1u64
+                    bad_file = "olp-parse:${full}".clone()
+                }
+            }
+        }
+    }
+}
+
+test "all vanilla 26.4.1 loot and predicate JSON parse with zero unsupported conditions" {
+    provide { std.sys.Host } {
+        let root = "../.tools/reference/beichen-full-779/loot"
+        let exists = try { std.sys.Fs.exists(root)? } catch { std.sys.IoError { .. } => false }
+        if !exists { return }
+        let files = 0u64
+        let bad = 0u64
+        let bad_file = ""
+        rc_walk_loot_dir(root, root, mut files, mut bad, mut bad_file)
+        if bad != 0u64 {
+            std.test.fail_msg("unexpected Unsupported condition in ${bad_file}")
+        }
+        assert files >= 1900u64
+    }
+}
+
+priv fn rc_stacks_agree(a: [xb_menu.ItemStack], b: [xb_menu.ItemStack]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let x = a[i]
+        let y = b[i]
+        if x.item_id != y.item_id || x.count != y.count || x.damage != y.damage || x.max_damage != y.max_damage || x.potion_id != y.potion_id {
+            return false
+        }
+        if x.enchants.len() != y.enchants.len() { return false }
+        for j in 0..x.enchants.len() {
+            let ex = x.enchants[j]
+            let ey = y.enchants[j]
+            if ex.name != ey.name || ex.level != ey.level { return false }
+        }
+    }
+    true
+}
+
+test "built-in fallback tables agree with JSON-loaded reference tables" {
+    provide { std.sys.Host } {
+        let root = "../.tools/reference/beichen-full-779"
+        let exists = try { std.sys.Fs.exists("${root}/loot/entities/zombie.json")? } catch { std.sys.IoError { .. } => false }
+        if !exists { return }
+        let json_reg = LootTableRegistry.new()
+        populate_builtin_smelting(mut json_reg)
+        let ids = [
+            "minecraft:blocks/stone",
+            "minecraft:blocks/diamond_ore",
+            "minecraft:blocks/oak_leaves",
+            "minecraft:entities/zombie",
+            "minecraft:entities/skeleton",
+            "minecraft:entities/creeper",
+            "minecraft:entities/cow",
+            "minecraft:entities/blaze",
+            "minecraft:chests/simple_dungeon",
+            "minecraft:gameplay/fishing",
+            "minecraft:gameplay/fishing/fish",
+            "minecraft:gameplay/fishing/junk",
+            "minecraft:gameplay/fishing/treasure",
+        ]
+        for i in 0..ids.len() {
+            let id = ids[i]
+            let rel = if id.starts_with("minecraft:") { id[10..id.len()].clone() } else { id.clone() }
+            let path = "${root}/loot/$rel.json"
+            let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => {
+                std.test.fail_msg("unreadable reference loot table ${path}")
+                continue
+            } }
+            if parse_loot_table_json(id, bytes.view_of()) is .Some(table) {
+                json_reg.insert(move table)
+            } else {
+                std.test.fail_msg("malformed reference loot table ${path}")
+            }
+        }
+        let built = LootTableRegistry.default_builtin()
+
+        let ctxs: Vec<LootContext> = []
+        let c0 = LootContext.default()
+        c0.killed_by_player = true
+        c0.on_fire = true
+        c0.looting_level = 3u8
+        c0.fortune_level = 3u8
+        ctxs.push(c0)
+        let c1 = LootContext.default()
+        c1.killed_by_player = true
+        c1.on_fire = false
+        c1.silk_touch = true
+        c1.tool_name = "minecraft:diamond_pickaxe"
+        c1.fortune_level = 3u8
+        c1.open_water = true
+        c1.this_open_water = true
+        ctxs.push(c1)
+        let c2 = LootContext.default()
+        c2.killed_by_player = false
+        c2.tool_name = "minecraft:iron_pickaxe"
+        c2.biome = "minecraft:jungle"
+        ctxs.push(c2)
+
+        for ii in 0..ids.len() {
+            let id = ids[ii]
+            for ci in 0..ctxs.len() {
+                for seed in [1i64, 7i64, 99i64] {
+                    let out_a: Vec<xb_menu.ItemStack> = []
+                    let out_b: Vec<xb_menu.ItemStack> = []
+                    let rng_a = xb_rng.LegacyRandom.new(seed)
+                    let rng_b = xb_rng.LegacyRandom.new(seed)
+                    roll_loot_table(built, id, ctxs[ci], .None, mut rng_a, mut out_a)
+                    roll_loot_table(json_reg, id, ctxs[ci], .None, mut rng_b, mut out_b)
+                    if !rc_stacks_agree(out_a.view_of(), out_b.view_of()) {
+                        std.test.fail_msg("built-in table ${id} diverges from reference on ctx ${ci} seed ${seed}")
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "predicate files agree with built-in string shorthand references" {
+    provide { std.sys.Host } {
+        let root = "../.tools/reference/beichen-full-779/loot/predicate"
+        let exists = try { std.sys.Fs.exists("${root}/tool/can_silk_touch.json")? } catch { std.sys.IoError { .. } => false }
+        if !exists { return }
+        let silk_txt = try { std.sys.Fs.read_text("${root}/tool/can_silk_touch.json")? } catch {
+            std.sys.IoError { .. } => { std.test.fail_msg("unreadable predicate can_silk_touch.json"); return },
+            std.Malformed { .. } => { std.test.fail_msg("malformed predicate can_silk_touch.json"); return },
+        }
+        let shear_txt = try { std.sys.Fs.read_text("${root}/tool/can_shear.json")? } catch {
+            std.sys.IoError { .. } => { std.test.fail_msg("unreadable predicate can_shear.json"); return },
+            std.Malformed { .. } => { std.test.fail_msg("malformed predicate can_shear.json"); return },
+        }
+        let cook_txt = try { std.sys.Fs.read_text("${root}/block/fast_cooking.json")? } catch {
+            std.sys.IoError { .. } => { std.test.fail_msg("unreadable predicate fast_cooking.json"); return },
+            std.Malformed { .. } => { std.test.fail_msg("malformed predicate fast_cooking.json"); return },
+        }
+        let ctx_silk = LootContext.default()
+        ctx_silk.tool_name = "minecraft:diamond_pickaxe"
+        ctx_silk.silk_touch = true
+        ctx_silk.tool_enchantments.push(("minecraft:silk_touch", 1i32))
+        assert rc_loader_eval(silk_txt, ctx_silk, 1i64) == rc_loader_eval("\"minecraft:tool/can_silk_touch\"", ctx_silk, 1i64)
+        assert rc_loader_eval(silk_txt, ctx_silk, 1i64)
+        let ctx_shear = LootContext.default()
+        ctx_shear.tool_name = "minecraft:shears"
+        assert rc_loader_eval(shear_txt, ctx_shear, 1i64) == rc_loader_eval("\"minecraft:tool/can_shear\"", ctx_shear, 1i64)
+        assert rc_loader_eval(shear_txt, ctx_shear, 1i64)
+        let ctx_cook = LootContext.default()
+        ctx_cook.block_name = "minecraft:smoker"
+        assert rc_loader_eval(cook_txt, ctx_cook, 1i64) == rc_loader_eval("\"minecraft:block/fast_cooking\"", ctx_cook, 1i64)
+        assert rc_loader_eval(cook_txt, ctx_cook, 1i64)
+    }
+}
+
+test "loaded predicate registry entries resolve through minecraft:reference" {
+    let reg = LootTableRegistry.new()
+    reg.predicates.insert("custom:rain", "{\"type\":\"minecraft:weather_check\",\"raining\":true}")
+    let json = "{\"pools\":[{\"rolls\":1,\"entries\":[{\"type\":\"minecraft:item\",\"name\":\"minecraft:stone\",\"condition\":{\"type\":\"minecraft:reference\",\"name\":\"custom:rain\"}}]}]}"
+    let bytes = std.bytes.of_str(json)
+    let .Some(table) = parse_loot_table_json("minecraft:test/ref_registry", bytes.view_of()) else {
+        assert false
+        return
+    }
+    reg.insert(move table)
+    let stone_id = fallback_item_id("minecraft:stone")
+    let rain = LootContext.default()
+    rain.raining = true
+    let out_rain: Vec<xb_menu.ItemStack> = []
+    let rng_a = xb_rng.LegacyRandom.new(5i64)
+    roll_loot_table(reg, "minecraft:test/ref_registry", rain, .None, mut rng_a, mut out_rain)
+    assert out_rain.len() == 1u64 && out_rain[0].item_id == stone_id
+    let clear = LootContext.default()
+    clear.raining = false
+    let out_clear: Vec<xb_menu.ItemStack> = []
+    let rng_b = xb_rng.LegacyRandom.new(5i64)
+    roll_loot_table(reg, "minecraft:test/ref_registry", clear, .None, mut rng_b, mut out_clear)
+    assert out_clear.is_empty()
+}
+
+test "short-circuit combinators preserve rng draw order" {
+    let ctx = LootContext.default()
+    // AST AllOf: first term false -> second random_chance must not draw.
+    let r1 = xb_rng.RandomSource.legacy(4242i64)
+    let c1 = LootCondition.AllOf([LootCondition.KilledByPlayer, LootCondition.RandomChance(0.5f32)])
+    assert !eval_condition(c1, ctx, mut r1)
+    let r1_ref = xb_rng.RandomSource.legacy(4242i64)
+    assert r1.next_int_bounded(1000000) == r1_ref.next_int_bounded(1000000)
+
+    // AST AnyOf: first term true -> second random_chance must not draw.
+    let r2 = xb_rng.RandomSource.legacy(4242i64)
+    let c2 = LootCondition.AnyOf([LootCondition.AlwaysTrue, LootCondition.RandomChance(0.5f32)])
+    assert eval_condition(c2, ctx, mut r2)
+    let r2_ref = xb_rng.RandomSource.legacy(4242i64)
+    assert r2.next_int_bounded(1000000) == r2_ref.next_int_bounded(1000000)
+
+    // AST Inverted (AND of terms): first false -> inverted true, second not drawn.
+    let r3 = xb_rng.RandomSource.legacy(4242i64)
+    let c3 = LootCondition.Inverted([LootCondition.KilledByPlayer, LootCondition.RandomChance(0.5f32)])
+    assert eval_condition(c3, ctx, mut r3)
+    let r3_ref = xb_rng.RandomSource.legacy(4242i64)
+    assert r3.next_int_bounded(1000000) == r3_ref.next_int_bounded(1000000)
+
+    // JSON evaluator must also short-circuit.
+    let j_all = "{\"type\":\"minecraft:all_of\",\"terms\":[{\"type\":\"minecraft:killed_by_player\"},{\"type\":\"minecraft:random_chance\",\"chance\":0.5}]}"
+    let r4 = xb_rng.RandomSource.legacy(4242i64)
+    assert !(eval_raw_condition_tri("", j_all, ctx, mut r4) is CondOutcome.True)
+    let r4_ref = xb_rng.RandomSource.legacy(4242i64)
+    assert r4.next_int_bounded(1000000) == r4_ref.next_int_bounded(1000000)
+
+    let j_any = "{\"type\":\"minecraft:any_of\",\"terms\":[{\"type\":\"minecraft:always_true\"},{\"type\":\"minecraft:random_chance\",\"chance\":0.5}]}"
+    let r5 = xb_rng.RandomSource.legacy(4242i64)
+    assert eval_raw_condition_tri("", j_any, ctx, mut r5) is CondOutcome.True
+    let r5_ref = xb_rng.RandomSource.legacy(4242i64)
+    assert r5.next_int_bounded(1000000) == r5_ref.next_int_bounded(1000000)
+
+    let j_inv = "{\"type\":\"minecraft:inverted\",\"terms\":[{\"type\":\"minecraft:killed_by_player\"},{\"type\":\"minecraft:random_chance\",\"chance\":0.5}]}"
+    let r6 = xb_rng.RandomSource.legacy(4242i64)
+    assert eval_raw_condition_tri("", j_inv, ctx, mut r6) is CondOutcome.True
+    let r6_ref = xb_rng.RandomSource.legacy(4242i64)
+    assert r6.next_int_bounded(1000000) == r6_ref.next_int_bounded(1000000)
+}
+
+test "smelts_loot respects target and has no cross-target enchant fallback" {
+    let cond = "{\"type\":\"minecraft:entity_properties\",\"entity\":\"direct_attacker\",\"predicate\":{\"minecraft:equipment\":{\"mainhand\":{\"predicates\":{\"minecraft:enchantments\":[{\"enchantments\":\"#minecraft:smelts_loot\"}]}}}}}"
+    let ctx = LootContext.default()
+    ctx.direct_attacker_equipment.push(("mainhand", "minecraft:iron_sword"))
+    ctx.direct_attacker_enchantments.push(("minecraft:fire_aspect", 1i32))
+    rc_assert_agrees(cond, ctx, true)
+
+    let ctx_tool_only = LootContext.default()
+    ctx_tool_only.direct_attacker_equipment.push(("mainhand", "minecraft:iron_sword"))
+    ctx_tool_only.tool_enchantments.push(("minecraft:fire_aspect", 1i32))
+    rc_assert_agrees(cond, ctx_tool_only, false)
+}
+
+test "fishing hook open_water flag combines this and context flags" {
+    let cond_true = "{\"type\":\"minecraft:entity_properties\",\"entity\":\"this\",\"predicate\":{\"minecraft:type_specific/fishing_hook\":{\"in_open_water\":true}}}"
+    let cond_false = "{\"type\":\"minecraft:entity_properties\",\"entity\":\"this\",\"predicate\":{\"minecraft:type_specific/fishing_hook\":{\"in_open_water\":false}}}"
+    let ctx = LootContext.default()
+    ctx.open_water = true
+    ctx.this_open_water = false
+    rc_assert_agrees(cond_true, ctx, true)
+    rc_assert_agrees(cond_false, ctx, false)
+}
+
+test "deep condition nesting and huge binomial n are bounded" {
+    let nested = "{\"type\":\"minecraft:always_true\"}"
+    for _ in 0..45 {
+        nested = "{\"type\":\"minecraft:inverted\",\"term\":$nested}"
+    }
+    let ctx = LootContext.default()
+    let rng = xb_rng.RandomSource.legacy(1i64)
+    assert eval_raw_condition_tri("", nested, ctx, mut rng) is CondOutcome.Unknown
+    assert !rc_loader_eval(nested, ctx, 1i64)
+    assert !rc_table_eval(nested, ctx, 1i64)
+
+    let bin = "{\"type\":\"minecraft:binomial\",\"n\":100000000,\"p\":0.5}"
+    let bin_bytes = std.bytes.of_str(bin)
+    let bc = std.json.Cursor.new(bin_bytes.view_of())
+    let brng = xb_rng.RandomSource.legacy(7i64)
+    let value = eval_number_f32(bc, ctx, mut brng)
+    assert value >= 0.0f32
+    assert value <= MAX_BINOMIAL_N.to_f32()
+}
+
+test "unknown sub-predicates, unresolved tags, and unsupported conditions fail closed" {
+    let ctx = LootContext.default()
+    rc_assert_agrees("{\"type\":\"minecraft:environment_attribute_check\"}", ctx, false)
+    rc_assert_agrees("{\"type\":\"minecraft:inverted\",\"term\":{\"type\":\"minecraft:environment_attribute_check\"}}", ctx, false)
+
+    let unknown_entity = "{\"type\":\"minecraft:entity_properties\",\"entity\":\"this\",\"predicate\":{\"minecraft:not_real\":{}}}"
+    rc_assert_agrees(unknown_entity, ctx, false)
+    rc_assert_agrees("{\"type\":\"minecraft:inverted\",\"term\":$unknown_entity}", ctx, false)
+
+    let tool_ctx = LootContext.default()
+    tool_ctx.tool_name = "minecraft:shears"
+    let unknown_item = "{\"type\":\"minecraft:match_tool\",\"predicate\":{\"predicates\":{\"minecraft:not_real_item\":{}}}}"
+    rc_assert_agrees(unknown_item, tool_ctx, false)
+    rc_assert_agrees("{\"type\":\"minecraft:inverted\",\"term\":$unknown_item}", tool_ctx, false)
+
+    rc_assert_agrees("{\"type\":\"minecraft:random_chance\",\"minecraft:chance\":1.0}", ctx, true)
+    let unknown_item_top = "{\"type\":\"minecraft:match_tool\",\"predicate\":{\"minecraft:not_real_field\":{}}}"
+    rc_assert_agrees(unknown_item_top, tool_ctx, false)
+    rc_assert_agrees("{\"type\":\"minecraft:inverted\",\"term\":$unknown_item_top}", tool_ctx, false)
+
+    let biome_tag = "{\"type\":\"minecraft:location_check\",\"predicate\":{\"biomes\":\"#minecraft:is_forest\"}}"
+    rc_assert_agrees(biome_tag, ctx, false)
+    rc_assert_agrees("{\"type\":\"minecraft:inverted\",\"term\":$biome_tag}", ctx, false)
+
+    let fluid_tag = "{\"type\":\"minecraft:location_check\",\"predicate\":{\"fluid\":\"#minecraft:water\"}}"
+    rc_assert_agrees(fluid_tag, ctx, false)
+    rc_assert_agrees("{\"type\":\"minecraft:inverted\",\"term\":$fluid_tag}", ctx, false)
+
+    let player_cond = "{\"type\":\"minecraft:entity_properties\",\"entity\":\"this\",\"predicate\":{\"minecraft:type_specific/player\":{\"looking_at\":{}}}}"
+    rc_assert_agrees(player_cond, ctx, false)
+    rc_assert_agrees("{\"type\":\"minecraft:inverted\",\"term\":$player_cond}", ctx, false)
+}
+
+test "ast block state check rejects missing block name" {
+    let cond = LootCondition.BlockStateProperty { block: "minecraft:stone", prop: "", value: "" }
+    let rng = xb_rng.RandomSource.legacy(1i64)
+    assert !eval_condition(cond, LootContext.default(), mut rng)
+}
+
+test "tool enchant predicates are ANDed and support optional levels" {
+    let ctx = LootContext.default()
+    ctx.tool_name = "minecraft:diamond_pickaxe"
+    ctx.tool_enchantments.push(("minecraft:silk_touch", 1i32))
+    let two_ench = "{\"type\":\"minecraft:match_tool\",\"predicate\":{\"predicates\":{\"minecraft:enchantments\":[{\"enchantments\":\"minecraft:silk_touch\"},{\"enchantments\":\"minecraft:fortune\"}]}}}"
+    rc_assert_agrees(two_ench, ctx, false)
+    ctx.tool_enchantments.push(("minecraft:fortune", 1i32))
+    rc_assert_agrees(two_ench, ctx, true)
+
+    let empty_list = "{\"type\":\"minecraft:match_tool\",\"predicate\":{\"enchantments\":[]}}"
+    rc_assert_agrees(empty_list, ctx, true)
+
+    let levels_only_ok = "{\"type\":\"minecraft:match_tool\",\"predicate\":{\"predicates\":{\"minecraft:enchantments\":[{\"levels\":{\"min\":1}}]}}}"
+    rc_assert_agrees(levels_only_ok, ctx, true)
+    let levels_only_bad = "{\"type\":\"minecraft:match_tool\",\"predicate\":{\"predicates\":{\"minecraft:enchantments\":[{\"levels\":{\"min\":5}}]}}}"
+    rc_assert_agrees(levels_only_bad, ctx, false)
+
+    let ctx_plain = LootContext.default()
+    ctx_plain.tool_name = "minecraft:shears"
+    ctx_plain.silk_touch = true
+    ctx_plain.tool_enchantments.push(("minecraft:silk_touch", 1i32))
+    let silk_level = "{\"type\":\"minecraft:match_tool\",\"predicate\":{\"items\":\"minecraft:shears\",\"predicates\":{\"minecraft:enchantments\":[{\"enchantments\":\"minecraft:silk_touch\",\"levels\":{\"min\":2}}]}}}"
+    rc_assert_agrees(silk_level, ctx_plain, false)
+    ctx_plain.tool_enchantments.clear()
+    ctx_plain.tool_enchantments.push(("minecraft:silk_touch", 2i32))
+    rc_assert_agrees(silk_level, ctx_plain, true)
+}
+
+test "damage source condition requires damage source context" {
+    let expected_false = "{\"type\":\"minecraft:damage_source_properties\",\"predicate\":{\"tags\":[{\"id\":\"#minecraft:is_projectile\",\"expected\":false}]}}"
+    rc_assert_agrees(expected_false, LootContext.default(), false)
+}
+
+test "entity scores non-this targets and attacking_player routing" {
+    let score_ctx = LootContext.default()
+    score_ctx.scores.push(("kills", 5i64))
+    let attacker_scores = "{\"type\":\"minecraft:entity_scores\",\"entity\":\"attacker\",\"scores\":{\"kills\":{\"min\":5,\"max\":5}}}"
+    rc_assert_agrees(attacker_scores, score_ctx, false)
+    rc_assert_agrees("{\"type\":\"minecraft:inverted\",\"term\":$attacker_scores}", score_ctx, false)
+
+    let route_ctx = LootContext.default()
+    route_ctx.this_equipment.push(("mainhand", "minecraft:shears"))
+    route_ctx.attacker_equipment.push(("mainhand", "minecraft:diamond_pickaxe"))
+    route_ctx.this_components.push(("minecraft:sheep/color", "white"))
+    route_ctx.attacker_components.push(("minecraft:sheep/color", "black"))
+    let eq_cond = "{\"type\":\"minecraft:entity_properties\",\"entity\":\"attacking_player\",\"predicate\":{\"minecraft:equipment\":{\"mainhand\":{\"items\":\"minecraft:diamond_pickaxe\"}}}}"
+    rc_assert_agrees(eq_cond, route_ctx, true)
+    let eq_cond_wrong = "{\"type\":\"minecraft:entity_properties\",\"entity\":\"attacking_player\",\"predicate\":{\"minecraft:equipment\":{\"mainhand\":{\"items\":\"minecraft:shears\"}}}}"
+    rc_assert_agrees(eq_cond_wrong, route_ctx, false)
+    let comp_cond = "{\"type\":\"minecraft:entity_properties\",\"entity\":\"attacking_player\",\"predicate\":{\"minecraft:components\":{\"minecraft:sheep/color\":\"black\"}}}"
+    rc_assert_agrees(comp_cond, route_ctx, true)
+    let comp_cond_wrong = "{\"type\":\"minecraft:entity_properties\",\"entity\":\"attacking_player\",\"predicate\":{\"minecraft:components\":{\"minecraft:sheep/color\":\"white\"}}}"
+    rc_assert_agrees(comp_cond_wrong, route_ctx, false)
+}
+
+test "enchanted bonus random chance uses base plus per-level-above-first" {
+    let ctx = LootContext.default()
+    ctx.looting_level = 2u8
+    let cond = LootCondition.RandomChanceWithEnchantedBonus { unenchanted: 0.0f32, per_level: 0.1f32, base: 0.5f32 }
+    let seed: i64 = 0i64
+    let found = false
+    for s in 0..10000 {
+        let probe = xb_rng.RandomSource.legacy(s.to_i64())
+        let f = probe.next_float()
+        if f > 0.5f32 && f < 0.6f32 {
+            seed = s.to_i64()
+            found = true
+            break
+        }
+    }
+    assert found
+    let rng = xb_rng.RandomSource.legacy(seed)
+    assert eval_condition(cond, ctx, mut rng)
+
+    let json_linear = "{\"type\":\"minecraft:random_chance_with_enchanted_bonus\",\"unenchanted_chance\":0.0,\"enchanted_chance\":{\"type\":\"minecraft:linear\",\"base\":0.5,\"per_level_above_first\":0.1},\"enchantment\":\"minecraft:looting\"}"
+    assert rc_loader_eval(json_linear, ctx, seed)
+    assert rc_table_eval(json_linear, ctx, seed)
+    let ctx1 = LootContext.default()
+    ctx1.looting_level = 1u8
+    assert !rc_loader_eval(json_linear, ctx1, seed)
+    assert !rc_table_eval(json_linear, ctx1, seed)
+
+    let ctx0 = LootContext.default()
+    let cond0 = LootCondition.RandomChanceWithEnchantedBonus { unenchanted: 0.0f32, per_level: 0.1f32, base: 0.5f32 }
+    let rng0 = xb_rng.RandomSource.legacy(seed)
+    assert !eval_condition(cond0, ctx0, mut rng0)
+}
+
+test "registry predicate references resolve nested and detect cycles without context copies" {
+    let reg = LootTableRegistry.new()
+    reg.predicates.insert("custom:rain", "{\"type\":\"minecraft:weather_check\",\"raining\":true}")
+    reg.predicates.insert("custom:wrap", "{\"type\":\"minecraft:reference\",\"name\":\"custom:rain\"}")
+    reg.predicates.insert("custom:self", "{\"type\":\"minecraft:reference\",\"name\":\"custom:self\"}")
+    let table_json = "{\"pools\":[{\"rolls\":1,\"entries\":[{\"type\":\"minecraft:item\",\"name\":\"minecraft:stone\",\"conditions\":[{\"type\":\"minecraft:reference\",\"name\":\"custom:wrap\"}]}]}]}"
+    let bytes = std.bytes.of_str(table_json)
+    let .Some(table) = parse_loot_table_json("minecraft:test/ref_nested", bytes.view_of()) else {
+        assert false
+        return
+    }
+    reg.insert(move table)
+    let stone_id = fallback_item_id("minecraft:stone")
+    let rain = LootContext.default()
+    rain.raining = true
+    let out_rain: Vec<xb_menu.ItemStack> = []
+    let rng_a = xb_rng.LegacyRandom.new(5i64)
+    roll_loot_table(reg, "minecraft:test/ref_nested", rain, .None, mut rng_a, mut out_rain)
+    assert out_rain.len() == 1u64 && out_rain[0].item_id == stone_id
+
+    let self_json = "{\"pools\":[{\"rolls\":1,\"entries\":[{\"type\":\"minecraft:item\",\"name\":\"minecraft:stone\",\"conditions\":[{\"type\":\"minecraft:reference\",\"name\":\"custom:self\"}]}]}]}"
+    let self_bytes = std.bytes.of_str(self_json)
+    let .Some(self_table) = parse_loot_table_json("minecraft:test/ref_self", self_bytes.view_of()) else {
+        assert false
+        return
+    }
+    reg.insert(move self_table)
+    let out_self: Vec<xb_menu.ItemStack> = []
+    let rng_b = xb_rng.LegacyRandom.new(5i64)
+    roll_loot_table(reg, "minecraft:test/ref_self", rain, .None, mut rng_b, mut out_self)
+    assert out_self.is_empty()
+}

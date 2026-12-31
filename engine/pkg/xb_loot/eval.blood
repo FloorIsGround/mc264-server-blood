@@ -174,78 +174,141 @@ pub fn default_item_max_damage(name: str) -> u16 {
     }
 }
 
+priv fn eval_condition_tri(
+    cond: view LootCondition,
+    ctx: LootContext,
+    mut rng: xb_rng.RandomSource,
+    reg_preds: Option<view Map<str, str>>,
+    depth: u32,
+) -> CondOutcome {
+    if depth > MAX_COND_DEPTH {
+        return .Unknown
+    }
+    match cond {
+        .SurvivesExplosion => {
+            if ctx.explosion_radius <= 0.0f32 {
+                .True
+            } else if rng.next_float() <= (1.0f32 / ctx.explosion_radius) {
+                .True
+            } else {
+                .False
+            }
+        },
+        .KilledByPlayer => if ctx.killed_by_player { .True } else { .False },
+        .RandomChance(chance) => if rng.next_float() < chance { .True } else { .False },
+        .RandomChanceWithEnchantedBonus { unenchanted, per_level, base } => {
+            let lvl = ctx.looting_level.to_i32()
+            let eff_base = if base < 0.0f32 { unenchanted + per_level } else { base }
+            let chance = if lvl == 0 {
+                unenchanted
+            } else {
+                eff_base + (lvl - 1i32).to_f32() * per_level
+            }
+            if rng.next_float() < chance { .True } else { .False }
+        },
+        .MatchTool { item_name, silk_touch } => {
+            if silk_touch {
+                let silk = ctx.silk_touch || enchant_level(ctx, "minecraft:silk_touch") > 0i32
+                if !silk {
+                    return .False
+                }
+            }
+            if item_name is .Some(want) {
+                if !want.is_empty() {
+                    if ctx.tool_name.is_empty() {
+                        return .False
+                    }
+                    if want.starts_with("#") {
+                        if tool_tags_match(ctx, want, ctx.tool_name) { return .True }
+                        return .False
+                    }
+                    if normalize_id(ctx.tool_name) == normalize_id(want) { return .True }
+                    return .False
+                }
+            }
+            .True
+        },
+        .BlockStateProperty { block, prop, value } => {
+            if block == RICH_COND_TAG {
+                return eval_raw_condition_tri_env(prop, value, ctx, mut rng, reg_preds, [], depth + 1u32)
+            }
+            if !block.is_empty() {
+                if ctx.block_name.is_empty() || normalize_id(block) != normalize_id(ctx.block_name) {
+                    return .False
+                }
+            }
+            if has_block_prop(ctx, prop, value) { .True } else { .False }
+        },
+        .Inverted(terms) => {
+            let has_unknown = false
+            for i in 0..terms.len() {
+                let out = eval_condition_tri(terms[i], ctx, mut rng, reg_preds, depth + 1u32)
+                if out is .False { return .True }
+                if out is .Unknown { has_unknown = true }
+            }
+            if has_unknown { .Unknown } else { .False }
+        },
+        .AnyOf(terms) => {
+            let has_unknown = false
+            for i in 0..terms.len() {
+                let out = eval_condition_tri(terms[i], ctx, mut rng, reg_preds, depth + 1u32)
+                if out is .True { return .True }
+                if out is .Unknown { has_unknown = true }
+            }
+            if has_unknown { .Unknown } else { .False }
+        },
+        .AllOf(terms) => {
+            let has_unknown = false
+            for i in 0..terms.len() {
+                let out = eval_condition_tri(terms[i], ctx, mut rng, reg_preds, depth + 1u32)
+                if out is .False { return .False }
+                if out is .Unknown { has_unknown = true }
+            }
+            if has_unknown { .Unknown } else { .True }
+        },
+        .AlwaysTrue => .True,
+        .TableBonus { chances } => {
+            if chances.is_empty() {
+                return .False
+            }
+            let fl = enchant_level(ctx, "minecraft:fortune")
+            let idx = if fl < 0i32 { 0u64 } else { fl.to_u64() }
+            let max_idx = chances.len() - 1
+            let pick = if idx > max_idx { max_idx } else { idx }
+            if rng.next_float() < chances[pick] { .True } else { .False }
+        },
+        .OnFire => if ctx.on_fire { .True } else { .False },
+        .ShearTool => {
+            if ctx.tool_name.is_empty() {
+                return .False
+            }
+            let norm = normalize_id(ctx.tool_name)
+            if norm == "minecraft:shears" { .True } else { .False }
+        },
+        .Unsupported => .Unknown,
+    }
+}
+
 pub fn eval_condition(
     cond: view LootCondition,
     ctx: LootContext,
     mut rng: xb_rng.RandomSource,
 ) -> bool {
-    match cond {
-        .SurvivesExplosion => {
-            if ctx.explosion_radius <= 0.0f32 {
-                true
-            } else {
-                rng.next_float() <= (1.0f32 / ctx.explosion_radius)
-            }
-        },
-        .KilledByPlayer => ctx.killed_by_player,
-        .RandomChance(chance) => rng.next_float() < chance,
-        .RandomChanceWithEnchantedBonus { unenchanted, per_level } => {
-            let lvl = ctx.looting_level.to_i32()
-            let chance = if lvl == 0 {
-                unenchanted
-            } else {
-                unenchanted + lvl.to_f32() * per_level
-            }
-            rng.next_float() < chance
-        },
-        .MatchTool { item_name, silk_touch } => {
-            if silk_touch && !ctx.silk_touch {
-                return false
-            }
-            if item_name is .Some(want) {
-                if !want.is_empty() {
-                    if ctx.tool_name.is_empty() {
-                        return false
-                    }
-                    if want.starts_with("#") {
-                        return match_tool_tag(want, ctx.tool_name)
-                    }
-                    return normalize_id(ctx.tool_name) == normalize_id(want)
-                }
-            }
-            true
-        },
-        .BlockStateProperty { block: _, prop, value } => has_block_prop(ctx, prop, value),
-        .Inverted(terms) => !eval_all_conditions(terms.view_of(), ctx, mut rng),
-        .AnyOf(terms) => {
-            for i in 0..terms.len() {
-                if eval_condition(terms[i], ctx, mut rng) {
-                    return true
-                }
-            }
-            false
-        },
-        .AllOf(terms) => eval_all_conditions(terms.view_of(), ctx, mut rng),
-        .AlwaysTrue => true,
-        .TableBonus { chances } => {
-            if chances.is_empty() {
-                return false
-            }
-            let idx = ctx.fortune_level.to_u64()
-            let max_idx = chances.len() - 1
-            let pick = if idx > max_idx { max_idx } else { idx }
-            rng.next_float() < chances[pick]
-        },
-        .OnFire => ctx.on_fire,
-        .ShearTool => {
-            if ctx.tool_name.is_empty() {
-                return false
-            }
-            let norm = normalize_id(ctx.tool_name)
-            norm == "minecraft:shears"
-        },
-        .Unsupported => false,
+    eval_condition_tri(cond, ctx, mut rng, .None, 0u32) is .True
+}
+
+priv fn eval_all_conditions_env(
+    conds: [LootCondition],
+    ctx: LootContext,
+    mut rng: xb_rng.RandomSource,
+    reg_preds: Option<view Map<str, str>>,
+) -> bool {
+    for i in 0..conds.len() {
+        if !(eval_condition_tri(conds[i], ctx, mut rng, reg_preds, 0u32) is .True) {
+            return false
+        }
     }
+    true
 }
 
 pub fn eval_all_conditions(
@@ -253,12 +316,7 @@ pub fn eval_all_conditions(
     ctx: LootContext,
     mut rng: xb_rng.RandomSource,
 ) -> bool {
-    for i in 0..conds.len() {
-        if !eval_condition(conds[i], ctx, mut rng) {
-            return false
-        }
-    }
-    true
+    eval_all_conditions_env(conds, ctx, mut rng, .None)
 }
 
 // ---------------------------------------------------------------------------
@@ -413,6 +471,7 @@ priv fn apply_function(
     ctx: LootContext,
     mut rng: xb_rng.RandomSource,
     force_smelt: bool,
+    reg_preds: Option<view Map<str, str>>,
 ) {
     match func {
         .SetCount { count, add } => {
@@ -571,8 +630,8 @@ priv fn apply_function(
             apply_copy_components(mut drop, ctx, include.view_of())
         },
         .Conditional { conditions, inner } => {
-            if eval_all_conditions(conditions.view_of(), ctx, mut rng) {
-                apply_functions_inner(inner.view_of(), mut drop, reg, ctx, mut rng, true)
+            if eval_all_conditions_env(conditions.view_of(), ctx, mut rng, reg_preds) {
+                apply_functions_inner(inner.view_of(), mut drop, reg, ctx, mut rng, true, reg_preds)
             }
         },
     }
@@ -585,9 +644,10 @@ priv fn apply_functions_inner(
     ctx: LootContext,
     mut rng: xb_rng.RandomSource,
     force_smelt: bool,
+    reg_preds: Option<view Map<str, str>>,
 ) {
     for i in 0..funcs.len() {
-        apply_function(funcs[i], mut drop, reg, ctx, mut rng, force_smelt)
+        apply_function(funcs[i], mut drop, reg, ctx, mut rng, force_smelt, reg_preds)
     }
 }
 
@@ -597,8 +657,9 @@ priv fn apply_functions(
     reg: LootTableRegistry,
     ctx: LootContext,
     mut rng: xb_rng.RandomSource,
+    reg_preds: Option<view Map<str, str>>,
 ) {
-    apply_functions_inner(funcs, mut drop, reg, ctx, mut rng, false)
+    apply_functions_inner(funcs, mut drop, reg, ctx, mut rng, false, reg_preds)
 }
 
 priv fn clamp_count(v: i32) -> i32 {
@@ -696,58 +757,59 @@ priv fn expand_entry(
     ctx: LootContext,
     mut rng: xb_rng.RandomSource,
     mut out: Vec<ExpandedLeaf>,
+    reg_preds: Option<view Map<str, str>>,
 ) -> bool {
     match entry {
         .Item { conditions, .. } => {
-            if !eval_all_conditions(conditions.view_of(), ctx, mut rng) {
+            if !eval_all_conditions_env(conditions.view_of(), ctx, mut rng, reg_preds) {
                 return false
             }
             out.push(.Item(entry))
             true
         },
         .Empty { weight, quality, conditions } => {
-            if !eval_all_conditions(conditions.view_of(), ctx, mut rng) {
+            if !eval_all_conditions_env(conditions.view_of(), ctx, mut rng, reg_preds) {
                 return false
             }
             out.push(.Empty(weight, quality))
             true
         },
         .LootTableRef { conditions, .. } => {
-            if !eval_all_conditions(conditions.view_of(), ctx, mut rng) {
+            if !eval_all_conditions_env(conditions.view_of(), ctx, mut rng, reg_preds) {
                 return false
             }
             out.push(.TableRef(entry))
             true
         },
         .Alternatives { children, conditions } => {
-            if !eval_all_conditions(conditions.view_of(), ctx, mut rng) {
+            if !eval_all_conditions_env(conditions.view_of(), ctx, mut rng, reg_preds) {
                 return false
             }
             for i in 0..children.len() {
-                if expand_entry(children[i], ctx, mut rng, mut out) {
+                if expand_entry(children[i], ctx, mut rng, mut out, reg_preds) {
                     return true
                 }
             }
             false
         },
         .Sequence { children, conditions } => {
-            if !eval_all_conditions(conditions.view_of(), ctx, mut rng) {
+            if !eval_all_conditions_env(conditions.view_of(), ctx, mut rng, reg_preds) {
                 return false
             }
             for i in 0..children.len() {
-                if !expand_entry(children[i], ctx, mut rng, mut out) {
+                if !expand_entry(children[i], ctx, mut rng, mut out, reg_preds) {
                     return false
                 }
             }
             true
         },
         .Group { children, conditions } => {
-            if !eval_all_conditions(conditions.view_of(), ctx, mut rng) {
+            if !eval_all_conditions_env(conditions.view_of(), ctx, mut rng, reg_preds) {
                 return false
             }
             let any = false
             for i in 0..children.len() {
-                if expand_entry(children[i], ctx, mut rng, mut out) {
+                if expand_entry(children[i], ctx, mut rng, mut out, reg_preds) {
                     any = true
                 }
             }
@@ -765,12 +827,13 @@ priv fn execute_pool_roll(
     mut rng: xb_rng.RandomSource,
     mut out: Vec<xb_menu.ItemStack>,
     depth: u32,
+    reg_preds: Option<view Map<str, str>>,
 ) {
     let expanded: Vec<ExpandedLeaf> = []
     let total_weight: i64 = 0
     for i in 0..pool.entries.len() {
         let before = expanded.len()
-        let _ = expand_entry(pool.entries[i], ctx, mut rng, mut expanded)
+        let _ = expand_entry(pool.entries[i], ctx, mut rng, mut expanded, reg_preds)
         for j in before..expanded.len() {
             total_weight += leaf_weight(expanded[j], ctx.luck).to_i64()
         }
@@ -808,9 +871,9 @@ priv fn execute_pool_roll(
                         potion_id: 0u8,
                         components: xb_nbt.NbtCompound.new(),
                     }
-                    apply_functions(functions.view_of(), mut drop, reg, ctx, mut rng)
-                    apply_functions(pool.functions.view_of(), mut drop, reg, ctx, mut rng)
-                    apply_functions(table_funcs, mut drop, reg, ctx, mut rng)
+                    apply_functions(functions.view_of(), mut drop, reg, ctx, mut rng, reg_preds)
+                    apply_functions(pool.functions.view_of(), mut drop, reg, ctx, mut rng, reg_preds)
+                    apply_functions(table_funcs, mut drop, reg, ctx, mut rng, reg_preds)
                     emit_draft(move drop, items, mut out)
                 },
                 _ => {},
@@ -820,7 +883,7 @@ priv fn execute_pool_roll(
             match e {
                 .LootTableRef { table_id, .. } => {
                     if depth < MAX_LOOT_DEPTH {
-                        roll_loot_table_depth(reg, table_id, ctx, items, mut rng, mut out, depth + 1u32)
+                        roll_loot_table_depth(reg, table_id, ctx, items, mut rng, mut out, depth + 1u32, reg_preds)
                     }
                 },
                 _ => {},
@@ -837,6 +900,7 @@ priv fn roll_loot_table_depth(
     mut rng: xb_rng.RandomSource,
     mut out: Vec<xb_menu.ItemStack>,
     depth: u32,
+    reg_preds: Option<view Map<str, str>>,
 ) {
     if depth > MAX_LOOT_DEPTH {
         return
@@ -844,7 +908,7 @@ priv fn roll_loot_table_depth(
     let .Some(table) = reg.get_view(table_id) else { return }
     for p in 0..table.pools.len() {
         let pool = table.pools[p]
-        if !eval_all_conditions(pool.conditions.view_of(), ctx, mut rng) {
+        if !eval_all_conditions_env(pool.conditions.view_of(), ctx, mut rng, reg_preds) {
             continue
         }
         let base_rolls = pool.rolls.get_int(mut rng)
@@ -852,7 +916,7 @@ priv fn roll_loot_table_depth(
         let total_rolls = base_rolls + bonus
         let safe_rolls = if total_rolls < 0 { 0 } else if total_rolls > MAX_POOL_ROLLS { MAX_POOL_ROLLS } else { total_rolls }
         for _ in 0..safe_rolls {
-            execute_pool_roll(pool, table.functions.view_of(), reg, ctx, items, mut rng, mut out, depth)
+            execute_pool_roll(pool, table.functions.view_of(), reg, ctx, items, mut rng, mut out, depth, reg_preds)
         }
     }
 }
@@ -893,7 +957,8 @@ pub fn roll_loot_table(
     mut out: Vec<xb_menu.ItemStack>,
 ) {
     let source: xb_rng.RandomSource = .Legacy(rng)
-    roll_loot_table_depth(reg, table_id, ctx, items, mut source, mut out, 0u32)
+    let reg_preds = predicate_map_view(reg)
+    roll_loot_table_depth(reg, table_id, ctx, items, mut source, mut out, 0u32, reg_preds)
     if source is .Legacy(after) {
         rng = after
     }
@@ -920,6 +985,7 @@ pub fn roll_loot(
         .Some(s) => move s,
         .None => named_sequence(sequence, rng.world_seed),
     }
-    roll_loot_table_depth(reg, table_id, ctx, items, mut source, mut out, 0u32)
+    let reg_preds = predicate_map_view(reg)
+    roll_loot_table_depth(reg, table_id, ctx, items, mut source, mut out, 0u32, reg_preds)
     rng.sequences.insert(move sequence, move source)
 }

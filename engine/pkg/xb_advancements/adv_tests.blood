@@ -1,12 +1,15 @@
 /// Predicate and trigger-condition matcher tests for `xb_advancements`.
 namespace xb_advancements
 
-priv fn must_json(text: str) -> std.json.Value {
-    try {
-        std.json.Value.parse(text)?
-    } catch {
-        std.json.Bad { .. } => must_json("{}")
+priv fn must_json(text: str) -> std.json.Value needs { std.test.Asserts } {
+    let value = std.json.Value.parse(text) catch {
+        err => {
+            let _ = err
+            std.test.fail_msg("invalid JSON in advancement test fixture: $text")
+            std.json.Value.Null
+        }
     }
+    value
 }
 
 priv fn make_tags() -> xb_data.TagRegistry {
@@ -406,4 +409,352 @@ test "trigger recipe and changed dimension matching" {
     let dim_cond = parse_trigger_conditions("minecraft:changed_dimension", .Some(dv))
     assert trigger_changed_dimension_matches(dim_cond, player, "minecraft:overworld", "minecraft:the_nether", 0.0, 0.0, 0.0, .None, .None)
     assert !trigger_changed_dimension_matches(dim_cond, player, "minecraft:overworld", "minecraft:the_end", 0.0, 0.0, 0.0, .None, .None)
+}
+
+priv fn adv_parse_conds(text: str) -> Vec<LootCondition> needs { std.test.Asserts } {
+    let v = must_json(text)
+    parse_condition_list(v)
+}
+
+priv fn adv_ctx_ok_this() -> EntitySnap {
+    let snap = EntitySnap.empty()
+    snap.exists = true
+    snap.entity_type = "minecraft:zombie"
+    snap.entity_type_id = 1i64
+    snap.has_pos = true
+    snap.x = 1.0
+    snap.y = 64.0
+    snap.z = 2.0
+    snap.flags.push(("is_on_fire", true))
+    snap
+}
+
+test "advancement new condition cases with extended context" {
+    let base = LocationData.empty()
+    base.has_pos = true
+    base.x = 4.0
+    base.y = 64.0
+    base.z = 4.0
+    base.dimension = "minecraft:overworld"
+    base.biome = "minecraft:meadow"
+    base.block_name = "minecraft:composter"
+    base.block_id = 9u32
+    base.block_props.push(("level", "8"))
+    let offsets = LocOffsets.empty()
+
+    let ctx = ConditionEvalCtx {}
+    ctx.raining = true
+    ctx.thundering = false
+    ctx.day_time = 1000i64
+    ctx.killed_by_player = true
+    ctx.enchantment_active = true
+    ctx.has_enchantment_active = true
+    ctx.random_roll = 0.05
+    ctx.scores.push(("kills", 5i64))
+    ctx.tool_enchantments.push(("minecraft:looting", 2i32))
+    ctx.enchantment_levels.push(("minecraft:looting", 2i32))
+    let this = adv_ctx_ok_this()
+    let items_src: Option<xb_data.ItemRegistry> = .Some(make_items())
+    let items: Option<view xb_data.ItemRegistry> = match items_src {
+        .Some(r) => .Some(r),
+        .None => .None,
+    }
+    let tags_src: Option<xb_data.TagRegistry> = .Some(make_tags())
+    let tags: Option<view xb_data.TagRegistry> = match tags_src {
+        .Some(t) => .Some(t),
+        .None => .None,
+    }
+
+    let weather = adv_parse_conds("{\"type\":\"minecraft:weather_check\",\"raining\":true,\"thundering\":false}")
+    assert conditions_match_ctx(weather.view_of(), this, 4.0, 64.0, 4.0, base, offsets, false, xb_menu.ItemStack.empty(), "", items, tags, ctx)
+
+    let time_ok = adv_parse_conds("{\"type\":\"minecraft:time_check\",\"value\":{\"min\":1000,\"max\":2000},\"period\":24000}")
+    assert conditions_match_ctx(time_ok.view_of(), this, 4.0, 64.0, 4.0, base, offsets, false, xb_menu.ItemStack.empty(), "", items, tags, ctx)
+    let time_bad = adv_parse_conds("{\"type\":\"minecraft:time_check\",\"value\":500,\"period\":24000}")
+    assert !conditions_match_ctx(time_bad.view_of(), this, 4.0, 64.0, 4.0, base, offsets, false, xb_menu.ItemStack.empty(), "", items, tags, ctx)
+
+    let block_prop = adv_parse_conds("{\"type\":\"minecraft:block_state_property\",\"block\":\"minecraft:composter\",\"properties\":{\"level\":{\"min\":7,\"max\":9}}}")
+    assert conditions_match_ctx(block_prop.view_of(), this, 4.0, 64.0, 4.0, base, offsets, false, xb_menu.ItemStack.empty(), "", items, tags, ctx)
+
+    let chance = adv_parse_conds("{\"type\":\"minecraft:random_chance\",\"chance\":0.1}")
+    assert conditions_match_ctx(chance.view_of(), this, 4.0, 64.0, 4.0, base, offsets, false, xb_menu.ItemStack.empty(), "", items, tags, ctx)
+    let chance_bad = adv_parse_conds("{\"type\":\"minecraft:random_chance\",\"chance\":0.01}")
+    assert !conditions_match_ctx(chance_bad.view_of(), this, 4.0, 64.0, 4.0, base, offsets, false, xb_menu.ItemStack.empty(), "", items, tags, ctx)
+
+    let ench_linear = adv_parse_conds("{\"type\":\"minecraft:random_chance_with_enchanted_bonus\",\"unenchanted_chance\":0.0,\"enchanted_chance\":{\"type\":\"minecraft:linear\",\"base\":0.2,\"per_level_above_first\":0.1},\"enchantment\":\"minecraft:looting\"}")
+    assert conditions_match_ctx(ench_linear.view_of(), this, 4.0, 64.0, 4.0, base, offsets, false, xb_menu.ItemStack.empty(), "", items, tags, ctx)
+    let ench_linear_bad = adv_parse_conds("{\"type\":\"minecraft:random_chance_with_enchanted_bonus\",\"unenchanted_chance\":0.0,\"enchanted_chance\":{\"type\":\"minecraft:constant\",\"value\":0.01},\"enchantment\":\"minecraft:looting\"}")
+    assert !conditions_match_ctx(ench_linear_bad.view_of(), this, 4.0, 64.0, 4.0, base, offsets, false, xb_menu.ItemStack.empty(), "", items, tags, ctx)
+    let ench_lookup = adv_parse_conds("{\"type\":\"minecraft:random_chance_with_enchanted_bonus\",\"unenchanted_chance\":0.0,\"enchanted_chance\":{\"type\":\"minecraft:lookup\",\"values\":[0.01,0.5],\"fallback\":{\"type\":\"minecraft:constant\",\"value\":0.0}},\"enchantment\":\"minecraft:looting\"}")
+    assert conditions_match_ctx(ench_lookup.view_of(), this, 4.0, 64.0, 4.0, base, offsets, false, xb_menu.ItemStack.empty(), "", items, tags, ctx)
+    let ench_clamped = adv_parse_conds("{\"type\":\"minecraft:random_chance_with_enchanted_bonus\",\"unenchanted_chance\":0.0,\"enchanted_chance\":{\"type\":\"minecraft:clamped\",\"value\":{\"type\":\"minecraft:linear\",\"base\":0.5,\"per_level_above_first\":0.5},\"min\":0.02,\"max\":0.06},\"enchantment\":\"minecraft:looting\"}")
+    assert conditions_match_ctx(ench_clamped.view_of(), this, 4.0, 64.0, 4.0, base, offsets, false, xb_menu.ItemStack.empty(), "", items, tags, ctx)
+
+    let val_ok = adv_parse_conds("{\"type\":\"minecraft:value_check\",\"value\":5,\"range\":{\"min\":1,\"max\":10}}")
+    assert conditions_match_ctx(val_ok.view_of(), this, 4.0, 64.0, 4.0, base, offsets, false, xb_menu.ItemStack.empty(), "", items, tags, ctx)
+    let val_bad = adv_parse_conds("{\"type\":\"minecraft:value_check\",\"value\":15,\"range\":{\"min\":1,\"max\":10}}")
+    assert !conditions_match_ctx(val_bad.view_of(), this, 4.0, 64.0, 4.0, base, offsets, false, xb_menu.ItemStack.empty(), "", items, tags, ctx)
+
+    let scores_ok = adv_parse_conds("{\"type\":\"minecraft:entity_scores\",\"entity\":\"this\",\"scores\":{\"kills\":{\"min\":5,\"max\":5}}}")
+    assert conditions_match_ctx(scores_ok.view_of(), this, 4.0, 64.0, 4.0, base, offsets, false, xb_menu.ItemStack.empty(), "", items, tags, ctx)
+    let scores_bad = adv_parse_conds("{\"type\":\"minecraft:entity_scores\",\"entity\":\"this\",\"scores\":{\"kills\":{\"min\":6}}}")
+    assert !conditions_match_ctx(scores_bad.view_of(), this, 4.0, 64.0, 4.0, base, offsets, false, xb_menu.ItemStack.empty(), "", items, tags, ctx)
+
+    let killed = adv_parse_conds("{\"type\":\"minecraft:killed_by_player\"}")
+    assert conditions_match_ctx(killed.view_of(), this, 4.0, 64.0, 4.0, base, offsets, false, xb_menu.ItemStack.empty(), "", items, tags, ctx)
+    let killed_ctx_false = ConditionEvalCtx.default()
+    assert !conditions_match_ctx(killed.view_of(), this, 4.0, 64.0, 4.0, base, offsets, false, xb_menu.ItemStack.empty(), "", items, tags, killed_ctx_false)
+
+    let active = adv_parse_conds("{\"type\":\"minecraft:enchantment_active_check\",\"active\":true}")
+    assert conditions_match_ctx(active.view_of(), this, 4.0, 64.0, 4.0, base, offsets, false, xb_menu.ItemStack.empty(), "", items, tags, ctx)
+
+    let ref_silk = adv_parse_conds("{\"type\":\"minecraft:reference\",\"name\":\"minecraft:tool/can_silk_touch\"}")
+    let tool = xb_menu.ItemStack.new(5u32, 1u8, 64u8)
+    xb_menu.set_enchant(mut tool, .SilkTouch, 1u8)
+    assert conditions_match_ctx(ref_silk.view_of(), this, 4.0, 64.0, 4.0, base, offsets, true, tool, "minecraft:iron_ingot", items, tags, ctx)
+    assert !conditions_match_ctx(ref_silk.view_of(), this, 4.0, 64.0, 4.0, base, offsets, false, xb_menu.ItemStack.empty(), "", items, tags, ctx)
+    let ref_shear = adv_parse_conds("{\"type\":\"minecraft:reference\",\"name\":\"minecraft:tool/can_shear\"}")
+    assert conditions_match_ctx(ref_shear.view_of(), this, 4.0, 64.0, 4.0, base, offsets, true, tool, "minecraft:shears", items, tags, ctx)
+    let ref_cook = adv_parse_conds("\"minecraft:block/fast_cooking\"")
+    assert !conditions_match_ctx(ref_cook.view_of(), this, 4.0, 64.0, 4.0, base, offsets, false, xb_menu.ItemStack.empty(), "", items, tags, ctx)
+    let cook_loc = LocationData.empty()
+    cook_loc.block_name = "minecraft:smoker"
+    assert conditions_match_ctx(ref_cook.view_of(), this, 4.0, 64.0, 4.0, cook_loc, offsets, false, xb_menu.ItemStack.empty(), "", items, tags, ctx)
+
+    // MatchTool with has_tool=false and a non-empty predicate must fail closed.
+    let tool_cond = adv_parse_conds("{\"type\":\"minecraft:match_tool\",\"predicate\":{\"predicates\":{\"minecraft:enchantments\":[{\"enchantments\":\"minecraft:silk_touch\",\"levels\":{\"min\":1}}]}}}")
+    assert !conditions_match_ctx(tool_cond.view_of(), this, 4.0, 64.0, 4.0, base, offsets, false, tool, "minecraft:iron_ingot", items, tags, ctx)
+    assert conditions_match_ctx(tool_cond.view_of(), this, 4.0, 64.0, 4.0, base, offsets, true, tool, "minecraft:iron_ingot", items, tags, ctx)
+}
+
+test "advancement inverted semantics and multi-target entity properties" {
+    let base = LocationData.empty()
+    let offsets = LocOffsets.empty()
+    let ctx_false = ConditionEvalCtx.default()
+    let this = adv_ctx_ok_this()
+
+    let killed = adv_parse_conds("{\"type\":\"minecraft:killed_by_player\"}")
+    assert !conditions_match_ctx(killed.view_of(), this, 0.0, 0.0, 0.0, base, offsets, false, xb_menu.ItemStack.empty(), "", .None, .None, ctx_false)
+    let inv_killed = adv_parse_conds("{\"type\":\"minecraft:inverted\",\"term\":{\"type\":\"minecraft:killed_by_player\"}}")
+    assert conditions_match_ctx(inv_killed.view_of(), this, 0.0, 0.0, 0.0, base, offsets, false, xb_menu.ItemStack.empty(), "", .None, .None, ctx_false)
+
+    let unknown = adv_parse_conds("{\"type\":\"minecraft:no_such_condition\"}")
+    assert !conditions_match_ctx(unknown.view_of(), this, 0.0, 0.0, 0.0, base, offsets, false, xb_menu.ItemStack.empty(), "", .None, .None, ctx_false)
+    let inv_unknown = adv_parse_conds("{\"type\":\"minecraft:inverted\",\"term\":{\"type\":\"minecraft:no_such_condition\"}}")
+    assert !conditions_match_ctx(inv_unknown.view_of(), this, 0.0, 0.0, 0.0, base, offsets, false, xb_menu.ItemStack.empty(), "", .None, .None, ctx_false)
+    let inv_unknown_str = adv_parse_conds("{\"type\":\"minecraft:inverted\",\"term\":\"custom:missing_predicate\"}")
+    assert !conditions_match_ctx(inv_unknown_str.view_of(), this, 0.0, 0.0, 0.0, base, offsets, false, xb_menu.ItemStack.empty(), "", .None, .None, ctx_false)
+
+    let attacker_cond = adv_parse_conds("{\"type\":\"minecraft:entity_properties\",\"entity\":\"attacker\",\"predicate\":{\"minecraft:entity_type\":\"minecraft:zombie\"}}")
+    let ctx = ConditionEvalCtx.default()
+    assert !conditions_match_ctx(attacker_cond.view_of(), this, 0.0, 0.0, 0.0, base, offsets, false, xb_menu.ItemStack.empty(), "", .None, .None, ctx)
+    ctx.attacker.exists = true
+    ctx.attacker.entity_type = "minecraft:zombie"
+    ctx.attacker.entity_type_id = 1i64
+    assert conditions_match_ctx(attacker_cond.view_of(), this, 0.0, 0.0, 0.0, base, offsets, false, xb_menu.ItemStack.empty(), "", .None, .None, ctx)
+    let direct_cond = adv_parse_conds("{\"type\":\"minecraft:entity_properties\",\"entity\":\"direct_attacker\",\"predicate\":{\"minecraft:entity_type\":\"minecraft:arrow\"}}")
+    assert !conditions_match_ctx(direct_cond.view_of(), this, 0.0, 0.0, 0.0, base, offsets, false, xb_menu.ItemStack.empty(), "", .None, .None, ctx)
+    ctx.direct_attacker.exists = true
+    ctx.direct_attacker.entity_type = "minecraft:arrow"
+    ctx.direct_attacker.entity_type_id = 2i64
+    assert conditions_match_ctx(direct_cond.view_of(), this, 0.0, 0.0, 0.0, base, offsets, false, xb_menu.ItemStack.empty(), "", .None, .None, ctx)
+
+    let dmg_cond = adv_parse_conds("{\"type\":\"minecraft:damage_source_properties\",\"predicate\":{\"is_direct\":true,\"tags\":[{\"id\":\"#minecraft:is_projectile\",\"expected\":true}],\"direct_entity\":{\"minecraft:entity_type\":\"minecraft:arrow\"},\"source_entity\":{\"minecraft:entity_type\":\"minecraft:skeleton\"}}}")
+    let tags_src: Option<xb_data.TagRegistry> = .Some(make_tags())
+    let tags: Option<view xb_data.TagRegistry> = match tags_src {
+        .Some(t) => .Some(t),
+        .None => .None,
+    }
+    assert !conditions_match_ctx(dmg_cond.view_of(), this, 0.0, 0.0, 0.0, base, offsets, false, xb_menu.ItemStack.empty(), "", .None, tags, ctx)
+    let ds = DamageSourceSnap.empty()
+    ds.damage_type = "minecraft:arrow"
+    ds.damage_type_id = 7i64
+    ds.is_direct = true
+    ds.has_direct = true
+    ds.direct_entity.exists = true
+    ds.direct_entity.entity_type = "minecraft:arrow"
+    ds.direct_entity.entity_type_id = 2i64
+    ds.has_source = true
+    ds.source_entity.exists = true
+    ds.source_entity.entity_type = "minecraft:skeleton"
+    ds.source_entity.entity_type_id = 3i64
+    ctx.damage_source = ds
+    ctx.has_damage_source = true
+    assert conditions_match_ctx(dmg_cond.view_of(), this, 0.0, 0.0, 0.0, base, offsets, false, xb_menu.ItemStack.empty(), "", .None, tags, ctx)
+}
+
+
+test "advancement always_false, tag unknown, and non-this scores fail closed" {
+    let base = LocationData.empty()
+    let offsets = LocOffsets.empty()
+    let this = adv_ctx_ok_this()
+
+    let always_false = adv_parse_conds("{\"type\":\"minecraft:always_false\"}")
+    assert !conditions_match_ctx(always_false.view_of(), this, 0.0, 0.0, 0.0, base, offsets, false, xb_menu.ItemStack.empty(), "", .None, .None, ConditionEvalCtx.default())
+    let always_false_str = adv_parse_conds("\"minecraft:always_false\"")
+    let inv_always_false = adv_parse_conds("{\"type\":\"minecraft:inverted\",\"term\":{\"type\":\"minecraft:always_false\"}}")
+    assert conditions_match_ctx(inv_always_false.view_of(), this, 0.0, 0.0, 0.0, base, offsets, false, xb_menu.ItemStack.empty(), "", .None, .None, ConditionEvalCtx.default())
+    let inv_always_false_str = adv_parse_conds("{\"type\":\"minecraft:inverted\",\"term\":\"minecraft:always_false\"}")
+    assert conditions_match_ctx(inv_always_false_str.view_of(), this, 0.0, 0.0, 0.0, base, offsets, false, xb_menu.ItemStack.empty(), "", .None, .None, ConditionEvalCtx.default())
+    assert !conditions_match_ctx(always_false_str.view_of(), this, 0.0, 0.0, 0.0, base, offsets, false, xb_menu.ItemStack.empty(), "", .None, .None, ConditionEvalCtx.default())
+    let inv_unsupported = adv_parse_conds("{\"type\":\"minecraft:inverted\",\"term\":{\"type\":\"minecraft:totally_unknown\"}}")
+    assert !conditions_match_ctx(inv_unsupported.view_of(), this, 0.0, 0.0, 0.0, base, offsets, false, xb_menu.ItemStack.empty(), "", .None, .None, ConditionEvalCtx.default())
+
+    let tag_cond = adv_parse_conds("{\"type\":\"minecraft:damage_source_properties\",\"predicate\":{\"tags\":[{\"id\":\"#minecraft:is_projectile\",\"expected\":true}]}}")
+    let inv_tag_cond = adv_parse_conds("{\"type\":\"minecraft:inverted\",\"term\":{\"type\":\"minecraft:damage_source_properties\",\"predicate\":{\"tags\":[{\"id\":\"#minecraft:is_projectile\",\"expected\":true}]}}}")
+    let ctx_none = ConditionEvalCtx.default()
+    ctx_none.has_damage_source = true
+    ctx_none.damage_source.damage_type = "minecraft:arrow"
+    ctx_none.damage_source.damage_type_id = 7i64
+    assert !conditions_match_ctx(tag_cond.view_of(), this, 0.0, 0.0, 0.0, base, offsets, false, xb_menu.ItemStack.empty(), "", .None, .None, ctx_none)
+    assert !conditions_match_ctx(inv_tag_cond.view_of(), this, 0.0, 0.0, 0.0, base, offsets, false, xb_menu.ItemStack.empty(), "", .None, .None, ctx_none)
+
+    let tags_src: Option<xb_data.TagRegistry> = .Some(make_tags())
+    let tags: Option<view xb_data.TagRegistry> = match tags_src {
+        .Some(t) => .Some(t),
+        .None => .None,
+    }
+    let ctx_no_id = ConditionEvalCtx.default()
+    ctx_no_id.has_damage_source = true
+    ctx_no_id.damage_source.damage_type = "minecraft:arrow"
+    ctx_no_id.damage_source.damage_type_id = -1i64
+    assert !conditions_match_ctx(tag_cond.view_of(), this, 0.0, 0.0, 0.0, base, offsets, false, xb_menu.ItemStack.empty(), "", .None, tags, ctx_no_id)
+    assert !conditions_match_ctx(inv_tag_cond.view_of(), this, 0.0, 0.0, 0.0, base, offsets, false, xb_menu.ItemStack.empty(), "", .None, tags, ctx_no_id)
+
+    let ctx_ok = ConditionEvalCtx.default()
+    ctx_ok.has_damage_source = true
+    ctx_ok.damage_source.damage_type = "minecraft:arrow"
+    ctx_ok.damage_source.damage_type_id = 7i64
+    assert conditions_match_ctx(tag_cond.view_of(), this, 0.0, 0.0, 0.0, base, offsets, false, xb_menu.ItemStack.empty(), "", .None, tags, ctx_ok)
+
+    let other_scores = adv_parse_conds("{\"type\":\"minecraft:entity_scores\",\"entity\":\"attacker\",\"scores\":{\"kills\":{\"min\":5,\"max\":5}}}")
+    let inv_other_scores = adv_parse_conds("{\"type\":\"minecraft:inverted\",\"term\":{\"type\":\"minecraft:entity_scores\",\"entity\":\"attacker\",\"scores\":{\"kills\":{\"min\":5,\"max\":5}}}}")
+    let score_ctx = ConditionEvalCtx.default()
+    score_ctx.scores.push(("kills", 5i64))
+    assert !conditions_match_ctx(other_scores.view_of(), this, 0.0, 0.0, 0.0, base, offsets, false, xb_menu.ItemStack.empty(), "", .None, .None, score_ctx)
+    assert !conditions_match_ctx(inv_other_scores.view_of(), this, 0.0, 0.0, 0.0, base, offsets, false, xb_menu.ItemStack.empty(), "", .None, .None, score_ctx)
+}
+
+test "advancement deeply nested conditions parse and evaluate fail closed" {
+    let nested = "{\"type\":\"minecraft:always_true\"}"
+    for _ in 0..45 {
+        nested = "{\"type\":\"minecraft:inverted\",\"term\":$nested}"
+    }
+    let conds = adv_parse_conds(nested)
+    let base = LocationData.empty()
+    let offsets = LocOffsets.empty()
+    let this = adv_ctx_ok_this()
+    assert !conditions_match_ctx(conds.view_of(), this, 0.0, 0.0, 0.0, base, offsets, false, xb_menu.ItemStack.empty(), "", .None, .None, ConditionEvalCtx.default())
+    let linear_json = must_json("{\"type\":\"minecraft:linear\",\"base\":0.2,\"per_level_above_first\":0.1}")
+    let linear = parse_level_based_value(linear_json)
+    assert LevelBasedValue.calculate(linear, 1) == 0.2
+    assert LevelBasedValue.calculate(linear, 3) == 0.4
+}
+
+priv fn adv_cond_has_unsupported(c: LootCondition) -> bool {
+    match c {
+        .Unsupported => true,
+        .AllOf(ts) => {
+            for i in 0..ts.len() { if adv_cond_has_unsupported(ts[i]) { return true } }
+            false
+        },
+        .AnyOf(ts) => {
+            for i in 0..ts.len() { if adv_cond_has_unsupported(ts[i]) { return true } }
+            false
+        },
+        .Inverted(ts) => {
+            for i in 0..ts.len() { if adv_cond_has_unsupported(ts[i]) { return true } }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn adv_cond_list_has_unsupported(conds: [LootCondition]) -> bool {
+    for i in 0..conds.len() {
+        if adv_cond_has_unsupported(conds[i]) { return true }
+    }
+    false
+}
+
+priv fn adv_trigger_has_unsupported(c: TriggerConditions) -> bool {
+    if adv_cond_list_has_unsupported(c.player.view_of()) { return true }
+    if adv_cond_list_has_unsupported(c.entity.view_of()) { return true }
+    if adv_cond_list_has_unsupported(c.location.view_of()) { return true }
+    if adv_cond_list_has_unsupported(c.villager.view_of()) { return true }
+    if adv_cond_list_has_unsupported(c.projectile.view_of()) { return true }
+    if adv_cond_list_has_unsupported(c.parent.view_of()) { return true }
+    if adv_cond_list_has_unsupported(c.partner.view_of()) { return true }
+    if adv_cond_list_has_unsupported(c.child.view_of()) { return true }
+    if adv_cond_list_has_unsupported(c.source.view_of()) { return true }
+    if adv_cond_list_has_unsupported(c.lightning.view_of()) { return true }
+    if adv_cond_list_has_unsupported(c.bystander.view_of()) { return true }
+    if adv_cond_list_has_unsupported(c.cause.view_of()) { return true }
+    if adv_cond_list_has_unsupported(c.zombie.view_of()) { return true }
+    for i in 0..c.victims.len() {
+        if adv_cond_list_has_unsupported(c.victims[i].view_of()) { return true }
+    }
+    false
+}
+
+priv fn adv_scan_dir(
+    dir: str,
+    mut files: u64,
+    mut bad: u64,
+    mut bad_file: str,
+) needs { std.test.Asserts, std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => { std.test.fail_msg("failed to list advancement dir: $dir"); return } }
+    for i in 0..entries.len() {
+        let name = entries[i].name.clone()
+        let kind = entries[i].kind
+        let full = "${dir}/$name"
+        if kind is .Dir {
+            adv_scan_dir(full, mut files, mut bad, mut bad_file)
+        } else if kind is .File && name.ends_with(".json") {
+            let text = try { std.sys.Fs.read_text(full)? } catch { std.sys.IoError { .. } => { std.test.fail_msg("failed to read advancement json: $full"); continue }, std.Malformed { .. } => { std.test.fail_msg("invalid utf-8 in advancement json: $full"); continue } }
+            let root = must_json(text)
+            let criteria_opt = root.get_view("criteria")
+            if criteria_opt is .Some(cv) {
+                match cv {
+                    .Object { keys, .. } => {
+                        for ci in 0..keys.len() {
+                            let ck = keys[ci]
+                            if cv.get_view(ck) is .Some(crit) {
+                                let trigger = ""
+                                if crit.get_view("trigger") is .Some(tv) {
+                                    if tv.as_str() is .Some(s) { trigger = s.clone() }
+                                }
+                                if !trigger.is_empty() {
+                                    let conds_view = crit.get_view("conditions")
+                                    let tc = parse_trigger_conditions(trigger, conds_view)
+                                    files += 1u64
+                                    if adv_trigger_has_unsupported(tc) && bad_file.is_empty() {
+                                        bad += 1u64
+                                        bad_file = full.clone()
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+    }
+}
+
+test "all vanilla 26.4.1 advancement triggers parse with zero unsupported conditions" {
+    provide { std.sys.Host } {
+        let root = "../.tools/reference/beichen-full-779/advancements/advancement"
+        let exists = try { std.sys.Fs.exists(root)? } catch { std.sys.IoError { .. } => false }
+        if !exists { return }
+        let files = 0u64
+        let bad = 0u64
+        let bad_file = ""
+        adv_scan_dir(root, mut files, mut bad, mut bad_file)
+        if bad != 0u64 {
+            std.test.fail_msg("unexpected Unsupported condition in ${bad_file}")
+        }
+        assert files >= 1500u64
+    }
 }

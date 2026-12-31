@@ -59,7 +59,7 @@ priv enum OlpCond {
     AlwaysTrue
     SurvivesExplosion
     RandomChance(f32)
-    RandomChanceWithEnchantedBonus { unenchanted: f32, per_level: f32 }
+    RandomChanceWithEnchantedBonus { unenchanted: f32, per_level: f32, base: f32 = -1.0f32 }
     TableBonus(Vec<f32>)
     MatchTool { items: Vec<str>, silk_touch: bool }
     MatchBlock { block: str, props: Vec<(str, str)> }
@@ -72,6 +72,8 @@ priv enum OlpCond {
     ShearTool
     KilledByPlayer
     OnFire
+    JsonCond { kind: str, raw: str }
+    Unsupported
 }
 
 priv enum OlpFunc {
@@ -150,6 +152,64 @@ priv struct OlpLCtx {
     attacker_is_living: bool,
     direct_attacker_is_living: bool,
     direct_attacker_ench: Vec<str>,
+    direct_attacker_type: str = "",
+    source_entity_type: str = "",
+    direct_attacker_enchantments: Vec<(str, i32)> = [],
+    attacker_enchantments: Vec<(str, i32)> = [],
+    raining: bool = false,
+    thundering: bool = false,
+    day_time: i64 = 0,
+    biome: str = "",
+    dimension: str = "",
+    block_tags: Vec<str> = [],
+    fluid_name: str = "",
+    fluid: str = "",
+    smokey: bool = false,
+    light: i32 = 0,
+    can_see_sky: bool = false,
+    position: Option<(f64, f64, f64)> = .None,
+    pos_x: f64 = 0.0,
+    pos_y: f64 = 0.0,
+    pos_z: f64 = 0.0,
+    has_pos: bool = false,
+    origin_x: f64 = 0.0,
+    origin_y: f64 = 0.0,
+    origin_z: f64 = 0.0,
+    damage_tags: Vec<str> = [],
+    damage_is_direct: bool = false,
+    has_damage_source: bool = false,
+    attacker_flags: Vec<(str, bool)> = [],
+    direct_attacker_flags: Vec<(str, bool)> = [],
+    source_entity_flags: Vec<(str, bool)> = [],
+    attacker_components: Vec<(str, str)> = [],
+    direct_attacker_components: Vec<(str, str)> = [],
+    source_entity_components: Vec<(str, str)> = [],
+    tool_count: i32 = 1,
+    tool_tags: Vec<str> = [],
+    this_flags: Vec<(str, bool)> = [],
+    this_effects: Vec<(str, i32, i32, bool, bool)> = [],
+    this_equipment: Vec<(str, str)> = [],
+    direct_attacker_equipment: Vec<(str, str)> = [],
+    attacker_equipment: Vec<(str, str)> = [],
+    this_sheared: bool = false,
+    this_open_water: bool = false,
+    is_sneaking: bool = false,
+    is_sprinting: bool = false,
+    is_swimming: bool = false,
+    is_baby: bool = false,
+    is_on_ground: bool = false,
+    is_flying: bool = false,
+    is_fall_flying: bool = false,
+    is_in_water: bool = false,
+    this_has_raid: bool = false,
+    this_is_captain: bool = false,
+    lightning_blocks_set_on_fire: i32 = 0,
+    enchantment_active: bool = false,
+    has_enchantment_active: bool = false,
+    scores: Vec<(str, i64)> = [],
+    entity_tags: Vec<str> = [],
+    tool_has: bool = false,
+    predicates: Vec<(str, str)> = [],
 }
 
 priv struct OlpDrop {
@@ -492,139 +552,65 @@ priv fn olp_p_cond_list(mut p: std.json.Pull, mut out: Vec<OlpCond>) fails { std
     }
 }
 
+priv fn olp_json_str_from_bytes(raw_bytes: [u8]) -> str {
+    try {
+        let s = std.text.from_utf8_slice(raw_bytes)?
+        s.clone()
+    } catch {
+        std.Malformed { .. } => "",
+    }
+}
+
+priv fn olp_cond_raw_kind(raw: str) -> (str, str) {
+    let bytes = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(bytes.view_of())
+    if olp_json_ok(c) {
+        if olp_field(c, "type") is .Some(tv) {
+            if olp_str(tv) is .Some(s) {
+                return (normalize_id(s), raw.clone())
+            }
+        }
+        if olp_field(c, "condition") is .Some(cv) {
+            if olp_str(cv) is .Some(s2) {
+                let n = normalize_id(s2)
+                if known_loot_condition_type(n) {
+                    return (n, raw.clone())
+                }
+                // Old object condition with reference name in "condition".
+                let wrapped = "{\"type\":\"minecraft:reference\",\"name\":\"${s2}\"}"
+                return ("minecraft:reference", move wrapped)
+            }
+        }
+    }
+    ("", "")
+}
+
 priv fn olp_p_cond(mut p: std.json.Pull) -> OlpCond fails { std.json.Bad } {
     let k = p.peek_kind()?
     if k is .Str {
         let s = p.read_str()?
         let norm = normalize_id(s)
-        if norm == "minecraft:tool/can_silk_touch" {
-            let no_items: Vec<str> = []
-            return .MatchTool { items: no_items, silk_touch: true }
+        if norm == "minecraft:always_true" { return .AlwaysTrue }
+        if norm == "minecraft:survives_explosion" { return .SurvivesExplosion }
+        if norm == "minecraft:killed_by_player" { return .KilledByPlayer }
+        if norm == "minecraft:tool/can_silk_touch" || norm == "minecraft:tool/can_shear" || norm == "minecraft:block/fast_cooking" {
+            return .JsonCond { kind: "__ref_name__", raw: norm }
         }
-        if norm == "minecraft:tool/can_shear" { return .ShearTool }
-        return .AlwaysTrue
+        return .Unsupported
     }
-    if !(k is .Object) { p.skip_value()?; return .AlwaysTrue }
-    p.enter_object()?
-    let ctype = ""
-    let chance = 1.0f32
-    let unench = 0.0f32
-    let per = 0.0f32
-    let terms: Vec<OlpCond> = []
-    let chances: Vec<f32> = []
-    let tool_items: Vec<str> = []
-    let tool_silk = false
-    let block_name = ""
-    let props: Vec<(str, str)> = []
-    let ent_name = ""
-    let pred = olp_ent_pred_empty()
-    let has_ds_source = false
-    let ds_source_pred = olp_ent_pred_empty()
-    loop {
-        let key_opt = p.next_field_key()?
-        let .Some(key) = key_opt else { break }
-        if xb_data.key_eq(key, "type") || xb_data.key_eq(key, "condition") {
-            ctype = p.read_str()?
-        } else if xb_data.key_eq(key, "chance") {
-            chance = p.read_f64()?.to_f32()
-        } else if xb_data.key_eq(key, "unenchanted_chance") {
-            unench = p.read_f64()?.to_f32()
-        } else if xb_data.key_eq(key, "enchanted_chance") {
-            let ek = p.peek_kind()?
-            if ek is .Number { per = p.read_f64()?.to_f32() }
-            else if ek is .Object {
-                p.enter_object()?
-                loop {
-                    let k2 = p.next_field_key()?
-                    let .Some(k2v) = k2 else { break }
-                    if xb_data.key_eq(k2v, "per_level_above_first") { per = p.read_f64()?.to_f32() }
-                    else if xb_data.key_eq(k2v, "base") { let b = p.read_f64()?.to_f32(); if per == 0.0f32 && b > unench { per = b - unench } }
-                    else { p.skip_value()? }
-                }
-            } else { p.skip_value()? }
-        } else if xb_data.key_eq(key, "term") {
-            terms.push(olp_p_cond(mut p)?)
-        } else if xb_data.key_eq(key, "terms") {
-            p.enter_array()?
-            loop {
-                let k2 = p.next_elem_kind()?
-                if k2.is_none() { break }
-                terms.push(olp_p_cond(mut p)?)
-            }
-        } else if xb_data.key_eq(key, "chances") {
-            p.enter_array()?
-            loop {
-                let k2 = p.next_elem_kind()?
-                if k2.is_none() { break }
-                chances.push(olp_p_num_f32(mut p)?)
-            }
-        } else if xb_data.key_eq(key, "blocks") || xb_data.key_eq(key, "block") {
-            let bk = p.peek_kind()?
-            if bk is .Str { block_name = p.read_str()? } else { p.skip_value()? }
-        } else if xb_data.key_eq(key, "state") || xb_data.key_eq(key, "properties") {
-            let sk = p.peek_kind()?
-            if sk is .Object {
-                p.enter_object()?
-                loop {
-                    let k2 = p.next_field_key()?
-                    let .Some(k2v) = k2 else { break }
-                    let .Some(pn) = olp_key_bytes_str(k2v) else { p.skip_value()?; continue }
-                    let vk = p.peek_kind()?
-                    if vk is .Str { props.push((pn, p.read_str()?)) }
-                    else if vk is .Bool { let b = p.read_bool()?; props.push((pn, if b { "true" } else { "false" })) }
-                    else if vk is .Number { let n = p.read_i64()?; props.push((pn, std.text.show(n))) }
-                    else { p.skip_value()? }
-                }
-            } else { p.skip_value()? }
-        } else if xb_data.key_eq(key, "entity") {
-            ent_name = p.read_str()?
-        } else if xb_data.key_eq(key, "predicate") {
-            let norm_ct = normalize_id(ctype)
-            if norm_ct == "minecraft:entity_properties" {
-                olp_p_ent_pred(mut p, mut pred)?
-            } else if norm_ct == "minecraft:match_tool" {
-                olp_p_tool_pred(mut p, mut tool_items, mut tool_silk)?
-            } else if norm_ct == "minecraft:damage_source_properties" {
-                let pk = p.peek_kind()?
-                if pk is .Object {
-                    p.enter_object()?
-                    loop {
-                        let k2 = p.next_field_key()?
-                        let .Some(k2v) = k2 else { break }
-                        if xb_data.key_eq(k2v, "source_entity") {
-                            olp_p_ent_pred(mut p, mut ds_source_pred)?
-                            has_ds_source = true
-                        } else {
-                            p.skip_value()?
-                        }
-                    }
-                } else {
-                    p.skip_value()?
-                }
-            } else {
-                p.skip_value()?
-            }
-        } else {
-            p.skip_value()?
-        }
+    if !(k is .Object) {
+        p.skip_value()?
+        return .Unsupported
     }
-    let norm = normalize_id(ctype)
-    if norm == "minecraft:survives_explosion" { return .SurvivesExplosion }
-    if norm == "minecraft:random_chance" { return .RandomChance(chance) }
-    if norm == "minecraft:random_chance_with_enchanted_bonus" { return .RandomChanceWithEnchantedBonus { unenchanted: unench, per_level: per } }
-    if norm == "minecraft:table_bonus" { return .TableBonus(chances) }
-    if norm == "minecraft:match_tool" { return .MatchTool { items: tool_items, silk_touch: tool_silk } }
-    if norm == "minecraft:match_block" || norm == "minecraft:block_state_property" {
-        return .MatchBlock { block: block_name, props }
+    let raw_bytes = p.read_raw()?
+    let raw = olp_json_str_from_bytes(raw_bytes)
+    if raw.is_empty() { return .Unsupported }
+    let (kind, raw2) = olp_cond_raw_kind(raw)
+    if kind.is_empty() { return .Unsupported }
+    if known_loot_condition_type(kind) {
+        return .JsonCond { kind, raw: raw2 }
     }
-    if norm == "minecraft:inverted" { return .Inverted(terms) }
-    if norm == "minecraft:any_of" || norm == "minecraft:alternative" { return .AnyOf(terms) }
-    if norm == "minecraft:all_of" { return .AllOf(terms) }
-    if norm == "minecraft:entity_properties" { return .EntityProps { entity: ent_name, pred } }
-    if norm == "minecraft:damage_source_properties" { return .DamageSourceProps { has_source: has_ds_source, source_pred: ds_source_pred } }
-    if norm == "minecraft:location_check" { return .LocationCheck }
-    if norm == "minecraft:killed_by_player" { return .KilledByPlayer }
-    .AlwaysTrue
+    .Unsupported
 }
 
 priv fn olp_key_bytes_str(k: [u8]) -> Option<str> {
@@ -1009,8 +995,9 @@ priv fn olp_num_int(p: OlpNum, mut rng: xb_rng.RandomSource) -> i32 {
             lo + rng.next_int_bounded(hi - lo + 1i32)
         },
         .Binomial { n, p: prob } => {
+            let capped = if n > MAX_BINOMIAL_N { MAX_BINOMIAL_N } else if n < 0i32 { 0i32 } else { n }
             let acc = 0i32
-            for _ in 0..n { if rng.next_float() < prob { acc += 1 } }
+            for _ in 0..capped { if rng.next_float() < prob { acc += 1 } }
             acc
         },
     }
@@ -1021,8 +1008,9 @@ priv fn olp_num_float(p: OlpNum, mut rng: xb_rng.RandomSource) -> f32 {
         .Const(v) => v,
         .Uniform { min, max } => if max <= min { min } else { rng.next_float() * (max - min) + min },
         .Binomial { n, p: prob } => {
+            let capped = if n > MAX_BINOMIAL_N { MAX_BINOMIAL_N } else if n < 0i32 { 0i32 } else { n }
             let acc = 0i32
-            for _ in 0..n { if rng.next_float() < prob { acc += 1 } }
+            for _ in 0..capped { if rng.next_float() < prob { acc += 1 } }
             acc.to_f32()
         },
     }
@@ -1091,144 +1079,237 @@ priv fn olp_check_ent_pred(
     true
 }
 
-priv fn olp_cond_all(conds: Vec<OlpCond>, ctx: OlpLCtx, mut rng: xb_rng.RandomSource) -> bool {
-    for i in 0..conds.len() {
-        if !olp_cond_eval(conds[i], ctx, mut rng) { return false }
+priv fn olp_ctx_to_loot(ctx: OlpLCtx) -> LootContext {
+    let lc = LootContext.default()
+    lc.luck = ctx.luck
+    lc.looting_level = if ctx.looting < 0i32 { 0u8 } else if ctx.looting > 255i32 { 255u8 } else { ctx.looting.to_u8() }
+    lc.fortune_level = if ctx.fortune < 0i32 { 0u8 } else if ctx.fortune > 255i32 { 255u8 } else { ctx.fortune.to_u8() }
+    lc.silk_touch = ctx.silk
+    lc.killed_by_player = ctx.killed_by_player
+    lc.on_fire = ctx.on_fire
+    lc.explosion_radius = ctx.explosion_radius
+    lc.tool_name = ctx.tool_name.clone()
+    lc.has_tool = ctx.tool_has || !ctx.tool_name.is_empty()
+    lc.tool_count = ctx.tool_count
+    lc.tool_tags = ctx.tool_tags.clone()
+    lc.block_name = ctx.block_name.clone()
+    lc.block_props = ctx.block_props.clone()
+    lc.block_tags = ctx.block_tags.clone()
+    lc.biome = ctx.biome.clone()
+    lc.dimension = ctx.dimension.clone()
+    lc.fluid_name = ctx.fluid_name.clone()
+    lc.fluid = ctx.fluid.clone()
+    lc.smokey = ctx.smokey
+    lc.light = ctx.light
+    lc.can_see_sky = ctx.can_see_sky
+    lc.position = ctx.position
+    lc.pos_x = ctx.pos_x
+    lc.pos_y = ctx.pos_y
+    lc.pos_z = ctx.pos_z
+    lc.has_pos = ctx.has_pos
+    lc.origin_x = ctx.origin_x
+    lc.origin_y = ctx.origin_y
+    lc.origin_z = ctx.origin_z
+    lc.raining = ctx.raining
+    lc.thundering = ctx.thundering
+    lc.day_time = ctx.day_time
+    lc.damage_tags = ctx.damage_tags.clone()
+    lc.damage_is_direct = ctx.damage_is_direct
+    lc.has_damage_source = ctx.has_damage_source
+    lc.attacker_type = ctx.attacker_type.clone()
+    lc.direct_attacker_type = ctx.direct_attacker_type.clone()
+    lc.source_entity_type = ctx.source_entity_type.clone()
+    lc.attacker_flags = ctx.attacker_flags.clone()
+    lc.direct_attacker_flags = ctx.direct_attacker_flags.clone()
+    lc.source_entity_flags = ctx.source_entity_flags.clone()
+    lc.attacker_components = ctx.attacker_components.clone()
+    lc.direct_attacker_components = ctx.direct_attacker_components.clone()
+    lc.source_entity_components = ctx.source_entity_components.clone()
+    for i in 0..ctx.tool_ench.len() {
+        let (en, lv) = ctx.tool_ench[i]
+        lc.tool_enchantments.push((en.clone(), lv))
+        lc.enchantment_levels.push((en.clone(), lv))
     }
-    true
+    for i in 0..ctx.direct_attacker_enchantments.len() {
+        lc.direct_attacker_enchantments.push((ctx.direct_attacker_enchantments[i].0.clone(), ctx.direct_attacker_enchantments[i].1))
+    }
+    for i in 0..ctx.direct_attacker_ench.len() {
+        lc.direct_attacker_enchantments.push((ctx.direct_attacker_ench[i].clone(), 1i32))
+    }
+    for i in 0..ctx.attacker_enchantments.len() {
+        lc.attacker_enchantments.push((ctx.attacker_enchantments[i].0.clone(), ctx.attacker_enchantments[i].1))
+    }
+    lc.this_type = ctx.this_type.clone()
+    lc.this_is_baby = ctx.this_is_baby
+    lc.is_baby = ctx.this_is_baby
+    lc.is_sneaking = ctx.is_sneaking
+    lc.is_sprinting = ctx.is_sprinting
+    lc.is_swimming = ctx.is_swimming
+    lc.is_on_ground = ctx.is_on_ground
+    lc.is_flying = ctx.is_flying
+    lc.is_fall_flying = ctx.is_fall_flying
+    lc.is_in_water = ctx.is_in_water
+    lc.this_components = ctx.this_components.clone()
+    lc.this_cube_size = if ctx.this_has_cube_size { ctx.this_cube_size } else { 0i32 }
+    lc.this_vehicle_type = ctx.this_vehicle_type.clone()
+    lc.this_sheared = ctx.sheep_sheared
+    lc.this_open_water = ctx.open_water || ctx.this_open_water
+    lc.open_water = ctx.open_water
+    lc.this_flags = ctx.this_flags.clone()
+    lc.this_effects = ctx.this_effects.clone()
+    lc.this_equipment = ctx.this_equipment.clone()
+    lc.direct_attacker_equipment = ctx.direct_attacker_equipment.clone()
+    lc.attacker_equipment = ctx.attacker_equipment.clone()
+    lc.this_has_raid = ctx.this_has_raid
+    lc.this_is_captain = ctx.this_is_captain
+    lc.lightning_blocks_set_on_fire = ctx.lightning_blocks_set_on_fire
+    lc.enchantment_active = ctx.enchantment_active
+    lc.has_enchantment_active = ctx.has_enchantment_active
+    lc.scores = ctx.scores.clone()
+    lc.entity_tags = ctx.entity_tags.clone()
+    lc.predicates = ctx.predicates.clone()
+    lc
 }
 
-priv fn olp_cond_eval(c: OlpCond, ctx: OlpLCtx, mut rng: xb_rng.RandomSource) -> bool {
+priv fn olp_cond_all_tri(conds: Vec<OlpCond>, ctx: OlpLCtx, mut rng: xb_rng.RandomSource) -> CondOutcome {
+    olp_cond_all_tri_depth(conds, ctx, mut rng, 0u32)
+}
+
+priv fn olp_cond_all_tri_depth(conds: Vec<OlpCond>, ctx: OlpLCtx, mut rng: xb_rng.RandomSource, depth: u32) -> CondOutcome {
+    if depth > MAX_COND_DEPTH { return .Unknown }
+    let has_unknown = false
+    for i in 0..conds.len() {
+        let out = olp_cond_eval_tri_depth(conds[i], ctx, mut rng, depth)
+        if out is .False { return .False }
+        if out is .Unknown { has_unknown = true }
+    }
+    if has_unknown { .Unknown } else { .True }
+}
+
+priv fn olp_cond_eval_tri(c: OlpCond, ctx: OlpLCtx, mut rng: xb_rng.RandomSource) -> CondOutcome {
+    olp_cond_eval_tri_depth(c, ctx, mut rng, 0u32)
+}
+
+priv fn olp_cond_eval_tri_depth(c: OlpCond, ctx: OlpLCtx, mut rng: xb_rng.RandomSource, depth: u32) -> CondOutcome {
+    if depth > MAX_COND_DEPTH { return .Unknown }
     match c {
-        .AlwaysTrue => true,
-        .SurvivesExplosion => if ctx.explosion_radius > 0.0f32 { rng.next_float() <= (1.0f32 / ctx.explosion_radius) } else { true },
-        .RandomChance(ch) => rng.next_float() < ch,
-        .RandomChanceWithEnchantedBonus { unenchanted, per_level } => {
+        .AlwaysTrue => .True,
+        .Unsupported => .Unknown,
+        .JsonCond { kind, raw } => {
+            let lc = olp_ctx_to_loot(ctx)
+            eval_raw_condition_tri(kind, raw, lc, mut rng)
+        },
+        .SurvivesExplosion => if ctx.explosion_radius > 0.0f32 {
+            if rng.next_float() <= (1.0f32 / ctx.explosion_radius) { .True } else { .False }
+        } else { .True },
+        .RandomChance(ch) => if rng.next_float() < ch { .True } else { .False },
+        .RandomChanceWithEnchantedBonus { unenchanted, per_level, base } => {
             let lvl = ctx.looting
-            let ch = if lvl == 0 { unenchanted } else { unenchanted + lvl.to_f32() * per_level }
-            rng.next_float() < ch
+            let eff_base = if base < 0.0f32 { unenchanted + per_level } else { base }
+            let ch = if lvl <= 0 {
+                unenchanted
+            } else {
+                eff_base + (lvl - 1i32).to_f32() * per_level
+            }
+            if rng.next_float() < ch { .True } else { .False }
         },
         .TableBonus(chances) => {
-            if chances.len() == 0u64 { return false }
+            if chances.len() == 0u64 { return .False }
             let idx = ctx.fortune.to_u64()
             let max = chances.len() - 1u64
             let pick = if idx > max { max } else { idx }
-            rng.next_float() < chances[pick]
+            if rng.next_float() < chances[pick] { .True } else { .False }
         },
         .MatchTool { items, silk_touch } => {
-            if silk_touch && !ctx.silk { return false }
+            if silk_touch && !ctx.silk { return .False }
             if items.len() > 0u64 {
                 for i in 0..items.len() {
                     let want = items[i]
                     if want.starts_with("#") {
-                        if olp_match_tool_tag(want, ctx.tool_name) { return true }
-                    } else if normalize_id(want) == normalize_id(ctx.tool_name) { return true }
+                        if olp_match_tool_tag(want, ctx.tool_name) { return .True }
+                    } else if normalize_id(want) == normalize_id(ctx.tool_name) { return .True }
                 }
-                return false
+                return .False
             }
-            true
+            .True
         },
         .MatchBlock { block, props } => {
-            if block.len() > 0u64 && normalize_id(block) != normalize_id(ctx.block_name) { return false }
+            if block.len() > 0u64 && normalize_id(block) != normalize_id(ctx.block_name) { return .False }
             for i in 0..props.len() {
                 let found = false
                 for j in 0..ctx.block_props.len() {
                     if ctx.block_props[j].0 == props[i].0 { found = ctx.block_props[j].1 == props[i].1; break }
                 }
-                if !found { return false }
+                if !found { return .False }
             }
-            true
+            .True
         },
         .EntityProps { entity, pred } => {
             if entity == "this" {
-                return olp_check_ent_pred(
-                    pred,
-                    ctx.this_type,
-                    ctx.this_is_living,
-                    ctx.on_fire,
-                    ctx.this_is_baby,
-                    ctx.has_sheep,
-                    ctx.sheep_sheared,
-                    ctx.open_water,
-                    ctx.this_has_cube_size,
-                    ctx.this_cube_size,
-                    ctx.this_has_vehicle,
-                    ctx.this_vehicle_type,
-                    ctx.this_components,
-                    [],
-                )
+                if olp_check_ent_pred(
+                    pred, ctx.this_type, ctx.this_is_living, ctx.on_fire, ctx.this_is_baby,
+                    ctx.has_sheep, ctx.sheep_sheared, ctx.open_water, ctx.this_has_cube_size, ctx.this_cube_size,
+                    ctx.this_has_vehicle, ctx.this_vehicle_type, ctx.this_components, [],
+                ) { return .True }
+                return .False
             }
             if entity == "direct_attacker" {
-                return olp_check_ent_pred(
-                    pred,
-                    "",
-                    ctx.direct_attacker_is_living,
-                    false,
-                    false,
-                    false,
-                    false,
-                    false,
-                    false,
-                    0i32,
-                    false,
-                    "",
-                    [],
-                    ctx.direct_attacker_ench,
-                )
+                if olp_check_ent_pred(
+                    pred, "", ctx.direct_attacker_is_living, false, false, false, false, false, false,
+                    0i32, false, "", [], ctx.direct_attacker_ench,
+                ) { return .True }
+                return .False
             }
             if entity == "attacker" || entity == "killer" || entity == "direct_killer" {
-                return olp_check_ent_pred(
-                    pred,
-                    ctx.attacker_type,
-                    ctx.attacker_is_living,
-                    false,
-                    false,
-                    false,
-                    false,
-                    false,
-                    false,
-                    0i32,
-                    false,
-                    "",
-                    [],
-                    ctx.direct_attacker_ench,
-                )
+                if olp_check_ent_pred(
+                    pred, ctx.attacker_type, ctx.attacker_is_living, false, false, false, false, false, false,
+                    0i32, false, "", [], ctx.direct_attacker_ench,
+                ) { return .True }
+                return .False
             }
-            false
+            .False
         },
         .DamageSourceProps { has_source, source_pred } => {
-            if !has_source { return true }
-            if ctx.attacker_type.len() == 0u64 { return false }
-            olp_check_ent_pred(
-                source_pred,
-                ctx.attacker_type,
-                ctx.attacker_is_living,
-                false,
-                false,
-                false,
-                false,
-                false,
-                false,
-                0i32,
-                false,
-                "",
-                [],
-                [],
-            )
+            if !has_source { return .True }
+            if ctx.attacker_type.len() == 0u64 { return .False }
+            if olp_check_ent_pred(
+                source_pred, ctx.attacker_type, ctx.attacker_is_living, false, false, false, false, false,
+                false, 0i32, false, "", [], [],
+            ) { return .True }
+            return .False
         },
-        .LocationCheck => false,
+        .LocationCheck => .False,
         .AnyOf(terms) => {
+            let has_unknown = false
             for i in 0..terms.len() {
-                if olp_cond_eval(terms[i], ctx, mut rng) { return true }
+                let out = olp_cond_eval_tri_depth(terms[i], ctx, mut rng, depth + 1u32)
+                if out is .True { return .True }
+                if out is .Unknown { has_unknown = true }
             }
-            false
+            if has_unknown { .Unknown } else { .False }
         },
-        .AllOf(terms) => olp_cond_all(terms, ctx, mut rng),
-        .Inverted(terms) => !olp_cond_all(terms, ctx, mut rng),
-        .ShearTool => normalize_id(ctx.tool_name) == "minecraft:shears",
-        .KilledByPlayer => ctx.killed_by_player,
-        .OnFire => ctx.on_fire,
+        .AllOf(terms) => olp_cond_all_tri_depth(terms, ctx, mut rng, depth + 1u32),
+        .Inverted(terms) => {
+            let has_unknown = false
+            for i in 0..terms.len() {
+                let out = olp_cond_eval_tri_depth(terms[i], ctx, mut rng, depth + 1u32)
+                if out is .False { return .True }
+                if out is .Unknown { has_unknown = true }
+            }
+            if has_unknown { .Unknown } else { .False }
+        },
+        .ShearTool => if normalize_id(ctx.tool_name) == "minecraft:shears" { .True } else { .False },
+        .KilledByPlayer => if ctx.killed_by_player { .True } else { .False },
+        .OnFire => if ctx.on_fire { .True } else { .False },
     }
+}
+
+priv fn olp_cond_all(conds: Vec<OlpCond>, ctx: OlpLCtx, mut rng: xb_rng.RandomSource) -> bool {
+    olp_cond_all_tri(conds, ctx, mut rng) is .True
+}
+
+priv fn olp_cond_eval(c: OlpCond, ctx: OlpLCtx, mut rng: xb_rng.RandomSource) -> bool {
+    olp_cond_eval_tri(c, ctx, mut rng) is .True
 }
 
 priv fn olp_match_tool_tag(tag: str, tool: str) -> bool {
@@ -1442,8 +1523,9 @@ priv fn olp_apply_func(
                 d.count = d.count + rng.next_int_bounded(bonus_mult * level + 1i32)
             } else if formula == "minecraft:binomial_with_bonus_count" {
                 let n = level + extra_rounds
-                if n > 0i32 {
-                    for _ in 0..n { if rng.next_float() < prob { d.count += 1i32 } }
+                let capped = if n > MAX_BINOMIAL_N { MAX_BINOMIAL_N } else { n }
+                if capped > 0i32 {
+                    for _ in 0..capped { if rng.next_float() < prob { d.count += 1i32 } }
                 }
             }
         },

@@ -14,6 +14,9 @@ pub const MAX_BINOMIAL_N: i32 = 1024
 /// Maximum stack count accepted from loot functions before clamping/splitting.
 pub const MAX_FUNCTION_COUNT: i32 = 1024
 
+/// Maximum recursion depth for nested loot conditions/predicates.
+pub const MAX_COND_DEPTH: u32 = 32u32
+
 // ---------------------------------------------------------------------------
 // NumberProvider
 // ---------------------------------------------------------------------------
@@ -112,7 +115,9 @@ pub enum LootCondition {
     SurvivesExplosion
     KilledByPlayer
     RandomChance(f32)
-    RandomChanceWithEnchantedBonus { unenchanted: f32, per_level: f32 }
+    /// `base < 0` denotes a legacy construction with only `unenchanted`/`per_level`;
+    /// its effective base is `unenchanted + per_level` (vanilla `base + per * (lvl-1)`).
+    RandomChanceWithEnchantedBonus { unenchanted: f32, per_level: f32, base: f32 = -1.0f32 }
     MatchTool { item_name: Option<str>, silk_touch: bool }
     BlockStateProperty { block: str, prop: str, value: str }
     Inverted(Vec<LootCondition>)
@@ -233,6 +238,85 @@ pub struct LootContext {
     pub additional_cost_component_allowed: bool,
     /// Source block entity compound for `copy_components` (`source: block_entity`).
     pub block_entity: Option<xb_nbt.NbtCompound>,
+    /// Environment / location parameters used by the richer 26.4 loot conditions.
+    pub raining: bool = false,
+    pub thundering: bool = false,
+    pub day_time: i64 = 0,
+    pub biome: str = "",
+    pub dimension: str = "",
+    pub block_name: str = "",
+    pub block_tags: Vec<str> = [],
+    pub fluid_name: str = "",
+    pub fluid: str = "",
+    pub smokey: bool = false,
+    pub light: i32 = 0,
+    pub can_see_sky: bool = false,
+    pub position: Option<(f64, f64, f64)> = .None,
+    pub pos_x: f64 = 0.0,
+    pub pos_y: f64 = 0.0,
+    pub pos_z: f64 = 0.0,
+    pub has_pos: bool = false,
+    pub origin_x: f64 = 0.0,
+    pub origin_y: f64 = 0.0,
+    pub origin_z: f64 = 0.0,
+    /// Damage source / attacker parameters.
+    pub damage_tags: Vec<str> = [],
+    pub damage_is_direct: bool = false,
+    pub has_damage_source: bool = false,
+    pub attacker_type: str = "",
+    pub direct_attacker_type: str = "",
+    pub source_entity_type: str = "",
+    pub attacker_flags: Vec<(str, bool)> = [],
+    pub direct_attacker_flags: Vec<(str, bool)> = [],
+    pub source_entity_flags: Vec<(str, bool)> = [],
+    pub attacker_components: Vec<(str, str)> = [],
+    pub direct_attacker_components: Vec<(str, str)> = [],
+    pub source_entity_components: Vec<(str, str)> = [],
+    pub tool_enchantments: Vec<(str, i32)> = [],
+    pub enchantment_levels: Vec<(str, i32)> = [],
+    pub direct_attacker_enchantments: Vec<(str, i32)> = [],
+    pub attacker_enchantments: Vec<(str, i32)> = [],
+    pub tool_count: i32 = 1,
+    pub tool_tags: Vec<str> = [],
+    /// Generic entity-property fields for `this` (and attacker aliases).
+    pub this_type: str = "",
+    pub this_flags: Vec<(str, bool)> = [],
+    pub this_components: Vec<(str, str)> = [],
+    pub this_effects: Vec<(str, i32, i32, bool, bool)> = [],
+    pub this_equipment: Vec<(str, str)> = [],
+    pub direct_attacker_equipment: Vec<(str, str)> = [],
+    pub attacker_equipment: Vec<(str, str)> = [],
+    pub this_vehicle_type: str = "",
+    pub this_cube_size: i32 = 0,
+    pub this_sheared: bool = false,
+    pub this_open_water: bool = false,
+    pub open_water: bool = false,
+    pub this_is_baby: bool = false,
+    pub is_sneaking: bool = false,
+    pub is_sprinting: bool = false,
+    pub is_swimming: bool = false,
+    pub is_baby: bool = false,
+    pub is_on_ground: bool = false,
+    pub is_flying: bool = false,
+    pub is_fall_flying: bool = false,
+    pub is_in_water: bool = false,
+    pub this_has_raid: bool = false,
+    pub this_is_captain: bool = false,
+    pub lightning_blocks_set_on_fire: i32 = 0,
+    /// Enchantment active flag, entity scores and entity tags.
+    pub enchantment_active: bool = false,
+    pub has_enchantment_active: bool = false,
+    pub scores: Vec<(str, i64)> = [],
+    pub entity_tags: Vec<str> = [],
+    /// Optional -- currently used by callers that provide a known tool even with empty name.
+    pub has_tool: bool = false,
+    /// Named predicate JSON definitions (`id` -> condition JSON) for `minecraft:reference`.
+    pub predicates: Vec<(str, str)> = [],
+    /// Convenience aliases for entity-property contexts.
+    pub entity_type: str = "",
+    pub entity_flags: Vec<(str, bool)> = [],
+    pub effects: Vec<(str, i32, i32, bool, bool)> = [],
+    pub equipment: Vec<(str, str)> = [],
 }
 
 pub fn LootContext.default() -> LootContext {
@@ -256,6 +340,8 @@ pub struct LootTableRegistry {
     pub smelt_map: Map<str, str>,
     /// Shared enchantment registry (built once at server startup).
     pub enchantments: xb_menu.EnchantmentRegistry,
+    /// Loaded named predicate JSON documents (`id` -> raw condition JSON).
+    pub predicates: Map<str, str>,
 }
 
 pub fn LootTableRegistry.new() -> LootTableRegistry {
@@ -263,6 +349,7 @@ pub fn LootTableRegistry.new() -> LootTableRegistry {
         tables: Map.new(),
         smelt_map: Map.new(),
         enchantments: xb_menu.EnchantmentRegistry.new(),
+        predicates: Map.new(),
     }
 }
 
@@ -283,6 +370,14 @@ pub fn LootTableRegistry.get_view(reg: LootTableRegistry, table_id: str) -> Opti
 
 pub fn LootTableRegistry.len(reg: LootTableRegistry) -> u64 {
     reg.tables.len()
+}
+
+/// Borrows the registry's named predicate map without copying any entries.
+pub fn predicate_map_view(reg: LootTableRegistry) -> Option<view Map<str, str>> {
+    if reg.predicates.len() == 0u64 {
+        return .None
+    }
+    .Some(reg.predicates)
 }
 
 pub fn LootTableRegistry.smelt_result(reg: LootTableRegistry, item_name: str) -> Option<str> {

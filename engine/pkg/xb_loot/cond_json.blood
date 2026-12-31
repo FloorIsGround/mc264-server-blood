@@ -1,0 +1,1874 @@
+/// Rich JSON condition evaluation shared by the loot loader/evaluator and the oracle table parser.
+namespace xb_loot
+
+pub const RICH_COND_TAG: str = "xb_rich_condition_v1"
+
+@derive(Copy, Eq)
+pub enum CondOutcome { True, False, Unknown }
+
+pub fn cond_outcome_bool(o: CondOutcome) -> bool {
+    o is .True
+}
+
+priv fn cj_kind(c: std.json.Cursor) -> Option<std.json.Kind> {
+    try {
+        .Some(c.kind()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn cj_is_array(c: std.json.Cursor) -> bool {
+    cj_kind(c) is .Some(.Array)
+}
+
+priv fn cj_is_object(c: std.json.Cursor) -> bool {
+    cj_kind(c) is .Some(.Object)
+}
+
+priv fn cj_is_str(c: std.json.Cursor) -> bool {
+    cj_kind(c) is .Some(.Str)
+}
+
+priv fn cj_is_number(c: std.json.Cursor) -> bool {
+    cj_kind(c) is .Some(.Number)
+}
+
+priv fn cj_field(c: std.json.Cursor, key: str, pref: str) -> Option<std.json.Cursor> {
+    let cur = c
+    let matched_pref = false
+    let found = false
+    loop {
+        let .Some(f) = olp_next_field(mut cur) else { break }
+        if f.key_eq(key) {
+            found = true
+            matched_pref = false
+            break
+        }
+        if f.key_eq(pref) {
+            found = true
+            matched_pref = true
+            break
+        }
+    }
+    if !found { return .None }
+    if matched_pref {
+        let b = olp_field(c, pref)
+        if b is .Some(v2) { return .Some(v2) }
+        return .None
+    }
+    let a = olp_field(c, key)
+    if a is .Some(v) { return .Some(v) }
+    .None
+}
+
+priv fn cj_bool(c: std.json.Cursor, key: str, pref: str) -> Option<bool> {
+    match cj_field(c, key, pref) {
+        .Some(v) => olp_bool_val(v),
+        .None => .None,
+    }
+}
+
+priv fn cj_f64(c: std.json.Cursor, key: str, pref: str) -> Option<f64> {
+    match cj_field(c, key, pref) {
+        .Some(v) => olp_f64(v),
+        .None => .None,
+    }
+}
+
+priv fn cj_i64(c: std.json.Cursor, key: str, pref: str) -> Option<i64> {
+    match cj_field(c, key, pref) {
+        .Some(v) => match olp_i64(v) {
+            .Some(n) => .Some(n),
+            .None => match olp_f64(v) {
+                .Some(f) => .Some(f.to_i64()),
+                .None => .None,
+            },
+        },
+        .None => .None,
+    }
+}
+
+priv fn cj_str(c: std.json.Cursor, key: str, pref: str) -> Option<str> {
+    match cj_field(c, key, pref) {
+        .Some(v) => olp_str(v),
+        .None => .None,
+    }
+}
+
+priv fn cj_cursor_f64(c: std.json.Cursor) -> Option<f64> {
+    match olp_f64(c) {
+        .Some(f) => .Some(f),
+        .None => match olp_str(c) {
+            .Some(s) => try { .Some(std.num.parse_f64(s.trim())?) } catch { std.Malformed { .. } => .None },
+            .None => .None,
+        },
+    }
+}
+
+priv fn cj_cursor_i64(c: std.json.Cursor) -> Option<i64> {
+    match olp_i64(c) {
+        .Some(n) => .Some(n),
+        .None => match cj_cursor_f64(c) {
+            .Some(f) => .Some(f.to_i64()),
+            .None => .None,
+        },
+    }
+}
+
+priv fn cj_cursor_str(c: std.json.Cursor) -> Option<str> {
+    match olp_str(c) {
+        .Some(s) => .Some(s),
+        .None => match olp_bool_val(c) {
+            .Some(b) => .Some(if b { "true" } else { "false" }),
+            .None => match cj_cursor_i64(c) {
+                .Some(n) => .Some(std.text.show(n)),
+                .None => .None,
+            },
+        },
+    }
+}
+
+pub fn known_loot_condition_type(kind_in: str) -> bool {
+    let kind = normalize_id(kind_in)
+    match kind {
+        "minecraft:inverted" | "minecraft:any_of" | "minecraft:all_of"
+        | "minecraft:alternative" | "minecraft:survives_explosion"
+        | "minecraft:killed_by_player" | "minecraft:random_chance"
+        | "minecraft:random_chance_with_enchanted_bonus" | "minecraft:table_bonus"
+        | "minecraft:match_tool" | "minecraft:match_block"
+        | "minecraft:block_state_property" | "minecraft:entity_properties"
+        | "minecraft:damage_source_properties" | "minecraft:location_check"
+        | "minecraft:weather_check" | "minecraft:time_check"
+        | "minecraft:value_check" | "minecraft:int_value_check"
+        | "minecraft:float_value_check" | "minecraft:entity_scores"
+        | "minecraft:enchantment_active_check" | "minecraft:reference"
+        | "minecraft:environment_attribute_check" | "minecraft:always_true"
+        | "minecraft:always_false" => true,
+        _ => false,
+    }
+}
+
+pub fn eval_raw_condition_tri(kind: str, raw: str, ctx: LootContext, mut rng: xb_rng.RandomSource) -> CondOutcome {
+    eval_raw_condition_tri_env(kind, raw, ctx, mut rng, .None, [], 0u32)
+}
+
+priv fn eval_raw_condition_tri_env(
+    kind: str,
+    raw: str,
+    ctx: LootContext,
+    mut rng: xb_rng.RandomSource,
+    reg_preds: Option<view Map<str, str>>,
+    visited: Vec<str>,
+    depth: u32,
+) -> CondOutcome {
+    if depth > MAX_COND_DEPTH {
+        return .Unknown
+    }
+    if kind == "__ref_name__" {
+        return eval_reference_name(raw, ctx, mut rng, reg_preds, visited, depth)
+    }
+    let bytes = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(bytes.view_of())
+    if !olp_json_ok(c) {
+        return .Unknown
+    }
+    eval_condition_cursor(c, ctx, mut rng, reg_preds, visited, depth)
+}
+
+pub fn eval_raw_condition_bool(kind: str, raw: str, ctx: LootContext, mut rng: xb_rng.RandomSource) -> bool {
+    eval_raw_condition_tri(kind, raw, ctx, mut rng) is .True
+}
+
+priv fn cond_from_bool(b: bool) -> CondOutcome {
+    if b { .True } else { .False }
+}
+
+priv fn invert_outcome(o: CondOutcome) -> CondOutcome {
+    match o {
+        .True => .False,
+        .False => .True,
+        .Unknown => .Unknown,
+    }
+}
+
+priv fn eval_condition_cursor(
+    c: std.json.Cursor,
+    ctx: LootContext,
+    mut rng: xb_rng.RandomSource,
+    reg_preds: Option<view Map<str, str>>,
+    visited: Vec<str>,
+    depth: u32,
+) -> CondOutcome {
+    if depth > MAX_COND_DEPTH {
+        return .Unknown
+    }
+    if olp_str(c) is .Some(s) {
+        return eval_reference_name(s, ctx, mut rng, reg_preds, visited, depth)
+    }
+    if !olp_json_ok(c) {
+        return .Unknown
+    }
+    let kind = ""
+    let ctype_val = cj_field(c, "type", "minecraft:type")
+    let ccond_val = cj_field(c, "condition", "minecraft:condition")
+    if ctype_val is .Some(tv) {
+        if olp_str(tv) is .Some(s) {
+            kind = normalize_id(s)
+        } else {
+            // Arbitrary nested object `"type"` recursion is not a valid condition form.
+            return .Unknown
+        }
+    } else if ccond_val is .Some(cv) {
+        if olp_str(cv) is .Some(s) {
+            let ns = normalize_id(s)
+            if known_loot_condition_type(ns) {
+                kind = ns
+            } else {
+                return eval_reference_name(s, ctx, mut rng, reg_preds, visited, depth)
+            }
+        } else {
+            return .Unknown
+        }
+    }
+    if !known_loot_condition_type(kind) {
+        return .Unknown
+    }
+    eval_known_condition(kind, c, ctx, mut rng, reg_preds, visited, depth)
+}
+
+priv fn cursor_raw_str(el: std.json.Cursor) -> str {
+    try {
+        let rb = el.raw()?
+        let s = std.text.from_utf8_slice(rb)?
+        s.clone()
+    } catch {
+        std.json.Bad { .. } => "",
+        std.Malformed { .. } => "",
+    }
+}
+
+priv fn eval_raw_term_env(
+    raw: str,
+    ctx: LootContext,
+    mut rng: xb_rng.RandomSource,
+    reg_preds: Option<view Map<str, str>>,
+    visited: Vec<str>,
+    depth: u32,
+) -> CondOutcome {
+    if raw.is_empty() { return .Unknown }
+    let bytes = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(bytes.view_of())
+    eval_condition_cursor(c, ctx, mut rng, reg_preds, visited, depth)
+}
+
+priv fn cond_terms(c: std.json.Cursor) -> Vec<str> {
+    let raw_terms: Vec<str> = []
+    if cj_field(c, "terms", "minecraft:terms") is .Some(tv) {
+        if cj_is_array(tv) {
+            let cur = tv
+            loop {
+                let .Some(el) = olp_next_elem(mut cur) else { break }
+                raw_terms.push(cursor_raw_str(el))
+            }
+        } else {
+            raw_terms.push(cursor_raw_str(tv))
+        }
+    } else if cj_field(c, "term", "minecraft:term") is .Some(single) {
+        raw_terms.push(cursor_raw_str(single))
+    }
+    raw_terms
+}
+
+priv fn eval_known_condition(
+    kind: str,
+    c: std.json.Cursor,
+    ctx: LootContext,
+    mut rng: xb_rng.RandomSource,
+    reg_preds: Option<view Map<str, str>>,
+    visited: Vec<str>,
+    depth: u32,
+) -> CondOutcome {
+    if depth > MAX_COND_DEPTH {
+        return .Unknown
+    }
+    match kind {
+        "minecraft:always_true" => .True,
+        "minecraft:always_false" => .False,
+        "minecraft:inverted" => {
+            let terms = cond_terms(c)
+            if terms.len() == 0u64 { return .False }
+            let has_unknown = false
+            for i in 0..terms.len() {
+                let out = eval_raw_term_env(terms[i], ctx, mut rng, reg_preds, visited, depth + 1u32)
+                if out is .False { return .True }
+                if out is .Unknown { has_unknown = true }
+            }
+            if has_unknown { .Unknown } else { .False }
+        },
+        "minecraft:any_of" | "minecraft:alternative" => {
+            let terms = cond_terms(c)
+            let has_unknown = false
+            for i in 0..terms.len() {
+                let out = eval_raw_term_env(terms[i], ctx, mut rng, reg_preds, visited, depth + 1u32)
+                if out is .True { return .True }
+                if out is .Unknown { has_unknown = true }
+            }
+            if has_unknown { .Unknown } else { .False }
+        },
+        "minecraft:all_of" => {
+            let terms = cond_terms(c)
+            let has_unknown = false
+            for i in 0..terms.len() {
+                let out = eval_raw_term_env(terms[i], ctx, mut rng, reg_preds, visited, depth + 1u32)
+                if out is .False { return .False }
+                if out is .Unknown { has_unknown = true }
+            }
+            if has_unknown { .Unknown } else { .True }
+        },
+        "minecraft:survives_explosion" => {
+            if ctx.explosion_radius <= 0.0f32 {
+                .True
+            } else if rng.next_float() <= (1.0f32 / ctx.explosion_radius) {
+                .True
+            } else {
+                .False
+            }
+        },
+        "minecraft:killed_by_player" => cond_from_bool(ctx.killed_by_player),
+        "minecraft:random_chance" => {
+            let chance = 1.0f32
+            if cj_field(c, "chance", "minecraft:chance") is .Some(cv) {
+                chance = eval_number_f32(cv, ctx, mut rng)
+            }
+            cond_from_bool(rng.next_float() < chance)
+        },
+        "minecraft:random_chance_with_enchanted_bonus" => {
+            let unench = match cj_field(c, "unenchanted_chance", "minecraft:unenchanted_chance") {
+                .Some(v) => cj_cursor_f64(v) ?? 0.0,
+                .None => 0.0,
+            }.to_f32()
+            let ench_name = cj_str(c, "enchantment", "minecraft:enchantment") ?? "minecraft:looting"
+            let lvl = enchant_level(ctx, ench_name)
+            let chance = if lvl > 0i32 {
+                match cj_field(c, "enchanted_chance", "minecraft:enchanted_chance") {
+                    .Some(ev) => eval_level_based_value(ev, lvl, 0u32),
+                    .None => unench,
+                }
+            } else {
+                unench
+            }
+            cond_from_bool(rng.next_float() < chance)
+        },
+        "minecraft:table_bonus" => {
+            let chances: Vec<f32> = []
+            if cj_field(c, "chances", "minecraft:chances") is .Some(cv) {
+                if cj_is_array(cv) {
+                    let cur = cv
+                    loop {
+                        let .Some(el) = olp_next_elem(mut cur) else { break }
+                        chances.push((cj_cursor_f64(el) ?? 0.0).to_f32())
+                    }
+                }
+            }
+            if chances.len() == 0u64 {
+                return .False
+            }
+            let ench_name = cj_str(c, "enchantment", "minecraft:enchantment") ?? "minecraft:fortune"
+            let lvl = enchant_level(ctx, ench_name)
+            if lvl < 0i32 { lvl = 0i32 }
+            let idx = lvl.to_u64()
+            let max_idx = chances.len() - 1u64
+            let pick = if idx > max_idx { max_idx } else { idx }
+            cond_from_bool(rng.next_float() < chances[pick])
+        },
+        "minecraft:match_tool" => eval_match_tool_json(c, ctx, item_predicate_any()),
+        "minecraft:match_block" | "minecraft:block_state_property" => {
+            eval_match_block_json(c, ctx)
+        },
+        "minecraft:entity_properties" => {
+            let target = cj_str(c, "entity", "minecraft:entity") ?? "this"
+            if cj_field(c, "predicate", "minecraft:predicate") is .Some(pv) {
+                eval_entity_predicate_json(pv, target, ctx, rng)
+            } else {
+                .True
+            }
+        },
+        "minecraft:damage_source_properties" => {
+            if !has_damage_source_context(ctx) {
+                return .False
+            }
+            match cj_field(c, "predicate", "minecraft:predicate") {
+                .Some(pv) => eval_damage_source_predicate_json(pv, ctx),
+                .None => .True,
+            }
+        },
+        "minecraft:location_check" => {
+            let dx = (cj_i64(c, "offsetX", "minecraft:offsetX") ?? 0i64).to_i32()
+            let dy = (cj_i64(c, "offsetY", "minecraft:offsetY") ?? 0i64).to_i32()
+            let dz = (cj_i64(c, "offsetZ", "minecraft:offsetZ") ?? 0i64).to_i32()
+            if cj_field(c, "predicate", "minecraft:predicate") is .Some(pv) {
+                eval_location_predicate_json(pv, ctx, dx, dy, dz)
+            } else {
+                .True
+            }
+        },
+        "minecraft:weather_check" => {
+            let ok = true
+            if cj_bool(c, "raining", "minecraft:raining") is .Some(want) {
+                if ctx.raining != want { ok = false }
+            }
+            if cj_bool(c, "thundering", "minecraft:thundering") is .Some(want2) {
+                if ctx.thundering != want2 { ok = false }
+            }
+            cond_from_bool(ok)
+        },
+        "minecraft:time_check" => cond_from_bool(eval_time_check_json(c, ctx)),
+        "minecraft:value_check" | "minecraft:int_value_check" | "minecraft:float_value_check" => {
+            cond_from_bool(eval_value_check_json(c, ctx, mut rng))
+        },
+        "minecraft:entity_scores" => eval_entity_scores_json(c, ctx),
+        "minecraft:enchantment_active_check" => {
+            let active = cj_bool(c, "active", "minecraft:active") ?? false
+            cond_from_bool(ctx.enchantment_active == active)
+        },
+        "minecraft:reference" => {
+            let name = cj_str(c, "name", "minecraft:name") ?? ""
+            if name.is_empty() {
+                .Unknown
+            } else {
+                eval_reference_name(name, ctx, mut rng, reg_preds, visited, depth)
+            }
+        },
+        "minecraft:environment_attribute_check" => .Unknown,
+        _ => .Unknown,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Number providers, ranges and level-based values
+// ---------------------------------------------------------------------------
+
+pub fn eval_number_f32(c: std.json.Cursor, ctx: LootContext, mut rng: xb_rng.RandomSource) -> f32 {
+    if olp_f64(c) is .Some(v) {
+        return v.to_f32()
+    }
+    if olp_str(c) is .Some(s) {
+        let norm = normalize_id(s)
+        if norm.contains("luck") {
+            return ctx.luck
+        }
+        return try { std.num.parse_f64(s.trim())?.to_f32() } catch { std.Malformed { .. } => 0.0f32 }
+    }
+    let ty = cj_str(c, "type", "minecraft:type") ?? "minecraft:constant"
+    let nt = normalize_id(ty)
+    if nt == "minecraft:constant" {
+        if cj_field(c, "value", "minecraft:value") is .Some(v) {
+            return (cj_cursor_f64(v) ?? 0.0).to_f32()
+        }
+        return 0.0f32
+    }
+    if nt == "minecraft:uniform" {
+        let lo = match cj_field(c, "min", "minecraft:min") { .Some(v) => (cj_cursor_f64(v) ?? 0.0).to_f32(), .None => 0.0f32 }
+        let hi = match cj_field(c, "max", "minecraft:max") { .Some(v) => (cj_cursor_f64(v) ?? 0.0).to_f32(), .None => lo }
+        if hi <= lo { return lo }
+        return rng.next_float() * (hi - lo) + lo
+    }
+    if nt == "minecraft:binomial" {
+        let raw_n = cj_i64(c, "n", "minecraft:n") ?? 0i64
+        let steps = if raw_n <= 0i64 {
+            0i32
+        } else if raw_n > MAX_BINOMIAL_N.to_i64() {
+            MAX_BINOMIAL_N
+        } else {
+            raw_n.to_i32()
+        }
+        let p = match cj_field(c, "p", "minecraft:p") { .Some(v) => (cj_cursor_f64(v) ?? 0.0).to_f32(), .None => 0.0f32 }
+        let acc = 0i32
+        if steps > 0i32 {
+            for _ in 0..steps {
+                if rng.next_float() < p { acc += 1i32 }
+            }
+        }
+        return acc.to_f32()
+    }
+    if nt == "minecraft:score" {
+        let score_name = cj_str(c, "score", "minecraft:score") ?? cj_str(c, "objective", "minecraft:objective") ?? ""
+        for i in 0..ctx.scores.len() {
+            if ctx.scores[i].0 == score_name {
+                return ctx.scores[i].1.to_f32()
+            }
+        }
+        return 0.0f32
+    }
+    0.0f32
+}
+
+priv fn eval_level_based_value(c: std.json.Cursor, level: i32, depth: u32) -> f32 {
+    if depth > MAX_COND_DEPTH { return 0.0f32 }
+    if olp_f64(c) is .Some(v) {
+        return v.to_f32()
+    }
+    let ty = cj_str(c, "type", "minecraft:type") ?? "minecraft:constant"
+    let lt = normalize_id(ty)
+    if lt == "minecraft:constant" {
+        if cj_field(c, "value", "minecraft:value") is .Some(v) {
+            return (cj_cursor_f64(v) ?? 0.0).to_f32()
+        }
+        return 0.0f32
+    }
+    if lt == "minecraft:linear" {
+        let base = match cj_field(c, "base", "minecraft:base") { .Some(v) => (cj_cursor_f64(v) ?? 0.0).to_f32(), .None => 0.0f32 }
+        let per = match cj_field(c, "per_level_above_first", "minecraft:per_level_above_first") { .Some(v) => (cj_cursor_f64(v) ?? 0.0).to_f32(), .None => 0.0f32 }
+        let l = if level < 1i32 { 1i32 } else { level }
+        return base + per * (l - 1i32).to_f32()
+    }
+    if lt == "minecraft:lookup" {
+        let vals: Vec<f32> = []
+        if cj_field(c, "values", "minecraft:values") is .Some(vc) {
+            if cj_is_array(vc) {
+                let cur = vc
+                loop {
+                    let .Some(el) = olp_next_elem(mut cur) else { break }
+                    vals.push((cj_cursor_f64(el) ?? 0.0).to_f32())
+                }
+            }
+        }
+        if level > 0i32 && level.to_u64() <= vals.len() {
+            return vals[(level - 1i32).to_u64()]
+        }
+        if cj_field(c, "fallback", "minecraft:fallback") is .Some(fc) {
+            return eval_level_based_value(fc, level, depth + 1u32)
+        }
+        return 0.0f32
+    }
+    if lt == "minecraft:clamped" {
+        let val = match cj_field(c, "value", "minecraft:value") {
+            .Some(v) => eval_level_based_value(v, level, depth + 1u32),
+            .None => 0.0f32,
+        }
+        let lo = match cj_field(c, "min", "minecraft:min") { .Some(v) => (cj_cursor_f64(v) ?? -3.4028235e38).to_f32(), .None => -3.4028235e38f32 }
+        let hi = match cj_field(c, "max", "minecraft:max") { .Some(v) => (cj_cursor_f64(v) ?? 3.4028235e38).to_f32(), .None => 3.4028235e38f32 }
+        return clamp_f32(val, lo, hi)
+    }
+    if cj_field(c, "base", "minecraft:base") is .Some(bv) {
+        let base = (cj_cursor_f64(bv) ?? 0.0).to_f32()
+        let per = match cj_field(c, "per_level_above_first", "minecraft:per_level_above_first") { .Some(v) => (cj_cursor_f64(v) ?? 0.0).to_f32(), .None => 0.0f32 }
+        let l = if level < 1i32 { 1i32 } else { level }
+        return base + per * (l - 1i32).to_f32()
+    }
+    0.0f32
+}
+
+pub fn range_matches_i64(c: std.json.Cursor, v: i64) -> bool {
+    if olp_i64(c) is .Some(exact) {
+        return v == exact
+    }
+    if cj_is_number(c) {
+        if cj_cursor_f64(c) is .Some(f) {
+            return v.to_f64() == f
+        }
+    }
+    if cj_field(c, "min", "minecraft:min") is .Some(mn) {
+        if cj_cursor_i64(mn) is .Some(lo) {
+            if v < lo { return false }
+        }
+    }
+    if cj_field(c, "max", "minecraft:max") is .Some(mx) {
+        if cj_cursor_i64(mx) is .Some(hi) {
+            if v > hi { return false }
+        }
+    }
+    true
+}
+
+pub fn range_matches_f64(c: std.json.Cursor, v: f64) -> bool {
+    if olp_f64(c) is .Some(exact) {
+        return v == exact
+    }
+    if cj_field(c, "min", "minecraft:min") is .Some(mn) {
+        if cj_cursor_f64(mn) is .Some(lo) {
+            if v < lo { return false }
+        }
+    }
+    if cj_field(c, "max", "minecraft:max") is .Some(mx) {
+        if cj_cursor_f64(mx) is .Some(hi) {
+            if v > hi { return false }
+        }
+    }
+    true
+}
+
+priv fn eval_number_provider_cursor(c: std.json.Cursor, ctx: LootContext, mut rng: xb_rng.RandomSource) -> f64 {
+    let s = std.bytes.of_str("{}")
+    let zero = std.json.Cursor.new(s.view_of())
+    eval_number_f32(c, ctx, mut rng).to_f64()
+}
+
+// ---------------------------------------------------------------------------
+// Enchantment helpers
+// ---------------------------------------------------------------------------
+
+priv fn enchant_level(ctx: LootContext, name: str) -> i32 {
+    let n = normalize_id(name)
+    for i in 0..ctx.tool_enchantments.len() {
+        if normalize_id(ctx.tool_enchantments[i].0) == n {
+            return ctx.tool_enchantments[i].1
+        }
+    }
+    for i in 0..ctx.enchantment_levels.len() {
+        if normalize_id(ctx.enchantment_levels[i].0) == n {
+            return ctx.enchantment_levels[i].1
+        }
+    }
+    if n == "minecraft:fortune" && ctx.fortune_level > 0u8 {
+        return ctx.fortune_level.to_i32()
+    }
+    if n == "minecraft:looting" && ctx.looting_level > 0u8 {
+        return ctx.looting_level.to_i32()
+    }
+    if n == "minecraft:silk_touch" && ctx.silk_touch {
+        return 1i32
+    }
+    0i32
+}
+
+priv fn enchant_in_list(ctx: LootContext, target: str, ench: str, levels: std.json.Cursor) -> bool {
+    let want = normalize_id(ench)
+    let has_levels = olp_json_ok(levels)
+    for i in 0..ctx.tool_enchantments.len() {
+        let (en, lv) = ctx.tool_enchantments[i]
+        if normalize_id(en) == want {
+            if has_levels && !range_matches_i64(levels, lv.to_i64()) { continue }
+            return true
+        }
+    }
+    for i in 0..ctx.enchantment_levels.len() {
+        let (en, lv) = ctx.enchantment_levels[i]
+        if normalize_id(en) == want {
+            if has_levels && !range_matches_i64(levels, lv.to_i64()) { continue }
+            return true
+        }
+    }
+    if want == "minecraft:fortune" && ctx.fortune_level > 0u8 {
+        if !has_levels || range_matches_i64(levels, ctx.fortune_level.to_i64()) { return true }
+    }
+    if want == "minecraft:looting" && ctx.looting_level > 0u8 {
+        if !has_levels || range_matches_i64(levels, ctx.looting_level.to_i64()) { return true }
+    }
+    if want == "minecraft:silk_touch" && ctx.silk_touch {
+        if !has_levels || range_matches_i64(levels, 1i64) { return true }
+    }
+    false
+}
+
+priv fn enchant_tag_matches(
+    ctx: LootContext,
+    target: str,
+    tag_raw: str,
+    levels: std.json.Cursor,
+    has_levels: bool,
+) -> bool {
+    let tag = normalize_id(if tag_raw.starts_with("#") { tag_raw[1..tag_raw.len()].clone() } else { tag_raw.clone() })
+    if tag == "minecraft:smelts_loot" || tag == "minecraft:fire_aspect" {
+        let list = tool_enchant_list_for(ctx, target)
+        for i in 0..list.len() {
+            if normalize_id(list[i].0) == "minecraft:fire_aspect" {
+                if !has_levels || range_matches_i64(levels, list[i].1.to_i64()) { return true }
+            }
+        }
+        return false
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Item / tool predicates
+// ---------------------------------------------------------------------------
+
+priv struct ToolPredAny { has_any: bool }
+
+priv fn item_predicate_any() -> ToolPredAny {
+    ToolPredAny { has_any: false }
+}
+
+priv fn tool_tags_match(ctx: LootContext, tag_raw: str, tool: str) -> bool {
+    let tag_norm = normalize_id(if tag_raw.starts_with("#") { tag_raw[1..tag_raw.len()].clone() } else { tag_raw.clone() })
+    for i in 0..ctx.tool_tags.len() {
+        let t = ctx.tool_tags[i]
+        let nt = normalize_id(if t.starts_with("#") { t[1..t.len()].clone() } else { t.clone() })
+        if nt == tag_norm { return true }
+    }
+    match_tool_tag(tag_raw, tool)
+}
+
+priv fn tool_item_matches_list(ctx: LootContext, list_cursor: std.json.Cursor) -> bool {
+    let tool = ctx.tool_name
+    if cj_is_array(list_cursor) {
+        let cur = list_cursor
+        loop {
+            let .Some(el) = olp_next_elem(mut cur) else { break }
+            let .Some(entry) = olp_str(el) else { continue }
+            if entry.starts_with("#") {
+                if tool_tags_match(ctx, entry, tool) { return true }
+            } else if normalize_id(entry) == normalize_id(tool) {
+                return true
+            }
+        }
+        return false
+    }
+    let .Some(entry2) = olp_str(list_cursor) else { return true }
+    if entry2.starts_with("#") {
+        return tool_tags_match(ctx, entry2, tool)
+    }
+    normalize_id(entry2) == normalize_id(tool)
+}
+
+priv fn tool_enchant_entry_matches(e: std.json.Cursor, ctx: LootContext, target: str) -> bool {
+    let levels_opt = cj_field(e, "levels", "minecraft:levels")
+    let has_levels = levels_opt is .Some(_)
+    if cj_field(e, "enchantments", "minecraft:enchantments") is .Some(ec) {
+        let matched = false
+        if olp_str(ec) is .Some(s) {
+            if levels_opt is .Some(levels) {
+                matched = tool_has_enchant_with_level(ctx, target, s, levels, true)
+            } else {
+                let z = std.json.Cursor.new(std.bytes.of_str("null").view_of())
+                matched = tool_has_enchant_with_level(ctx, target, s, z, false)
+            }
+        } else if cj_is_array(ec) {
+            let cur = ec
+            loop {
+                let .Some(el) = olp_next_elem(mut cur) else { break }
+                let .Some(s) = olp_str(el) else { continue }
+                if levels_opt is .Some(levels) {
+                    if tool_has_enchant_with_level(ctx, target, s, levels, true) { matched = true }
+                } else {
+                    let z = std.json.Cursor.new(std.bytes.of_str("null").view_of())
+                    if tool_has_enchant_with_level(ctx, target, s, z, false) { matched = true }
+                }
+            }
+        }
+        return matched
+    }
+    // `enchantments` is optional: an entry with only `levels` matches any
+    // enchantment on the target whose level falls within the bounds.
+    let list = tool_enchant_list_for(ctx, target)
+    if levels_opt is .Some(levels) {
+        for i in 0..list.len() {
+            if range_matches_i64(levels, list[i].1.to_i64()) { return true }
+        }
+        return false
+    }
+    !list.is_empty()
+}
+
+priv fn tool_enchant_preds_match(ctx: LootContext, ep_cursor: std.json.Cursor, target: str) -> bool {
+    // ep_cursor is an array of {enchantments, levels} objects, or a single object.
+    // Every entry in the list must be satisfied (vanilla AND semantics).
+    if !olp_json_ok(ep_cursor) { return false }
+    if cj_is_array(ep_cursor) {
+        let cur = ep_cursor
+        loop {
+            let .Some(el) = olp_next_elem(mut cur) else { break }
+            if !tool_enchant_entry_matches(el, ctx, target) { return false }
+        }
+        return true
+    }
+    if cj_is_object(ep_cursor) {
+        return tool_enchant_entry_matches(ep_cursor, ctx, target)
+    }
+    false
+}
+
+priv fn tool_has_enchant_with_level(
+    ctx: LootContext,
+    target: str,
+    ench: str,
+    levels: std.json.Cursor,
+    has_levels: bool,
+) -> bool {
+    if ench.starts_with("#") {
+        return enchant_tag_matches(ctx, target, ench, levels, has_levels)
+    }
+    let want = normalize_id(ench)
+    let check_list = tool_enchant_list_for(ctx, target)
+    for i in 0..check_list.len() {
+        let (en, lv) = check_list[i]
+        if normalize_id(en) == want {
+            if has_levels && !range_matches_i64(levels, lv.to_i64()) { continue }
+            return true
+        }
+    }
+    let t = target_norm(target)
+    if t == "this" {
+        if want == "minecraft:silk_touch" && ctx.silk_touch {
+            if !has_levels || range_matches_i64(levels, 1i64) { return true }
+        }
+        if want == "minecraft:fortune" && ctx.fortune_level > 0u8 {
+            if !has_levels || range_matches_i64(levels, ctx.fortune_level.to_i64()) { return true }
+        }
+    }
+    if (t == "attacker" || t == "direct_attacker" || t == "attacking_player") && want == "minecraft:looting" && ctx.looting_level > 0u8 {
+        if !has_levels || range_matches_i64(levels, ctx.looting_level.to_i64()) { return true }
+    }
+    false
+}
+
+priv fn tool_enchant_list_for(ctx: LootContext, target: str) -> Vec<(str, i32)> {
+    let t = target_norm(target)
+    if t == "direct_attacker" || t == "direct_killer" {
+        return ctx.direct_attacker_enchantments.clone()
+    }
+    if t == "attacker" || t == "killer" || t == "attacking_player" {
+        return ctx.attacker_enchantments.clone()
+    }
+    if t == "source_entity" {
+        return []
+    }
+    if t == "this" {
+        if ctx.tool_enchantments.len() > 0u64 {
+            return ctx.tool_enchantments.clone()
+        }
+        return ctx.enchantment_levels.clone()
+    }
+    []
+}
+
+priv fn eval_item_predicate_cursor(
+    c: std.json.Cursor,
+    ctx: LootContext,
+    target: str,
+    has_item: bool,
+    item_name: str,
+) -> CondOutcome {
+    if !has_item {
+        return .False
+    }
+    let key_cur = c
+    loop {
+        let .Some(kf) = olp_next_field(mut key_cur) else { break }
+        let .Some(kk) = olp_key(kf) else { continue }
+        let nkk = normalize_id(kk)
+        if nkk != "minecraft:items" && nkk != "minecraft:item" && nkk != "minecraft:count"
+            && nkk != "minecraft:predicates" && nkk != "minecraft:enchantments"
+            && nkk != "minecraft:components" {
+            return .Unknown
+        }
+    }
+    let has_unknown = false
+    if cj_field(c, "items", "minecraft:items") is .Some(ic) {
+        let out: CondOutcome = if cj_is_array(ic) {
+            let cur = ic
+            let matched = false
+            let saw_unknown = false
+            loop {
+                let .Some(el) = olp_next_elem(mut cur) else { break }
+                let .Some(entry) = olp_str(el) else { continue }
+                if entry.starts_with("#") {
+                    match item_tag_matches(ctx, entry, item_name) {
+                        .True => { matched = true; break },
+                        .Unknown => { saw_unknown = true },
+                        .False => {},
+                    }
+                } else if normalize_id(entry) == normalize_id(item_name) {
+                    matched = true
+                    break
+                }
+            }
+            if matched { .True } else if saw_unknown { .Unknown } else { .False }
+        } else if olp_str(ic) is .Some(entry2) {
+            if entry2.starts_with("#") {
+                item_tag_matches(ctx, entry2, item_name)
+            } else {
+                cond_from_bool(normalize_id(entry2) == normalize_id(item_name))
+            }
+        } else {
+            .True
+        }
+        if out is .False { return .False }
+        if out is .Unknown { has_unknown = true }
+    } else if cj_field(c, "item", "minecraft:item") is .Some(ic2) {
+        if olp_str(ic2) is .Some(entry3) {
+            if entry3.starts_with("#") {
+                let out = item_tag_matches(ctx, entry3, item_name)
+                if out is .False { return .False }
+                if out is .Unknown { has_unknown = true }
+            } else if normalize_id(entry3) != normalize_id(item_name) {
+                return .False
+            }
+        }
+    }
+    if cj_field(c, "count", "minecraft:count") is .Some(cc) {
+        let cnt = if target_norm(target) == "this" { ctx.tool_count } else { 1i32 }
+        if !range_matches_i64(cc, cnt.to_i64()) { return .False }
+    }
+    if cj_field(c, "predicates", "minecraft:predicates") is .Some(pc) {
+        let out = eval_item_predicates_obj(pc, ctx, target)
+        if out is .False { return .False }
+        if out is .Unknown { has_unknown = true }
+    }
+    if cj_field(c, "enchantments", "minecraft:enchantments") is .Some(ec) {
+        if !tool_enchant_preds_match(ctx, ec, target) { return .False }
+    }
+    if cj_field(c, "components", "minecraft:components") is .Some(comp) {
+        let out = eval_item_components_obj(comp, ctx, target)
+        if out is .False { return .False }
+        if out is .Unknown { has_unknown = true }
+    }
+    if has_unknown { .Unknown } else { .True }
+}
+
+priv fn item_tag_matches(ctx: LootContext, tag_raw: str, item_name: str) -> CondOutcome {
+    let tag_norm = normalize_id(if tag_raw.starts_with("#") { tag_raw[1..tag_raw.len()].clone() } else { tag_raw.clone() })
+    for i in 0..ctx.block_tags.len() {
+        let t = ctx.block_tags[i]
+        let nt = normalize_id(if t.starts_with("#") { t[1..t.len()].clone() } else { t.clone() })
+        if nt == tag_norm { return .True }
+    }
+    for i in 0..ctx.tool_tags.len() {
+        let t = ctx.tool_tags[i]
+        let nt = normalize_id(if t.starts_with("#") { t[1..t.len()].clone() } else { t.clone() })
+        if nt == tag_norm { return .True }
+    }
+    match tag_norm {
+        "minecraft:cluster_max_harvestables" | "minecraft:pickaxes" => cond_from_bool(normalize_id(item_name).ends_with("_pickaxe")),
+        "minecraft:axes" => cond_from_bool(normalize_id(item_name).ends_with("_axe")),
+        "minecraft:shovels" => cond_from_bool(normalize_id(item_name).ends_with("_shovel")),
+        "minecraft:hoes" => cond_from_bool(normalize_id(item_name).ends_with("_hoe")),
+        "minecraft:swords" => cond_from_bool(normalize_id(item_name).ends_with("_sword")),
+        _ => .Unknown,
+    }
+}
+
+priv fn eval_item_predicates_obj(pc: std.json.Cursor, ctx: LootContext, target: str) -> CondOutcome {
+    let has_unknown = false
+    let cur = pc
+    loop {
+        let .Some(f) = olp_next_field(mut cur) else { break }
+        let .Some(k) = olp_key(f) else { continue }
+        let nk = normalize_id(k)
+        if nk == "minecraft:enchantments" || nk == "minecraft:stored_enchantments" || nk == "enchantments" {
+            if !tool_enchant_preds_match(ctx, f.value, target) { return .False }
+        } else if nk == "minecraft:components" {
+            let out = eval_item_components_obj(f.value, ctx, target)
+            if out is .False { return .False }
+            if out is .Unknown { has_unknown = true }
+        } else {
+            // Unknown item sub-predicate: cannot prove true or false.
+            has_unknown = true
+        }
+    }
+    if has_unknown { .Unknown } else { .True }
+}
+
+priv fn eval_item_components_obj(comp: std.json.Cursor, ctx: LootContext, target: str) -> CondOutcome {
+    let has_unknown = false
+    let cur = comp
+    loop {
+        let .Some(f) = olp_next_field(mut cur) else { break }
+        let .Some(k) = olp_key(f) else { continue }
+        let nk = normalize_id(k)
+        if nk == "minecraft:enchantments" {
+            if !tool_enchant_preds_match(ctx, f.value, target) { return .False }
+        } else if nk == "minecraft:damage" {
+            if !component_matches_value(ctx, target, nk, f.value) {
+                has_unknown = true
+            }
+        } else if nk == "minecraft:sheep/color" || nk == "minecraft:villager/variant" || nk == "minecraft:mooshroom/variant" {
+            if !component_matches_value(ctx, target, nk, f.value) { return .False }
+        } else {
+            if !component_matches_value(ctx, target, nk, f.value) { return .False }
+        }
+    }
+    if has_unknown { .Unknown } else { .True }
+}
+
+priv fn component_matches_value(ctx: LootContext, target: str, key: str, value_c: std.json.Cursor) -> bool {
+    let comps = components_for(ctx, target)
+    let nk = normalize_id(key)
+    let actual_opt = lookup_component(comps, nk)
+    let .Some(actual) = actual_opt else { return false }
+    if olp_str(value_c) is .Some(want) {
+        if normalize_id(actual) == normalize_id(want) { return true }
+        // literal component strings (e.g. color) may not be namespaced
+        return actual == want
+    }
+    if olp_bool_val(value_c) is .Some(b) {
+        let want = if b { "true" } else { "false" }
+        return actual == want
+    }
+    if cj_cursor_i64(value_c) is .Some(n) {
+        return actual == std.text.show(n)
+    }
+    if cj_is_array(value_c) {
+        let cur = value_c
+        loop {
+            let .Some(el) = olp_next_elem(mut cur) else { break }
+            if olp_str(el) is .Some(want2) {
+                if normalize_id(actual) == normalize_id(want2) || actual == want2 { return true }
+            }
+        }
+        return false
+    }
+    false
+}
+
+priv fn components_for(ctx: LootContext, target: str) -> Vec<(str, str)> {
+    let t = target_norm(target)
+    if t == "attacker" || t == "killer" || t == "attacking_player" {
+        return ctx.attacker_components.clone()
+    }
+    if t == "direct_attacker" || t == "direct_killer" {
+        return ctx.direct_attacker_components.clone()
+    }
+    if t == "source_entity" {
+        if ctx.source_entity_components.len() > 0u64 { return ctx.source_entity_components.clone() }
+        return ctx.attacker_components.clone()
+    }
+    if t == "this" {
+        return ctx.this_components.clone()
+    }
+    []
+}
+
+priv fn lookup_component(comps: Vec<(str, str)>, key: str) -> Option<str> {
+    let nk = normalize_id(key)
+    for i in 0..comps.len() {
+        let (k, v) = comps[i]
+        if normalize_id(k) == nk || k == key || normalize_id(k).ends_with(key) {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+priv fn eval_match_tool_json(c: std.json.Cursor, ctx: LootContext, _any: ToolPredAny) -> CondOutcome {
+    let has_tool = ctx.has_tool || !ctx.tool_name.is_empty() || ctx.silk_touch || ctx.tool_enchantments.len() > 0u64
+    if !has_tool {
+        return .False
+    }
+    if cj_field(c, "predicate", "minecraft:predicate") is .Some(pred) {
+        return eval_item_predicate_cursor(pred, ctx, "this", true, ctx.tool_name)
+    }
+    .True
+}
+
+// ---------------------------------------------------------------------------
+// Block predicates
+// ---------------------------------------------------------------------------
+
+pub fn block_tag_matches(ctx: LootContext, tag_raw: str, block_name: str) -> bool {
+    let tag_norm = normalize_id(if tag_raw.starts_with("#") { tag_raw[1..tag_raw.len()].clone() } else { tag_raw.clone() })
+    for i in 0..ctx.block_tags.len() {
+        let t = ctx.block_tags[i]
+        let nt = normalize_id(if t.starts_with("#") { t[1..t.len()].clone() } else { t.clone() })
+        if nt == tag_norm { return true }
+    }
+    false
+}
+
+priv fn block_name_matches(ctx: LootContext, blocks_c: std.json.Cursor, block_name: str) -> CondOutcome {
+    if cj_is_array(blocks_c) {
+        let cur = blocks_c
+        let saw_unknown = false
+        loop {
+            let .Some(el) = olp_next_elem(mut cur) else { break }
+            let .Some(entry) = olp_str(el) else { continue }
+            if entry.starts_with("#") {
+                if block_tag_matches(ctx, entry, block_name) { return .True }
+                saw_unknown = true
+            } else if normalize_id(entry) == normalize_id(block_name) {
+                return .True
+            }
+        }
+        return if saw_unknown { .Unknown } else { .False }
+    }
+    let .Some(entry2) = olp_str(blocks_c) else { return .True }
+    if entry2.starts_with("#") {
+        if block_tag_matches(ctx, entry2, block_name) { return .True }
+        return .Unknown
+    }
+    cond_from_bool(normalize_id(entry2) == normalize_id(block_name))
+}
+
+pub fn state_props_match(ctx: LootContext, props_c: std.json.Cursor, block_props: Vec<(str, str)>) -> bool {
+    let cur = props_c
+    loop {
+        let .Some(f) = olp_next_field(mut cur) else { break }
+        let .Some(k) = olp_key(f) else { continue }
+        let pname = k
+        let actual_opt = lookup_state_prop(block_props, pname)
+        let .Some(actual) = actual_opt else { return false }
+        let vc = f.value
+        if olp_str(vc) is .Some(want_s) {
+            if actual != want_s { return false }
+        } else if olp_bool_val(vc) is .Some(b) {
+            if actual != (if b { "true" } else { "false" }) { return false }
+        } else if olp_json_ok(vc) && cj_is_object(vc) {
+            // Ranged matcher {min,max}
+            if cj_field(vc, "min", "minecraft:min") is .Some(mn) {
+                let .Some(mn_s) = cj_cursor_str(mn) else { return false }
+                if compare_state_values(actual, mn_s) < 0 { return false }
+            }
+            if cj_field(vc, "max", "minecraft:max") is .Some(mx) {
+                let .Some(mx_s) = cj_cursor_str(mx) else { return false }
+                if compare_state_values(actual, mx_s) > 0 { return false }
+            }
+        } else if cj_cursor_i64(vc) is .Some(n) {
+            if actual != std.text.show(n) { return false }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn lookup_state_prop(props: Vec<(str, str)>, key: str) -> Option<str> {
+    let nk = normalize_id(key)
+    for i in 0..props.len() {
+        let (k, v) = props[i]
+        if k == key || normalize_id(k) == nk {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+priv fn compare_state_values(a: str, b: str) -> i32 {
+    let fa = try { std.num.parse_f64(a.trim())? } catch { std.Malformed { .. } => 0.0 }
+    let fb = try { std.num.parse_f64(b.trim())? } catch { std.Malformed { .. } => 0.0 }
+    let a_num = try { let _ = std.num.parse_f64(a.trim())?; true } catch { std.Malformed { .. } => false }
+    let b_num = try { let _ = std.num.parse_f64(b.trim())?; true } catch { std.Malformed { .. } => false }
+    if a_num && b_num {
+        if fa < fb { return -1i32 }
+        if fa > fb { return 1i32 }
+        return 0i32
+    }
+    if a < b { return -1i32 }
+    if a > b { return 1i32 }
+    0i32
+}
+
+priv fn block_pred_cursor_matches(ctx: LootContext, bp: std.json.Cursor, block_name: str, block_props: Vec<(str, str)>) -> CondOutcome {
+    let has_unknown = false
+    let bc_opt: Option<std.json.Cursor> = if cj_field(bp, "blocks", "minecraft:blocks") is .Some(v) { .Some(v) } else { cj_field(bp, "block", "minecraft:block") }
+    if bc_opt is .Some(bc2) {
+        let out = block_name_matches(ctx, bc2, block_name)
+        if out is .False { return .False }
+        if out is .Unknown { has_unknown = true }
+    }
+    let state_opt: Option<std.json.Cursor> = if cj_field(bp, "state", "minecraft:state") is .Some(sv) { Option.Some(sv) } else { cj_field(bp, "properties", "minecraft:properties") }
+    if state_opt is .Some(sc) {
+        if !state_props_match(ctx, sc, block_props) { return .False }
+    }
+    if has_unknown { .Unknown } else { .True }
+}
+
+priv fn eval_match_block_json(c: std.json.Cursor, ctx: LootContext) -> CondOutcome {
+    // Support both match_block {blocks,state} and block_state_property {block,properties}
+    let has_unknown = false
+    let block_name = ctx.block_name
+    let props = ctx.block_props.clone()
+    let combined = c
+    if cj_field(combined, "blocks", "minecraft:blocks") is .Some(bc) {
+        if block_name.is_empty() { return .False }
+        let out = block_name_matches(ctx, bc, block_name)
+        if out is .False { return .False }
+        if out is .Unknown { has_unknown = true }
+    } else if cj_field(combined, "block", "minecraft:block") is .Some(bc2) {
+        if block_name.is_empty() { return .False }
+        let out = block_name_matches(ctx, bc2, block_name)
+        if out is .False { return .False }
+        if out is .Unknown { has_unknown = true }
+    }
+    if cj_field(combined, "state", "minecraft:state") is .Some(sc) {
+        if !state_props_match(ctx, sc, props) { return .False }
+    }
+    if cj_field(combined, "properties", "minecraft:properties") is .Some(pc) {
+        if !state_props_match(ctx, pc, props) { return .False }
+    }
+    if cj_field(combined, "property", "minecraft:property") is .Some(pvc) {
+        if olp_str(pvc) is .Some(pn) {
+            if cj_field(combined, "value", "minecraft:value") is .Some(vv) {
+                let .Some(want) = cj_cursor_str(vv) else { return .False }
+                match lookup_state_prop(props, pn) {
+                    .Some(actual) => { if actual != want { return .False } },
+                    .None => return .False,
+                }
+            }
+        }
+    }
+    if has_unknown { .Unknown } else { .True }
+}
+
+// ---------------------------------------------------------------------------
+// Location predicates
+// ---------------------------------------------------------------------------
+
+priv fn ctx_position(ctx: LootContext) -> (f64, f64, f64) {
+    match ctx.position {
+        .Some(p) => p,
+        .None => (ctx.pos_x, ctx.pos_y, ctx.pos_z),
+    }
+}
+
+priv fn ctx_fluid_name(ctx: LootContext) -> str {
+    if !ctx.fluid_name.is_empty() { ctx.fluid_name.clone() } else { ctx.fluid.clone() }
+}
+
+priv fn eval_location_predicate_json(
+    p: std.json.Cursor,
+    ctx: LootContext,
+    dx: i32,
+    dy: i32,
+    dz: i32,
+) -> CondOutcome {
+    let (px, py, pz) = ctx_position(ctx)
+    let x = px + dx.to_f64()
+    let y = py + dy.to_f64()
+    let z = pz + dz.to_f64()
+    if cj_field(p, "position", "minecraft:position") is .Some(pos_c) {
+        if cj_field(pos_c, "x", "minecraft:x") is .Some(xb) {
+            if !range_matches_f64(xb, x) { return .False }
+        }
+        if cj_field(pos_c, "y", "minecraft:y") is .Some(yb) {
+            if !range_matches_f64(yb, y) { return .False }
+        }
+        if cj_field(pos_c, "z", "minecraft:z") is .Some(zb) {
+            if !range_matches_f64(zb, z) { return .False }
+        }
+    }
+    let has_unknown = false
+    if cj_field(p, "biomes", "minecraft:biomes") is .Some(bc) {
+        let out = biome_matches(ctx, bc, ctx.biome)
+        if out is .False { return .False }
+        if out is .Unknown { has_unknown = true }
+    }
+    if cj_field(p, "dimension", "minecraft:dimension") is .Some(dc) {
+        let .Some(want) = olp_str(dc) else { return .False }
+        if normalize_id(want) != normalize_id(ctx.dimension) { return .False }
+    }
+    if cj_field(p, "smokey", "minecraft:smokey") is .Some(sc) {
+        let .Some(want) = olp_bool_val(sc) else { return .False }
+        if ctx.smokey != want { return .False }
+    }
+    if cj_field(p, "light", "minecraft:light") is .Some(lc) {
+        if !range_matches_i64(lc, ctx.light.to_i64()) { return .False }
+    }
+    if cj_field(p, "can_see_sky", "minecraft:can_see_sky") is .Some(csc) {
+        let .Some(want) = olp_bool_val(csc) else { return .False }
+        if ctx.can_see_sky != want { return .False }
+    }
+    if cj_field(p, "block", "minecraft:block") is .Some(block_c) {
+        let out = block_pred_cursor_matches(ctx, block_c, ctx.block_name, ctx.block_props.clone())
+        if out is .False { return .False }
+        if out is .Unknown { has_unknown = true }
+    }
+    if cj_field(p, "fluid", "minecraft:fluid") is .Some(fc) {
+        let fluid_name = ctx_fluid_name(ctx)
+        if (cj_is_array(fc) || cj_is_str(fc)) {
+            let out = biome_matches_str_list(fc, fluid_name, "fluid")
+            if out is .False { return .False }
+            if out is .Unknown { has_unknown = true }
+        } else if olp_json_ok(fc) {
+            let fcur_opt: Option<std.json.Cursor> = if cj_field(fc, "fluids", "minecraft:fluids") is .Some(v) { .Some(v) } else { cj_field(fc, "fluid", "minecraft:fluid") }
+            if fcur_opt is .Some(fcur) {
+                let out = biome_matches_str_list(fcur, fluid_name, "fluid")
+                if out is .False { return .False }
+                if out is .Unknown { has_unknown = true }
+            }
+            let fstate_opt: Option<std.json.Cursor> = if cj_field(fc, "state", "minecraft:state") is .Some(v) { .Some(v) } else { cj_field(fc, "properties", "minecraft:properties") }
+            if fstate_opt is .Some(fstate) {
+                if !state_props_match(ctx, fstate, ctx.block_props.clone()) { return .False }
+            }
+        }
+    }
+    if cj_field(p, "structures", "minecraft:structures") is .Some(stc) {
+        let matched = false
+        let cur = stc
+        if cj_is_array(stc) {
+            loop {
+                let .Some(el) = olp_next_elem(mut cur) else { break }
+                if olp_str(el) is .Some(s) {
+                    for i in 0..ctx.entity_tags.len() {
+                        if normalize_id(ctx.entity_tags[i]) == normalize_id(s) { matched = true }
+                    }
+                }
+            }
+        } else if olp_str(stc) is .Some(s2) {
+            for i in 0..ctx.entity_tags.len() {
+                if normalize_id(ctx.entity_tags[i]) == normalize_id(s2) { matched = true }
+            }
+        }
+        if !matched { return .False }
+    }
+    if has_unknown { .Unknown } else { .True }
+}
+
+priv fn biome_matches(ctx: LootContext, bc: std.json.Cursor, actual: str) -> CondOutcome {
+    let _ = ctx
+    return biome_matches_str_list(bc, actual, "worldgen/biome")
+}
+
+priv fn biome_matches_str_list(bc: std.json.Cursor, actual: str, _reg: str) -> CondOutcome {
+    if olp_str(bc) is .Some(s) {
+        if s.starts_with("#") { return .Unknown }
+        if actual.is_empty() { return .False }
+        return cond_from_bool(normalize_id(s) == normalize_id(actual))
+    }
+    if cj_is_array(bc) {
+        let cur = bc
+        let has_tag = false
+        loop {
+            let .Some(el) = olp_next_elem(mut cur) else { break }
+            if olp_str(el) is .Some(s2) {
+                if s2.starts_with("#") {
+                    has_tag = true
+                } else if !actual.is_empty() && normalize_id(s2) == normalize_id(actual) {
+                    return .True
+                }
+            }
+        }
+        if has_tag { return .Unknown }
+        return .False
+    }
+    .True
+}
+
+// ---------------------------------------------------------------------------
+// Distance predicate
+// ---------------------------------------------------------------------------
+
+priv fn bounds_f64_matches(c: std.json.Cursor, v: f64) -> bool {
+    return range_matches_f64(c, v)
+}
+
+priv fn bounds_f64_sqr_matches(c: std.json.Cursor, sq: f64) -> bool {
+    if olp_f64(c) is .Some(v) { return sq == v * v }
+    if cj_field(c, "min", "minecraft:min") is .Some(mn) {
+        if cj_cursor_f64(mn) is .Some(lo) {
+            if sq < lo * lo { return false }
+        }
+    }
+    if cj_field(c, "max", "minecraft:max") is .Some(mx) {
+        if cj_cursor_f64(mx) is .Some(hi) {
+            if sq > hi * hi { return false }
+        }
+    }
+    true
+}
+
+pub fn eval_distance_predicate_json(p: std.json.Cursor, x0: f64, y0: f64, z0: f64, x1: f64, y1: f64, z1: f64) -> bool {
+    let xd = (x0 - x1).to_f32()
+    let yd = (y0 - y1).to_f32()
+    let zd = (z0 - z1).to_f32()
+    if cj_field(p, "x", "minecraft:x") is .Some(xb) {
+        if !bounds_f64_matches(xb, xd.abs().to_f64()) { return false }
+    }
+    if cj_field(p, "y", "minecraft:y") is .Some(yb) {
+        if !bounds_f64_matches(yb, yd.abs().to_f64()) { return false }
+    }
+    if cj_field(p, "z", "minecraft:z") is .Some(zb) {
+        if !bounds_f64_matches(zb, zd.abs().to_f64()) { return false }
+    }
+    if cj_field(p, "horizontal", "minecraft:horizontal") is .Some(hb) {
+        let horiz_sq = (xd * xd + zd * zd).to_f64()
+        if !bounds_f64_sqr_matches(hb, horiz_sq) { return false }
+    }
+    if cj_field(p, "absolute", "minecraft:absolute") is .Some(ab) {
+        let abs_sq = (xd * xd + yd * yd + zd * zd).to_f64()
+        if !bounds_f64_sqr_matches(ab, abs_sq) { return false }
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Entity predicate
+// ---------------------------------------------------------------------------
+
+priv fn target_norm(target: str) -> str {
+    let t = target.trim()
+    if t.starts_with("minecraft:") { t[10..t.len()].clone() } else { t.clone() }
+}
+
+priv fn target_type(ctx: LootContext, target: str) -> str {
+    let t = target_norm(target)
+    if t == "this" {
+        if !ctx.this_type.is_empty() { return ctx.this_type.clone() }
+        if !ctx.entity_type.is_empty() { return ctx.entity_type.clone() }
+        return ""
+    }
+    if t == "attacker" || t == "killer" || t == "attacking_player" {
+        return ctx.attacker_type.clone()
+    }
+    if t == "direct_attacker" || t == "direct_killer" {
+        if !ctx.direct_attacker_type.is_empty() { return ctx.direct_attacker_type.clone() }
+        return ctx.attacker_type.clone()
+    }
+    if t == "source_entity" {
+        if !ctx.source_entity_type.is_empty() { return ctx.source_entity_type.clone() }
+        return ctx.attacker_type.clone()
+    }
+    ""
+}
+
+priv fn target_has_type(ctx: LootContext, target: str) -> bool {
+    if !target_type(ctx, target).is_empty() { return true }
+    if target_norm(target) == "this" && ctx.this_flags.len() > 0u64 { return true }
+    false
+}
+
+priv fn target_flags(ctx: LootContext, target: str) -> Vec<(str, bool)> {
+    let t = target_norm(target)
+    if t == "attacker" || t == "killer" || t == "attacking_player" { return ctx.attacker_flags.clone() }
+    if t == "direct_attacker" || t == "direct_killer" { return ctx.direct_attacker_flags.clone() }
+    if t == "source_entity" { return ctx.source_entity_flags.clone() }
+    let out: Vec<(str, bool)> = []
+    for i in 0..ctx.this_flags.len() { out.push((ctx.this_flags[i].0.clone(), ctx.this_flags[i].1)) }
+    for i in 0..ctx.entity_flags.len() { out.push((ctx.entity_flags[i].0.clone(), ctx.entity_flags[i].1)) }
+    out
+}
+
+priv fn flag_value_in(flags: Vec<(str, bool)>, name: str) -> Option<bool> {
+    for i in 0..flags.len() {
+        if flags[i].0 == name || normalize_id(flags[i].0) == normalize_id(name) {
+            return .Some(flags[i].1)
+        }
+    }
+    .None
+}
+
+priv fn ctx_flag_fallback(ctx: LootContext, target: str, name: str) -> bool {
+    if target_norm(target) != "this" { return false }
+    match name {
+        "is_on_fire" => ctx.on_fire,
+        "is_sneaking" | "is_crouching" => ctx.is_sneaking,
+        "is_sprinting" => ctx.is_sprinting,
+        "is_swimming" => ctx.is_swimming,
+        "is_baby" => ctx.is_baby || ctx.this_is_baby,
+        "is_on_ground" => ctx.is_on_ground,
+        "is_flying" => ctx.is_flying,
+        "is_fall_flying" => ctx.is_fall_flying,
+        "is_in_water" => ctx.is_in_water,
+        _ => false,
+    }
+}
+
+priv fn target_flag(ctx: LootContext, target: str, name: str) -> bool {
+    let norm_name = if name.starts_with("minecraft:") { name[10..name.len()].clone() } else { name.clone() }
+    let flags = target_flags(ctx, target)
+    if flag_value_in(flags, norm_name) is .Some(v) { return v }
+    ctx_flag_fallback(ctx, target, norm_name)
+}
+
+priv fn target_equipment(ctx: LootContext, target: str, slot: str) -> Option<str> {
+    let t = target_norm(target)
+    let eq = if t == "direct_attacker" || t == "direct_killer" {
+        ctx.direct_attacker_equipment.clone()
+    } else if t == "attacker" || t == "killer" || t == "attacking_player" {
+        ctx.attacker_equipment.clone()
+    } else if t == "this" {
+        if ctx.this_equipment.len() > 0u64 {
+            ctx.this_equipment.clone()
+        } else {
+            ctx.equipment.clone()
+        }
+    } else {
+        return .None
+    }
+    for i in 0..eq.len() {
+        if eq[i].0 == slot { return .Some(eq[i].1.clone()) }
+    }
+    if slot == "mainhand" && t == "this" && !ctx.tool_name.is_empty() {
+        return .Some(ctx.tool_name.clone())
+    }
+    .None
+}
+
+priv fn target_effects(ctx: LootContext, target: str) -> Vec<(str, i32, i32, bool, bool)> {
+    if target_norm(target) == "this" {
+        if ctx.this_effects.len() > 0u64 { return ctx.this_effects.clone() }
+        return ctx.effects.clone()
+    }
+    []
+}
+
+priv fn entity_tag_matches_tri(tag_raw: str, entity_type: str) -> CondOutcome {
+    let tag = normalize_id(if tag_raw.starts_with("#") { tag_raw[1..tag_raw.len()].clone() } else { tag_raw.clone() })
+    let ty = normalize_id(entity_type)
+    if ty.is_empty() { return .False }
+    match tag {
+        "minecraft:skeletons" => cond_from_bool(ty == "minecraft:skeleton" || ty == "minecraft:stray" || ty == "minecraft:wither_skeleton" || ty == "minecraft:bogged" || ty == "minecraft:parched"),
+        "minecraft:zombies" => cond_from_bool(ty == "minecraft:zombie" || ty == "minecraft:husk" || ty == "minecraft:drowned" || ty == "minecraft:zombie_villager" || ty == "minecraft:zombified_piglin"),
+        "minecraft:raiders" => cond_from_bool(ty == "minecraft:pillager" || ty == "minecraft:vindicator" || ty == "minecraft:evoker" || ty == "minecraft:ravager" || ty == "minecraft:witch" || ty == "minecraft:illusioner"),
+        _ => .Unknown,
+    }
+}
+
+priv fn entity_type_matches(ctx: LootContext, tc: std.json.Cursor, target: str) -> CondOutcome {
+    let actual = target_type(ctx, target)
+    if actual.is_empty() { return .False }
+    if olp_str(tc) is .Some(s) {
+        if s.starts_with("#") {
+            for i in 0..ctx.entity_tags.len() {
+                if normalize_id(ctx.entity_tags[i]) == normalize_id(s) { return .True }
+            }
+            return entity_tag_matches_tri(s, actual)
+        }
+        return cond_from_bool(normalize_id(s) == normalize_id(actual))
+    }
+    if cj_is_array(tc) {
+        let cur = tc
+        let saw_unknown = false
+        loop {
+            let .Some(el) = olp_next_elem(mut cur) else { break }
+            if olp_str(el) is .Some(s2) {
+                if s2.starts_with("#") {
+                    let matched_ctx = false
+                    for i in 0..ctx.entity_tags.len() {
+                        if normalize_id(ctx.entity_tags[i]) == normalize_id(s2) { matched_ctx = true; break }
+                    }
+                    if matched_ctx { return .True }
+                    match entity_tag_matches_tri(s2, actual) {
+                        .True => return .True,
+                        .Unknown => { saw_unknown = true },
+                        .False => {},
+                    }
+                } else if normalize_id(s2) == normalize_id(actual) {
+                    return .True
+                }
+            }
+        }
+        return if saw_unknown { .Unknown } else { .False }
+    }
+    .True
+}
+
+priv fn eval_entity_predicate_json(
+    p: std.json.Cursor,
+    target: str,
+    ctx: LootContext,
+    rng: xb_rng.RandomSource,
+) -> CondOutcome {
+    let _ = rng
+    let has_unknown = false
+    let t = target_norm(target)
+    let cur = p
+    loop {
+        let .Some(f) = olp_next_field(mut cur) else { break }
+        let .Some(k) = olp_key(f) else { continue }
+        let nk = normalize_id(k)
+        let vc = f.value
+        if nk == "minecraft:entity_type" || nk == "minecraft:type" {
+            let out = entity_type_matches(ctx, vc, target)
+            if out is .False { return .False }
+            if out is .Unknown { has_unknown = true }
+        } else if nk == "minecraft:flags" {
+            let fcur = vc
+            loop {
+                let .Some(ff) = olp_next_field(mut fcur) else { break }
+                let .Some(fk) = olp_key(ff) else { continue }
+                let .Some(want) = olp_bool_val(ff.value) else { continue }
+                if target_flag(ctx, target, fk) != want { return .False }
+            }
+        } else if nk == "minecraft:components" || nk == "minecraft:predicates" {
+            if !eval_entity_components_json(vc, target, ctx) { return .False }
+        } else if nk == "minecraft:location" {
+            let out = eval_location_predicate_json(vc, ctx, 0i32, 0i32, 0i32)
+            if out is .False { return .False }
+            if out is .Unknown { has_unknown = true }
+        } else if nk == "minecraft:distance" {
+            let (tx, ty, tz) = ctx_position(ctx)
+            if !eval_distance_predicate_json(vc, ctx.origin_x, ctx.origin_y, ctx.origin_z, tx, ty, tz) { return .False }
+        } else if nk == "minecraft:effects" {
+            if !eval_entity_effects_json(vc, target, ctx) { return .False }
+        } else if nk == "minecraft:equipment" {
+            let out = eval_entity_equipment_json(vc, target, ctx)
+            if out is .False { return .False }
+            if out is .Unknown { has_unknown = true }
+        } else if nk == "minecraft:vehicle" {
+            if ctx.this_vehicle_type.is_empty() { return .False }
+            let vcur = vc
+            loop {
+                let .Some(vf) = olp_next_field(mut vcur) else { break }
+                let .Some(vk) = olp_key(vf) else { continue }
+                let nvk = normalize_id(vk)
+                if nvk == "minecraft:entity_type" || nvk == "minecraft:type" {
+                    if olp_str(vf.value) is .Some(vs) {
+                        if vs.starts_with("#") {
+                            let out = entity_tag_matches_tri(vs, ctx.this_vehicle_type)
+                            if out is .False { return .False }
+                            if out is .Unknown { has_unknown = true }
+                        } else if normalize_id(vs) != normalize_id(ctx.this_vehicle_type) { return .False }
+                    } else {
+                        has_unknown = true
+                    }
+                } else {
+                    has_unknown = true
+                }
+            }
+        } else if nk == "minecraft:type_specific/sheep" {
+            if t != "this" { return .False }
+            if cj_bool(vc, "sheared", "minecraft:sheared") is .Some(want) {
+                if ctx.this_sheared != want { return .False }
+            }
+        } else if nk == "minecraft:type_specific/cube_mob" {
+            if t != "this" { return .False }
+            if cj_field(vc, "size", "minecraft:size") is .Some(sz) {
+                if !range_matches_i64(sz, ctx.this_cube_size.to_i64()) { return .False }
+            }
+        } else if nk == "minecraft:type_specific/fishing_hook" {
+            if t != "this" { return .False }
+            if cj_bool(vc, "in_open_water", "minecraft:in_open_water") is .Some(want) {
+                let actual = ctx.this_open_water || ctx.open_water
+                if actual != want { return .False }
+            }
+        } else if nk == "minecraft:type_specific/raider" {
+            if t != "this" { return .False }
+            if cj_bool(vc, "has_raid", "minecraft:has_raid") is .Some(want) {
+                if ctx.this_has_raid != want { return .False }
+            }
+            if cj_bool(vc, "is_captain", "minecraft:is_captain") is .Some(want) {
+                if ctx.this_is_captain != want { return .False }
+            }
+        } else if nk == "minecraft:type_specific/lightning" {
+            if cj_field(vc, "blocks_set_on_fire", "minecraft:blocks_set_on_fire") is .Some(bf) {
+                if !range_matches_i64(bf, ctx.lightning_blocks_set_on_fire.to_i64()) { return .False }
+            }
+        } else if nk == "minecraft:type_specific/player" {
+            // Player sub-predicates (looking_at etc.) are not modelled yet.
+            return .Unknown
+        } else {
+            return .Unknown
+        }
+    }
+    if has_unknown { .Unknown } else { .True }
+}
+
+priv fn eval_entity_components_json(vc: std.json.Cursor, target: str, ctx: LootContext) -> bool {
+    let cur = vc
+    loop {
+        let .Some(f) = olp_next_field(mut cur) else { break }
+        let .Some(k) = olp_key(f) else { continue }
+        if !component_matches_value(ctx, target, k, f.value) { return false }
+    }
+    true
+}
+
+priv fn eval_entity_effects_json(vc: std.json.Cursor, target: str, ctx: LootContext) -> bool {
+    let effects = target_effects(ctx, target)
+    let cur = vc
+    loop {
+        let .Some(f) = olp_next_field(mut cur) else { break }
+        let .Some(k) = olp_key(f) else { continue }
+        let want_id = normalize_id(k)
+        let found = false
+        for i in 0..effects.len() {
+            let (eid, amp, dur, ambient, visible) = effects[i]
+            if normalize_id(eid) != want_id { continue }
+            let ok = true
+            if cj_field(f.value, "amplifier", "minecraft:amplifier") is .Some(ac) {
+                if !range_matches_i64(ac, amp.to_i64()) { ok = false }
+            }
+            if cj_field(f.value, "duration", "minecraft:duration") is .Some(dc) {
+                if !range_matches_i64(dc, dur.to_i64()) { ok = false }
+            }
+            if cj_bool(f.value, "ambient", "minecraft:ambient") is .Some(want) {
+                if ambient != want { ok = false }
+            }
+            if cj_bool(f.value, "visible", "minecraft:visible") is .Some(want) {
+                if visible != want { ok = false }
+            }
+            if ok { found = true; break }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn eval_entity_equipment_json(vc: std.json.Cursor, target: str, ctx: LootContext) -> CondOutcome {
+    let has_unknown = false
+    let cur = vc
+    loop {
+        let .Some(f) = olp_next_field(mut cur) else { break }
+        let .Some(slot) = olp_key(f) else { continue }
+        let item_opt = target_equipment(ctx, target, slot)
+        let .Some(item_name) = item_opt else { return .False }
+        let out = eval_item_predicate_cursor(f.value, ctx, target, true, item_name)
+        if out is .False { return .False }
+        if out is .Unknown { has_unknown = true }
+    }
+    if has_unknown { .Unknown } else { .True }
+}
+
+// ---------------------------------------------------------------------------
+// Damage source predicate
+// ---------------------------------------------------------------------------
+
+priv fn damage_tag_present(ctx: LootContext, tag_raw: str) -> bool {
+    let want = normalize_id(if tag_raw.starts_with("#") { tag_raw[1..tag_raw.len()].clone() } else { tag_raw.clone() })
+    for i in 0..ctx.damage_tags.len() {
+        let t = ctx.damage_tags[i]
+        let nt = normalize_id(if t.starts_with("#") { t[1..t.len()].clone() } else { t.clone() })
+        if nt == want || t == tag_raw { return true }
+    }
+    false
+}
+
+priv fn has_damage_source_context(ctx: LootContext) -> bool {
+    ctx.has_damage_source
+        || ctx.damage_tags.len() > 0u64
+        || !ctx.attacker_type.is_empty()
+        || !ctx.direct_attacker_type.is_empty()
+}
+
+priv fn eval_damage_source_predicate_json(p: std.json.Cursor, ctx: LootContext) -> CondOutcome {
+    if !has_damage_source_context(ctx) {
+        return .False
+    }
+    let has_unknown = false
+    if cj_field(p, "tags", "minecraft:tags") is .Some(tc) {
+        if cj_is_array(tc) {
+            let cur = tc
+            loop {
+                let .Some(el) = olp_next_elem(mut cur) else { break }
+                let id_s = cj_str(el, "id", "minecraft:id") ?? ""
+                let expected = cj_bool(el, "expected", "minecraft:expected") ?? true
+                let present = damage_tag_present(ctx, id_s)
+                if present != expected { return .False }
+            }
+        }
+    }
+    if cj_field(p, "is_direct", "minecraft:is_direct") is .Some(dc) {
+        if olp_bool_val(dc) is .Some(want) {
+            if ctx.damage_is_direct != want { return .False }
+        }
+    }
+    if cj_field(p, "direct_entity", "minecraft:direct_entity") is .Some(ec) {
+        let out = eval_entity_predicate_json(ec, "direct_attacker", ctx, xb_rng.RandomSource.legacy(0i64))
+        if out is .False { return .False }
+        if out is .Unknown { has_unknown = true }
+    }
+    if cj_field(p, "source_entity", "minecraft:source_entity") is .Some(ec2) {
+        let out = eval_entity_predicate_json(ec2, "source_entity", ctx, xb_rng.RandomSource.legacy(0i64))
+        if out is .False { return .False }
+        if out is .Unknown { has_unknown = true }
+    }
+    if has_unknown { .Unknown } else { .True }
+}
+
+// ---------------------------------------------------------------------------
+// Time / value / score conditions
+// ---------------------------------------------------------------------------
+
+priv fn eval_time_check_json(c: std.json.Cursor, ctx: LootContext) -> bool {
+    let time = ctx.day_time
+    let mut_time = time
+    if cj_field(c, "period", "minecraft:period") is .Some(pc) {
+        if cj_cursor_i64(pc) is .Some(period) {
+            if period != 0i64 {
+                mut_time = time % period
+            }
+        }
+    }
+    if cj_field(c, "value", "minecraft:value") is .Some(vc) {
+        return range_matches_i64(vc, mut_time)
+    }
+    if cj_field(c, "min", "minecraft:min") is .Some(_) || cj_field(c, "max", "minecraft:max") is .Some(_) {
+        return range_matches_i64(c, mut_time)
+    }
+    true
+}
+
+priv fn eval_value_check_json(c: std.json.Cursor, ctx: LootContext, mut rng: xb_rng.RandomSource) -> bool {
+    let value = match cj_field(c, "value", "minecraft:value") {
+        .Some(vc) => eval_number_f32(vc, ctx, mut rng).to_f64(),
+        .None => 0.0,
+    }
+    if cj_field(c, "range", "minecraft:range") is .Some(rc) {
+        return range_matches_f64(rc, value)
+    }
+    true
+}
+
+priv fn eval_entity_scores_json(c: std.json.Cursor, ctx: LootContext) -> CondOutcome {
+    let target = cj_str(c, "entity", "minecraft:entity") ?? "this"
+    if target_norm(target) != "this" {
+        // Only `this` scores are represented in LootContext; querying another
+        // target must not silently reuse this entity's scores.
+        return .Unknown
+    }
+    if cj_field(c, "scores", "minecraft:scores") is .Some(sc) {
+        let cur = sc
+        loop {
+            let .Some(f) = olp_next_field(mut cur) else { break }
+            let .Some(name) = olp_key(f) else { continue }
+            let found = false
+            let val = 0i64
+            for i in 0..ctx.scores.len() {
+                if ctx.scores[i].0 == name || normalize_id(ctx.scores[i].0) == normalize_id(name) {
+                    found = true
+                    val = ctx.scores[i].1
+                    break
+                }
+            }
+            if !found { return .False }
+            if !range_matches_i64(f.value, val) { return .False }
+        }
+    }
+    .True
+}
+
+// ---------------------------------------------------------------------------
+// Named predicate references
+// ---------------------------------------------------------------------------
+
+priv fn eval_reference_name(
+    name: str,
+    ctx: LootContext,
+    mut rng: xb_rng.RandomSource,
+    reg_preds: Option<view Map<str, str>>,
+    visited: Vec<str>,
+    depth: u32,
+) -> CondOutcome {
+    if depth > MAX_COND_DEPTH {
+        return .Unknown
+    }
+    let norm = normalize_id(name)
+    if norm == "minecraft:tool/can_silk_touch" {
+        if ctx.silk_touch { return .True }
+        let lv = enchant_level(ctx, "minecraft:silk_touch")
+        return cond_from_bool(lv > 0i32)
+    }
+    if norm == "minecraft:tool/can_shear" {
+        return cond_from_bool(normalize_id(ctx.tool_name) == "minecraft:shears")
+    }
+    if norm == "minecraft:block/fast_cooking" {
+        let b = normalize_id(ctx.block_name)
+        return cond_from_bool(b == "minecraft:smoker" || b == "minecraft:blast_furnace")
+    }
+    for i in 0..visited.len() {
+        if normalize_id(visited[i]) == norm {
+            return .Unknown
+        }
+    }
+    let next_visited: Vec<str> = []
+    for i in 0..visited.len() {
+        next_visited.push(visited[i].clone())
+    }
+    next_visited.push(norm.clone())
+    for i in 0..ctx.predicates.len() {
+        if normalize_id(ctx.predicates[i].0) == norm {
+            let raw = ctx.predicates[i].1.clone()
+            return eval_raw_condition_tri_env("", raw, ctx, mut rng, reg_preds, next_visited, depth + 1u32)
+        }
+    }
+    if reg_preds is .Some(pmap) {
+        if pmap.get_view(norm) is .Some(v) {
+            let raw = v.clone()
+            return eval_raw_condition_tri_env("", raw, ctx, mut rng, reg_preds, next_visited, depth + 1u32)
+        }
+    }
+    .Unknown
+}

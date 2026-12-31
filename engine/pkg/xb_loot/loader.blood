@@ -88,63 +88,6 @@ priv fn read_num_pair(mut p: std.json.Pull) -> (f32, f32) fails { std.json.Bad }
     }
 }
 
-priv fn parse_cond_str(s: str) -> LootCondition {
-    let norm = normalize_id(s)
-    if norm == "minecraft:tool/can_silk_touch" {
-        return .MatchTool { item_name: .None, silk_touch: true }
-    }
-    if norm == "minecraft:tool/can_shear" {
-        return .ShearTool
-    }
-    .Unsupported
-}
-
-priv fn parse_entity_predicate_has_fire(mut p: std.json.Pull) -> (bool, bool, bool) fails { std.json.Bad } {
-    // Returns (saw_on_fire_true, has_other_constraint, is_empty_object)
-    let k = p.peek_kind()?
-    if !(k is .Object) {
-        p.skip_value()?
-        return (false, true, false)
-    }
-    p.enter_object()?
-    let on_fire = false
-    let other = false
-    let saw_any = false
-    loop {
-        let key_opt = p.next_field_key()?
-        let .Some(key) = key_opt else { break }
-        saw_any = true
-        if xb_data.key_eq(key, "minecraft:flags") || xb_data.key_eq(key, "flags") {
-            let fk = p.peek_kind()?
-            if fk is .Object {
-                p.enter_object()?
-                loop {
-                    let fkey_opt = p.next_field_key()?
-                    let .Some(fkey) = fkey_opt else { break }
-                    if xb_data.key_eq(fkey, "is_on_fire") {
-                        let flag = p.read_bool()?
-                        if flag {
-                            on_fire = true
-                        } else {
-                            other = true
-                        }
-                    } else {
-                        p.skip_value()?
-                        other = true
-                    }
-                }
-            } else {
-                p.skip_value()?
-                other = true
-            }
-        } else {
-            p.skip_value()?
-            other = true
-        }
-    }
-    (on_fire, other, !saw_any)
-}
-
 priv fn bytes_contains(hay: [u8], needle: str) -> bool {
     let n = needle.len()
     if n == 0 {
@@ -177,39 +120,393 @@ priv fn decode_utf8_opt(bytes: [u8]) -> Option<str> {
     }
 }
 
-priv fn parse_tool_predicate(mut p: std.json.Pull) -> (Option<str>, bool) fails { std.json.Bad } {
-    let k = p.peek_kind()?
-    if !(k is .Object) {
-        p.skip_value()?
-        return (.None, false)
+priv fn oj_is_object(c: std.json.Cursor) -> bool {
+    try {
+        let k = c.kind()?
+        k is .Object
+    } catch {
+        std.json.Bad { .. } => false,
     }
-    p.enter_object()?
-    let item_name: Option<str> = .None
-    let silk_touch = false
-    loop {
-        let key_opt = p.next_field_key()?
-        let .Some(key) = key_opt else { break }
-        if xb_data.key_eq(key, "items") {
-            let ik = p.peek_kind()?
-            if ik is .Str {
-                let s = p.read_str()?
-                item_name = .Some(s)
-            } else {
-                p.skip_value()?
-            }
-        } else if xb_data.key_eq(key, "predicates") || xb_data.key_eq(key, "enchantments") {
-            let raw = p.read_raw()?
-            if bytes_contains(raw, "silk_touch") {
-                silk_touch = true
-            }
-        } else {
-            p.skip_value()?
-        }
-    }
-    (item_name, silk_touch)
 }
 
-priv fn parse_single_condition(mut p: std.json.Pull) -> LootCondition fails { std.json.Bad } {
+priv fn rich_cond(kind: str, raw: str) -> LootCondition {
+    .BlockStateProperty { block: RICH_COND_TAG, prop: kind.clone(), value: raw.clone() }
+}
+
+priv fn parse_cond_str(s: str) -> LootCondition {
+    let norm = normalize_id(s)
+    if norm == "minecraft:tool/can_silk_touch" {
+        return .MatchTool { item_name: .None, silk_touch: true }
+    }
+    if norm == "minecraft:tool/can_shear" {
+        return .ShearTool
+    }
+    if norm == "minecraft:block/fast_cooking" {
+        return rich_cond(
+            "minecraft:reference",
+            "{\"type\":\"minecraft:reference\",\"name\":\"minecraft:block/fast_cooking\"}",
+        )
+    }
+    if norm == "minecraft:always_true" {
+        return .AlwaysTrue
+    }
+    if norm == "minecraft:always_false" {
+        return rich_cond(
+            "minecraft:always_false",
+            "{\"type\":\"minecraft:always_false\"}",
+        )
+    }
+    if norm == "minecraft:survives_explosion" {
+        return .SurvivesExplosion
+    }
+    if norm == "minecraft:killed_by_player" {
+        return .KilledByPlayer
+    }
+    .Unsupported
+}
+
+priv fn cond_raw_type(c: std.json.Cursor) -> str {
+    if olp_field(c, "type") is .Some(tv) {
+        if olp_str(tv) is .Some(s) {
+            return normalize_id(s)
+        }
+    }
+    if olp_field(c, "condition") is .Some(cv) {
+        if olp_str(cv) is .Some(s2) {
+            let n = normalize_id(s2)
+            if known_loot_condition_type(n) {
+                return n
+            }
+        }
+    }
+    ""
+}
+
+priv fn cond_float_array(c: std.json.Cursor, key: str) -> Option<Vec<f32>> {
+    let .Some(av) = olp_field(c, key) else { return .None }
+    if !(olp_json_ok(av) && cj_is_array(av)) { return .None }
+    let out: Vec<f32> = []
+    let cur = av
+    loop {
+        let .Some(el) = olp_next_elem(mut cur) else { break }
+        let .Some(f) = olp_f64(el) else { return .None }
+        out.push(f.to_f32())
+    }
+    .Some(move out)
+}
+
+priv fn cj_pure_silk_enchant_entry(el: std.json.Cursor) -> bool {
+    if !oj_is_object(el) { return false }
+    let seen = false
+    let cur = el
+    loop {
+        let .Some(f) = olp_next_field(mut cur) else { break }
+        let .Some(k) = olp_key(f) else { return false }
+        let nk = normalize_id(k)
+        if nk == "minecraft:enchantments" || nk == "minecraft:enchantment" {
+            if olp_str(f.value) is .Some(s) {
+                if normalize_id(s) != "minecraft:silk_touch" { return false }
+                seen = true
+            } else {
+                return false
+            }
+        } else {
+            // sibling predicate or level bounds: not the simple silk-touch predicate
+            return false
+        }
+    }
+    seen
+}
+
+priv fn cj_pure_silk_enchant_preds(v: std.json.Cursor) -> bool {
+    if cj_is_array(v) {
+        let count = 0u64
+        let cur = v
+        loop {
+            let .Some(el) = olp_next_elem(mut cur) else { break }
+            count += 1u64
+            if count > 1u64 { return false }
+            if !cj_pure_silk_enchant_entry(el) { return false }
+        }
+        return count == 1u64
+    }
+    if oj_is_object(v) {
+        return cj_pure_silk_enchant_entry(v)
+    }
+    false
+}
+
+priv fn cond_pure_silk_subpred(v: std.json.Cursor, top_kind: str) -> bool {
+    if top_kind == "predicates" {
+        if !oj_is_object(v) { return false }
+        let count = 0u64
+        let cur = v
+        loop {
+            let .Some(f) = olp_next_field(mut cur) else { break }
+            let .Some(k) = olp_key(f) else { return false }
+            if normalize_id(k) != "minecraft:enchantments" { return false }
+            count += 1u64
+            if !cj_pure_silk_enchant_preds(f.value) { return false }
+        }
+        return count == 1u64
+    }
+    if top_kind == "enchantments" {
+        if cj_is_array(v) {
+            return cj_pure_silk_enchant_preds(v)
+        }
+        if oj_is_object(v) {
+            return cond_pure_silk_subpred(v, "predicates")
+        }
+    }
+    false
+}
+
+priv fn cond_simple_tool(raw_bytes: [u8], c: std.json.Cursor) -> Option<(Option<str>, bool)> {
+    let _ = raw_bytes
+    let .Some(pred_c) = olp_field(c, "predicate") else { return .None }
+    if !(oj_is_object(pred_c)) { return .None }
+    let item_name: Option<str> = .None
+    let silk = false
+    let saw_any = false
+    let cur = pred_c
+    loop {
+        let .Some(f) = olp_next_field(mut cur) else { break }
+        let .Some(k) = olp_key(f) else { return .None }
+        saw_any = true
+        if k == "items" {
+            if olp_str(f.value) is .Some(s) {
+                item_name = .Some(s)
+            } else {
+                return .None
+            }
+        } else if k == "predicates" || k == "enchantments" {
+            if !cond_pure_silk_subpred(f.value, k) {
+                return .None
+            }
+            silk = true
+        } else {
+            return .None
+        }
+    }
+    if !saw_any { return .None }
+    .Some((item_name, silk))
+}
+
+priv fn cond_simple_block(raw_bytes: [u8], c: std.json.Cursor) -> Option<(str, Vec<(str, str)>)> {
+    let block_name = ""
+    let props: Vec<(str, str)> = []
+    let flat_prop = ""
+    let flat_val = ""
+    let saw_any = false
+    let cur = c
+    loop {
+        let .Some(f) = olp_next_field(mut cur) else { break }
+        let .Some(k) = olp_key(f) else { return .None }
+        if k == "type" || k == "condition" {
+            continue
+        }
+        saw_any = true
+        if k == "blocks" || k == "block" {
+            if olp_str(f.value) is .Some(s) {
+                block_name = s
+            } else {
+                return .None
+            }
+        } else if k == "state" || k == "properties" {
+            if !(oj_is_object(f.value)) { return .None }
+            let scur = f.value
+            loop {
+                let .Some(sf) = olp_next_field(mut scur) else { break }
+                let .Some(pn) = olp_key(sf) else { return .None }
+                if olp_str(sf.value) is .Some(sv) {
+                    props.push((pn, sv))
+                } else if olp_bool_val(sf.value) is .Some(b) {
+                    props.push((pn, if b { "true" } else { "false" }))
+                } else if olp_i64(sf.value) is .Some(n) {
+                    props.push((pn, std.text.show(n)))
+                } else if olp_f64(sf.value) is .Some(v) {
+                    props.push((pn, std.text.show(v)))
+                } else {
+                    return .None
+                }
+            }
+        } else if k == "property" || k == "prop" {
+            if olp_str(f.value) is .Some(s3) { flat_prop = s3 } else { return .None }
+        } else if k == "value" {
+            if olp_cursor_scalar_search(f.value) is .Some(s4) {
+                flat_val = s4
+            } else {
+                return .None
+            }
+        } else {
+            return .None
+        }
+    }
+    if !flat_prop.is_empty() {
+        props.push((flat_prop, flat_val))
+    }
+    if !saw_any { return .None }
+    let _ = raw_bytes
+    .Some((block_name, move props))
+}
+
+priv fn olp_cursor_scalar_search(c: std.json.Cursor) -> Option<str> {
+    if olp_str(c) is .Some(s) { return .Some(s) }
+    if olp_bool_val(c) is .Some(b) { return .Some(if b { "true" } else { "false" }) }
+    if olp_i64(c) is .Some(n) { return .Some(std.text.show(n)) }
+    if olp_f64(c) is .Some(v) { return .Some(std.text.show(v)) }
+    .None
+}
+
+priv fn cond_simple_entity(c: std.json.Cursor) -> Option<i32> {
+    let entity = "this"
+    if olp_field(c, "entity") is .Some(ev) {
+        if olp_str(ev) is .Some(s) { entity = s } else { return .None }
+    }
+    if normalize_id(entity) != "minecraft:this" && entity != "this" { return .None }
+    let .Some(pc) = olp_field(c, "predicate") else { return .None }
+    if !(oj_is_object(pc)) { return .None }
+    let field_count = 0u64
+    let on_fire_only = true
+    let cur = pc
+    loop {
+        let .Some(f) = olp_next_field(mut cur) else { break }
+        let .Some(k) = olp_key(f) else { return .None }
+        field_count += 1u64
+        let nk = normalize_id(k)
+        if nk != "minecraft:flags" && nk != "flags" {
+            on_fire_only = false
+            continue
+        }
+        if !(oj_is_object(f.value)) {
+            on_fire_only = false
+            continue
+        }
+        let flag_count = 0u64
+        let fcur = f.value
+        loop {
+            let .Some(ff) = olp_next_field(mut fcur) else { break }
+            let .Some(fk) = olp_key(ff) else { return .None }
+            flag_count += 1u64
+            if fk != "is_on_fire" {
+                on_fire_only = false
+            } else if olp_bool_val(ff.value) is .Some(b) {
+                if !b { on_fire_only = false }
+            } else {
+                on_fire_only = false
+            }
+        }
+        if flag_count != 1u64 { on_fire_only = false }
+    }
+    if field_count == 0u64 { return .Some(1) }
+    if on_fire_only { return .Some(2) }
+    .None
+}
+
+priv fn cond_random_chance_bonus(c: std.json.Cursor) -> Option<LootCondition> {
+    // Only looting maps to the compact AST representation.
+    let .Some(ench_c) = cj_field(c, "enchantment", "minecraft:enchantment") else { return .None }
+    let .Some(ench_s) = olp_str(ench_c) else { return .None }
+    if normalize_id(ench_s) != "minecraft:looting" { return .None }
+    let unench = match cj_field(c, "unenchanted_chance", "minecraft:unenchanted_chance") {
+        .Some(uv) => match olp_f64(uv) {
+            .Some(f) => f.to_f32(),
+            .None => return .None,
+        },
+        .None => 0.0f32,
+    }
+    let .Some(ev) = cj_field(c, "enchanted_chance", "minecraft:enchanted_chance") else { return .None }
+    if !(oj_is_object(ev)) { return .None }
+    let ty = match cj_field(ev, "type", "minecraft:type") {
+        .Some(tv) => normalize_id(olp_str(tv) ?? "minecraft:linear"),
+        .None => "minecraft:linear",
+    }
+    if ty == "minecraft:linear" {
+        let base = match cj_field(ev, "base", "minecraft:base") {
+            .Some(bv) => match olp_f64(bv) {
+                .Some(f) => f.to_f32(),
+                .None => return .None,
+            },
+            .None => 0.0f32,
+        }
+        let per = match cj_field(ev, "per_level_above_first", "minecraft:per_level_above_first") {
+            .Some(pv) => match olp_f64(pv) {
+                .Some(f) => f.to_f32(),
+                .None => return .None,
+            },
+            .None => 0.0f32,
+        }
+        return .Some(.RandomChanceWithEnchantedBonus { unenchanted: unench, per_level: per, base })
+    }
+    if ty == "minecraft:constant" {
+        let val = match cj_field(ev, "value", "minecraft:value") {
+            .Some(vv) => match olp_f64(vv) {
+                .Some(f) => f.to_f32(),
+                .None => return .None,
+            },
+            .None => 0.0f32,
+        }
+        return .Some(.RandomChanceWithEnchantedBonus { unenchanted: unench, per_level: 0.0f32, base: val })
+    }
+    .None
+}
+
+priv fn parse_legacy_block(block_name: str, props: Vec<(str, str)>) -> LootCondition {
+    if props.is_empty() {
+        return .BlockStateProperty { block: block_name.clone(), prop: "", value: "" }
+    }
+    if props.len() == 1u64 {
+        let (pk, pv) = props[0]
+        return .BlockStateProperty { block: block_name.clone(), prop: pk.clone(), value: pv.clone() }
+    }
+    let conds: Vec<LootCondition> = []
+    for i in 0..props.len() {
+        let (pk, pv) = props[i]
+        conds.push(.BlockStateProperty { block: block_name.clone(), prop: pk.clone(), value: pv.clone() })
+    }
+    .AllOf(conds)
+}
+
+priv fn parse_combinator_from_raw(raw_bytes: [u8], depth: u32) -> (str, Vec<LootCondition>) {
+    let q = std.json.Pull.new(raw_bytes)
+    let terms: Vec<LootCondition> = []
+    let ctype = ""
+    let ok = try {
+        q.enter_object()?
+        loop {
+            let key_opt = q.next_field_key()?
+            let .Some(key) = key_opt else { break }
+            if xb_data.key_eq(key, "type") || xb_data.key_eq(key, "condition") {
+                ctype = q.read_str()?
+            } else if xb_data.key_eq(key, "term") {
+                terms.push(parse_single_condition(mut q, depth + 1u32)?)
+            } else if xb_data.key_eq(key, "terms") {
+                let tk = q.peek_kind()?
+                if tk is .Array {
+                    q.enter_array()?
+                    loop {
+                        let el = q.next_elem_kind()?
+                        if el.is_none() { break }
+                        terms.push(parse_single_condition(mut q, depth + 1u32)?)
+                    }
+                } else {
+                    terms.push(parse_single_condition(mut q, depth + 1u32)?)
+                }
+            } else {
+                q.skip_value()?
+            }
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+    let _ = ok
+    (normalize_id(ctype), move terms)
+}
+
+priv fn parse_single_condition(mut p: std.json.Pull, depth: u32) -> LootCondition fails { std.json.Bad } {
+    if depth > MAX_COND_DEPTH {
+        p.skip_value()?
+        return .Unsupported
+    }
     let k = p.peek_kind()?
     if k is .Str {
         let s = p.read_str()?
@@ -217,210 +514,93 @@ priv fn parse_single_condition(mut p: std.json.Pull) -> LootCondition fails { st
     }
     if !(k is .Object) {
         p.skip_value()?
-        return .AlwaysTrue
+        return .Unsupported
     }
-    p.enter_object()?
-    let ctype = ""
-    let chance = 1.0f32
-    let unenchanted = 0.0f32
-    let per_level = 0.0f32
-    let tool_item: Option<str> = .None
-    let tool_silk = false
-    let block_name = ""
-    let props: Vec<(str, str)> = []
-    let terms: Vec<LootCondition> = []
-    let chances: Vec<f32> = []
-    let saw_on_fire = false
-    let other_entity_pred = false
-    let empty_entity_pred = false
-
-    loop {
-        let key_opt = p.next_field_key()?
-        let .Some(key) = key_opt else { break }
-        if xb_data.key_eq(key, "type") || xb_data.key_eq(key, "condition") {
-            ctype = p.read_str()?
-        } else if xb_data.key_eq(key, "chance") {
-            chance = read_num_f32(mut p)?
-        } else if xb_data.key_eq(key, "unenchanted_chance") {
-            unenchanted = read_num_f32(mut p)?
-        } else if xb_data.key_eq(key, "enchanted_chance") {
-            let ek = p.peek_kind()?
-            if ek is .Number {
-                per_level = p.read_f64()?.to_f32()
-            } else if ek is .Object {
-                p.enter_object()?
-                loop {
-                    let ekey_opt = p.next_field_key()?
-                    let .Some(ekey) = ekey_opt else { break }
-                    if xb_data.key_eq(ekey, "per_level_above_first") {
-                        per_level = read_num_f32(mut p)?
-                    } else if xb_data.key_eq(ekey, "base") {
-                        let base_v = read_num_f32(mut p)?
-                        if per_level == 0.0f32 && base_v > unenchanted {
-                            per_level = base_v - unenchanted
-                        }
-                    } else {
-                        p.skip_value()?
-                    }
-                }
-            } else {
-                p.skip_value()?
-            }
-        } else if xb_data.key_eq(key, "term") {
-            terms.push(parse_single_condition(mut p)?)
-        } else if xb_data.key_eq(key, "terms") {
-            let tk = p.peek_kind()?
-            if tk is .Array {
-                p.enter_array()?
-                loop {
-                    let el = p.next_elem_kind()?
-                    if el.is_none() { break }
-                    terms.push(parse_single_condition(mut p)?)
-                }
-            } else {
-                p.skip_value()?
-            }
-        } else if xb_data.key_eq(key, "chances") {
-            let ck = p.peek_kind()?
-            if ck is .Array {
-                p.enter_array()?
-                loop {
-                    let el = p.next_elem_kind()?
-                    if el.is_none() { break }
-                    chances.push(read_num_f32(mut p)?)
-                }
-            } else {
-                p.skip_value()?
-            }
-        } else if xb_data.key_eq(key, "blocks") || xb_data.key_eq(key, "block") {
-            let bk = p.peek_kind()?
-            if bk is .Str {
-                block_name = p.read_str()?
-            } else {
-                p.skip_value()?
-            }
-        } else if xb_data.key_eq(key, "state") || xb_data.key_eq(key, "properties") {
-            let sk = p.peek_kind()?
-            if sk is .Object {
-                p.enter_object()?
-                loop {
-                    let skey_opt = p.next_field_key()?
-                    let .Some(skey) = skey_opt else { break }
-                    let .Some(pname) = decode_utf8_opt(skey) else {
-                        p.skip_value()?
-                        continue
-                    }
-                    let vk = p.peek_kind()?
-                    if vk is .Str {
-                        let pval = p.read_str()?
-                        props.push((pname, pval))
-                    } else if vk is .Bool {
-                        let b = p.read_bool()?
-                        props.push((pname, if b { "true" } else { "false" }))
-                    } else if vk is .Number {
-                        let n = p.read_i64()?
-                        props.push((pname, std.text.show(n)))
-                    } else {
-                        p.skip_value()?
-                    }
-                }
-            } else {
-                p.skip_value()?
-            }
-        } else if xb_data.key_eq(key, "predicate") {
-            let norm_ct = normalize_id(ctype)
-            if norm_ct == "minecraft:entity_properties" {
-                let (f, o, empty) = parse_entity_predicate_has_fire(mut p)?
-                saw_on_fire = f
-                other_entity_pred = o
-                empty_entity_pred = empty
-            } else if norm_ct == "minecraft:match_tool" {
-                let (iname, silk) = parse_tool_predicate(mut p)?
-                tool_item = iname
-                tool_silk = silk
-            } else {
-                // Unknown predicate field: inspect defensively for `is_on_fire` / `silk_touch`.
-                let raw = p.read_raw()?
-                if bytes_contains(raw, "is_on_fire") && bytes_contains(raw, "true") {
-                    saw_on_fire = true
-                } else {
-                    other_entity_pred = true
-                }
-                if bytes_contains(raw, "silk_touch") {
-                    tool_silk = true
-                }
-            }
-        } else {
-            p.skip_value()?
-        }
+    let raw_bytes = p.read_raw()?
+    let raw_str = match decode_utf8_opt(raw_bytes) {
+        .Some(s) => s,
+        .None => return .Unsupported,
     }
-
-    let norm = normalize_id(ctype)
-    if norm == "minecraft:survives_explosion" {
-        return .SurvivesExplosion
-    }
-    if norm == "minecraft:killed_by_player" {
-        return .KilledByPlayer
-    }
+    let c = std.json.Cursor.new(raw_bytes)
+    let norm = cond_raw_type(c)
+    if norm == "minecraft:survives_explosion" { return .SurvivesExplosion }
+    if norm == "minecraft:killed_by_player" { return .KilledByPlayer }
+    if norm == "minecraft:always_true" { return .AlwaysTrue }
     if norm == "minecraft:random_chance" {
-        return .RandomChance(chance)
+        if olp_field(c, "chance") is .Some(cv) {
+            if olp_f64(cv) is .Some(f) {
+                return .RandomChance(f.to_f32())
+            }
+            return rich_cond(norm.clone(), raw_str)
+        }
+        return .RandomChance(1.0f32)
     }
     if norm == "minecraft:random_chance_with_enchanted_bonus" {
-        return .RandomChanceWithEnchantedBonus { unenchanted, per_level }
+        if cond_random_chance_bonus(c) is .Some(rc) {
+            return rc
+        }
+        return rich_cond(norm.clone(), raw_str)
     }
     if norm == "minecraft:match_tool" {
-        return .MatchTool { item_name: tool_item, silk_touch: tool_silk }
+        if cond_simple_tool(raw_bytes, c) is .Some(pair) {
+            let (iname, silk) = pair
+            return .MatchTool { item_name: iname, silk_touch: silk }
+        }
+        return rich_cond(norm.clone(), raw_str)
     }
     if norm == "minecraft:match_block" || norm == "minecraft:block_state_property" {
-        if props.is_empty() {
-            return .AlwaysTrue
+        if cond_simple_block(raw_bytes, c) is .Some(bp) {
+            let (bname, props) = bp
+            return parse_legacy_block(bname, props)
         }
-        if props.len() == 1 {
-            let (pk, pv) = props[0]
-            return .BlockStateProperty { block: block_name, prop: pk.clone(), value: pv.clone() }
-        }
-        let conds: Vec<LootCondition> = []
-        for i in 0..props.len() {
-            let (pk, pv) = props[i]
-            conds.push(.BlockStateProperty { block: block_name.clone(), prop: pk.clone(), value: pv.clone() })
-        }
-        return .AllOf(conds)
-    }
-    if norm == "minecraft:inverted" {
-        return .Inverted(terms)
-    }
-    if norm == "minecraft:any_of" || norm == "minecraft:alternative" {
-        return .AnyOf(terms)
-    }
-    if norm == "minecraft:all_of" {
-        return .AllOf(terms)
+        return rich_cond(norm.clone(), raw_str)
     }
     if norm == "minecraft:table_bonus" {
-        return .TableBonus { chances }
+        let ench = match olp_field(c, "enchantment") {
+            .Some(ev) => olp_str(ev) ?? "minecraft:fortune",
+            .None => "minecraft:fortune",
+        }
+        if normalize_id(ench) == "minecraft:fortune" {
+            if cond_float_array(c, "chances") is .Some(chances) {
+                return .TableBonus { chances }
+            }
+        }
+        return rich_cond(norm.clone(), raw_str)
     }
     if norm == "minecraft:entity_properties" {
-        if empty_entity_pred {
-            return .AlwaysTrue
+        if cond_simple_entity(c) is .Some(mode) {
+            if mode == 1 {
+                return .AlwaysTrue
+            }
+            if mode == 2 {
+                return .OnFire
+            }
         }
-        if saw_on_fire && !other_entity_pred {
-            return .OnFire
-        }
-        return .Unsupported
+        return rich_cond(norm.clone(), raw_str)
+    }
+    if norm == "minecraft:inverted" || norm == "minecraft:any_of" || norm == "minecraft:alternative" || norm == "minecraft:all_of" {
+        let (ctype, terms) = parse_combinator_from_raw(raw_bytes, depth)
+        if ctype == "minecraft:inverted" { return .Inverted(terms) }
+        if ctype == "minecraft:any_of" || ctype == "minecraft:alternative" { return .AnyOf(terms) }
+        return .AllOf(terms)
+    }
+    if known_loot_condition_type(norm) {
+        return rich_cond(norm, raw_str)
     }
     .Unsupported
 }
 
-priv fn parse_condition_or_list(mut p: std.json.Pull, mut out: Vec<LootCondition>) fails { std.json.Bad } {
+priv fn parse_condition_or_list(mut p: std.json.Pull, mut out: Vec<LootCondition>, depth: u32) fails { std.json.Bad } {
     let k = p.peek_kind()?
     if k is .Array {
         p.enter_array()?
         loop {
             let el = p.next_elem_kind()?
             if el.is_none() { break }
-            out.push(parse_single_condition(mut p)?)
+            out.push(parse_single_condition(mut p, depth)?)
         }
     } else {
-        out.push(parse_single_condition(mut p)?)
+        out.push(parse_single_condition(mut p, depth)?)
     }
 }
 
@@ -535,7 +715,7 @@ priv fn parse_single_function(mut p: std.json.Pull) -> Option<LootFunction> fail
         } else if xb_data.key_eq(key, "source") {
             p.skip_value()?
         } else if xb_data.key_eq(key, "condition") || xb_data.key_eq(key, "conditions") {
-            parse_condition_or_list(mut p, mut conds)?
+            parse_condition_or_list(mut p, mut conds, 0u32)?
         } else {
             p.skip_value()?
         }
@@ -676,7 +856,7 @@ priv fn parse_entry(mut p: std.json.Pull) -> Option<LootEntry> fails { std.json.
         } else if xb_data.key_eq(key, "quality") {
             quality = read_num_i32(mut p)?
         } else if xb_data.key_eq(key, "condition") || xb_data.key_eq(key, "conditions") {
-            parse_condition_or_list(mut p, mut conds)?
+            parse_condition_or_list(mut p, mut conds, 0u32)?
         } else if xb_data.key_eq(key, "modifier") || xb_data.key_eq(key, "modifiers") || xb_data.key_eq(key, "functions") {
             parse_function_or_list(mut p, mut funcs)?
         } else if xb_data.key_eq(key, "children") {
@@ -754,7 +934,7 @@ priv fn parse_pool(mut p: std.json.Pull) -> LootPool fails { std.json.Bad } {
                 p.skip_value()?
             }
         } else if xb_data.key_eq(key, "condition") || xb_data.key_eq(key, "conditions") {
-            parse_condition_or_list(mut p, mut conditions)?
+            parse_condition_or_list(mut p, mut conditions, 0u32)?
         } else if xb_data.key_eq(key, "modifier") || xb_data.key_eq(key, "modifiers") || xb_data.key_eq(key, "functions") {
             parse_function_or_list(mut p, mut functions)?
         } else {
@@ -833,6 +1013,31 @@ priv fn load_smelting_json(path: str, mut reg: LootTableRegistry) needs { std.sy
     }
 }
 
+priv fn load_predicate_subdir(
+    dir: str,
+    prefix: str,
+    mut reg: LootTableRegistry,
+    depth: u32,
+) needs { std.sys.Fs } {
+    if depth > 6u32 { return }
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    for i in 0..entries.len() {
+        let name = entries[i].name.clone()
+        let kind = entries[i].kind
+        let full = xb_data.join_path(dir, name)
+        if kind is .Dir {
+            let next_prefix = if prefix.is_empty() { name.clone() } else { "$prefix/$name" }
+            load_predicate_subdir(full, next_prefix, mut reg, depth + 1u32)
+        } else if kind is .File && name.ends_with(".json") {
+            let stem_len = name.len() - 5
+            let stem = name[0..stem_len].clone()
+            let text = try { std.sys.Fs.read_text(full)? } catch { std.sys.IoError { .. } => continue, std.Malformed { .. } => continue }
+            let pid = if prefix.is_empty() { "minecraft:$stem" } else { "minecraft:$prefix/$stem" }
+            reg.predicates.insert(pid, text)
+        }
+    }
+}
+
 priv fn load_loot_subdir(
     dir: str,
     prefix: str,
@@ -867,6 +1072,7 @@ pub fn LootTableRegistry.load_from_vanilla_data(root_dir: str) -> LootTableRegis
     populate_builtin_smelting(mut reg)
     let loot_root = xb_data.join_path(root_dir, "loot")
     load_smelting_json(xb_data.join_path(loot_root, "smelting.json"), mut reg)
+    load_predicate_subdir(xb_data.join_path(loot_root, "predicate"), "", mut reg, 0u32)
     load_loot_subdir(xb_data.join_path(loot_root, "blocks"), "blocks", mut reg, 0u32)
     load_loot_subdir(xb_data.join_path(loot_root, "entities"), "entities", mut reg, 0u32)
     load_loot_subdir(xb_data.join_path(loot_root, "chests"), "chests", mut reg, 0u32)
@@ -900,7 +1106,7 @@ priv fn populate_builtin_smelting(mut reg: LootTableRegistry) {
 priv fn single_pool_table(id: str, move pool: LootPool) -> LootTable {
     let pools: Vec<LootPool> = []
     pools.push(move pool)
-    LootTable { random_sequence: "", id: id.clone(), pools, functions: [] }
+    LootTable { random_sequence: id.clone(), id: id.clone(), pools, functions: [] }
 }
 
 priv fn make_pool(
@@ -932,6 +1138,7 @@ priv fn item_entry(
 }
 
 /// Constructs core built-in MC 26.4 loot tables without requiring filesystem access.
+/// These mirror the vanilla 26.4.1 JSON tables used as fallbacks when vanilla-data is absent.
 pub fn LootTableRegistry.default_builtin() -> LootTableRegistry {
     let reg = LootTableRegistry.new()
     populate_builtin_smelting(mut reg)
@@ -957,7 +1164,7 @@ pub fn LootTableRegistry.default_builtin() -> LootTableRegistry {
     ))
 
     // minecraft:blocks/oak_leaves
-    let leaves_p0_alts: Vec<LootEntry> = [
+    let leaves_alts: Vec<LootEntry> = [
         item_entry("minecraft:oak_leaves", 1, 0, [.AnyOf([.ShearTool, silk_touch_cond()])], []),
         item_entry(
             "minecraft:oak_sapling",
@@ -967,7 +1174,18 @@ pub fn LootTableRegistry.default_builtin() -> LootTableRegistry {
             [],
         ),
     ]
-    let leaves_p1 = make_pool(
+    let leaves_stick_pool = make_pool(
+        .Constant(1.0f32),
+        [item_entry(
+            "minecraft:stick",
+            1,
+            0,
+            [.TableBonus { chances: [0.02f32, 0.022222223f32, 0.025f32, 0.033333335f32, 0.1f32] }],
+            [.SetCount { count: .Uniform { min: 1.0f32, max: 2.0f32 }, add: false }, .ExplosionDecay],
+        )],
+        [.Inverted([.AnyOf([.ShearTool, silk_touch_cond()])])],
+    )
+    let leaves_apple_pool = make_pool(
         .Constant(1.0f32),
         [item_entry(
             "minecraft:apple",
@@ -979,16 +1197,21 @@ pub fn LootTableRegistry.default_builtin() -> LootTableRegistry {
         [.Inverted([.AnyOf([.ShearTool, silk_touch_cond()])])],
     )
     reg.insert(LootTable {
-        random_sequence: "",
+        random_sequence: "minecraft:blocks/oak_leaves",
         id: "minecraft:blocks/oak_leaves",
         pools: [
-            make_pool(.Constant(1.0f32), [.Alternatives { children: leaves_p0_alts, conditions: [] }], []),
-            move leaves_p1,
+            make_pool(.Constant(1.0f32), [.Alternatives { children: leaves_alts, conditions: [] }], []),
+            move leaves_stick_pool,
+            move leaves_apple_pool,
         ],
         functions: [],
     })
 
     // minecraft:entities/zombie
+    let zombie_smelt_cond = rich_cond(
+        "minecraft:entity_properties",
+        "{\"type\":\"minecraft:entity_properties\",\"entity\":\"direct_attacker\",\"predicate\":{\"minecraft:equipment\":{\"mainhand\":{\"predicates\":{\"minecraft:enchantments\":[{\"enchantments\":\"#minecraft:smelts_loot\"}]}}}}}",
+    )
     let zombie_pools: Vec<LootPool> = [
         make_pool(
             .Constant(1.0f32),
@@ -1006,18 +1229,63 @@ pub fn LootTableRegistry.default_builtin() -> LootTableRegistry {
         ),
         make_pool(
             .Constant(1.0f32),
+            [item_entry(
+                "minecraft:red_mushroom",
+                1,
+                0,
+                [rich_cond(
+                    "minecraft:entity_properties",
+                    "{\"type\":\"minecraft:entity_properties\",\"entity\":\"this\",\"predicate\":{\"minecraft:vehicle\":{\"minecraft:entity_type\":\"minecraft:zombie_horse\"}}}",
+                )],
+                [
+                    .SetCount { count: .Uniform { min: 0.0f32, max: 1.0f32 }, add: false },
+                    .EnchantedCountIncrease { count: .Uniform { min: 0.0f32, max: 1.0f32 }, limit: 0 },
+                ],
+            )],
+            [],
+        ),
+        make_pool(
+            .Constant(1.0f32),
             [
                 item_entry("minecraft:iron_ingot", 1, 0, [], []),
                 item_entry("minecraft:carrot", 1, 0, [], []),
-                item_entry("minecraft:potato", 1, 0, [], [.FurnaceSmelt]),
+                item_entry(
+                    "minecraft:potato",
+                    1,
+                    0,
+                    [],
+                    [.Conditional { conditions: [.AnyOf([.OnFire, zombie_smelt_cond.clone()])], inner: [.FurnaceSmelt] }],
+                ),
             ],
             [
                 .KilledByPlayer,
-                .RandomChanceWithEnchantedBonus { unenchanted: 0.025f32, per_level: 0.01f32 },
+                .RandomChanceWithEnchantedBonus { unenchanted: 0.025f32, per_level: 0.01f32, base: 0.035f32 },
             ],
         ),
+        make_pool(
+            .Constant(1.0f32),
+            [item_entry(
+                "minecraft:music_disc_lava_chicken",
+                1,
+                0,
+                [.AllOf([
+                    .KilledByPlayer,
+                    rich_cond(
+                        "minecraft:entity_properties",
+                        "{\"type\":\"minecraft:entity_properties\",\"entity\":\"this\",\"predicate\":{\"minecraft:flags\":{\"is_baby\":true},\"minecraft:vehicle\":{\"minecraft:entity_type\":\"minecraft:chicken\"}}}",
+                    ),
+                ])],
+                [],
+            )],
+            [],
+        ),
     ]
-    reg.insert(LootTable { random_sequence: "", id: "minecraft:entities/zombie", pools: zombie_pools, functions: [] })
+    reg.insert(LootTable {
+        random_sequence: "minecraft:entities/zombie",
+        id: "minecraft:entities/zombie",
+        pools: zombie_pools,
+        functions: [],
+    })
 
     // minecraft:entities/skeleton
     let skel_pools: Vec<LootPool> = [
@@ -1050,12 +1318,16 @@ pub fn LootTableRegistry.default_builtin() -> LootTableRegistry {
             [],
         ),
     ]
-    reg.insert(LootTable { random_sequence: "", id: "minecraft:entities/skeleton", pools: skel_pools, functions: [] })
+    reg.insert(LootTable {
+        random_sequence: "minecraft:entities/skeleton",
+        id: "minecraft:entities/skeleton",
+        pools: skel_pools,
+        functions: [],
+    })
 
-    // minecraft:entities/creeper
-    reg.insert(move single_pool_table(
-        "minecraft:entities/creeper",
-        move make_pool(
+    // minecraft:entities/creeper (tag entry is not represented in the pure AST; empty pool is kept).
+    let creeper_pools: Vec<LootPool> = [
+        make_pool(
             .Constant(1.0f32),
             [item_entry(
                 "minecraft:gunpowder",
@@ -1069,9 +1341,27 @@ pub fn LootTableRegistry.default_builtin() -> LootTableRegistry {
             )],
             [],
         ),
-    ))
+        make_pool(
+            .Constant(1.0f32),
+            [],
+            [rich_cond(
+                "minecraft:entity_properties",
+                "{\"type\":\"minecraft:entity_properties\",\"entity\":\"attacker\",\"predicate\":{\"minecraft:entity_type\":\"#minecraft:skeletons\"}}",
+            )],
+        ),
+    ]
+    reg.insert(LootTable {
+        random_sequence: "minecraft:entities/creeper",
+        id: "minecraft:entities/creeper",
+        pools: creeper_pools,
+        functions: [],
+    })
 
     // minecraft:entities/cow
+    let cow_smelt_cond = rich_cond(
+        "minecraft:entity_properties",
+        "{\"type\":\"minecraft:entity_properties\",\"entity\":\"direct_attacker\",\"predicate\":{\"minecraft:equipment\":{\"mainhand\":{\"predicates\":{\"minecraft:enchantments\":[{\"enchantments\":\"#minecraft:smelts_loot\"}]}}}}}",
+    )
     let cow_pools: Vec<LootPool> = [
         make_pool(
             .Constant(1.0f32),
@@ -1096,14 +1386,19 @@ pub fn LootTableRegistry.default_builtin() -> LootTableRegistry {
                 [],
                 [
                     .SetCount { count: .Uniform { min: 1.0f32, max: 3.0f32 }, add: false },
-                    .FurnaceSmelt,
+                    .Conditional { conditions: [.AnyOf([.OnFire, cow_smelt_cond])], inner: [.FurnaceSmelt] },
                     .EnchantedCountIncrease { count: .Uniform { min: 0.0f32, max: 1.0f32 }, limit: 0 },
                 ],
             )],
             [],
         ),
     ]
-    reg.insert(LootTable { random_sequence: "", id: "minecraft:entities/cow", pools: cow_pools, functions: [] })
+    reg.insert(LootTable {
+        random_sequence: "minecraft:entities/cow",
+        id: "minecraft:entities/cow",
+        pools: cow_pools,
+        functions: [],
+    })
 
     // minecraft:entities/blaze
     reg.insert(move single_pool_table(
@@ -1129,93 +1424,54 @@ pub fn LootTableRegistry.default_builtin() -> LootTableRegistry {
         make_pool(
             .Uniform { min: 1.0f32, max: 3.0f32 },
             [
+                item_entry("minecraft:leather", 20, 0, [], [.SetCount { count: .Uniform { min: 1.0f32, max: 5.0f32 }, add: false }]),
                 item_entry("minecraft:golden_apple", 15, 0, [], []),
                 item_entry("minecraft:enchanted_golden_apple", 2, 0, [], []),
+                item_entry("minecraft:music_disc_otherside", 2, 0, [], []),
+                item_entry("minecraft:music_disc_13", 15, 0, [], []),
+                item_entry("minecraft:music_disc_cat", 15, 0, [], []),
                 item_entry("minecraft:name_tag", 20, 0, [], []),
+                item_entry("minecraft:golden_horse_armor", 10, 0, [], []),
+                item_entry("minecraft:copper_horse_armor", 15, 0, [], []),
                 item_entry("minecraft:iron_horse_armor", 15, 0, [], []),
                 item_entry("minecraft:diamond_horse_armor", 5, 0, [], []),
-                item_entry(
-                    "minecraft:leather",
-                    20,
-                    0,
-                    [],
-                    [.SetCount { count: .Uniform { min: 1.0f32, max: 5.0f32 }, add: false }],
-                ),
+                item_entry("minecraft:book", 10, 0, [], [.EnchantRandomly { options: .Tag("minecraft:on_random_loot".clone()), only_compatible: false, include_additional_cost: false }]),
             ],
             [],
         ),
         make_pool(
             .Uniform { min: 1.0f32, max: 4.0f32 },
             [
-                item_entry(
-                    "minecraft:iron_ingot",
-                    10,
-                    0,
-                    [],
-                    [.SetCount { count: .Uniform { min: 1.0f32, max: 4.0f32 }, add: false }],
-                ),
-                item_entry(
-                    "minecraft:gold_ingot",
-                    5,
-                    0,
-                    [],
-                    [.SetCount { count: .Uniform { min: 1.0f32, max: 4.0f32 }, add: false }],
-                ),
+                item_entry("minecraft:iron_ingot", 10, 0, [], [.SetCount { count: .Uniform { min: 1.0f32, max: 4.0f32 }, add: false }]),
+                item_entry("minecraft:gold_ingot", 5, 0, [], [.SetCount { count: .Uniform { min: 1.0f32, max: 4.0f32 }, add: false }]),
                 item_entry("minecraft:bread", 20, 0, [], []),
-                item_entry(
-                    "minecraft:wheat",
-                    20,
-                    0,
-                    [],
-                    [.SetCount { count: .Uniform { min: 1.0f32, max: 4.0f32 }, add: false }],
-                ),
+                item_entry("minecraft:wheat", 20, 0, [], [.SetCount { count: .Uniform { min: 1.0f32, max: 4.0f32 }, add: false }]),
                 item_entry("minecraft:bucket", 10, 0, [], []),
-                item_entry(
-                    "minecraft:coal",
-                    15,
-                    0,
-                    [],
-                    [.SetCount { count: .Uniform { min: 1.0f32, max: 4.0f32 }, add: false }],
-                ),
+                item_entry("minecraft:redstone", 15, 0, [], [.SetCount { count: .Uniform { min: 1.0f32, max: 4.0f32 }, add: false }]),
+                item_entry("minecraft:coal", 15, 0, [], [.SetCount { count: .Uniform { min: 1.0f32, max: 4.0f32 }, add: false }]),
+                item_entry("minecraft:melon_seeds", 10, 0, [], [.SetCount { count: .Uniform { min: 2.0f32, max: 4.0f32 }, add: false }]),
+                item_entry("minecraft:pumpkin_seeds", 10, 0, [], [.SetCount { count: .Uniform { min: 2.0f32, max: 4.0f32 }, add: false }]),
+                item_entry("minecraft:beetroot_seeds", 10, 0, [], [.SetCount { count: .Uniform { min: 2.0f32, max: 4.0f32 }, add: false }]),
             ],
             [],
         ),
         make_pool(
             .Constant(3.0f32),
             [
-                item_entry(
-                    "minecraft:bone",
-                    10,
-                    0,
-                    [],
-                    [.SetCount { count: .Uniform { min: 1.0f32, max: 8.0f32 }, add: false }],
-                ),
-                item_entry(
-                    "minecraft:gunpowder",
-                    10,
-                    0,
-                    [],
-                    [.SetCount { count: .Uniform { min: 1.0f32, max: 8.0f32 }, add: false }],
-                ),
-                item_entry(
-                    "minecraft:rotten_flesh",
-                    10,
-                    0,
-                    [],
-                    [.SetCount { count: .Uniform { min: 1.0f32, max: 8.0f32 }, add: false }],
-                ),
-                item_entry(
-                    "minecraft:string",
-                    10,
-                    0,
-                    [],
-                    [.SetCount { count: .Uniform { min: 1.0f32, max: 8.0f32 }, add: false }],
-                ),
+                item_entry("minecraft:bone", 10, 0, [], [.SetCount { count: .Uniform { min: 1.0f32, max: 8.0f32 }, add: false }]),
+                item_entry("minecraft:gunpowder", 10, 0, [], [.SetCount { count: .Uniform { min: 1.0f32, max: 8.0f32 }, add: false }]),
+                item_entry("minecraft:rotten_flesh", 10, 0, [], [.SetCount { count: .Uniform { min: 1.0f32, max: 8.0f32 }, add: false }]),
+                item_entry("minecraft:string", 10, 0, [], [.SetCount { count: .Uniform { min: 1.0f32, max: 8.0f32 }, add: false }]),
             ],
             [],
         ),
     ]
-    reg.insert(LootTable { random_sequence: "", id: "minecraft:chests/simple_dungeon", pools: dungeon_pools, functions: [] })
+    reg.insert(LootTable {
+        random_sequence: "minecraft:chests/simple_dungeon",
+        id: "minecraft:chests/simple_dungeon",
+        pools: dungeon_pools,
+        functions: [],
+    })
 
     // minecraft:gameplay/fishing (+ sub-tables)
     reg.insert(move single_pool_table(
@@ -1231,16 +1487,28 @@ pub fn LootTableRegistry.default_builtin() -> LootTableRegistry {
             [],
         ),
     ))
+    let junk_cond = rich_cond(
+        "minecraft:location_check",
+        "{\"type\":\"minecraft:location_check\",\"predicate\":{\"biomes\":[\"minecraft:jungle\",\"minecraft:sparse_jungle\",\"minecraft:bamboo_jungle\"]}}",
+    )
     reg.insert(move single_pool_table(
         "minecraft:gameplay/fishing/junk",
         move make_pool(
             .Constant(1.0f32),
             [
                 item_entry("minecraft:lily_pad", 17, 0, [], []),
-                item_entry("minecraft:stick", 5, 0, [], []),
-                item_entry("minecraft:string", 5, 0, [], []),
-                item_entry("minecraft:bone", 10, 0, [], []),
                 item_entry("minecraft:leather_boots", 10, 0, [], [.SetDamage { min: 0.0f32, max: 0.9f32 }]),
+                item_entry("minecraft:leather", 10, 0, [], []),
+                item_entry("minecraft:bone", 10, 0, [], []),
+                item_entry("minecraft:potion", 10, 0, [], [.SetPotion { potion_id: potion_name_to_id("minecraft:water") }]),
+                item_entry("minecraft:string", 5, 0, [], []),
+                item_entry("minecraft:fishing_rod", 2, 0, [], [.SetDamage { min: 0.0f32, max: 0.9f32 }]),
+                item_entry("minecraft:bowl", 10, 0, [], []),
+                item_entry("minecraft:stick", 5, 0, [], []),
+                item_entry("minecraft:ink_sac", 1, 0, [], [.SetCount { count: .Constant(10.0f32), add: false }]),
+                item_entry("minecraft:tripwire_hook", 10, 0, [], []),
+                item_entry("minecraft:rotten_flesh", 10, 0, [], []),
+                item_entry("minecraft:bamboo", 10, 0, [junk_cond], []),
             ],
             [],
         ),
@@ -1252,24 +1520,34 @@ pub fn LootTableRegistry.default_builtin() -> LootTableRegistry {
             [
                 item_entry("minecraft:name_tag", 1, 0, [], []),
                 item_entry("minecraft:saddle", 1, 0, [], []),
+                item_entry("minecraft:bow", 1, 0, [], [.SetDamage { min: 0.0f32, max: 0.25f32 }, .EnchantWithLevels { levels: .Constant(30.0f32), options: .Tag("minecraft:on_random_loot".clone()), include_additional_cost: false }]),
+                item_entry("minecraft:fishing_rod", 1, 0, [], [.SetDamage { min: 0.0f32, max: 0.25f32 }, .EnchantWithLevels { levels: .Constant(30.0f32), options: .Tag("minecraft:on_random_loot".clone()), include_additional_cost: false }]),
+                item_entry("minecraft:book", 1, 0, [], [.EnchantWithLevels { levels: .Constant(30.0f32), options: .Tag("minecraft:on_random_loot".clone()), include_additional_cost: false }]),
                 item_entry("minecraft:nautilus_shell", 1, 0, [], []),
-                item_entry("minecraft:book", 1, 0, [], [.EnchantWithLevels { levels: .Constant(30.0f32), options: .All, include_additional_cost: false }]),
             ],
             [],
         ),
     ))
-    reg.insert(move single_pool_table(
-        "minecraft:gameplay/fishing",
-        move make_pool(
-            .Constant(1.0f32),
-            [
-                .LootTableRef { table_id: "minecraft:gameplay/fishing/junk", weight: 10, quality: -2, conditions: [] },
-                .LootTableRef { table_id: "minecraft:gameplay/fishing/treasure", weight: 5, quality: 2, conditions: [] },
-                .LootTableRef { table_id: "minecraft:gameplay/fishing/fish", weight: 85, quality: -1, conditions: [] },
-            ],
-            [],
-        ),
-    ))
+    let treasure_cond = rich_cond(
+        "minecraft:entity_properties",
+        "{\"type\":\"minecraft:entity_properties\",\"entity\":\"this\",\"predicate\":{\"minecraft:type_specific/fishing_hook\":{\"in_open_water\":true}}}",
+    )
+    reg.insert(LootTable {
+        random_sequence: "minecraft:gameplay/fishing",
+        id: "minecraft:gameplay/fishing",
+        pools: [
+            make_pool(
+                .Constant(1.0f32),
+                [
+                    .LootTableRef { table_id: "minecraft:gameplay/fishing/junk", weight: 10, quality: -2, conditions: [] },
+                    .LootTableRef { table_id: "minecraft:gameplay/fishing/treasure", weight: 5, quality: 2, conditions: [treasure_cond] },
+                    .LootTableRef { table_id: "minecraft:gameplay/fishing/fish", weight: 85, quality: -1, conditions: [] },
+                ],
+                [],
+            ),
+        ],
+        functions: [],
+    })
 
     reg
 }

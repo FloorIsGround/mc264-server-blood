@@ -2,6 +2,9 @@
 /// distance, damage source/damage, and loot-condition lists. Pure package.
 namespace xb_advancements
 
+/// Maximum recursion depth for nested advancement conditions/predicates.
+pub const MAX_COND_DEPTH: u32 = 32u32
+
 // ---------------------------------------------------------------------------
 // Identifier helpers
 // ---------------------------------------------------------------------------
@@ -211,6 +214,37 @@ pub fn parse_holder_set(v: view std.json.Value) -> HolderSet {
         _ => {},
     }
     HolderSet { entries: move entries }
+}
+
+pub fn HolderSet.has_tag_entry(h: HolderSet) -> bool {
+    for i in 0..h.entries.len() {
+        if h.entries[i].starts_with("#") {
+            return true
+        }
+    }
+    false
+}
+
+/// True when any `#tag` entry in `h` cannot be resolved against `tags`
+/// (missing tag registry, missing entity/block/item registry ID, or unknown tag).
+pub fn HolderSet.has_unresolved_tag(
+    h: HolderSet,
+    target_id: Option<u32>,
+    registry: str,
+    tags: Option<view xb_data.TagRegistry>,
+) -> bool {
+    for i in 0..h.entries.len() {
+        let e = h.entries[i]
+        if e.starts_with("#") {
+            let .Some(_) = target_id else { return true }
+            let .Some(t) = tags else { return true }
+            let tag = e[1..e.len()].clone()
+            if xb_data.TagRegistry.tag_ids(t, registry, tag).is_none() {
+                return true
+            }
+        }
+    }
+    false
 }
 
 pub fn HolderSet.matches(
@@ -867,7 +901,7 @@ pub fn parse_block_predicate(v: view std.json.Value) -> BlockPredicate {
                         blocks = parse_holder_set(bv)
                         has_blocks = !blocks.is_empty()
                     }
-                } else if k == "state" {
+                } else if k == "state" || k == "properties" {
                     if v.get_view(k) is .Some(sv) {
                         let parsed = parse_state_props(sv)
                         for j in 0..parsed.len() {
@@ -1106,9 +1140,10 @@ pub fn parse_location_predicate(v: view std.json.Value) -> LocationPredicate {
     match v {
         .Object { keys, .. } => {
             for i in 0..keys.len() {
-                let k = norm_id(keys[i])
+                let rawk = keys[i]
+                let k = norm_id(rawk)
                 if k == "minecraft:position" {
-                    if v.get_view("position") is .Some(pv) {
+                    if v.get_view(rawk) is .Some(pv) {
                         match pv {
                             .Object { keys: pkeys, .. } => {
                                 for j in 0..pkeys.len() {
@@ -1132,36 +1167,36 @@ pub fn parse_location_predicate(v: view std.json.Value) -> LocationPredicate {
                         }
                     }
                 } else if k == "minecraft:biomes" {
-                    if v.get_view("biomes") is .Some(bv) {
+                    if v.get_view(rawk) is .Some(bv) {
                         out.biomes = parse_holder_set(bv)
                         out.has_biomes = !out.biomes.is_empty()
                     }
                 } else if k == "minecraft:structures" {
-                    if v.get_view("structures") is .Some(bv) {
+                    if v.get_view(rawk) is .Some(bv) {
                         out.structures = parse_holder_set(bv)
                         out.has_structures = !out.structures.is_empty()
                     }
                 } else if k == "minecraft:dimension" {
-                    if v.get_view("dimension") is .Some(dv) {
+                    if v.get_view(rawk) is .Some(dv) {
                         if dv.as_str() is .Some(s) {
                             out.dimension = norm_id(s)
                             out.has_dimension = true
                         }
                     }
                 } else if k == "minecraft:smokey" {
-                    if v.get_view("smokey") is .Some(bv) {
+                    if v.get_view(rawk) is .Some(bv) {
                         if bv.as_bool() is .Some(b) {
                             out.smokey = b
                             out.has_smokey = true
                         }
                     }
                 } else if k == "minecraft:block" {
-                    if v.get_view("block") is .Some(bv) {
+                    if v.get_view(rawk) is .Some(bv) {
                         out.block = parse_block_predicate(bv)
                         out.has_block = true
                     }
                 } else if k == "minecraft:light" {
-                    if v.get_view("light") is .Some(bv) {
+                    if v.get_view(rawk) is .Some(bv) {
                         if bv.as_i64() is .Some(n) {
                             out.light = IntBounds { min: .Some(n), max: .Some(n) }
                             out.has_light = true
@@ -1188,7 +1223,7 @@ pub fn parse_location_predicate(v: view std.json.Value) -> LocationPredicate {
                         }
                     }
                 } else if k == "minecraft:fluid" {
-                    if v.get_view("fluid") is .Some(fv) {
+                    if v.get_view(rawk) is .Some(fv) {
                         if fv.as_str() is .Some(_) {
                             out.fluid = parse_holder_set(fv)
                         } else {
@@ -1211,7 +1246,7 @@ pub fn parse_location_predicate(v: view std.json.Value) -> LocationPredicate {
                         out.has_fluid = !out.fluid.is_empty()
                     }
                 } else if k == "minecraft:can_see_sky" {
-                    if v.get_view("can_see_sky") is .Some(bv) {
+                    if v.get_view(rawk) is .Some(bv) {
                         if bv.as_bool() is .Some(b) {
                             out.can_see_sky = b
                             out.has_can_see_sky = true
@@ -1691,10 +1726,12 @@ pub fn parse_entity_predicate(v: view std.json.Value) -> EntityPredicate {
                                         let vp = parse_entity_predicate(lv)
                                         out.looking_at.push(move vp)
                                     }
+                                } else {
+                                    out.unknown = true
                                 }
                             }
                         },
-                        _ => {},
+                        _ => { out.unknown = true },
                     }
                 } else if k == "minecraft:type_specific/lightning" {
                     out.has_lightning = true
@@ -2253,11 +2290,80 @@ pub fn damage_predicate_matches(
 }
 
 // ---------------------------------------------------------------------------
-// Loot-condition lists
+// Loot-condition lists and extended condition evaluation context
 // ---------------------------------------------------------------------------
+
+pub enum LevelBasedValue {
+    Constant(f64)
+    Linear { base: f64, per_level_above_first: f64 }
+    Lookup { values: Vec<f64>, fallback: LevelBasedValue }
+    Clamped { value: LevelBasedValue, min: f64, max: f64 }
+}
+
+pub fn LevelBasedValue.calculate(v: LevelBasedValue, level: i32) -> f64 {
+    match v {
+        .Constant(c) => c,
+        .Linear { base, per_level_above_first } => {
+            let l = if level < 1i32 { 1i32 } else { level }
+            base + per_level_above_first * (l - 1i32).to_f64()
+        },
+        .Lookup { values, fallback } => {
+            if level > 0i32 && level.to_u64() <= values.len() {
+                values[(level - 1i32).to_u64()]
+            } else {
+                LevelBasedValue.calculate(fallback, level)
+            }
+        },
+        .Clamped { value, min, max } => {
+            let raw = LevelBasedValue.calculate(value, level)
+            if raw < min { min } else if raw > max { max } else { raw }
+        },
+    }
+}
+
+pub enum NumberCheckValue {
+    Constant(f64)
+    Uniform { min: f64, max: f64 }
+    Score { score: str }
+}
+
+pub struct ConditionEvalCtx {
+    pub this_entity: EntitySnap = EntitySnap.empty(),
+    pub attacker: EntitySnap = EntitySnap.empty(),
+    pub direct_attacker: EntitySnap = EntitySnap.empty(),
+    pub attacking_player: EntitySnap = EntitySnap.empty(),
+    pub target_entity: EntitySnap = EntitySnap.empty(),
+    pub interacting_entity: EntitySnap = EntitySnap.empty(),
+    pub damage_source: DamageSourceSnap = DamageSourceSnap.empty(),
+    pub has_damage_source: bool = false,
+    pub raining: bool = false,
+    pub thundering: bool = false,
+    pub day_time: i64 = 0,
+    pub killed_by_player: bool = false,
+    pub enchantment_active: bool = false,
+    pub has_enchantment_active: bool = false,
+    pub scores: Vec<(str, i64)> = [],
+    pub values: Vec<(str, f64)> = [],
+    pub numeric_value: f64 = 0.0,
+    pub random_roll: f64 = 0.5,
+    pub tool_enchantments: Vec<(str, i32)> = [],
+    pub enchantment_levels: Vec<(str, i32)> = [],
+    pub predicates: Vec<(str, LootCondition)> = [],
+    pub predicate_map: Vec<(str, LootCondition)> = [],
+    pub this_snap: EntitySnap = EntitySnap.empty(),
+    pub attacker_snap: EntitySnap = EntitySnap.empty(),
+    pub direct_attacker_snap: EntitySnap = EntitySnap.empty(),
+    pub attacking_player_snap: EntitySnap = EntitySnap.empty(),
+    pub damage_snap: DamageSourceSnap = DamageSourceSnap.empty(),
+}
+
+pub fn ConditionEvalCtx.default() -> ConditionEvalCtx {
+    ConditionEvalCtx {}
+}
 
 pub enum LootCondition {
     AlwaysTrue
+    AlwaysFalse
     AllOf(Vec<LootCondition>)
     AnyOf(Vec<LootCondition>)
     Inverted(Vec<LootCondition>)
@@ -2265,15 +2371,189 @@ pub enum LootCondition {
     LocationCheck { predicate: LocationPredicate, dx: i32, dy: i32, dz: i32 }
     MatchTool { predicate: ItemPredicate }
     MatchBlock { predicate: BlockPredicate }
+    BlockStateProperty { predicate: BlockPredicate }
+    WeatherCheck { has_rain: bool, raining: bool, has_thunder: bool, thundering: bool }
+    TimeCheck { value: IntBounds, period: i64, has_period: bool }
+    RandomChance { chance: f64 }
+    RandomChanceWithEnchantedBonus { unenchanted: f64, enchanted: LevelBasedValue, enchantment: str }
+    KilledByPlayer
+    DamageSourceProperties { predicate: DamageSourcePredicate }
+    ValueCheck { value: NumberCheckValue, range: FloatBounds }
+    EntityScores { entity: str, scores: Vec<(str, IntBounds)> }
+    EnchantmentActiveCheck { active: bool }
+    Reference { name: str }
     Unsupported
 }
 
+priv enum CondEvalOutcome { True, False, Unknown }
+
+priv fn lc_json_f64(v: view std.json.Value, fallback: f64) -> f64 {
+    if v.as_f64() is .Some(f) { return f }
+    if v.as_i64() is .Some(n) { return n.to_f64() }
+    fallback
+}
+
+priv fn lc_obj_f64(v: view std.json.Value, key: str, fallback: f64) -> f64 {
+    if v.get_view(key) is .Some(fv) {
+        return lc_json_f64(fv, fallback)
+    }
+    fallback
+}
+
+priv fn lc_obj_bool(v: view std.json.Value, key: str) -> Option<bool> {
+    if v.get_view(key) is .Some(bv) {
+        return bv.as_bool()
+    }
+    .None
+}
+
+priv fn lc_obj_str(v: view std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(sv) {
+        return sv.as_str()
+    }
+    .None
+}
+
+pub fn parse_level_based_value(v: view std.json.Value) -> LevelBasedValue {
+    parse_level_based_value_depth(v, 0u32)
+}
+
+priv fn parse_level_based_value_depth(v: view std.json.Value, depth: u32) -> LevelBasedValue {
+    if depth > MAX_COND_DEPTH { return .Constant(0.0) }
+    if v.as_f64() is .Some(f) { return .Constant(f) }
+    if v.as_i64() is .Some(n) { return .Constant(n.to_f64()) }
+    match v {
+        .Object { keys, .. } => {
+            let ty = ""
+            if v.get_view("type") is .Some(tv) {
+                if tv.as_str() is .Some(s) {
+                    ty = norm_id(s)
+                }
+            }
+            if ty == "minecraft:constant" {
+                return .Constant(lc_obj_f64(v, "value", 0.0))
+            }
+            if ty == "minecraft:linear" {
+                return .Linear {
+                    base: lc_obj_f64(v, "base", 0.0),
+                    per_level_above_first: lc_obj_f64(v, "per_level_above_first", 0.0),
+                }
+            }
+            if ty == "minecraft:clamped" {
+                let inner: LevelBasedValue = if v.get_view("value") is .Some(iv) {
+                    parse_level_based_value_depth(iv, depth + 1u32)
+                } else {
+                    LevelBasedValue.Constant(0.0)
+                }
+                return .Clamped {
+                    value: inner,
+                    min: lc_obj_f64(v, "min", -3.4028234663852886e38),
+                    max: lc_obj_f64(v, "max", 3.4028234663852886e38),
+                }
+            }
+            if ty == "minecraft:lookup" {
+                let vals: Vec<f64> = []
+                if v.get_view("values") is .Some(vv) {
+                    match vv {
+                        .List { items } => {
+                            for i in 0..items.len() {
+                                vals.push(lc_json_f64(items[i], 0.0))
+                            }
+                        },
+                        _ => {},
+                    }
+                }
+                let fb: LevelBasedValue = if v.get_view("fallback") is .Some(fv) {
+                    parse_level_based_value_depth(fv, depth + 1u32)
+                } else {
+                    LevelBasedValue.Constant(0.0)
+                }
+                return .Lookup { values: move vals, fallback: move fb }
+            }
+            // Untyped shorthand: linear if it has base, else constant value.
+            if v.get_view("base") is .Some(_) {
+                return .Linear {
+                    base: lc_obj_f64(v, "base", 0.0),
+                    per_level_above_first: lc_obj_f64(v, "per_level_above_first", 0.0),
+                }
+            }
+            if v.get_view("value") is .Some(_) {
+                return .Constant(lc_obj_f64(v, "value", 0.0))
+            }
+            let _ = keys
+            LevelBasedValue.Constant(0.0)
+        },
+        _ => .Constant(0.0),
+    }
+}
+
+pub fn parse_number_check_value(v: view std.json.Value) -> NumberCheckValue {
+    if v.as_f64() is .Some(f) { return .Constant(f) }
+    if v.as_i64() is .Some(n) { return .Constant(n.to_f64()) }
+    match v {
+        .Object { keys, .. } => {
+            let ty = ""
+            if v.get_view("type") is .Some(tv) {
+                if tv.as_str() is .Some(s) { ty = norm_id(s) }
+            }
+            if ty == "minecraft:uniform" {
+                return .Uniform {
+                    min: lc_obj_f64(v, "min", 0.0),
+                    max: lc_obj_f64(v, "max", 0.0),
+                }
+            }
+            if ty == "minecraft:score" {
+                return .Score { score: lc_obj_str(v, "score") ?? lc_obj_str(v, "objective") ?? "" }
+            }
+            if ty == "minecraft:constant" {
+                return .Constant(lc_obj_f64(v, "value", 0.0))
+            }
+            if v.get_view("value") is .Some(_) {
+                return .Constant(lc_obj_f64(v, "value", 0.0))
+            }
+            let _ = keys
+            NumberCheckValue.Constant(0.0)
+        },
+        _ => .Constant(0.0),
+    }
+}
+
+priv fn parse_cond_terms(v: view std.json.Value, field: str, depth: u32) -> Vec<LootCondition> {
+    let terms: Vec<LootCondition> = []
+    if v.get_view(field) is .Some(tv) {
+        match tv {
+            .List { items } => {
+                for i in 0..items.len() {
+                    terms.push(parse_one_condition_depth(items[i], depth + 1u32))
+                }
+            },
+            _ => {
+                if field == "term" {
+                    terms.push(parse_one_condition_depth(tv, depth + 1u32))
+                }
+            },
+        }
+    }
+    terms
+}
+
 pub fn parse_one_condition(v: view std.json.Value) -> LootCondition {
+    parse_one_condition_depth(v, 0u32)
+}
+
+priv fn parse_one_condition_depth(v: view std.json.Value, depth: u32) -> LootCondition {
+    if depth > MAX_COND_DEPTH {
+        return .Unsupported
+    }
     if v.as_str() is .Some(s) {
-        if norm_id(s) == "minecraft:always_true" {
+        let n = norm_id(s)
+        if n == "minecraft:always_true" {
             return .AlwaysTrue
         }
-        return .Unsupported
+        if n == "minecraft:always_false" {
+            return .AlwaysFalse
+        }
+        return .Reference { name: n }
     }
     let ctype = ""
     match v {
@@ -2292,46 +2572,16 @@ pub fn parse_one_condition(v: view std.json.Value) -> LootCondition {
         _ => {},
     }
     if ctype == "minecraft:all_of" {
-        let terms: Vec<LootCondition> = []
-        if v.get_view("terms") is .Some(tv) {
-            match tv {
-                .List { items } => {
-                    for i in 0..items.len() {
-                        terms.push(parse_one_condition(items[i]))
-                    }
-                },
-                _ => {},
-            }
-        }
-        return .AllOf(move terms)
+        return .AllOf(parse_cond_terms(v, "terms", depth))
     }
-    if ctype == "minecraft:any_of" {
-        let terms: Vec<LootCondition> = []
-        if v.get_view("terms") is .Some(tv) {
-            match tv {
-                .List { items } => {
-                    for i in 0..items.len() {
-                        terms.push(parse_one_condition(items[i]))
-                    }
-                },
-                _ => {},
-            }
-        }
-        return .AnyOf(move terms)
+    if ctype == "minecraft:any_of" || ctype == "minecraft:alternative" {
+        return .AnyOf(parse_cond_terms(v, "terms", depth))
     }
     if ctype == "minecraft:inverted" {
-        let terms: Vec<LootCondition> = []
-        if v.get_view("term") is .Some(tv) {
-            terms.push(parse_one_condition(tv))
-        } else if v.get_view("terms") is .Some(tv) {
-            match tv {
-                .List { items } => {
-                    for i in 0..items.len() {
-                        terms.push(parse_one_condition(items[i]))
-                    }
-                },
-                _ => {},
-            }
+        let terms = parse_cond_terms(v, "term", depth)
+        if terms.is_empty() {
+            let ts = parse_cond_terms(v, "terms", depth)
+            return .Inverted(ts)
         }
         return .Inverted(move terms)
     }
@@ -2357,19 +2607,13 @@ pub fn parse_one_condition(v: view std.json.Value) -> LootCondition {
         let dy: i32 = 0
         let dz: i32 = 0
         if v.get_view("offsetX") is .Some(ov) {
-            if json_i64(ov) is .Some(n) {
-                dx = n.to_i32()
-            }
+            if json_i64(ov) is .Some(n) { dx = n.to_i32() }
         }
         if v.get_view("offsetY") is .Some(ov) {
-            if json_i64(ov) is .Some(n) {
-                dy = n.to_i32()
-            }
+            if json_i64(ov) is .Some(n) { dy = n.to_i32() }
         }
         if v.get_view("offsetZ") is .Some(ov) {
-            if json_i64(ov) is .Some(n) {
-                dz = n.to_i32()
-            }
+            if json_i64(ov) is .Some(n) { dz = n.to_i32() }
         }
         return .LocationCheck { predicate: move pred, dx, dy, dz }
     }
@@ -2384,8 +2628,122 @@ pub fn parse_one_condition(v: view std.json.Value) -> LootCondition {
         let pred = parse_block_predicate(v)
         return .MatchBlock { predicate: move pred }
     }
+    if ctype == "minecraft:block_state_property" {
+        let pred = parse_block_predicate(v)
+        return .BlockStateProperty { predicate: move pred }
+    }
+    if ctype == "minecraft:weather_check" {
+        let has_rain = false
+        let raining = false
+        let has_thunder = false
+        let thundering = false
+        if lc_obj_bool(v, "raining") is .Some(b) {
+            has_rain = true
+            raining = b
+        }
+        if lc_obj_bool(v, "thundering") is .Some(b) {
+            has_thunder = true
+            thundering = b
+        }
+        return .WeatherCheck { has_rain, raining, has_thunder, thundering }
+    }
+    if ctype == "minecraft:time_check" {
+        let bounds = IntBounds.any()
+        if v.get_view("value") is .Some(vv) {
+            bounds = parse_int_bounds(vv)
+        }
+        let period: i64 = 0
+        let has_period = false
+        if v.get_view("period") is .Some(pv) {
+            if json_i64(pv) is .Some(n) {
+                period = n
+                has_period = true
+            }
+        }
+        return .TimeCheck { value: bounds, period, has_period }
+    }
+    if ctype == "minecraft:random_chance" {
+        let chance = 0.0
+        if v.get_view("chance") is .Some(cv) {
+            match parse_number_check_value(cv) {
+                .Constant(f) => { chance = f }
+                .Uniform { min, max } => { chance = (min + max) * 0.5 }
+                .Score { score: _ } => { chance = 0.0 }
+            }
+        }
+        return .RandomChance { chance }
+    }
+    if ctype == "minecraft:random_chance_with_enchanted_bonus" {
+        let unench = lc_obj_f64(v, "unenchanted_chance", 0.0)
+        let ench: LevelBasedValue = if v.get_view("enchanted_chance") is .Some(ev) {
+            parse_level_based_value_depth(ev, depth)
+        } else {
+            LevelBasedValue.Constant(unench)
+        }
+        let ench_id = lc_obj_str(v, "enchantment") ?? "minecraft:looting"
+        return .RandomChanceWithEnchantedBonus {
+            unenchanted: unench,
+            enchanted: move ench,
+            enchantment: ench_id,
+        }
+    }
+    if ctype == "minecraft:killed_by_player" {
+        return .KilledByPlayer
+    }
+    if ctype == "minecraft:damage_source_properties" {
+        let pred = DamageSourcePredicate.any()
+        if v.get_view("predicate") is .Some(pv) {
+            pred = parse_damage_source_predicate(pv)
+        } else {
+            pred = parse_damage_source_predicate(v)
+        }
+        return .DamageSourceProperties { predicate: move pred }
+    }
+    if ctype == "minecraft:value_check" || ctype == "minecraft:int_value_check" || ctype == "minecraft:float_value_check" {
+        let val: NumberCheckValue = if v.get_view("value") is .Some(vv) {
+            parse_number_check_value(vv)
+        } else {
+            NumberCheckValue.Constant(0.0)
+        }
+        let rng = if v.get_view("range") is .Some(rv) {
+            parse_float_bounds(rv)
+        } else {
+            FloatBounds.any()
+        }
+        return .ValueCheck { value: move val, range: rng }
+    }
+    if ctype == "minecraft:entity_scores" {
+        let target = lc_obj_str(v, "entity") ?? "this"
+        let scores: Vec<(str, IntBounds)> = []
+        if v.get_view("scores") is .Some(sv) {
+            match sv {
+                .Object { keys, .. } => {
+                    for i in 0..keys.len() {
+                        let sk = keys[i].clone()
+                        if sv.get_view(sk) is .Some(bv) {
+                            scores.push((sk.clone(), parse_int_bounds(bv)))
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+        return .EntityScores { entity: target, scores: move scores }
+    }
+    if ctype == "minecraft:enchantment_active_check" {
+        return .EnchantmentActiveCheck { active: lc_obj_bool(v, "active") ?? false }
+    }
+    if ctype == "minecraft:reference" {
+        if lc_obj_str(v, "name") is .Some(n) {
+            return .Reference { name: norm_id(n) }
+        }
+        return .Unsupported
+    }
     if ctype == "minecraft:always_true" {
         return .AlwaysTrue
+    }
+    if ctype == "minecraft:always_false" {
+        return .AlwaysFalse
     }
     .Unsupported
 }
@@ -2405,7 +2763,333 @@ pub fn parse_condition_list(v: view std.json.Value) -> Vec<LootCondition> {
     out
 }
 
-priv fn cond_list_match(
+priv fn lc_item_predicate_is_empty(p: ItemPredicate) -> bool {
+    !p.has_items && !p.has_count && p.components.is_empty() && p.sub_predicates.is_empty()
+}
+
+priv fn lc_tool_name(tool_name: str, stack: xb_menu.ItemStack, items: Option<view xb_data.ItemRegistry>) -> str {
+    if !tool_name.is_empty() { return tool_name.clone() }
+    if items is .Some(reg) {
+        if reg.by_id(stack.item_id) is .Some(rec) {
+            return rec.name.clone()
+        }
+    }
+    ""
+}
+
+priv fn lc_enchant_level(ctx: ConditionEvalCtx, name: str) -> i32 {
+    let n = norm_id(name)
+    for i in 0..ctx.tool_enchantments.len() {
+        if norm_id(ctx.tool_enchantments[i].0) == n { return ctx.tool_enchantments[i].1 }
+    }
+    for i in 0..ctx.enchantment_levels.len() {
+        if norm_id(ctx.enchantment_levels[i].0) == n { return ctx.enchantment_levels[i].1 }
+    }
+    0i32
+}
+
+priv fn lc_target_snap(target_raw: str, this: EntitySnap, ctx: ConditionEvalCtx) -> EntitySnap {
+    let target = if target_raw.starts_with("minecraft:") { target_raw[10..target_raw.len()].clone() } else { target_raw.clone() }
+    if target == "this" {
+        if ctx.this_entity.exists { return ctx.this_entity.clone() }
+        if ctx.this_snap.exists { return ctx.this_snap.clone() }
+        return this.clone()
+    }
+    if target == "attacker" || target == "killer" {
+        if ctx.attacker.exists { return ctx.attacker.clone() }
+        return ctx.attacker_snap.clone()
+    }
+    if target == "direct_attacker" || target == "direct_killer" {
+        if ctx.direct_attacker.exists { return ctx.direct_attacker.clone() }
+        return ctx.direct_attacker_snap.clone()
+    }
+    if target == "attacking_player" {
+        if ctx.attacking_player.exists { return ctx.attacking_player.clone() }
+        return ctx.attacking_player_snap.clone()
+    }
+    if target == "target_entity" { return ctx.target_entity.clone() }
+    if target == "interacting_entity" { return ctx.interacting_entity.clone() }
+    EntitySnap.empty()
+}
+
+priv fn lc_damage_snap_present(snap: DamageSourceSnap) -> bool {
+    snap.damage_type_id >= 0i64 || !snap.damage_type.is_empty() || snap.has_direct || snap.has_source
+}
+
+priv fn lc_check_value_eval(v: NumberCheckValue, ctx: ConditionEvalCtx) -> f64 {
+    match v {
+        .Constant(c) => c,
+        .Uniform { min, max } => {
+            let roll = if ctx.random_roll < 0.0 { 0.0 } else if ctx.random_roll > 1.0 { 1.0 } else { ctx.random_roll }
+            min + (max - min) * roll
+        },
+        .Score { score } => {
+            for i in 0..ctx.values.len() {
+                if norm_id(ctx.values[i].0) == norm_id(score) { return ctx.values[i].1 }
+            }
+            for i in 0..ctx.scores.len() {
+                if norm_id(ctx.scores[i].0) == norm_id(score) { return ctx.scores[i].1.to_f64() }
+            }
+            0.0
+        },
+    }
+}
+
+priv fn lc_reference_outcome(
+    name: str,
+    this: EntitySnap,
+    origin_x: f64,
+    origin_y: f64,
+    origin_z: f64,
+    base_loc: LocationData,
+    base_offsets: LocOffsets,
+    has_tool: bool,
+    tool_stack: xb_menu.ItemStack,
+    tool_name: str,
+    items: Option<view xb_data.ItemRegistry>,
+    tags: Option<view xb_data.TagRegistry>,
+    ctx: ConditionEvalCtx,
+    depth: u32,
+) -> CondEvalOutcome {
+    if depth > MAX_COND_DEPTH { return .Unknown }
+    let norm = norm_id(name)
+    // Optional caller-supplied predicate map.
+    for i in 0..ctx.predicates.len() {
+        if norm_id(ctx.predicates[i].0) == norm {
+            return lc_condition_outcome(
+                ctx.predicates[i].1, this, origin_x, origin_y, origin_z, base_loc, base_offsets,
+                has_tool, tool_stack, tool_name, items, tags, ctx, depth + 1u32,
+            )
+        }
+    }
+    for i in 0..ctx.predicate_map.len() {
+        if norm_id(ctx.predicate_map[i].0) == norm {
+            return lc_condition_outcome(
+                ctx.predicate_map[i].1, this, origin_x, origin_y, origin_z, base_loc, base_offsets,
+                has_tool, tool_stack, tool_name, items, tags, ctx, depth + 1u32,
+            )
+        }
+    }
+    if norm == "minecraft:tool/can_silk_touch" {
+        if !has_tool { return .False }
+        if xb_menu.level_of(tool_stack, "minecraft:silk_touch") > 0 {
+            return .True
+        }
+        if lc_enchant_level(ctx, "minecraft:silk_touch") > 0 {
+            return .True
+        }
+        return .False
+    }
+    if norm == "minecraft:tool/can_shear" {
+        if !has_tool { return .False }
+        let tn = lc_tool_name(tool_name, tool_stack, items)
+        if norm_id(tn) == "minecraft:shears" { return .True }
+        return .False
+    }
+    if norm == "minecraft:block/fast_cooking" {
+        let bn = norm_id(base_loc.block_name)
+        if bn == "minecraft:smoker" || bn == "minecraft:blast_furnace" {
+            return .True
+        }
+        return .False
+    }
+    .Unknown
+}
+
+priv fn lc_condition_outcome(
+    cond: LootCondition,
+    this: EntitySnap,
+    origin_x: f64,
+    origin_y: f64,
+    origin_z: f64,
+    base_loc: LocationData,
+    base_offsets: LocOffsets,
+    has_tool: bool,
+    tool_stack: xb_menu.ItemStack,
+    tool_name: str,
+    items: Option<view xb_data.ItemRegistry>,
+    tags: Option<view xb_data.TagRegistry>,
+    ctx: ConditionEvalCtx,
+    depth: u32,
+) -> CondEvalOutcome {
+    if depth > MAX_COND_DEPTH { return .Unknown }
+    match cond {
+        .AlwaysTrue => .True,
+        .AlwaysFalse => .False,
+        .Unsupported => .Unknown,
+        .AllOf(terms) => lc_cond_list_outcome(
+            terms.view_of(), this, origin_x, origin_y, origin_z, base_loc, base_offsets,
+            has_tool, tool_stack, tool_name, items, tags, ctx, depth + 1u32,
+        ),
+        .AnyOf(terms) => {
+            let has_unknown = false
+            for i in 0..terms.len() {
+                let out = lc_condition_outcome(
+                    terms[i], this, origin_x, origin_y, origin_z, base_loc, base_offsets,
+                    has_tool, tool_stack, tool_name, items, tags, ctx, depth + 1u32,
+                )
+                if out is .True { return .True }
+                if out is .Unknown { has_unknown = true }
+            }
+            if has_unknown { .Unknown } else { .False }
+        },
+        .Inverted(terms) => {
+            let inner = lc_cond_list_outcome(
+                terms.view_of(), this, origin_x, origin_y, origin_z, base_loc, base_offsets,
+                has_tool, tool_stack, tool_name, items, tags, ctx, depth + 1u32,
+            )
+            match inner {
+                .True => .False,
+                .False => .True,
+                .Unknown => .Unknown,
+            }
+        },
+        .EntityProperties { target, predicate } => {
+            if predicate.unknown { return .Unknown }
+            let snap = lc_target_snap(target, this, ctx)
+            if !snap.exists { return .False }
+            if entity_predicate_matches(predicate, snap, origin_x, origin_y, origin_z, items, tags) {
+                .True
+            } else {
+                let tid: Option<u32> = if snap.entity_type_id >= 0i64 { .Some(snap.entity_type_id.to_u32()) } else { .None }
+                if predicate.has_type && predicate.entity_type.has_unresolved_tag(tid, "minecraft:entity_type", tags) {
+                    return .Unknown
+                }
+                .False
+            }
+        },
+        .LocationCheck { predicate, dx, dy, dz } => {
+            if dx == 0 && dy == 0 && dz == 0 {
+                if location_predicate_matches(predicate, base_loc, tags) { return .True }
+                if (predicate.has_biomes && predicate.biomes.has_unresolved_tag(.Some(base_loc.biome_id), "minecraft:worldgen/biome", tags))
+                    || (predicate.has_fluid && predicate.fluid.has_unresolved_tag(.Some(base_loc.fluid_id), "minecraft:fluid", tags))
+                    || (predicate.has_structures && predicate.structures.has_tag_entry())
+                    || (predicate.has_block && predicate.block.has_blocks && predicate.block.blocks.has_unresolved_tag(.Some(base_loc.block_id), "minecraft:block", tags)) {
+                    return .Unknown
+                }
+                return .False
+            }
+            if LocOffsets.at(base_offsets, dx, dy, dz) is .Some(at) {
+                if location_predicate_matches(predicate, at, tags) { return .True }
+                if (predicate.has_biomes && predicate.biomes.has_unresolved_tag(.Some(at.biome_id), "minecraft:worldgen/biome", tags))
+                    || (predicate.has_fluid && predicate.fluid.has_unresolved_tag(.Some(at.fluid_id), "minecraft:fluid", tags))
+                    || (predicate.has_structures && predicate.structures.has_tag_entry())
+                    || (predicate.has_block && predicate.block.has_blocks && predicate.block.blocks.has_unresolved_tag(.Some(at.block_id), "minecraft:block", tags)) {
+                    return .Unknown
+                }
+                return .False
+            }
+            .False
+        },
+        .MatchTool { predicate } => {
+            if !has_tool {
+                return .False
+            }
+            if item_predicate_matches(predicate, tool_stack, lc_tool_name(tool_name, tool_stack, items), items, tags) {
+                .True
+            } else if predicate.has_items && predicate.items.has_unresolved_tag(.Some(tool_stack.item_id), "minecraft:item", tags) {
+                .Unknown
+            } else {
+                .False
+            }
+        },
+        .MatchBlock { predicate } => {
+            if block_predicate_matches(
+                predicate, base_loc.block_name, base_loc.block_id, base_loc.block_props.view_of(), tags,
+            ) {
+                .True
+            } else if predicate.has_blocks && predicate.blocks.has_unresolved_tag(.Some(base_loc.block_id), "minecraft:block", tags) {
+                .Unknown
+            } else {
+                .False
+            }
+        },
+        .BlockStateProperty { predicate } => {
+            if block_predicate_matches(
+                predicate, base_loc.block_name, base_loc.block_id, base_loc.block_props.view_of(), tags,
+            ) {
+                .True
+            } else if predicate.has_blocks && predicate.blocks.has_unresolved_tag(.Some(base_loc.block_id), "minecraft:block", tags) {
+                .Unknown
+            } else {
+                .False
+            }
+        },
+        .WeatherCheck { has_rain, raining, has_thunder, thundering } => {
+            if has_rain && ctx.raining != raining { return .False }
+            if has_thunder && ctx.thundering != thundering { return .False }
+            .True
+        },
+        .TimeCheck { value, period, has_period } => {
+            let t = if has_period && period != 0i64 { ctx.day_time % period } else { ctx.day_time }
+            if value.matches(t) { .True } else { .False }
+        },
+        .RandomChance { chance } => {
+            if ctx.random_roll < chance { .True } else { .False }
+        },
+        .RandomChanceWithEnchantedBonus { unenchanted, enchanted, enchantment } => {
+            let lvl = lc_enchant_level(ctx, enchantment)
+            let chance = if lvl > 0i32 {
+                LevelBasedValue.calculate(enchanted, lvl)
+            } else {
+                unenchanted
+            }
+            if ctx.random_roll < chance { .True } else { .False }
+        },
+        .KilledByPlayer => if ctx.killed_by_player { .True } else { .False },
+        .DamageSourceProperties { predicate } => {
+            let ds = if ctx.has_damage_source || lc_damage_snap_present(ctx.damage_source) {
+                ctx.damage_source
+            } else {
+                ctx.damage_snap
+            }
+            if !ctx.has_damage_source && !lc_damage_snap_present(ds) {
+                return .False
+            }
+            if predicate.tags.len() > 0u64 && (tags is .None || ds.damage_type_id < 0i64) {
+                return .Unknown
+            }
+            if damage_source_matches(predicate, ds, origin_x, origin_y, origin_z, items, tags) {
+                .True
+            } else {
+                .False
+            }
+        },
+        .ValueCheck { value, range } => {
+            let v = lc_check_value_eval(value, ctx)
+            if range.matches(v) { .True } else { .False }
+        },
+        .EntityScores { entity, scores } => {
+            if norm_id(entity) != "minecraft:this" && entity != "this" {
+                return .Unknown
+            }
+            for i in 0..scores.len() {
+                let (name, bounds) = scores[i]
+                let found = false
+                let val = 0i64
+                for j in 0..ctx.scores.len() {
+                    if norm_id(ctx.scores[j].0) == norm_id(name) {
+                        found = true
+                        val = ctx.scores[j].1
+                        break
+                    }
+                }
+                if !found { return .False }
+                if !bounds.matches(val) { return .False }
+            }
+            .True
+        },
+        .EnchantmentActiveCheck { active } => {
+            if ctx.enchantment_active == active { .True } else { .False }
+        },
+        .Reference { name } => lc_reference_outcome(
+            name, this, origin_x, origin_y, origin_z, base_loc, base_offsets,
+            has_tool, tool_stack, tool_name, items, tags, ctx, depth,
+        ),
+    }
+}
+
+priv fn lc_cond_list_outcome(
     conds: [LootCondition],
     this: EntitySnap,
     origin_x: f64,
@@ -2418,26 +3102,20 @@ priv fn cond_list_match(
     tool_name: str,
     items: Option<view xb_data.ItemRegistry>,
     tags: Option<view xb_data.TagRegistry>,
-) -> bool {
+    ctx: ConditionEvalCtx,
+    depth: u32,
+) -> CondEvalOutcome {
+    if depth > MAX_COND_DEPTH { return .Unknown }
+    let has_unknown = false
     for i in 0..conds.len() {
-        if !condition_matches(
-            conds[i],
-            this,
-            origin_x,
-            origin_y,
-            origin_z,
-            base_loc,
-            base_offsets,
-            has_tool,
-            tool_stack,
-            tool_name,
-            items,
-            tags,
-        ) {
-            return false
-        }
+        let out = lc_condition_outcome(
+            conds[i], this, origin_x, origin_y, origin_z, base_loc, base_offsets,
+            has_tool, tool_stack, tool_name, items, tags, ctx, depth,
+        )
+        if out is .False { return .False }
+        if out is .Unknown { has_unknown = true }
     }
-    true
+    if has_unknown { .Unknown } else { .True }
 }
 
 pub fn condition_matches(
@@ -2454,87 +3132,31 @@ pub fn condition_matches(
     items: Option<view xb_data.ItemRegistry>,
     tags: Option<view xb_data.TagRegistry>,
 ) -> bool {
-    match cond {
-        .AlwaysTrue => true,
-        .Unsupported => false,
-        .AllOf(terms) => cond_list_match(
-            terms.view_of(),
-            this,
-            origin_x,
-            origin_y,
-            origin_z,
-            base_loc,
-            base_offsets,
-            has_tool,
-            tool_stack,
-            tool_name,
-            items,
-            tags,
-        ),
-        .AnyOf(terms) => {
-            for i in 0..terms.len() {
-                if condition_matches(
-                    terms[i],
-                    this,
-                    origin_x,
-                    origin_y,
-                    origin_z,
-                    base_loc,
-                    base_offsets,
-                    has_tool,
-                    tool_stack,
-                    tool_name,
-                    items,
-                    tags,
-                ) {
-                    return true
-                }
-            }
-            false
-        },
-        .Inverted(terms) => !cond_list_match(
-            terms.view_of(),
-            this,
-            origin_x,
-            origin_y,
-            origin_z,
-            base_loc,
-            base_offsets,
-            has_tool,
-            tool_stack,
-            tool_name,
-            items,
-            tags,
-        ),
-        .EntityProperties { target, predicate } => {
-            if target != "this" && target != "minecraft:this" {
-                return false
-            }
-            entity_predicate_matches(predicate, this, origin_x, origin_y, origin_z, items, tags)
-        },
-        .LocationCheck { predicate, dx, dy, dz } => {
-            if dx == 0 && dy == 0 && dz == 0 {
-                return location_predicate_matches(predicate, base_loc, tags)
-            }
-            if LocOffsets.at(base_offsets, dx, dy, dz) is .Some(at) {
-                return location_predicate_matches(predicate, at, tags)
-            }
-            false
-        },
-        .MatchTool { predicate } => {
-            if !has_tool {
-                return item_predicate_matches(predicate, tool_stack, tool_name, items, tags)
-            }
-            item_predicate_matches(predicate, tool_stack, tool_name, items, tags)
-        },
-        .MatchBlock { predicate } => block_predicate_matches(
-            predicate,
-            base_loc.block_name,
-            base_loc.block_id,
-            base_loc.block_props.view_of(),
-            tags,
-        ),
-    }
+    condition_matches_ctx(
+        cond, this, origin_x, origin_y, origin_z, base_loc, base_offsets,
+        has_tool, tool_stack, tool_name, items, tags, ConditionEvalCtx.default(),
+    )
+}
+
+pub fn condition_matches_ctx(
+    cond: LootCondition,
+    this: EntitySnap,
+    origin_x: f64,
+    origin_y: f64,
+    origin_z: f64,
+    base_loc: LocationData,
+    base_offsets: LocOffsets,
+    has_tool: bool,
+    tool_stack: xb_menu.ItemStack,
+    tool_name: str,
+    items: Option<view xb_data.ItemRegistry>,
+    tags: Option<view xb_data.TagRegistry>,
+    ctx: ConditionEvalCtx,
+) -> bool {
+    lc_condition_outcome(
+        cond, this, origin_x, origin_y, origin_z, base_loc, base_offsets,
+        has_tool, tool_stack, tool_name, items, tags, ctx, 0u32,
+    ) is .True
 }
 
 pub fn conditions_match(
@@ -2551,34 +3173,97 @@ pub fn conditions_match(
     items: Option<view xb_data.ItemRegistry>,
     tags: Option<view xb_data.TagRegistry>,
 ) -> bool {
-    cond_list_match(
-        conds,
-        this,
-        origin_x,
-        origin_y,
-        origin_z,
-        base_loc,
-        base_offsets,
-        has_tool,
-        tool_stack,
-        tool_name,
-        items,
-        tags,
+    conditions_match_ctx(
+        conds, this, origin_x, origin_y, origin_z, base_loc, base_offsets,
+        has_tool, tool_stack, tool_name, items, tags, ConditionEvalCtx.default(),
+    )
+}
+
+pub fn conditions_match_ctx(
+    conds: [LootCondition],
+    this: EntitySnap,
+    origin_x: f64,
+    origin_y: f64,
+    origin_z: f64,
+    base_loc: LocationData,
+    base_offsets: LocOffsets,
+    has_tool: bool,
+    tool_stack: xb_menu.ItemStack,
+    tool_name: str,
+    items: Option<view xb_data.ItemRegistry>,
+    tags: Option<view xb_data.TagRegistry>,
+    ctx: ConditionEvalCtx,
+) -> bool {
+    lc_cond_list_outcome(
+        conds, this, origin_x, origin_y, origin_z, base_loc, base_offsets,
+        has_tool, tool_stack, tool_name, items, tags, ctx, 0u32,
+    ) is .True
+}
+
+pub fn conditions_match_with_ctx(
+    conds: [LootCondition],
+    this: EntitySnap,
+    origin_x: f64,
+    origin_y: f64,
+    origin_z: f64,
+    base_loc: LocationData,
+    base_offsets: LocOffsets,
+    has_tool: bool,
+    tool_stack: xb_menu.ItemStack,
+    tool_name: str,
+    items: Option<view xb_data.ItemRegistry>,
+    tags: Option<view xb_data.TagRegistry>,
+    ctx: ConditionEvalCtx,
+) -> bool {
+    conditions_match_ctx(
+        conds, this, origin_x, origin_y, origin_z, base_loc, base_offsets,
+        has_tool, tool_stack, tool_name, items, tags, ctx,
+    )
+}
+
+pub fn condition_matches_with_ctx(
+    cond: LootCondition,
+    this: EntitySnap,
+    origin_x: f64,
+    origin_y: f64,
+    origin_z: f64,
+    base_loc: LocationData,
+    base_offsets: LocOffsets,
+    has_tool: bool,
+    tool_stack: xb_menu.ItemStack,
+    tool_name: str,
+    items: Option<view xb_data.ItemRegistry>,
+    tags: Option<view xb_data.TagRegistry>,
+    ctx: ConditionEvalCtx,
+) -> bool {
+    condition_matches_ctx(
+        cond, this, origin_x, origin_y, origin_z, base_loc, base_offsets,
+        has_tool, tool_stack, tool_name, items, tags, ctx,
     )
 }
 
 /// Collects every non-zero `location_check` offset referenced by a condition list.
 pub fn collect_condition_offsets(conds: [LootCondition], mut out: Vec<(i32, i32, i32)>) {
+    collect_condition_offsets_depth(conds, mut out, 0u32)
+}
+
+priv fn collect_condition_offsets_depth(conds: [LootCondition], mut out: Vec<(i32, i32, i32)>, depth: u32) {
+    if depth > MAX_COND_DEPTH {
+        return
+    }
     for i in 0..conds.len() {
-        collect_one_offset(conds[i], mut out)
+        collect_one_offset(conds[i], mut out, depth)
     }
 }
 
-priv fn collect_one_offset(cond: LootCondition, mut out: Vec<(i32, i32, i32)>) {
+priv fn collect_one_offset(cond: LootCondition, mut out: Vec<(i32, i32, i32)>, depth: u32) {
+    if depth > MAX_COND_DEPTH {
+        return
+    }
     match cond {
-        .AllOf(terms) => collect_condition_offsets(terms.view_of(), mut out),
-        .AnyOf(terms) => collect_condition_offsets(terms.view_of(), mut out),
-        .Inverted(terms) => collect_condition_offsets(terms.view_of(), mut out),
+        .AllOf(terms) => collect_condition_offsets_depth(terms.view_of(), mut out, depth + 1u32),
+        .AnyOf(terms) => collect_condition_offsets_depth(terms.view_of(), mut out, depth + 1u32),
+        .Inverted(terms) => collect_condition_offsets_depth(terms.view_of(), mut out, depth + 1u32),
         .LocationCheck { predicate: _, dx, dy, dz } => {
             if dx != 0 || dy != 0 || dz != 0 {
                 let exists = false
