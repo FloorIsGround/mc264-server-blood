@@ -49,9 +49,99 @@ pub fn encode_cb_server_data(motd: str, mut w: PacketWriter) {
     w.write_bool(false)
 }
 
+priv fn cb_is_identifier_ns_char(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 122u8)
+        || b == 95u8 || b == 45u8 || b == 46u8
+}
+
+priv fn cb_is_identifier_path_char(b: u8) -> bool {
+    cb_is_identifier_ns_char(b) || b == 47u8
+}
+
+/// Validates an outgoing Identifier string (bare paths normalize to `minecraft:` client-side).
+pub fn cb_valid_identifier(raw: str) -> bool {
+    let n = raw.len()
+    if n == 0u64 || n > 32767u64 {
+        return false
+    }
+    let colon: i64 = -1i64
+    for i in 0..n {
+        if raw.byte(i) == 58u8 {
+            if colon >= 0i64 {
+                return false
+            }
+            colon = i.to_i64()
+        }
+    }
+    let ns = if colon >= 0i64 { raw[0u64..colon.to_u64()].clone() } else { "minecraft".clone() }
+    let path = if colon >= 0i64 {
+        let cp = colon.to_u64()
+        if cp + 1u64 >= n {
+            return false
+        }
+        raw[(cp + 1u64)..n].clone()
+    } else {
+        raw.clone()
+    }
+    if ns.is_empty() || ns == ".." || path.is_empty() {
+        return false
+    }
+    for i in 0..ns.len() {
+        if !cb_is_identifier_ns_char(ns.byte(i)) {
+            return false
+        }
+    }
+    for i in 0..path.len() {
+        if !cb_is_identifier_path_char(path.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+/// `ClientboundPostEffectsPacket` (play id 84): `VarInt count | Identifier*`.
+/// Invalid identifiers are filtered out fail-closed so the client cannot
+/// disconnect with `IdentifierException`.
+pub fn encode_cb_post_effects(effects: [str], mut w: PacketWriter) {
+    let valid_count = 0u64
+    for i in 0..effects.len() {
+        if cb_valid_identifier(effects[i]) {
+            valid_count += 1u64
+        }
+    }
+    w.write_varint(valid_count.to_i32())
+    for i in 0..effects.len() {
+        if cb_valid_identifier(effects[i]) {
+            w.write_str(effects[i])
+        }
+    }
+}
+
 /// `ClientboundPostEffectsPacket` (play id 84): empty post-effect list.
 pub fn encode_cb_post_effects_empty(mut w: PacketWriter) {
-    w.write_varint(0)
+    encode_cb_post_effects([], mut w)
+}
+
+/// Decoded `ClientboundPostEffectsPacket` body.
+@derive(Eq, Show)
+pub struct PostEffectsCb {
+    pub post_effects: Vec<str>,
+}
+
+pub fn PostEffectsCb.encode(p: PostEffectsCb, mut w: PacketWriter) {
+    encode_cb_post_effects(p.post_effects.view_of(), mut w)
+}
+
+pub fn PostEffectsCb.decode(mut r: PacketReader) -> PostEffectsCb fails { ProtoError } {
+    let n = r.read_varint()?
+    if n < 0 || n > 65536 {
+        fail .InvalidData("invalid post effects count")
+    }
+    let post_effects: Vec<str> = Vec.with_capacity(n.to_u64())
+    for _ in 0..n.to_u64() {
+        post_effects.push(r.read_str(DEFAULT_MAX_STRING_UNITS)?)
+    }
+    PostEffectsCb { post_effects: move post_effects }
 }
 
 /// Converts a text component's JSON/NBT string (or a bare string) into the

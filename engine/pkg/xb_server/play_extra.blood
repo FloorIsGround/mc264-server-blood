@@ -311,21 +311,671 @@ pub fn play_extra_dispatch(
         return
     }
 
+    // --- A15 mapmaking edits ---
+    if pkt_id == xb_proto.PLAY_SB_SET_COMMAND_MINECART {
+        let p_opt: Option<xb_proto.SbSetCommandMinecart> = try {
+            .Some(xb_proto.SbSetCommandMinecart.decode(mut r)?)
+        } catch {
+            err => {
+                srv.log_line("set command minecart decode error: ${std.text.show(err)}")
+                .None
+            },
+        }
+        if p_opt is .Some(p) {
+            a15_handle_set_command_minecart(mut srv, conn_raw, p)
+        }
+        return
+    }
+    if pkt_id == xb_proto.PLAY_SB_SET_STRUCTURE_BLOCK {
+        let p_opt: Option<xb_proto.SbSetStructureBlock> = try {
+            .Some(xb_proto.SbSetStructureBlock.decode(mut r)?)
+        } catch {
+            err => {
+                srv.log_line("set structure block decode error: ${std.text.show(err)}")
+                .None
+            },
+        }
+        if p_opt is .Some(p) {
+            a15_handle_set_structure_block(mut srv, conn_raw, p)
+        }
+        return
+    }
+    if pkt_id == xb_proto.PLAY_SB_SET_JIGSAW_BLOCK {
+        let p_opt: Option<xb_proto.SbSetJigsawBlock> = try {
+            .Some(xb_proto.SbSetJigsawBlock.decode(mut r)?)
+        } catch {
+            err => {
+                srv.log_line("set jigsaw block decode error: ${std.text.show(err)}")
+                .None
+            },
+        }
+        if p_opt is .Some(p) {
+            a15_handle_set_jigsaw_block(mut srv, conn_raw, p)
+        }
+        return
+    }
+    if pkt_id == xb_proto.PLAY_SB_JIGSAW_GENERATE {
+        let p_opt: Option<xb_proto.SbJigsawGenerate> = try {
+            .Some(xb_proto.SbJigsawGenerate.decode(mut r)?)
+        } catch {
+            err => {
+                srv.log_line("jigsaw generate decode error: ${std.text.show(err)}")
+                .None
+            },
+        }
+        if p_opt is .Some(p) {
+            a15_handle_jigsaw_generate(mut srv, conn_raw, p)
+        }
+        return
+    }
+    if pkt_id == xb_proto.PLAY_SB_SET_TEST_BLOCK {
+        let p_opt: Option<xb_proto.SbSetTestBlock> = try {
+            .Some(xb_proto.SbSetTestBlock.decode(mut r)?)
+        } catch {
+            err => {
+                srv.log_line("set test block decode error: ${std.text.show(err)}")
+                .None
+            },
+        }
+        if p_opt is .Some(p) {
+            a15_handle_set_test_block(mut srv, conn_raw, p)
+        }
+        return
+    }
+    if pkt_id == xb_proto.PLAY_SB_TEST_INSTANCE_BLOCK_ACTION {
+        let p_opt: Option<xb_proto.SbTestInstanceBlockAction> = try {
+            .Some(xb_proto.SbTestInstanceBlockAction.decode(mut r)?)
+        } catch {
+            err => {
+                srv.log_line("test instance block action decode error: ${std.text.show(err)}")
+                .None
+            },
+        }
+        if p_opt is .Some(p) {
+            a15_handle_test_instance_action(mut srv, conn_raw, p)
+        }
+        return
+    }
+
     // --- knowingly ignored (same no-op reason as the reference) ---
     if pkt_id == xb_proto.PLAY_SB_CONFIGURATION_ACKNOWLEDGED
         || pkt_id == xb_proto.PLAY_SB_DEBUG_SUBSCRIPTION_REQUEST
-        || pkt_id == xb_proto.PLAY_SB_JIGSAW_GENERATE
-        || pkt_id == xb_proto.PLAY_SB_SET_COMMAND_MINECART
-        || pkt_id == xb_proto.PLAY_SB_SET_JIGSAW_BLOCK
-        || pkt_id == xb_proto.PLAY_SB_SET_STRUCTURE_BLOCK
-        || pkt_id == xb_proto.PLAY_SB_SET_TEST_BLOCK
-        || pkt_id == xb_proto.PLAY_SB_TEST_INSTANCE_BLOCK_ACTION
         || pkt_id == xb_proto.PLAY_SB_CUSTOM_CLICK_ACTION {
         // Reference no-op sinks: debug/admin packets the reference does
-        // not implement; structure/jigsaw/test block editing is likewise a
-        // no-op in the reference.
+        // not implement; custom dialog clicks have no dialog game mode listener.
         return
     }
+}
+
+// ---------------------------------------------------------------------------
+// A15 mapmaking edit packet handlers
+// ---------------------------------------------------------------------------
+
+priv fn a15_can_edit(srv: ServerState, conn_raw: u64) -> bool {
+    let .Some(p) = srv.sessions.get_view(conn_raw) else { return false }
+    ac_op_level(srv, p) >= 2u8 && p.vitals.gamemode == .Creative
+}
+
+priv fn a15_enter_dim(mut srv: ServerState, conn_raw: u64) -> u8 {
+    let dim = stage10_player_dim(srv.stage10, conn_raw)
+    let previous = dim_suspend(mut srv)
+    let _ = dim_enter(mut srv, dim)
+    previous
+}
+
+priv fn a15_restore_dim(mut srv: ServerState, previous: u8) {
+    dim_leave(mut srv)
+    dim_resume(mut srv, previous)
+}
+
+priv fn a15_block_access_ok(srv: ServerState, conn_raw: u64, pos: xb_math.BlockPos) -> bool {
+    let .Some(ps) = srv.sessions.get_view(conn_raw) else { return false }
+    if !s7_valid_block_xz(pos.x, pos.z) {
+        return false
+    }
+    if pos.y < srv.light.min_y() || pos.y >= srv.light.max_y() {
+        return false
+    }
+    if !srv.world.contains_chunk(pos.chunk_pos()) {
+        return false
+    }
+    menu_within_block_range(ps, pos)
+}
+
+priv fn a15_norm_rl(raw: str) -> str {
+    let t = raw.trim()
+    if t.is_empty() {
+        return ""
+    }
+    let norm = if t.contains(":") { t.clone() } else { "minecraft:$t" }
+    if xb_commands.is_valid_resource_location(norm.clone()) {
+        norm
+    } else {
+        ""
+    }
+}
+
+priv fn a15_broadcast_be(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    type_id: i32,
+) needs { xb_net.NetTransport } {
+    let items_v = items_reg_view(srv)
+    if srv.stage6.block_entities.get_view(pos) is .Some(be) {
+        let comp = xb_block_entities.encode_block_entity_nbt(pos, be, items_v)
+        stage6_broadcast_block_entity_data(mut srv, pos, type_id, comp)
+    }
+}
+
+priv fn a15_set_mode_prop(mut srv: ServerState, pos: xb_math.BlockPos, prop: str, val: str) needs { xb_net.NetTransport } {
+    let old_state = srv.world.get_block(pos)
+    if s6_state_with_prop(srv, old_state, prop, val) is .Some(new_state) {
+        if new_state != old_state {
+            let _ = set_block_and_propagate(mut srv, pos, new_state)
+            stage6_flush_block_updates(mut srv)
+        }
+    }
+}
+
+priv fn a15_send_feedback(mut srv: ServerState, conn_raw: u64, text: str) needs { xb_net.NetTransport } {
+    if conn_raw == 0u64 {
+        return
+    }
+    let _ = send_system_chat(mut srv, xb_net.ConnId { raw: conn_raw }, text, .None, false)
+}
+
+priv fn a15_handle_set_command_minecart(
+    mut srv: ServerState,
+    conn_raw: u64,
+    pkt: xb_proto.SbSetCommandMinecart,
+) needs { xb_net.NetTransport } {
+    let .Some(player) = srv.sessions.get_view(conn_raw) else { return }
+    let conn = player.conn_id
+    if ac_op_level(srv, player) < 2u8 || player.vitals.gamemode != .Creative {
+        let _ = send_system_chat(mut srv, conn, "Must be an opped player in creative mode", .None, false)
+        return
+    }
+    let eid = pkt.entity
+    if eid < 0 {
+        return
+    }
+    let ueid = eid.cast_unsigned()
+    if !srv.stage8.mobs.contains(ueid) {
+        return
+    }
+    if s8_veh_kind_name(srv, ueid) != "minecraft:command_block_minecart" {
+        return
+    }
+    let pdim = s8_dim_to_u8(stage10_player_dim(srv.stage10, conn_raw))
+    if s8_entity_dim_u8(srv, eid) != pdim {
+        return
+    }
+    if !play_within_entity_range(srv, player, eid) {
+        return
+    }
+    let extra = match srv.stage8.mob_nbt_extra.remove(ueid) {
+        .Some(c) => c,
+        .None => xb_nbt.NbtCompound.new(),
+    }
+    extra.put_str("Command", pkt.command.clone())
+    extra.put_bool("TrackOutput", pkt.track_output)
+    if !pkt.track_output {
+        let _ = extra.remove("LastOutput")
+    }
+    srv.stage8.mob_nbt_extra.insert(ueid, move extra)
+    if !pkt.command.is_empty() {
+        let enabled = srv.stage7.gamerules.command_blocks_work
+        let msg = if enabled {
+            "Command set: ${pkt.command}"
+        } else {
+            "Command set: ${pkt.command}, but command blocks are still disabled"
+        }
+        let _ = send_system_chat(mut srv, conn, msg, .None, false)
+    }
+}
+
+priv fn a15_handle_set_structure_block(
+    mut srv: ServerState,
+    conn_raw: u64,
+    pkt: xb_proto.SbSetStructureBlock,
+) needs { xb_net.NetTransport } {
+    if !a15_can_edit(srv, conn_raw) {
+        return
+    }
+    let previous = a15_enter_dim(mut srv, conn_raw)
+    let pos = pkt.pos
+    if !a15_block_access_ok(srv, conn_raw, pos) {
+        a15_restore_dim(mut srv, previous)
+        return
+    }
+    let state = srv.world.get_block(pos)
+    if s6_block_name_for_state(srv, state) != "minecraft:structure_block" {
+        a15_restore_dim(mut srv, previous)
+        return
+    }
+    let record = match srv.stage6.block_entities.remove(pos) {
+        .Some(.StructureBlock(prev)) => prev,
+        _ => xb_block_entities.StructureBlockBe.new(),
+    }
+    let norm_name = a15_norm_rl(pkt.name.clone())
+    record.name = norm_name.clone()
+    record.offset_x = std.num.clamp(pkt.offset_x, -48, 48)
+    record.offset_y = std.num.clamp(pkt.offset_y, -48, 48)
+    record.offset_z = std.num.clamp(pkt.offset_z, -48, 48)
+    record.size_x = std.num.clamp(pkt.size_x, 0, 48)
+    record.size_y = std.num.clamp(pkt.size_y, 0, 48)
+    record.size_z = std.num.clamp(pkt.size_z, 0, 48)
+    record.mirror = pkt.mirror
+    record.rotation = pkt.rotation
+    record.mode = pkt.mode
+    record.metadata = pkt.data.clone()
+    record.ignore_entities = pkt.ignore_entities
+    record.strict = pkt.strict
+    record.show_air = pkt.show_air
+    record.show_bounding_box = pkt.show_bounding_box
+    record.integrity = if !std.f32.is_finite(pkt.integrity) {
+        1.0f32
+    } else if pkt.integrity < 0.0f32 {
+        0.0f32
+    } else if pkt.integrity > 1.0f32 {
+        1.0f32
+    } else {
+        pkt.integrity
+    }
+    record.seed = pkt.seed
+    srv.stage6.block_entities.insert(pos, .StructureBlock(move record))
+    let mode_str = match pkt.mode {
+        0 => "save",
+        1 => "load",
+        2 => "corner",
+        _ => "data",
+    }
+    a15_set_mode_prop(mut srv, pos, "mode", mode_str)
+    stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+    a15_broadcast_be(mut srv, pos, 21i32)
+
+    if norm_name.is_empty() {
+        a15_send_feedback(mut srv, conn_raw, "Invalid structure name '${pkt.name}'")
+    } else if pkt.update_type == 1i32 {
+        a15_send_feedback(mut srv, conn_raw, "Unable to save structure '$norm_name'")
+    } else if pkt.update_type == 2i32 {
+        a15_send_feedback(mut srv, conn_raw, "Structure '$norm_name' is not available")
+    } else if pkt.update_type == 3i32 {
+        let found = a15_structure_scan(srv, pos, norm_name.clone())
+        if found is .Some((ox, oy, oz, sx, sy, sz)) {
+            if srv.stage6.block_entities.remove(pos) is .Some(.StructureBlock(sb)) {
+                sb.offset_x = ox
+                sb.offset_y = oy
+                sb.offset_z = oz
+                sb.size_x = sx
+                sb.size_y = sy
+                sb.size_z = sz
+                srv.stage6.block_entities.insert(pos, .StructureBlock(move sb))
+                a15_broadcast_be(mut srv, pos, 21i32)
+            }
+            a15_send_feedback(mut srv, conn_raw, "Size successfully detected for '$norm_name'")
+        } else {
+            a15_send_feedback(
+                mut srv,
+                conn_raw,
+                "Unable to detect structure size. Add corners with matching structure names",
+            )
+        }
+    }
+    a15_restore_dim(mut srv, previous)
+}
+
+priv fn a15_structure_scan(
+    srv: ServerState,
+    origin: xb_math.BlockPos,
+    name: str,
+) -> Option<(i32, i32, i32, i32, i32, i32)> {
+    if name.is_empty() {
+        return .None
+    }
+    let has_match = false
+    let min_x = 0i32
+    let max_x = 0i32
+    let min_y = 0i32
+    let max_y = 0i32
+    let min_z = 0i32
+    let max_z = 0i32
+    let keys = srv.stage6.block_entities.entries.keys_view()
+    for i in 0..keys.len() {
+        let p = xb_math.BlockPos.unpack_long(keys[i])
+        if (p.x - origin.x).abs() > 80 || (p.z - origin.z).abs() > 80 {
+            continue
+        }
+        if srv.stage6.block_entities.get_view(p) is .Some(.StructureBlock(sb)) {
+            if sb.mode == 2i32 && sb.name == name {
+                if !has_match {
+                    min_x = p.x
+                    max_x = p.x
+                    min_y = p.y
+                    max_y = p.y
+                    min_z = p.z
+                    max_z = p.z
+                    has_match = true
+                } else {
+                    if p.x < min_x { min_x = p.x }
+                    if p.x > max_x { max_x = p.x }
+                    if p.y < min_y { min_y = p.y }
+                    if p.y > max_y { max_y = p.y }
+                    if p.z < min_z { min_z = p.z }
+                    if p.z > max_z { max_z = p.z }
+                }
+            }
+        }
+    }
+    if !has_match {
+        return .None
+    }
+    let ox = min_x - origin.x
+    let oy = min_y - origin.y
+    let oz = min_z - origin.z
+    let sx = max_x - min_x + 1
+    let sy = max_y - min_y + 1
+    let sz = max_z - min_z + 1
+    if ox < -48 || ox > 48 || oy < -48 || oy > 48 || oz < -48 || oz > 48 {
+        return .None
+    }
+    if sx <= 1 || sy <= 1 || sz <= 1 || sx > 48 || sy > 48 || sz > 48 {
+        return .None
+    }
+    .Some((ox, oy, oz, sx, sy, sz))
+}
+
+priv fn a15_handle_set_jigsaw_block(
+    mut srv: ServerState,
+    conn_raw: u64,
+    pkt: xb_proto.SbSetJigsawBlock,
+) needs { xb_net.NetTransport } {
+    if !a15_can_edit(srv, conn_raw) {
+        return
+    }
+    let previous = a15_enter_dim(mut srv, conn_raw)
+    let pos = pkt.pos
+    if !a15_block_access_ok(srv, conn_raw, pos) {
+        a15_restore_dim(mut srv, previous)
+        return
+    }
+    let norm_name = a15_norm_rl(pkt.name.clone())
+    let norm_target = a15_norm_rl(pkt.target.clone())
+    let norm_pool = a15_norm_rl(pkt.pool.clone())
+    if norm_name.is_empty() || norm_target.is_empty() || norm_pool.is_empty() {
+        a15_restore_dim(mut srv, previous)
+        return
+    }
+    let state = srv.world.get_block(pos)
+    if s6_block_name_for_state(srv, state) != "minecraft:jigsaw" {
+        a15_restore_dim(mut srv, previous)
+        return
+    }
+    let record = match srv.stage6.block_entities.remove(pos) {
+        .Some(.Jigsaw(prev)) => prev,
+        _ => xb_block_entities.JigsawBlockBe.new(),
+    }
+    record.name = norm_name
+    record.target = norm_target
+    record.pool = norm_pool
+    record.final_state = if pkt.final_state.is_empty() {
+        "minecraft:air".clone()
+    } else {
+        xb_commands.normalize_resource_location(pkt.final_state.clone())
+    }
+    record.joint = if pkt.joint == "rollable" { "rollable".clone() } else { "aligned".clone() }
+    record.placement_priority = pkt.placement_priority
+    record.selection_priority = pkt.selection_priority
+    srv.stage6.block_entities.insert(pos, .Jigsaw(move record))
+    stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+    a15_broadcast_be(mut srv, pos, 31i32)
+    a15_restore_dim(mut srv, previous)
+}
+
+priv fn a15_handle_jigsaw_generate(
+    mut srv: ServerState,
+    conn_raw: u64,
+    pkt: xb_proto.SbJigsawGenerate,
+) needs { std.sys.Fs, xb_net.NetTransport } {
+    if !a15_can_edit(srv, conn_raw) {
+        return
+    }
+    let previous = a15_enter_dim(mut srv, conn_raw)
+    let pos = pkt.pos
+    if !a15_block_access_ok(srv, conn_raw, pos) {
+        a15_restore_dim(mut srv, previous)
+        return
+    }
+    let state = srv.world.get_block(pos)
+    if s6_block_name_for_state(srv, state) != "minecraft:jigsaw" {
+        a15_restore_dim(mut srv, previous)
+        return
+    }
+    let sb = match srv.stage6.block_entities.get_view(pos) {
+        .Some(.Jigsaw(j)) => xb_block_entities.JigsawBlockBe {
+            name: j.name.clone(), target: j.target.clone(), pool: j.pool.clone(),
+            final_state: j.final_state.clone(), joint: j.joint.clone(),
+            placement_priority: j.placement_priority, selection_priority: j.selection_priority,
+            extra: xb_nbt.clone_compound(j.extra),
+        },
+        _ => xb_block_entities.JigsawBlockBe.new(),
+    }
+    let levels = std.num.clamp(pkt.levels, 0, 20)
+    let _ = pkt.keep_jigsaws
+    let pool = if sb.pool.is_empty() { "minecraft:empty".clone() } else { sb.pool.clone() }
+    let mut_ok = srv.config.vanilla_data_dir is .Some(_)
+    let vd_dir = match srv.config.vanilla_data_dir {
+        .Some(d) => d.clone(),
+        .None => "".clone(),
+    }
+    if pool == "minecraft:empty" || !mut_ok || sp_load_pool_entries(vd_dir.clone(), pool.clone()).is_empty() {
+        a15_send_feedback(
+            mut srv,
+            conn_raw,
+            "Unable to generate jigsaw with missing target pool $pool",
+        )
+        a15_restore_dim(mut srv, previous)
+        return
+    }
+    let front = s6_prop_value(srv, state, "orientation") ?? "north_up"
+    let front_dir = match s7_find_opt(front, "_") {
+        .Some(idx) => front[0u64..idx].clone(),
+        .None => front.clone(),
+    }
+    let (dx, dy, dz): (i32, i32, i32) = match front_dir {
+        "south" => (0, 0, 1),
+        "east" => (1, 0, 0),
+        "west" => (-1, 0, 0),
+        "up" => (0, 1, 0),
+        "down" => (0, -1, 0),
+        _ => (0, 0, -1),
+    }
+    let origin = pos.offset(dx, dy, dz)
+    let dim = stage10_player_dim(srv.stage10, conn_raw)
+    let seed = srv.level_dat.seed ^ pos.pack_long()
+    let loaded_chunks: Set<i64> = Set.new()
+    let dirty_chunks: Set<i64> = Set.new()
+    let stats_opt = sp_place_jigsaw_from_pool(
+        mut srv,
+        dim,
+        vd_dir,
+        pool.clone(),
+        origin,
+        seed,
+        mut loaded_chunks,
+        mut dirty_chunks,
+    )
+    if stats_opt is .Some(_) {
+        sp_flush_dirty_chunks(mut srv, dirty_chunks)
+        stage6_flush_block_updates(mut srv)
+        let _ = levels
+        a15_send_feedback(
+            mut srv,
+            conn_raw,
+            "Generated jigsaw at ${origin.x}, ${origin.y}, ${origin.z}",
+        )
+    } else {
+        a15_send_feedback(mut srv, conn_raw, "Failed to generate jigsaw")
+    }
+    a15_restore_dim(mut srv, previous)
+}
+
+priv fn a15_handle_set_test_block(
+    mut srv: ServerState,
+    conn_raw: u64,
+    pkt: xb_proto.SbSetTestBlock,
+) needs { xb_net.NetTransport } {
+    if !a15_can_edit(srv, conn_raw) {
+        return
+    }
+    let previous = a15_enter_dim(mut srv, conn_raw)
+    let pos = pkt.pos
+    if !a15_block_access_ok(srv, conn_raw, pos) {
+        a15_restore_dim(mut srv, previous)
+        return
+    }
+    let state = srv.world.get_block(pos)
+    if s6_block_name_for_state(srv, state) != "minecraft:test_block" {
+        a15_restore_dim(mut srv, previous)
+        return
+    }
+    let record = match srv.stage6.block_entities.remove(pos) {
+        .Some(.TestBlock(prev)) => prev,
+        _ => xb_block_entities.TestBlockBe.new(),
+    }
+    record.mode = pkt.mode
+    record.message = pkt.message.clone()
+    srv.stage6.block_entities.insert(pos, .TestBlock(move record))
+    let mode_str = match pkt.mode {
+        0 => "start",
+        1 => "log",
+        2 => "fail",
+        _ => "accept",
+    }
+    a15_set_mode_prop(mut srv, pos, "mode", mode_str)
+    stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+    a15_broadcast_be(mut srv, pos, 45i32)
+    a15_restore_dim(mut srv, previous)
+}
+
+priv fn a15_handle_test_instance_action(
+    mut srv: ServerState,
+    conn_raw: u64,
+    pkt: xb_proto.SbTestInstanceBlockAction,
+) needs { xb_net.NetTransport } {
+    if !a15_can_edit(srv, conn_raw) {
+        return
+    }
+    let previous = a15_enter_dim(mut srv, conn_raw)
+    let pos = pkt.pos
+    if !a15_block_access_ok(srv, conn_raw, pos) {
+        a15_restore_dim(mut srv, previous)
+        return
+    }
+    let state = srv.world.get_block(pos)
+    if s6_block_name_for_state(srv, state) != "minecraft:test_instance_block" {
+        a15_restore_dim(mut srv, previous)
+        return
+    }
+    let test_id_opt: Option<str> = match pkt.data.test_id {
+        .Some(id) => {
+            let norm = a15_norm_rl(id.clone())
+            if norm.is_empty() {
+                a15_restore_dim(mut srv, previous)
+                return
+            }
+            .Some(norm)
+        },
+        .None => .None,
+    }
+    let size_x = std.num.clamp(pkt.data.size_x, 0, 48)
+    let size_y = std.num.clamp(pkt.data.size_y, 0, 48)
+    let size_z = std.num.clamp(pkt.data.size_z, 0, 48)
+    if pkt.action == 0i32 || pkt.action == 1i32 {
+        let test_id = match test_id_opt {
+            .Some(id) => id.clone(),
+            .None => "".clone(),
+        }
+        let status_text = if test_id.is_empty() {
+            "No such test".clone()
+        } else {
+            let b = std.text.Builder.with_capacity(24u64 + test_id.len())
+            b.push_str("Test Instance ID: ")
+            b.push_str(test_id)
+            b.finish()
+        }
+        let tag = xb_proto.TextComponent.plain(status_text).to_nbt_tag()
+        let size_opt: Option<(i32, i32, i32)> = if pkt.action == 1i32 && (size_x != 0 || size_y != 0 || size_z != 0) {
+            .Some((size_x, size_y, size_z))
+        } else {
+            .None
+        }
+        srv.writer.clear()
+        xb_proto.encode_cb_test_instance_block_status(tag, size_opt, mut srv.writer)
+        let _ = send_packet_from_writer(
+            mut srv,
+            xb_net.ConnId { raw: conn_raw },
+            xb_proto.PLAY_CB_TEST_INSTANCE_BLOCK_STATUS,
+        )
+        a15_restore_dim(mut srv, previous)
+        return
+    }
+    let mut_record = match srv.stage6.block_entities.remove(pos) {
+        .Some(.TestInstanceBlock(prev)) => prev,
+        _ => xb_block_entities.TestInstanceBlockBe.new(),
+    }
+    mut_record.test_id = match test_id_opt {
+        .Some(id) => id.clone(),
+        .None => "".clone(),
+    }
+    mut_record.size_x = size_x
+    mut_record.size_y = size_y
+    mut_record.size_z = size_z
+    mut_record.rotation = pkt.data.rotation
+    mut_record.ignore_entities = pkt.data.ignore_entities
+    mut_record.status = pkt.data.status
+    mut_record.error_message = match pkt.data.error_message {
+        .Some(tag) => .Some(xb_nbt.clone_tag(tag)),
+        .None => .None,
+    }
+    if pkt.action == 3i32 {
+        mut_record.status = 0
+    }
+    let tid = mut_record.test_id.clone()
+    srv.stage6.block_entities.insert(pos, .TestInstanceBlock(move mut_record))
+    stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+    a15_broadcast_be(mut srv, pos, 46i32)
+    if pkt.action == 3i32 {
+        let test_name = if tid.is_empty() { "[invalid]".clone() } else { tid.clone() }
+        a15_send_feedback(mut srv, conn_raw, "Reset succeeded for test: $test_name")
+    } else if pkt.action == 4i32 {
+        a15_send_feedback(
+            mut srv,
+            conn_raw,
+            "Unable to save test structure template for test instance at ${pos.x}, ${pos.y}, ${pos.z}",
+        )
+    } else if pkt.action == 5i32 {
+        if tid.is_empty() {
+            a15_send_feedback(
+                mut srv,
+                conn_raw,
+                "Unable to save test structure template for test instance at ${pos.x}, ${pos.y}, ${pos.z}",
+            )
+        } else {
+            a15_send_feedback(mut srv, conn_raw, "Test structure exporting is disabled")
+        }
+    } else if pkt.action == 6i32 {
+        if tid.is_empty() {
+            a15_send_feedback(
+                mut srv,
+                conn_raw,
+                "Unable to run test instance at ${pos.x}, ${pos.y}, ${pos.z} since it has an undefined test",
+            )
+        } else {
+            a15_send_feedback(mut srv, conn_raw, "Starting test $tid")
+        }
+    }
+    a15_restore_dim(mut srv, previous)
 }
 
 // ---------------------------------------------------------------------------

@@ -1,0 +1,715 @@
+/// Wave 4C P0 tests for /compute, /fetchprofile, /posteffect and mapmaking edits.
+namespace xb_server
+
+priv fn p0ce_join_op(
+    mut srv: ServerState,
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    name: str,
+    op: u8,
+    mode: xb_player.GameMode,
+    x: f64,
+    y: f64,
+    z: f64,
+) -> xb_net.ConnId needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let id = join_offline_player(mut srv, hub, name)
+    srv.access.loaded = false
+    let .Some(s) = srv.sessions.remove(id.raw) else { return id }
+    s.name = name.clone()
+    s.uuid = xb_proto.Uuid.offline_player(name)
+    s.op_level = op
+    s.vitals.gamemode = mode
+    s.x = x
+    s.y = y
+    s.z = z
+    s.last_tick_x = x
+    s.last_tick_y = y
+    s.last_tick_z = z
+    s.loaded = true
+    srv.sessions.insert(id.raw, move s)
+    id
+}
+
+priv fn p0ce_run_extra(
+    mut srv: ServerState,
+    conn: xb_net.ConnId,
+    player_name: str,
+    raw: str,
+) -> str needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let parsed = xb_commands.parse_extra_command(raw) catch {
+        e => {
+            dbg("parse failed for '$raw': ${e.message}")
+            assert false
+            return ""
+        },
+    }
+    let .Some(ps) = srv.sessions.get_view(conn.raw) else { return "" }
+    let px = ps.x
+    let py = ps.y
+    let pz = ps.z
+    let yaw = ps.yaw
+    let pitch = ps.pitch
+    handle_extra_command(mut srv, conn, player_name, px, py, pz, yaw, pitch, move parsed)
+}
+
+priv fn p0ce_find_post_effects(frames: [Vec<u8>]) -> Vec<xb_proto.PostEffectsCb> {
+    let out: Vec<xb_proto.PostEffectsCb> = []
+    for i in 0..frames.len() {
+        let parsed: Option<xb_proto.PostEffectsCb> = try {
+            let r = xb_proto.PacketReader.new(frames[i].view_of())
+            let pid = r.read_varint()?
+            if pid == xb_proto.PLAY_CB_POST_EFFECTS {
+                .Some(xb_proto.PostEffectsCb.decode(mut r)?)
+            } else {
+                .None
+            }
+        } catch {
+            _ => .None,
+        }
+        if parsed is .Some(cb) {
+            out.push(move cb)
+        }
+    }
+    out
+}
+
+priv fn p0ce_system_texts(srv: ServerState, frames: [Vec<u8>]) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..frames.len() {
+        let text_opt: Option<str> = try {
+            let r = xb_proto.PacketReader.new(frames[i].view_of())
+            let pid = r.read_varint()?
+            if pid == xb_proto.PLAY_CB_SYSTEM_CHAT {
+                let tag = r.read_nbt_network_tag()?
+                .Some(s7_component_plain_lang(srv, tag))
+            } else {
+                .None
+            }
+        } catch {
+            _ => .None,
+        }
+        if text_opt is .Some(t) {
+            out.push(t)
+        }
+    }
+    out
+}
+
+priv fn p0ce_texts_contain(texts: [str], needle: str) -> bool {
+    for i in 0..texts.len() {
+        if texts[i].contains(needle) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn p0ce_place_block(mut srv: ServerState, pos: xb_math.BlockPos, block_name: str) -> bool {
+    let .Some(reg) = srv.block_registry else { return false }
+    let .Some(sid) = reg.default_state_id(block_name.clone()) else { return false }
+    let _ = srv.world.set_block_checked(pos, sid)
+    stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+    true
+}
+
+test "P0 cmd compute fetchprofile posteffect" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let alice = p0ce_join_op(mut srv, hub, "Alice", 2u8, .Creative, 0.5, 70.0, 0.5)
+        let guest = p0ce_join_op(mut srv, hub, "Guest", 0u8, .Survival, 0.5, 70.0, 0.5)
+        let _ = drain_s2c(hub, alice)
+        let _ = drain_s2c(hub, guest)
+        cmd_ensure_chunk_loaded(mut srv, .Overworld, xb_math.ChunkPos.new(0, 0))
+
+        // A01 /compute default, block, entity contexts.
+        let r1 = p0ce_run_extra(mut srv, alice, "Alice", "compute default integer 5")
+        assert r1 == "Number provider returned value 5"
+        assert srv.extra.last_result_value == 5 && srv.extra.last_result_success == 1
+        let r2 = p0ce_run_extra(mut srv, alice, "Alice", "compute default integer {type:\"constant\",value:-12}")
+        assert r2 == "Number provider returned value -12"
+        let r3 = p0ce_run_extra(mut srv, alice, "Alice", "compute default float {type:\"constant\",value:2.5} 2")
+        assert r3 == "Number provider returned value 2.5 (rounded to 5)"
+        assert srv.extra.last_result_value == 5
+        let r4 = p0ce_run_extra(mut srv, alice, "Alice", "compute default float 3.0")
+        assert r4 == "Number provider returned value 3"
+        let r5 = p0ce_run_extra(mut srv, alice, "Alice", "compute default integer {type:\"uniform\",min:2,max:4}")
+        assert r5.starts_with("Number provider returned value ")
+        let r6 = p0ce_run_extra(mut srv, alice, "Alice", "compute default float {type:\"uniform\",min:1.0,max:2.0}")
+        assert r6.contains("returned value ")
+        let r7 = p0ce_run_extra(mut srv, alice, "Alice", "compute block ~ ~ ~ integer 7")
+        assert r7 == "Number provider returned value 7"
+        let r8 = p0ce_run_extra(mut srv, alice, "Alice", "compute entity @s integer 9")
+        assert r8 == "Number provider returned value 9"
+        let r9 = p0ce_run_extra(mut srv, alice, "Alice", "compute default integer {type:\"constant\",value:\"bad\"}")
+        assert r9.contains("returned an invalid value")
+        let r10 = p0ce_run_extra(mut srv, guest, "Guest", "compute default integer 5")
+        assert r10 == "You do not have permission to use this command"
+
+        // A01 overflow guards: i32::MIN abs/negate/div -1 never trap.
+        let r_abs = p0ce_run_extra(mut srv, alice, "Alice", "compute default integer {type:\"abs\",input:-2147483648}")
+        assert r_abs.contains("returned an invalid value") && r_abs.contains("Integer overflow")
+        assert srv.extra.last_result_success == 0
+        let r_neg = p0ce_run_extra(mut srv, alice, "Alice", "compute default integer {type:\"negate\",input:-2147483648}")
+        assert r_neg.contains("returned an invalid value") && r_neg.contains("Integer overflow")
+        let r_div_min = p0ce_run_extra(mut srv, alice, "Alice", "compute default integer {type:\"div\",left:-2147483648,right:-1}")
+        assert r_div_min.contains("returned an invalid value") && r_div_min.contains("Integer overflow")
+        let r_mod_min = p0ce_run_extra(mut srv, alice, "Alice", "compute default integer {type:\"mod\",left:-2147483648,right:-1}")
+        assert r_mod_min.contains("returned an invalid value") && r_mod_min.contains("Integer overflow")
+
+        // A01 -Inf scaled float clamps to i32::MIN, not i32::MAX.
+        let r_ninf = p0ce_run_extra(mut srv, alice, "Alice", "compute default float -300000000000000000000000000000000000000 300000000000000000000000000000000000000")
+        assert srv.extra.last_result_value == -2147483648i32
+        assert srv.extra.last_result_success == 1
+        assert r_ninf.contains("-2147483648")
+
+        // A01 binomial p validation and shared trial/step budgets.
+        let r_binom_nan = p0ce_run_extra(mut srv, alice, "Alice", "compute default integer {type:\"binomial\",n:1,p:{type:\"sqrt\",input:-1.0}}")
+        assert r_binom_nan.contains("returned an invalid value")
+        assert srv.extra.last_result_success == 0
+        let r_binom_hi = p0ce_run_extra(mut srv, alice, "Alice", "compute default integer {type:\"binomial\",n:1,p:1.5}")
+        assert r_binom_hi.contains("returned an invalid value")
+        let r_binom_budget = p0ce_run_extra(mut srv, alice, "Alice", "compute default integer {type:\"binomial\",n:100000,p:0.5}")
+        assert r_binom_budget.contains("returned an invalid value") && r_binom_budget.contains("trial budget")
+        let expr: str = "1".clone()
+        for _ in 0..7u64 {
+            let e_left = expr.clone()
+            let e_right = expr.clone()
+            expr = "{type:\"add\",inputs:[$e_left,$e_right]}"
+        }
+        let budget_cmd = "compute default integer $expr"
+        let r_budget = p0ce_run_extra(mut srv, alice, "Alice", budget_cmd)
+        assert r_budget.contains("returned an invalid value") && r_budget.contains("step budget")
+        assert srv.extra.last_result_success == 0
+
+        // A02 /posteffect mutations, client state packets and duplicate/missing errors.
+        let l0 = p0ce_run_extra(mut srv, alice, "Alice", "posteffect list Alice")
+        assert l0 == "Player Alice does not have any post effects"
+        let a1 = p0ce_run_extra(mut srv, alice, "Alice", "posteffect add Alice minecraft:invert")
+        assert a1 == "Added post effect minecraft:invert to Alice"
+        let frames1 = drain_s2c(hub, alice)
+        let pe1 = p0ce_find_post_effects(frames1.view_of())
+        assert pe1.len() == 1u64 && pe1[0].post_effects == ["minecraft:invert"]
+        let a2 = p0ce_run_extra(mut srv, alice, "Alice", "posteffect add Alice minecraft:invert")
+        assert a2 == "Player already has the specified post effect"
+        let frames_dup = drain_s2c(hub, alice)
+        assert p0ce_find_post_effects(frames_dup.view_of()).is_empty()
+        let a3 = p0ce_run_extra(mut srv, alice, "Alice", "posteffect add Alice floaty")
+        assert a3 == "Added post effect minecraft:floaty to Alice"
+        let frames2 = drain_s2c(hub, alice)
+        let pe2 = p0ce_find_post_effects(frames2.view_of())
+        assert pe2.len() == 1u64 && pe2[0].post_effects == ["minecraft:invert", "minecraft:floaty"]
+        let l1 = p0ce_run_extra(mut srv, alice, "Alice", "posteffect list Alice")
+        assert l1 == "Player Alice has 2 post effect(s): minecraft:invert, minecraft:floaty"
+        let rm_missing = p0ce_run_extra(mut srv, alice, "Alice", "posteffect remove Alice mock")
+        assert rm_missing == "Player does not have the specified post effect"
+        let rm1 = p0ce_run_extra(mut srv, alice, "Alice", "posteffect remove Alice invert")
+        assert rm1 == "Removed post effect minecraft:invert from Alice"
+        let frames3 = drain_s2c(hub, alice)
+        let pe3 = p0ce_find_post_effects(frames3.view_of())
+        assert pe3.len() == 1u64 && pe3[0].post_effects == ["minecraft:floaty"]
+        let c1 = p0ce_run_extra(mut srv, alice, "Alice", "posteffect clear @a")
+        assert c1 == "Removed all post effects from Alice"
+        let frames4 = drain_s2c(hub, alice)
+        let pe4 = p0ce_find_post_effects(frames4.view_of())
+        assert pe4.len() == 1u64 && pe4[0].post_effects.is_empty()
+        let c2 = p0ce_run_extra(mut srv, alice, "Alice", "posteffect clear @a")
+        assert c2 == "Player does not have any post effects to remove"
+        let bad_effect_parse: bool = try {
+            let _ = xb_commands.parse_extra_command("posteffect add Alice ..:invert")?
+            false
+        } catch {
+            _ => true,
+        }
+        assert bad_effect_parse
+        // Cap the per-player post effect list at 64 entries.
+        for i in 0..64u64 {
+            let add_cmd = "posteffect add Alice fx_$i"
+            let ar = p0ce_run_extra(mut srv, alice, "Alice", add_cmd)
+            assert ar.starts_with("Added post effect minecraft:fx_")
+        }
+        let cap_resp = p0ce_run_extra(mut srv, alice, "Alice", "posteffect add Alice fx_overflow")
+        assert cap_resp == "Player already has the specified post effect"
+        let cap_ok = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => s.post_effects.len() == 64u64,
+            .None => false,
+        }
+        assert cap_ok
+        let _ = drain_s2c(hub, alice)
+        let gpe = p0ce_run_extra(mut srv, guest, "Guest", "posteffect add Guest minecraft:invert")
+        assert gpe == "You do not have permission to use this command"
+
+        // A02 /fetchprofile online hits, entity resolution and unknown misses.
+        let dashed = xb_proto.Uuid.offline_player("Alice".clone()).to_dashed_str()
+        let fn1 = p0ce_run_extra(mut srv, alice, "Alice", "fetchprofile name Alice")
+        assert fn1.starts_with("Resolved profile for name Alice: ")
+        assert fn1.contains("Alice") && fn1.contains(dashed)
+        let fn2 = p0ce_run_extra(mut srv, alice, "Alice", "fetchprofile name Nobody")
+        assert fn2 == "Failed to resolve profile for name Nobody"
+        let fi1 = p0ce_run_extra(mut srv, alice, "Alice", "fetchprofile id $dashed")
+        assert fi1.starts_with("Resolved profile for ID $dashed: ")
+        assert fi1.contains("Alice")
+        let fi2 = p0ce_run_extra(mut srv, alice, "Alice", "fetchprofile id 00000000-0000-0000-0000-000000000000")
+        assert fi2 == "Failed to resolve profile for ID 00000000-0000-0000-0000-000000000000"
+        let fe1 = p0ce_run_extra(mut srv, alice, "Alice", "fetchprofile entity @s")
+        assert fe1.starts_with("Resolved profile for entity Alice: ")
+        let fe2 = p0ce_run_extra(mut srv, guest, "Guest", "fetchprofile name Alice")
+        assert fe2 == "You do not have permission to use this command"
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn p0ce_edit_case(
+    root: str,
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let vd_opt: Option<xb_data.VanillaData> = try {
+        Option.Some(xb_data.VanillaData.load(root.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    let vd = match vd_opt {
+        .Some(v) => v,
+        .None => { assert false; return },
+    }
+    let synced_opt: Option<xb_synced_reg.SyncedRegistries> = try {
+        Option.Some(xb_synced_reg.SyncedRegistries.load(root.clone())?)
+    } catch {
+        _ => Option.None,
+    }
+    let synced = match synced_opt {
+        .Some(s) => s,
+        .None => { assert false; return },
+    }
+    let cfg = ServerConfig.default()
+    cfg.generator_mode = .Flat
+    cfg.world_seed = 0i64
+    cfg.view_distance = 2u8
+    cfg.world_dir = .None
+    cfg.compression_threshold = -1
+    let srv = ServerState.new(cfg, move synced, .Some(vd))
+    srv.spawn_y = 70.0
+    srv.spawn_x = 4.5
+    srv.spawn_z = 4.5
+    cmd_ensure_chunk_loaded(mut srv, .Overworld, xb_math.ChunkPos.new(0, 0))
+    let id = p0ce_join_op(mut srv, hub, "EditOp", 2u8, .Creative, 4.5, 70.0, 4.5)
+    let _ = drain_s2c(hub, id)
+
+    let struct_pos = xb_math.BlockPos.new(4, 70, 4)
+    let jigsaw_pos = xb_math.BlockPos.new(5, 70, 5)
+    let test_pos = xb_math.BlockPos.new(3, 70, 4)
+    let inst_pos = xb_math.BlockPos.new(4, 70, 5)
+    let struct2_pos = xb_math.BlockPos.new(6, 72, 6)
+
+    assert p0ce_place_block(mut srv, struct_pos, "minecraft:structure_block")
+    assert p0ce_place_block(mut srv, struct2_pos, "minecraft:structure_block")
+    assert p0ce_place_block(mut srv, jigsaw_pos, "minecraft:jigsaw")
+    assert p0ce_place_block(mut srv, test_pos, "minecraft:test_block")
+    assert p0ce_place_block(mut srv, inst_pos, "minecraft:test_instance_block")
+    let sb0 = xb_block_entities.StructureBlockBe.new()
+    sb0.name = "init:keep"
+    srv.stage6.block_entities.insert(struct_pos, .StructureBlock(move sb0))
+    let sb2 = xb_block_entities.StructureBlockBe.new()
+    sb2.name = "demo:house"
+    sb2.mode = 2
+    srv.stage6.block_entities.insert(struct2_pos, .StructureBlock(move sb2))
+    srv.stage6.block_entities.insert(jigsaw_pos, .Jigsaw(xb_block_entities.JigsawBlockBe.new()))
+    srv.stage6.block_entities.insert(test_pos, .TestBlock(xb_block_entities.TestBlockBe.new()))
+    srv.stage6.block_entities.insert(inst_pos, .TestInstanceBlock(xb_block_entities.TestInstanceBlockBe.new()))
+
+    // Non-creative and non-op rejections leave the structure block untouched.
+    let .Some(op_s) = srv.sessions.remove(id.raw) else { assert false; return }
+    op_s.vitals.gamemode = .Survival
+    srv.sessions.insert(id.raw, move op_s)
+    let deny_w = xb_proto.PacketWriter.new()
+    xb_proto.SbSetStructureBlock {
+        pos: struct_pos, update_type: 0, mode: 0, name: "demo:denied",
+        offset_x: 0, offset_y: 0, offset_z: 0, size_x: 1, size_y: 1, size_z: 1,
+        mirror: 0, rotation: 0, data: "", ignore_entities: false, strict: false,
+        show_air: false, show_bounding_box: true, integrity: 1.0f32, seed: 0i64,
+    }.encode(mut deny_w)
+    send_c2s(hub, id, xb_proto.PLAY_SB_SET_STRUCTURE_BLOCK, deny_w)
+    step_tick(mut srv, .Some(0u64))
+    let keep1 = match srv.stage6.block_entities.get_view(struct_pos) {
+        .Some(.StructureBlock(sb)) => sb.name == "init:keep",
+        _ => false,
+    }
+    assert keep1
+    let .Some(op_s2) = srv.sessions.remove(id.raw) else { assert false; return }
+    op_s2.vitals.gamemode = .Creative
+    op_s2.op_level = 0u8
+    srv.sessions.insert(id.raw, move op_s2)
+    let deny_w2 = xb_proto.PacketWriter.new()
+    xb_proto.SbSetStructureBlock {
+        pos: struct_pos, update_type: 0, mode: 0, name: "demo:denied",
+        offset_x: 0, offset_y: 0, offset_z: 0, size_x: 1, size_y: 1, size_z: 1,
+        mirror: 0, rotation: 0, data: "", ignore_entities: false, strict: false,
+        show_air: false, show_bounding_box: true, integrity: 1.0f32, seed: 0i64,
+    }.encode(mut deny_w2)
+    send_c2s(hub, id, xb_proto.PLAY_SB_SET_STRUCTURE_BLOCK, deny_w2)
+    step_tick(mut srv, .Some(0u64))
+    let keep2 = match srv.stage6.block_entities.get_view(struct_pos) {
+        .Some(.StructureBlock(sb)) => sb.name == "init:keep",
+        _ => false,
+    }
+    assert keep2
+    let .Some(op_s3) = srv.sessions.remove(id.raw) else { assert false; return }
+    op_s3.op_level = 2u8
+    srv.sessions.insert(id.raw, move op_s3)
+    let _ = drain_s2c(hub, id)
+
+    // Valid structure edit with raw out-of-range fields: clamping and BE persistence.
+    let sw = xb_proto.PacketWriter.new()
+    sw.write_position(struct_pos)
+    sw.write_varint(0)
+    sw.write_varint(0)
+    sw.write_str("demo:house")
+    sw.write_i8(120i8)
+    sw.write_i8(-120i8)
+    sw.write_i8(5i8)
+    sw.write_i8(99i8)
+    sw.write_i8(-5i8)
+    sw.write_i8(12i8)
+    sw.write_varint(1)
+    sw.write_varint(5)
+    sw.write_str("meta")
+    sw.write_f32_be(2.0f32)
+    sw.write_varlong(42i64)
+    sw.write_u8(15u8)
+    send_c2s(hub, id, xb_proto.PLAY_SB_SET_STRUCTURE_BLOCK, sw)
+    step_tick(mut srv, .Some(0u64))
+    let struct_frames = drain_s2c(hub, id)
+    assert has_packet_id(struct_frames.view_of(), 7)
+    let struct_ok = match srv.stage6.block_entities.get_view(struct_pos) {
+        .Some(.StructureBlock(sb)) => sb.name == "demo:house"
+            && sb.offset_x == 48 && sb.offset_y == -48 && sb.offset_z == 5
+            && sb.size_x == 48 && sb.size_y == 0 && sb.size_z == 12
+            && sb.mirror == 1 && sb.rotation == 1
+            && sb.metadata == "meta" && sb.integrity == 1.0f32 && sb.seed == 42i64
+            && sb.ignore_entities && sb.show_air && sb.show_bounding_box && sb.strict,
+        _ => false,
+    }
+    assert struct_ok
+    let mode_prop = s6_prop_value(srv, srv.world.get_block(struct_pos), "mode") ?? ""
+    assert mode_prop == "save"
+
+    // SCAN_AREA matches only CORNER-mode structure blocks with the same name;
+    // a same-name decoy in DATA mode must not affect the bounding box.
+    let decoy_pos = xb_math.BlockPos.new(3, 70, 3)
+    assert p0ce_place_block(mut srv, decoy_pos, "minecraft:structure_block")
+    let sb_decoy = xb_block_entities.StructureBlockBe.new()
+    sb_decoy.name = "demo:house"
+    sb_decoy.mode = 0
+    srv.stage6.block_entities.insert(decoy_pos, .StructureBlock(move sb_decoy))
+    let scan_w = xb_proto.PacketWriter.new()
+    xb_proto.SbSetStructureBlock {
+        pos: struct_pos, update_type: 3, mode: 2, name: "demo:house",
+        offset_x: 0, offset_y: 0, offset_z: 0, size_x: 0, size_y: 0, size_z: 0,
+        mirror: 0, rotation: 0, data: "meta", ignore_entities: true, strict: false,
+        show_air: true, show_bounding_box: true, integrity: 1.0f32, seed: 42i64,
+    }.encode(mut scan_w)
+    send_c2s(hub, id, xb_proto.PLAY_SB_SET_STRUCTURE_BLOCK, scan_w)
+    step_tick(mut srv, .Some(0u64))
+    let scan_ok = match srv.stage6.block_entities.get_view(struct_pos) {
+        .Some(.StructureBlock(sb)) => sb.offset_x == 0 && sb.offset_y == 0 && sb.offset_z == 0
+            && sb.size_x == 3 && sb.size_y == 3 && sb.size_z == 3,
+        _ => false,
+    }
+    assert scan_ok
+    let _ = drain_s2c(hub, id)
+
+    // SAVE_AREA honest failure feedback.
+    let save_w = xb_proto.PacketWriter.new()
+    xb_proto.SbSetStructureBlock {
+        pos: struct_pos, update_type: 1, mode: 0, name: "demo:house",
+        offset_x: 0, offset_y: 0, offset_z: 0, size_x: 3, size_y: 1, size_z: 1,
+        mirror: 0, rotation: 0, data: "meta", ignore_entities: true, strict: false,
+        show_air: true, show_bounding_box: true, integrity: 1.0f32, seed: 42i64,
+    }.encode(mut save_w)
+    send_c2s(hub, id, xb_proto.PLAY_SB_SET_STRUCTURE_BLOCK, save_w)
+    step_tick(mut srv, .Some(0u64))
+    let save_frames = drain_s2c(hub, id)
+    let save_texts = p0ce_system_texts(srv, save_frames.view_of())
+    assert p0ce_texts_contain(save_texts.view_of(), "Unable to save structure 'demo:house'")
+
+    // Jigsaw BE update.
+    let jw = xb_proto.PacketWriter.new()
+    xb_proto.SbSetJigsawBlock {
+        pos: jigsaw_pos,
+        name: "minecraft:building_entrance",
+        target: "minecraft:building_entrance",
+        pool: "minecraft:pillager_outpost/feature_plates",
+        final_state: "minecraft:oak_planks",
+        joint: "aligned",
+        selection_priority: 5,
+        placement_priority: -3,
+    }.encode(mut jw)
+    send_c2s(hub, id, xb_proto.PLAY_SB_SET_JIGSAW_BLOCK, jw)
+    step_tick(mut srv, .Some(0u64))
+    let jigsaw_frames = drain_s2c(hub, id)
+    assert has_packet_id(jigsaw_frames.view_of(), 7)
+    let jigsaw_ok = match srv.stage6.block_entities.get_view(jigsaw_pos) {
+        .Some(.Jigsaw(jb)) => jb.name == "minecraft:building_entrance"
+            && jb.target == "minecraft:building_entrance"
+            && jb.pool == "minecraft:pillager_outpost/feature_plates"
+            && jb.final_state == "minecraft:oak_planks"
+            && jb.joint == "aligned"
+            && jb.selection_priority == 5 && jb.placement_priority == -3,
+        _ => false,
+    }
+    assert jigsaw_ok
+
+    // Invalid Jigsaw identifiers reject the packet without mutating the BE.
+    let jw_bad = xb_proto.PacketWriter.new()
+    xb_proto.SbSetJigsawBlock {
+        pos: jigsaw_pos,
+        name: "..:invert",
+        target: "minecraft:building_entrance",
+        pool: "minecraft:pillager_outpost/feature_plates",
+        final_state: "minecraft:oak_planks",
+        joint: "aligned",
+        selection_priority: 9,
+        placement_priority: 9,
+    }.encode(mut jw_bad)
+    send_c2s(hub, id, xb_proto.PLAY_SB_SET_JIGSAW_BLOCK, jw_bad)
+    step_tick(mut srv, .Some(0u64))
+    let bad_jigsaw_ok = match srv.stage6.block_entities.get_view(jigsaw_pos) {
+        .Some(.Jigsaw(jb)) => jb.name == "minecraft:building_entrance"
+            && jb.target == "minecraft:building_entrance"
+            && jb.pool == "minecraft:pillager_outpost/feature_plates"
+            && jb.selection_priority == 5 && jb.placement_priority == -3,
+        _ => false,
+    }
+    assert bad_jigsaw_ok
+    let _ = drain_s2c(hub, id)
+
+    // Jigsaw generate missing pool feedback then real pool generation.
+    let jgw = xb_proto.PacketWriter.new()
+    xb_proto.SbJigsawGenerate { pos: jigsaw_pos, levels: 99, keep_jigsaws: true }.encode(mut jgw)
+    send_c2s(hub, id, xb_proto.PLAY_SB_JIGSAW_GENERATE, jgw)
+    step_tick(mut srv, .Some(0u64))
+    let jg_missing_frames = drain_s2c(hub, id)
+    let jg_missing_texts = p0ce_system_texts(srv, jg_missing_frames.view_of())
+    assert p0ce_texts_contain(jg_missing_texts.view_of(), "Unable to generate jigsaw with missing target pool minecraft:pillager_outpost/feature_plates")
+    srv.config.vanilla_data_dir = .Some(root.clone())
+    let jgw2 = xb_proto.PacketWriter.new()
+    xb_proto.SbJigsawGenerate { pos: jigsaw_pos, levels: 4, keep_jigsaws: false }.encode(mut jgw2)
+    send_c2s(hub, id, xb_proto.PLAY_SB_JIGSAW_GENERATE, jgw2)
+    step_tick(mut srv, .Some(0u64))
+    let jg_ok_frames = drain_s2c(hub, id)
+    let jg_ok_texts = p0ce_system_texts(srv, jg_ok_frames.view_of())
+    assert p0ce_texts_contain(jg_ok_texts.view_of(), "Generated jigsaw at")
+
+    // Test block edit updates mode, message, state property and BE packet.
+    let tw = xb_proto.PacketWriter.new()
+    xb_proto.SbSetTestBlock { pos: test_pos, mode: 3, message: "hello test" }.encode(mut tw)
+    send_c2s(hub, id, xb_proto.PLAY_SB_SET_TEST_BLOCK, tw)
+    step_tick(mut srv, .Some(0u64))
+    let test_frames = drain_s2c(hub, id)
+    assert has_packet_id(test_frames.view_of(), 7)
+    let test_ok = match srv.stage6.block_entities.get_view(test_pos) {
+        .Some(.TestBlock(tb)) => tb.mode == 3 && tb.message == "hello test",
+        _ => false,
+    }
+    assert test_ok
+    let tmode = s6_prop_value(srv, srv.world.get_block(test_pos), "mode") ?? ""
+    assert tmode == "accept"
+
+    // Test instance SET, QUERY status packet, RESET and RUN feedback.
+    let iw = xb_proto.PacketWriter.new()
+    let set_action = xb_proto.SbTestInstanceBlockAction {
+        pos: inst_pos,
+        action: 2,
+        data: xb_proto.SbTestInstanceData {
+            test_id: .Some("minecraft:demo_test"),
+            size_x: 3, size_y: 4, size_z: 5,
+            rotation: 2,
+            ignore_entities: true,
+            status: 0,
+            error_message: .None,
+        },
+    }
+    let enc_ok = try { set_action.encode(mut iw)?; true } catch { _ => false }
+    assert enc_ok
+    send_c2s(hub, id, xb_proto.PLAY_SB_TEST_INSTANCE_BLOCK_ACTION, iw)
+    step_tick(mut srv, .Some(0u64))
+    let inst_frames = drain_s2c(hub, id)
+    assert has_packet_id(inst_frames.view_of(), 7)
+    let inst_ok = match srv.stage6.block_entities.get_view(inst_pos) {
+        .Some(.TestInstanceBlock(ti)) => ti.test_id == "minecraft:demo_test"
+            && ti.size_x == 3 && ti.size_y == 4 && ti.size_z == 5
+            && ti.rotation == 2 && ti.ignore_entities,
+        _ => false,
+    }
+    assert inst_ok
+
+    let qw = xb_proto.PacketWriter.new()
+    let query_action = xb_proto.SbTestInstanceBlockAction {
+        pos: inst_pos,
+        action: 1,
+        data: xb_proto.SbTestInstanceData {
+            test_id: .Some("minecraft:demo_test"),
+            size_x: 3, size_y: 4, size_z: 5,
+            rotation: 2,
+            ignore_entities: true,
+            status: 0,
+            error_message: .None,
+        },
+    }
+    let q_ok = try { query_action.encode(mut qw)?; true } catch { _ => false }
+    assert q_ok
+    send_c2s(hub, id, xb_proto.PLAY_SB_TEST_INSTANCE_BLOCK_ACTION, qw)
+    step_tick(mut srv, .Some(0u64))
+    let query_frames = drain_s2c(hub, id)
+    assert has_packet_id(query_frames.view_of(), xb_proto.PLAY_CB_TEST_INSTANCE_BLOCK_STATUS)
+
+    let rw = xb_proto.PacketWriter.new()
+    let reset_action = xb_proto.SbTestInstanceBlockAction {
+        pos: inst_pos,
+        action: 3,
+        data: xb_proto.SbTestInstanceData {
+            test_id: .Some("minecraft:demo_test"),
+            size_x: 3, size_y: 4, size_z: 5,
+            rotation: 2,
+            ignore_entities: true,
+            status: 1,
+            error_message: .None,
+        },
+    }
+    let r_ok = try { reset_action.encode(mut rw)?; true } catch { _ => false }
+    assert r_ok
+    send_c2s(hub, id, xb_proto.PLAY_SB_TEST_INSTANCE_BLOCK_ACTION, rw)
+    step_tick(mut srv, .Some(0u64))
+    let reset_frames = drain_s2c(hub, id)
+    let reset_texts = p0ce_system_texts(srv, reset_frames.view_of())
+    assert p0ce_texts_contain(reset_texts.view_of(), "Reset succeeded for test: minecraft:demo_test")
+    let reset_ok = match srv.stage6.block_entities.get_view(inst_pos) {
+        .Some(.TestInstanceBlock(ti)) => ti.status == 0,
+        _ => false,
+    }
+    assert reset_ok
+
+    let run_w = xb_proto.PacketWriter.new()
+    let run_action = xb_proto.SbTestInstanceBlockAction {
+        pos: inst_pos,
+        action: 6,
+        data: xb_proto.SbTestInstanceData {
+            test_id: .Some("minecraft:demo_test"),
+            size_x: 3, size_y: 4, size_z: 5,
+            rotation: 2,
+            ignore_entities: true,
+            status: 1,
+            error_message: .None,
+        },
+    }
+    let run_ok = try { run_action.encode(mut run_w)?; true } catch { _ => false }
+    assert run_ok
+    send_c2s(hub, id, xb_proto.PLAY_SB_TEST_INSTANCE_BLOCK_ACTION, run_w)
+    step_tick(mut srv, .Some(0u64))
+    let run_frames = drain_s2c(hub, id)
+    let run_texts = p0ce_system_texts(srv, run_frames.view_of())
+    assert p0ce_texts_contain(run_texts.view_of(), "Starting test minecraft:demo_test")
+
+    // Nether A15 edit updates only the player's dimension; Overworld stays untouched.
+    let same_pos = xb_math.BlockPos.new(6, 70, 6)
+    assert p0ce_place_block(mut srv, same_pos, "minecraft:structure_block")
+    let ow_sb = xb_block_entities.StructureBlockBe.new()
+    ow_sb.name = "ow:keep"
+    srv.stage6.block_entities.insert(same_pos, .StructureBlock(move ow_sb))
+    s10_ensure_nether_chunk(mut srv.stage10, xb_math.ChunkPos.new(0, 0))
+    assert dim_enter(mut srv, .Nether)
+    assert p0ce_place_block(mut srv, same_pos, "minecraft:structure_block")
+    let net_sb = xb_block_entities.StructureBlockBe.new()
+    net_sb.name = "net:old"
+    srv.stage6.block_entities.insert(same_pos, .StructureBlock(move net_sb))
+    dim_leave(mut srv)
+    srv.stage10.player_dims.insert(id.raw, .Nether)
+    let nw = xb_proto.PacketWriter.new()
+    xb_proto.SbSetStructureBlock {
+        pos: same_pos, update_type: 0, mode: 0, name: "net:new",
+        offset_x: 0, offset_y: 0, offset_z: 0, size_x: 2, size_y: 2, size_z: 2,
+        mirror: 0, rotation: 0, data: "", ignore_entities: false, strict: false,
+        show_air: false, show_bounding_box: true, integrity: 1.0f32, seed: 0i64,
+    }.encode(mut nw)
+    send_c2s(hub, id, xb_proto.PLAY_SB_SET_STRUCTURE_BLOCK, nw)
+    step_tick(mut srv, .Some(0u64))
+    let _ = drain_s2c(hub, id)
+    let ow_ok = match srv.stage6.block_entities.get_view(same_pos) {
+        .Some(.StructureBlock(sb)) => sb.name == "ow:keep",
+        _ => false,
+    }
+    assert ow_ok
+    assert dim_enter(mut srv, .Nether)
+    let net_ok = match srv.stage6.block_entities.get_view(same_pos) {
+        .Some(.StructureBlock(sb)) => sb.name == "net:new" && sb.size_x == 2 && sb.size_y == 2 && sb.size_z == 2,
+        _ => false,
+    }
+    dim_leave(mut srv)
+    assert net_ok
+    srv.stage10.player_dims.insert(id.raw, .Overworld)
+
+    // Command block minecart editing, disabled command-block message and permission denial.
+    let summoned = summon_mob_raw(mut srv, "minecraft:command_block_minecart", 4.5, 70.0, 4.5)
+    let eid_u32 = match summoned {
+        .Ok((_, eid)) => eid,
+        .Err(e) => { dbg("summon cart failed: $e"); 0u32 },
+    }
+    assert eid_u32 != 0u32
+    let minecart_id = eid_u32.cast_signed()
+    srv.stage8.pending_dim = 0u8
+    srv.stage7.gamerules.command_blocks_work = false
+    let mcw = xb_proto.PacketWriter.new()
+    xb_proto.SbSetCommandMinecart { entity: minecart_id, command: "say disabled", track_output: true }.encode(mut mcw)
+    send_c2s(hub, id, xb_proto.PLAY_SB_SET_COMMAND_MINECART, mcw)
+    step_tick(mut srv, .Some(0u64))
+    let mc_frames = drain_s2c(hub, id)
+    let mc_texts = p0ce_system_texts(srv, mc_frames.view_of())
+    assert p0ce_texts_contain(mc_texts.view_of(), "but command blocks are still disabled")
+    let mc_ok1 = match srv.stage8.mob_nbt_extra.get_view(eid_u32) {
+        .Some(tag) => tag.get_str("Command") == .Some("say disabled") && tag.get_bool("TrackOutput") == .Some(true),
+        .None => false,
+    }
+    assert mc_ok1
+    srv.stage7.gamerules.command_blocks_work = true
+    let mcw2 = xb_proto.PacketWriter.new()
+    xb_proto.SbSetCommandMinecart { entity: minecart_id, command: "say hi", track_output: false }.encode(mut mcw2)
+    send_c2s(hub, id, xb_proto.PLAY_SB_SET_COMMAND_MINECART, mcw2)
+    step_tick(mut srv, .Some(0u64))
+    let mc_frames2 = drain_s2c(hub, id)
+    let mc_texts2 = p0ce_system_texts(srv, mc_frames2.view_of())
+    assert p0ce_texts_contain(mc_texts2.view_of(), "Command set: say hi")
+    let mc_ok2 = match srv.stage8.mob_nbt_extra.get_view(eid_u32) {
+        .Some(tag) => tag.get_str("Command") == .Some("say hi") && tag.get_bool("TrackOutput") == .Some(false),
+        .None => false,
+    }
+    assert mc_ok2
+    let .Some(mc_s) = srv.sessions.remove(id.raw) else { assert false; return }
+    mc_s.vitals.gamemode = .Survival
+    srv.sessions.insert(id.raw, move mc_s)
+    let mcw3 = xb_proto.PacketWriter.new()
+    xb_proto.SbSetCommandMinecart { entity: minecart_id, command: "say denied", track_output: true }.encode(mut mcw3)
+    send_c2s(hub, id, xb_proto.PLAY_SB_SET_COMMAND_MINECART, mcw3)
+    step_tick(mut srv, .Some(0u64))
+    let mc_frames3 = drain_s2c(hub, id)
+    let mc_texts3 = p0ce_system_texts(srv, mc_frames3.view_of())
+    assert p0ce_texts_contain(mc_texts3.view_of(), "Must be an opped player in creative mode")
+    let mc_ok3 = match srv.stage8.mob_nbt_extra.get_view(eid_u32) {
+        .Some(tag) => tag.get_str("Command") == .Some("say hi"),
+        .None => false,
+    }
+    assert mc_ok3
+}
+
+test "P0 edit mapmaking packet handlers" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let shared = hub.share()
+    provide { std.sys.SystemFs, std.sys.SystemEnv, xb_net.NetTransport.Loopback(shared), xb_plugins.HotLoader.Noop } {
+        match p0_locate_root() {
+            .Some(root) => p0ce_edit_case(root, shared),
+            .None => {},
+        }
+    }
+    std.sync.Shared.release_mutex(move shared)
+    std.sync.Shared.release_mutex(move hub)
+}

@@ -58,6 +58,9 @@ pub struct ExtraState {
     pub func_value: i32,
     pub func_failed: bool,
     pub func_returned: bool,
+    /// Last `/compute` command result value and success flag for chaining.
+    pub last_result_value: i32,
+    pub last_result_success: i32,
 }
 
 pub fn ExtraState.new() -> ExtraState {
@@ -86,6 +89,8 @@ pub fn ExtraState.new() -> ExtraState {
         func_value: 0,
         func_failed: false,
         func_returned: false,
+        last_result_value: 0,
+        last_result_success: 0,
     }
 }
 
@@ -2932,6 +2937,834 @@ pub fn extra_help_reply(arg: str, op_level: u8) -> str {
     "Unknown command or insufficient permissions"
 }
 
+// ---------------------------------------------------------------------------
+// A01 /compute, A02 /fetchprofile, /posteffect helpers
+// ---------------------------------------------------------------------------
+
+priv fn extra_tr_fmt(srv: ServerState, key: str, fallback: str, args: [str]) -> str {
+    let v = s7_tr(srv, key, args)
+    if v == key {
+        return s7_lang_format(fallback, args)
+    }
+    v
+}
+
+priv fn extra_cmp_invalid_reply(srv: ServerState, named: bool, label: str, e: str) -> str {
+    if named {
+        extra_tr_fmt(
+            srv,
+            "commands.compute.result.named.invalid",
+            "%s returned an invalid value (%s)",
+            [label.clone(), e.clone()],
+        )
+    } else {
+        extra_tr_fmt(
+            srv,
+            "commands.compute.result.unnamed.invalid",
+            "Number provider returned an invalid value (%s)",
+            [e.clone()],
+        )
+    }
+}
+
+priv struct ExtraComputeCtx {
+    source_name: str,
+    entity_name: str,
+    has_entity: bool,
+    has_block: bool,
+    block_state: u32,
+}
+
+priv fn extra_cmp_provider_is_inline(raw: str) -> bool {
+    let t = raw.trim()
+    if t.starts_with("{") {
+        return true
+    }
+    let num_ok: Option<f64> = try {
+        .Some(std.num.parse_f64(t.clone())?)
+    } catch {
+        _ => .None
+    }
+    num_ok.is_some()
+}
+
+priv fn extra_cmp_provider_label(raw: str) -> str {
+    xb_commands.normalize_resource_location(raw.trim())
+}
+
+priv fn extra_cmp_type_short(raw: str) -> str {
+    if raw.starts_with("minecraft:") {
+        raw[10u64..raw.len()].clone()
+    } else if raw.contains(":") {
+        match s7_find_opt(raw, ":") {
+            .Some(pos) => raw[pos + 1u64..raw.len()].clone(),
+            .None => raw.clone(),
+        }
+    } else {
+        raw.clone()
+    }
+}
+
+priv fn extra_cmp_parse_provider(raw: str) -> Result<xb_nbt.NbtTag, str> {
+    let t = raw.trim()
+    if t.is_empty() {
+        return .Err("Empty number provider")
+    }
+    if !t.starts_with("{") {
+        let parsed_num: Option<f64> = try {
+            .Some(std.num.parse_f64(t.clone())?)
+        } catch {
+            _ => .None
+        }
+        if parsed_num is .Some(f) {
+            if !std.f64.is_finite(f) {
+                return .Err("Not a finite number")
+            }
+            return .Ok(xb_nbt.NbtTag.Double(f))
+        }
+        return .Err("Can't find element '${extra_cmp_provider_label(t)}'")
+    }
+    let parsed: Result<xb_nbt.NbtTag, str> = try {
+        .Ok(xb_nbt.parse_snbt(t.clone())?)
+    } catch {
+        _ => .Err("Failed to parse structure: invalid SNBT"),
+    }
+    match parsed {
+        .Ok(tag) => match tag {
+            .Compound(_) => .Ok(move tag),
+            _ => .Err("Expected number provider object"),
+        },
+        .Err(e) => .Err(move e),
+    }
+}
+
+priv fn extra_cmp_i64_to_i32(v: i64) -> Result<i32, str> {
+    if v < -2147483648i64 || v > 2147483647i64 {
+        return .Err("Integer overflow")
+    }
+    .Ok(v.to_i32())
+}
+
+priv fn extra_cmp_view_num(tag: view xb_nbt.NbtTag) -> Option<f64> {
+    match tag {
+        .Byte(v) => .Some(v.to_f64()),
+        .Short(v) => .Some(v.to_f64()),
+        .Int(v) => .Some(v.to_f64()),
+        .Long(v) => .Some(v.to_f64()),
+        .Float(v) => .Some(v.to_f64()),
+        .Double(v) => .Some(v),
+        _ => .None,
+    }
+}
+
+priv fn extra_cmp_view_i32(tag: view xb_nbt.NbtTag) -> Option<i32> {
+    match tag {
+        .Byte(v) => .Some(v.to_i32()),
+        .Short(v) => .Some(v.to_i32()),
+        .Int(v) => .Some(v),
+        .Long(v) => {
+            if v < std.i32.MIN.to_i64() || v > std.i32.MAX.to_i64() { .None } else { .Some(v.to_i32()) }
+        },
+        .Float(v) => {
+            if !std.f32.is_finite(v) || v.to_f64() < -2147483648.0 || v.to_f64() > 2147483647.0 {
+                .None
+            } else {
+                .Some(std.f64.floor(v.to_f64()).to_i32())
+            }
+        },
+        .Double(v) => {
+            if !std.f64.is_finite(v) || v < -2147483648.0 || v > 2147483647.0 { .None } else { .Some(std.f64.floor(v).to_i32()) }
+        },
+        _ => .None,
+    }
+}
+
+priv fn extra_cmp_seed(mut srv: ServerState, key: str) -> xb_rng.RandomSource {
+    let cur = srv.stage8.loot_rng.sequences.remove(key.clone())
+    match cur {
+        .Some(v) => v,
+        .None => xb_rng.RandomSource.Xoroshiro(extra_rand_seed(key, srv.level_dat.seed, srv.extra.rand_salt, srv.extra.rand_inc_world, srv.extra.rand_inc_id)),
+    }
+}
+
+priv fn extra_cmp_rand_bounded(mut srv: ServerState, bound: i32) -> i32 {
+    if bound <= 1 {
+        return 0
+    }
+    let key = "__bam_compute"
+    let src = extra_cmp_seed(mut srv, key)
+    let v = src.next_int_bounded(bound)
+    srv.stage8.loot_rng.sequences.insert(key, move src)
+    v
+}
+
+priv fn extra_cmp_rand_float(mut srv: ServerState) -> f32 {
+    let key = "__bam_compute"
+    let src = extra_cmp_seed(mut srv, key)
+    let v = src.next_float()
+    srv.stage8.loot_rng.sequences.insert(key, move src)
+    v
+}
+
+priv fn extra_cmp_level_based(tag: view xb_nbt.NbtTag, level: i32) -> f32 {
+    match tag {
+        .Byte(_) | .Short(_) | .Int(_) | .Long(_) | .Float(_) | .Double(_) => {
+            (extra_cmp_view_num(tag) ?? 0.0).to_f32()
+        },
+        .Compound(c) => {
+            let ty = extra_cmp_type_short(c.get_str("type") ?? "")
+            if ty == "linear" {
+                let base = extra_c_float(c, "base") ?? 0.0f32
+                let per = extra_c_float(c, "per_level_above_first") ?? 0.0f32
+                return base + per * (level - 1).to_f32()
+            }
+            if ty == "clamped" {
+                let inner = match c.get_view("value") {
+                    .Some(v) => extra_cmp_level_based(v, level),
+                    .None => 0.0f32,
+                }
+                let lo = extra_c_float(c, "min") ?? 0.0f32
+                let hi = extra_c_float(c, "max") ?? 0.0f32
+                return if inner < lo { lo } else if inner > hi { hi } else { inner }
+            }
+            if ty == "fraction" {
+                let den = match c.get_view("denominator") {
+                    .Some(v) => extra_cmp_level_based(v, level),
+                    .None => 0.0f32,
+                }
+                if den == 0.0f32 { return 0.0f32 }
+                let num = match c.get_view("numerator") {
+                    .Some(v) => extra_cmp_level_based(v, level),
+                    .None => 0.0f32,
+                }
+                return num / den
+            }
+            if ty == "levels_squared" {
+                let added = extra_c_float(c, "added") ?? 0.0f32
+                return level.to_f32() * level.to_f32() + added
+            }
+            if ty == "exponent" {
+                let base = match c.get_view("base") {
+                    .Some(v) => extra_cmp_level_based(v, level),
+                    .None => 0.0f32,
+                }
+                let power = match c.get_view("power") {
+                    .Some(v) => extra_cmp_level_based(v, level),
+                    .None => 0.0f32,
+                }
+                return std.f64.pow(base.to_f64(), power.to_f64()).to_f32()
+            }
+            if ty == "lookup" {
+                let fb = match c.get_view("fallback") {
+                    .Some(v) => extra_cmp_level_based(v, level),
+                    .None => 0.0f32,
+                }
+                let _ = fb
+                return 0.0f32
+            }
+            // Untyped inline constant map (`{value:...}`).
+            if c.get_str("type").is_none() {
+                return extra_c_float(c, "value") ?? 0.0f32
+            }
+            0.0f32
+        },
+        _ => 0.0f32,
+    }
+}
+
+priv fn extra_c_float(c: view xb_nbt.NbtCompound, key: str) -> Option<f32> {
+    match c.get_view(key) {
+        .Some(tag) => match extra_cmp_view_num(tag) {
+            .Some(v) => .Some(v.to_f32()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn extra_cmp_storage_raw(
+    srv: ServerState,
+    c: view xb_nbt.NbtCompound,
+    fail_if_missing: bool,
+) -> Result<Option<xb_nbt.NbtTag>, str> {
+    let storage_raw = match c.get_str("storage") {
+        .Some(s) => s.clone(),
+        .None => return .Err("No key storage"),
+    }
+    let path_raw = match c.get_str("path") {
+        .Some(s) => s.clone(),
+        .None => return .Err("No key path"),
+    }
+    let storage = xb_commands.normalize_resource_location(storage_raw)
+    let .Some(root) = srv.stage7.scoreboard.get_storage(storage) else {
+        if fail_if_missing {
+            return .Ok(.None)
+        }
+        return .Ok(.None)
+    }
+    let .Some(path) = s7_nbt_path_parse(path_raw) else {
+        return .Err("Invalid NBT path")
+    }
+    let tags = path.get(root)
+    if tags.len() != 1u64 {
+        return .Ok(.None)
+    }
+    let tag0 = std.mem.replace(mut tags[0], xb_nbt.NbtTag.End)
+    .Ok(.Some(move tag0))
+}
+
+priv fn extra_cmp_score_holder(c: view xb_nbt.NbtCompound, ctx: ExtraComputeCtx) -> Option<str> {
+    let .Some(tag) = c.get_view("target") else { return .None }
+    match tag {
+        .String(s) => .Some(s.clone()),
+        .Compound(tc) => {
+            if tc.get_str("name") is .Some(nm) {
+                return .Some(nm.clone())
+            }
+            let target = tc.get_str("target") ?? ""
+            if target == "this_entity" || target == "target_entity" {
+                if ctx.has_entity {
+                    return .Some(ctx.entity_name.clone())
+                }
+                return .None
+            }
+            if target == "attacker" || target == "direct_attacker" || target == "killer" || target == "direct_killer" {
+                if ctx.has_entity {
+                    return .Some(ctx.entity_name.clone())
+                }
+                return .None
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn extra_eval_int_provider(
+    mut srv: ServerState,
+    ctx: ExtraComputeCtx,
+    tag: view xb_nbt.NbtTag,
+    mut steps: u32,
+    mut trials: u32,
+    depth: u32,
+) -> Result<i32, str> {
+    if depth > 16u32 {
+        return .Err("Number provider nesting too deep")
+    }
+    if steps == 0u32 {
+        return .Err("Number provider step budget exceeded")
+    }
+    steps -= 1u32
+    let c = match tag {
+        .Byte(v) => return .Ok(v.to_i32()),
+        .Short(v) => return .Ok(v.to_i32()),
+        .Int(v) => return .Ok(v),
+        .Long(v) => {
+            if v < -2147483648i64 || v > 2147483647i64 {
+                return .Err("Not an integer")
+            }
+            return .Ok(v.to_i32())
+        },
+        .Float(v) => {
+            let f = v.to_f64()
+            if !std.f64.is_finite(f) || std.f64.floor(f) != f || f < -2147483648.0 || f > 2147483647.0 {
+                return .Err("Not an integer")
+            }
+            return .Ok(f.to_i32())
+        },
+        .Double(f) => {
+            if !std.f64.is_finite(f) || std.f64.floor(f) != f || f < -2147483648.0 || f > 2147483647.0 {
+                return .Err("Not an integer")
+            }
+            return .Ok(f.to_i32())
+        },
+        .String(s) => return .Err("Can't find element '${extra_cmp_provider_label(s.clone())}'"),
+        .Compound(c) => c,
+        _ => return .Err("Invalid number provider"),
+    }
+    let .Some(type_tag) = c.get_view("type") else {
+        return .Err("No key type in number provider")
+    }
+    let ty_raw = match type_tag {
+        .String(s) => s.clone(),
+        _ => return .Err("type must be a string"),
+    }
+    let ty = extra_cmp_type_short(ty_raw)
+    if ty == "constant" {
+        let .Some(vtag) = c.get_view("value") else {
+            return .Err("No key value")
+        }
+        let .Some(v) = extra_cmp_view_i32(vtag) else {
+            return .Err("Invalid constant value")
+        }
+        return .Ok(v)
+    }
+    if ty == "uniform" {
+        let .Some(min_tag) = c.get_view("min") else { return .Err("No key min") }
+        let .Some(max_tag) = c.get_view("max") else { return .Err("No key max") }
+        let lo = match extra_eval_int_provider(mut srv, ctx, min_tag, mut steps, mut trials, depth + 1u32) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let hi = match extra_eval_int_provider(mut srv, ctx, max_tag, mut steps, mut trials, depth + 1u32) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if hi < lo {
+            return .Err("Invalid range: $lo-$hi")
+        }
+        if hi == lo {
+            return .Ok(lo)
+        }
+        let span = hi.to_i64() - lo.to_i64() + 1i64
+        if span <= 0i64 || span > 2147483647i64 {
+            return .Err("Range too large")
+        }
+        let pick = extra_cmp_rand_bounded(mut srv, span.to_i32())
+        let out = lo.to_i64() + pick.to_i64()
+        if out > 2147483647i64 || out < -2147483648i64 {
+            return .Err("Result out of range")
+        }
+        return .Ok(out.to_i32())
+    }
+    if ty == "binomial" {
+        let .Some(n_tag) = c.get_view("n") else { return .Err("No key n") }
+        let .Some(p_tag) = c.get_view("p") else { return .Err("No key p") }
+        let n = match extra_eval_int_provider(mut srv, ctx, n_tag, mut steps, mut trials, depth + 1u32) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let p = match extra_eval_float_provider(mut srv, ctx, p_tag, mut steps, mut trials, depth + 1u32) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if n < 0 || n > 100000 {
+            return .Err("Invalid binomial trial count $n")
+        }
+        if !std.f32.is_finite(p) || p < 0.0f32 || p > 1.0f32 {
+            return .Err("Invalid binomial probability $p")
+        }
+        let needed = n.to_u32()
+        if needed > trials {
+            return .Err("Binomial trial budget exceeded")
+        }
+        trials -= needed
+        let hits = 0i32
+        for _ in 0..needed.to_u64() {
+            if extra_cmp_rand_float(mut srv) < p {
+                hits += 1i32
+            }
+        }
+        return .Ok(hits)
+    }
+    if ty == "score" {
+        let score_obj = match c.get_str("score") {
+            .Some(s) => s.clone(),
+            .None => return .Err("No key score"),
+        }
+        let holder_opt = extra_cmp_score_holder(c, ctx)
+        if holder_opt is .Some(holder) {
+            if srv.stage7.scoreboard.get_score(score_obj, holder) is .Some(v) {
+                return .Ok(v)
+            }
+        }
+        if c.get_view("fallback") is .Some(fbtag) {
+            return extra_eval_int_provider(mut srv, ctx, fbtag, mut steps, mut trials, depth + 1u32)
+        }
+        return .Ok(0)
+    }
+    if ty == "storage" {
+        let val_opt = match extra_cmp_storage_raw(srv, c, true) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if val_opt is .Some(stored_tag) {
+            match extra_cmp_view_num(stored_tag) {
+                .Some(v) => {
+                    if !std.f64.is_finite(v) || v < -2147483648.0 || v > 2147483647.0 {
+                        return .Err("Storage value out of range")
+                    }
+                    return .Ok(v.to_i32())
+                },
+                .None => {},
+            }
+        }
+        if c.get_view("fallback") is .Some(fbtag) {
+            return extra_eval_int_provider(mut srv, ctx, fbtag, mut steps, mut trials, depth + 1u32)
+        }
+        return .Ok(0)
+    }
+    if ty == "from_float" {
+        let .Some(in_tag) = c.get_view("input") else { return .Err("No key input") }
+        let v = match extra_eval_float_provider(mut srv, ctx, in_tag, mut steps, mut trials, depth + 1u32) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if !std.f32.is_finite(v) || v.to_f64() < -2147483648.0 || v.to_f64() > 2147483647.0 {
+            return .Err("Not a finite integer value")
+        }
+        return .Ok(v.to_f64().to_i32())
+    }
+    if ty == "abs" || ty == "negate" {
+        let .Some(in_tag) = c.get_view("input") else { return .Err("No key input") }
+        let v = match extra_eval_int_provider(mut srv, ctx, in_tag, mut steps, mut trials, depth + 1u32) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if ty == "abs" {
+            let v64 = v.to_i64()
+            let a = if v64 < 0i64 { -v64 } else { v64 }
+            return extra_cmp_i64_to_i32(a)
+        }
+        return extra_cmp_i64_to_i32(-v.to_i64())
+    }
+    if ty == "add" || ty == "mul" || ty == "min" || ty == "max" || ty == "avg" {
+        let .Some(inputs_tag) = c.get_view("inputs") else {
+            return .Err("No key inputs")
+        }
+        let list = match inputs_tag {
+            .List(l) => l,
+            _ => return .Err("Invalid inputs list"),
+        }
+        let len = list.len()
+        if len == 0u64 {
+            return .Err("Empty inputs")
+        }
+        if len > 128u64 {
+            return .Err("Too many inputs")
+        }
+        let sum: i64 = 0i64
+        let prod: i32 = 1i32
+        let extreme: i32 = if ty == "max" { -2147483648i32 } else { 2147483647i32 }
+        for i in 0..len {
+            let .Some(child_tag) = list.get_view(i) else { continue }
+            let v = match extra_eval_int_provider(mut srv, ctx, child_tag, mut steps, mut trials, depth + 1u32) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            if ty == "add" || ty == "avg" {
+                sum += v.to_i64()
+            } else if ty == "mul" {
+                let p64 = prod.to_i64() * v.to_i64()
+                prod = match extra_cmp_i64_to_i32(p64) { .Ok(x) => x, .Err(e) => return .Err(e) }
+            } else if ty == "min" {
+                if i == 0u64 || v < extreme { extreme = v }
+            } else if ty == "max" {
+                if i == 0u64 || v > extreme { extreme = v }
+            }
+        }
+        if ty == "add" {
+            return extra_cmp_i64_to_i32(sum)
+        }
+        if ty == "avg" {
+            return extra_cmp_i64_to_i32(sum / len.to_i64())
+        }
+        if ty == "mul" {
+            return .Ok(prod)
+        }
+        return .Ok(extreme)
+    }
+    if ty == "sub" || ty == "div" || ty == "mod" || ty == "floor_div" || ty == "floor_mod" || ty == "pow" {
+        let .Some(left_tag) = c.get_view("left") else { return .Err("No key left") }
+        let .Some(right_tag) = c.get_view("right") else { return .Err("No key right") }
+        let l = match extra_eval_int_provider(mut srv, ctx, left_tag, mut steps, mut trials, depth + 1u32) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let r = match extra_eval_int_provider(mut srv, ctx, right_tag, mut steps, mut trials, depth + 1u32) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if ty == "sub" {
+            return extra_cmp_i64_to_i32(l.to_i64() - r.to_i64())
+        }
+        if ty == "pow" {
+            let pv = std.f64.pow(l.to_f64(), r.to_f64())
+            if !std.f64.is_finite(pv) || pv < -2147483648.0 || pv > 2147483647.0 {
+                return .Err("Integer overflow")
+            }
+            return extra_cmp_i64_to_i32(pv.to_i64())
+        }
+        if r == 0i32 {
+            return .Err("Division by zero")
+        }
+        if l == -2147483648i32 && r == -1i32 {
+            return .Err("Integer overflow")
+        }
+        let l64 = l.to_i64()
+        let r64 = r.to_i64()
+        if ty == "div" {
+            return extra_cmp_i64_to_i32(l64 / r64)
+        }
+        if ty == "mod" {
+            return extra_cmp_i64_to_i32(l64 % r64)
+        }
+        let q = l64 / r64
+        let rem = l64 % r64
+        if ty == "floor_div" {
+            let adjust = rem != 0i64 && ((l64 < 0i64) != (r64 < 0i64))
+            let fq = if adjust { q - 1i64 } else { q }
+            return extra_cmp_i64_to_i32(fq)
+        }
+        let m = rem
+        let fm = if m != 0i64 && ((m < 0i64) != (r64 < 0i64)) { m + r64 } else { m }
+        return extra_cmp_i64_to_i32(fm)
+    }
+    .Err("Unknown number provider type '$ty'")
+}
+
+priv fn extra_eval_float_provider(
+    mut srv: ServerState,
+    ctx: ExtraComputeCtx,
+    tag: view xb_nbt.NbtTag,
+    mut steps: u32,
+    mut trials: u32,
+    depth: u32,
+) -> Result<f32, str> {
+    if depth > 16u32 {
+        return .Err("Number provider nesting too deep")
+    }
+    if steps == 0u32 {
+        return .Err("Number provider step budget exceeded")
+    }
+    steps -= 1u32
+    if extra_cmp_view_num(tag) is .Some(numeric) {
+        if !std.f64.is_finite(numeric) {
+            return .Err("Not a finite number")
+        }
+        return .Ok(numeric.to_f32())
+    }
+    let c = match tag {
+        .String(s) => return .Err("Can't find element '${extra_cmp_provider_label(s.clone())}'"),
+        .Compound(c) => c,
+        _ => return .Err("Invalid number provider"),
+    }
+    let .Some(type_tag) = c.get_view("type") else {
+        return .Err("No key type in number provider")
+    }
+    let ty_raw = match type_tag {
+        .String(s) => s.clone(),
+        _ => return .Err("type must be a string"),
+    }
+    let ty = extra_cmp_type_short(ty_raw)
+    if ty == "constant" {
+        let .Some(vtag) = c.get_view("value") else {
+            return .Err("No key value")
+        }
+        let .Some(v) = extra_cmp_view_num(vtag) else {
+            return .Err("Invalid constant value")
+        }
+        return .Ok(v.to_f32())
+    }
+    if ty == "uniform" {
+        let .Some(min_tag) = c.get_view("min") else { return .Err("No key min") }
+        let .Some(max_tag) = c.get_view("max") else { return .Err("No key max") }
+        let lo = match extra_eval_float_provider(mut srv, ctx, min_tag, mut steps, mut trials, depth + 1u32) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let hi = match extra_eval_float_provider(mut srv, ctx, max_tag, mut steps, mut trials, depth + 1u32) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if lo >= hi {
+            return .Ok(lo)
+        }
+        let r = extra_cmp_rand_float(mut srv)
+        let out = lo.to_f64() + r.to_f64() * (hi.to_f64() - lo.to_f64())
+        return .Ok(out.to_f32())
+    }
+    if ty == "enchantment_level" {
+        let .Some(amount) = c.get_view("amount") else {
+            return .Err("No key amount")
+        }
+        return .Ok(extra_cmp_level_based(amount, 0))
+    }
+    if ty == "from_int" {
+        let .Some(in_tag) = c.get_view("input") else { return .Err("No key input") }
+        let v = match extra_eval_int_provider(mut srv, ctx, in_tag, mut steps, mut trials, depth + 1u32) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        return .Ok(v.to_f32())
+    }
+    if ty == "storage" {
+        let val_opt = match extra_cmp_storage_raw(srv, c, true) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if val_opt is .Some(stored_tag) {
+            match extra_cmp_view_num(stored_tag) {
+                .Some(v) => return .Ok(v.to_f32()),
+                .None => {},
+            }
+        }
+        if c.get_view("fallback") is .Some(fbtag) {
+            return extra_eval_float_provider(mut srv, ctx, fbtag, mut steps, mut trials, depth + 1u32)
+        }
+        return .Ok(0.0f32)
+    }
+    if ty == "abs" || ty == "negate" || ty == "ceil" || ty == "floor" || ty == "round" || ty == "truncate" || ty == "sin" || ty == "cos" || ty == "sqrt" {
+        let .Some(in_tag) = c.get_view("input") else { return .Err("No key input") }
+        let v = match extra_eval_float_provider(mut srv, ctx, in_tag, mut steps, mut trials, depth + 1u32) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if ty == "abs" {
+            return .Ok(if v < 0.0f32 { 0.0f32 - v } else { v })
+        }
+        if ty == "negate" {
+            return .Ok(0.0f32 - v)
+        }
+        if ty == "ceil" {
+            return .Ok(v.to_f64().ceil().to_f32())
+        }
+        if ty == "floor" {
+            return .Ok(v.to_f64().floor().to_f32())
+        }
+        if ty == "round" {
+            return .Ok(std.f32.round(v))
+        }
+        if ty == "truncate" {
+            return .Ok(if v >= 0.0f32 { v.to_f64().floor().to_f32() } else { v.to_f64().ceil().to_f32() })
+        }
+        if ty == "sin" {
+            return .Ok(xb_math.sin(v.to_f64()))
+        }
+        if ty == "cos" {
+            return .Ok(xb_math.cos(v.to_f64()))
+        }
+        if v < 0.0f32 {
+            return .Ok(0.0f32 / 0.0f32)
+        }
+        return .Ok(v.to_f64().sqrt().to_f32())
+    }
+    if ty == "add" || ty == "mul" || ty == "min" || ty == "max" || ty == "avg" {
+        let .Some(inputs_tag) = c.get_view("inputs") else {
+            return .Err("No key inputs")
+        }
+        let list = match inputs_tag {
+            .List(l) => l,
+            _ => return .Err("Invalid inputs list"),
+        }
+        let len = list.len()
+        if len == 0u64 {
+            return .Err("Empty inputs")
+        }
+        if len > 128u64 {
+            return .Err("Too many inputs")
+        }
+        let acc = if ty == "mul" { 1.0f32 } else { 0.0f32 }
+        for i in 0..len {
+            let .Some(child_tag) = list.get_view(i) else { continue }
+            let v = match extra_eval_float_provider(mut srv, ctx, child_tag, mut steps, mut trials, depth + 1u32) { .Ok(v) => v, .Err(e) => return .Err(e) }
+            if ty == "add" || ty == "avg" {
+                acc += v
+            } else if ty == "mul" {
+                acc *= v
+            } else if ty == "min" {
+                if i == 0u64 || v < acc { acc = v }
+            } else if ty == "max" {
+                if i == 0u64 || v > acc { acc = v }
+            }
+        }
+        if ty == "avg" {
+            return .Ok(acc / len.to_f32())
+        }
+        return .Ok(acc)
+    }
+    if ty == "sub" || ty == "div" || ty == "mod" || ty == "pow" {
+        let .Some(left_tag) = c.get_view("left") else { return .Err("No key left") }
+        let .Some(right_tag) = c.get_view("right") else { return .Err("No key right") }
+        let l = match extra_eval_float_provider(mut srv, ctx, left_tag, mut steps, mut trials, depth + 1u32) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        let r = match extra_eval_float_provider(mut srv, ctx, right_tag, mut steps, mut trials, depth + 1u32) { .Ok(v) => v, .Err(e) => return .Err(e) }
+        if ty == "sub" {
+            return .Ok(l - r)
+        }
+        if ty == "div" {
+            if r == 0.0f32 { return .Err("Division by zero") }
+            return .Ok(l / r)
+        }
+        if ty == "mod" {
+            if r == 0.0f32 { return .Err("Division by zero") }
+            return .Ok(l - (l / r).to_f64().floor().to_f32() * r)
+        }
+        return .Ok(std.f64.pow(l.to_f64(), r.to_f64()).to_f32())
+    }
+    .Err("Unknown number provider type '$ty'")
+}
+
+priv fn extra_send_post_effects(
+    mut srv: ServerState,
+    conn: xb_net.ConnId,
+    effects: [str],
+) needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    xb_proto.encode_cb_post_effects(effects, mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, conn, xb_proto.PLAY_CB_POST_EFFECTS)
+}
+
+priv fn extra_profile_display(name: str, uuid: xb_proto.Uuid, props: [xb_proto.ProfileProperty]) -> str {
+    let b = std.text.Builder.with_capacity(name.len() + 96u64)
+    b.push_str("{name:\"")
+    b.push_str(name)
+    b.push_str("\",id:\"")
+    b.push_str(uuid.to_dashed_str())
+    b.push_str("\"")
+    if props.len() > 0u64 {
+        b.push_str(",properties:[")
+        for i in 0..props.len() {
+            if i > 0u64 { b.push_str(",") }
+            b.push_str("{name:\"")
+            b.push_str(props[i].name.clone())
+            b.push_str("\",value:\"")
+            b.push_str(props[i].value.clone())
+            b.push_str("\"}")
+        }
+        b.push_str("]")
+    }
+    b.push_str("}")
+    b.finish()
+}
+
+priv fn extra_profile_lookup_name(srv: ServerState, name: str) -> Option<(str, xb_proto.Uuid, Vec<xb_proto.ProfileProperty>)> {
+    let keys = srv.sessions.keys_view()
+    for i in 0..keys.len() {
+        if srv.sessions.get_view(keys[i]) is .Some(ts) {
+            if ac_eq_ignore_case(ts.name, name) {
+                let props: Vec<xb_proto.ProfileProperty> = []
+                for j in 0..ts.properties.len() {
+                    props.push(xb_proto.ProfileProperty {
+                        name: ts.properties[j].name.clone(),
+                        value: ts.properties[j].value.clone(),
+                        signature: ts.properties[j].signature.clone(),
+                    })
+                }
+                return .Some((ts.name.clone(), ts.uuid, move props))
+            }
+        }
+    }
+    for i in 0..srv.access.ops.len() {
+        let e = srv.access.ops[i]
+        if ac_eq_ignore_case(e.name, name) {
+            let u = match parse_uuid_any(e.uuid.clone()) { .Some(v) => v, .None => xb_proto.Uuid.offline_player(e.name.clone()) }
+            return .Some((e.name.clone(), u, []))
+        }
+    }
+    for i in 0..srv.access.whitelist.len() {
+        let e = srv.access.whitelist[i]
+        if ac_eq_ignore_case(e.name, name) {
+            let u = match parse_uuid_any(e.uuid.clone()) { .Some(v) => v, .None => xb_proto.Uuid.offline_player(e.name.clone()) }
+            return .Some((e.name.clone(), u, []))
+        }
+    }
+    for i in 0..srv.access.banned_players.len() {
+        let e = srv.access.banned_players[i]
+        if ac_eq_ignore_case(e.name, name) {
+            let u = match parse_uuid_any(e.uuid.clone()) { .Some(v) => v, .None => xb_proto.Uuid.offline_player(e.name.clone()) }
+            return .Some((e.name.clone(), u, []))
+        }
+    }
+    .None
+}
+
+priv fn extra_profile_lookup_uuid(srv: ServerState, uuid: xb_proto.Uuid) -> Option<(str, xb_proto.Uuid, Vec<xb_proto.ProfileProperty>)> {
+    let dashed = uuid.to_dashed_str()
+    let keys = srv.sessions.keys_view()
+    for i in 0..keys.len() {
+        if srv.sessions.get_view(keys[i]) is .Some(ts) {
+            if ts.uuid.hi == uuid.hi && ts.uuid.lo == uuid.lo {
+                let props: Vec<xb_proto.ProfileProperty> = []
+                for j in 0..ts.properties.len() {
+                    props.push(xb_proto.ProfileProperty {
+                        name: ts.properties[j].name.clone(),
+                        value: ts.properties[j].value.clone(),
+                        signature: ts.properties[j].signature.clone(),
+                    })
+                }
+                return .Some((ts.name.clone(), ts.uuid, move props))
+            }
+        }
+    }
+    for i in 0..srv.access.ops.len() {
+        let e = srv.access.ops[i]
+        if ac_uuid_norm(e.uuid.clone()) == ac_uuid_norm(dashed.clone()) {
+            let u = match parse_uuid_any(e.uuid.clone()) { .Some(v) => v, .None => uuid }
+            return .Some((e.name.clone(), u, []))
+        }
+    }
+    for i in 0..srv.access.whitelist.len() {
+        let e = srv.access.whitelist[i]
+        if ac_uuid_norm(e.uuid.clone()) == ac_uuid_norm(dashed.clone()) {
+            let u = match parse_uuid_any(e.uuid.clone()) { .Some(v) => v, .None => uuid }
+            return .Some((e.name.clone(), u, []))
+        }
+    }
+    for i in 0..srv.access.banned_players.len() {
+        let e = srv.access.banned_players[i]
+        if ac_uuid_norm(e.uuid.clone()) == ac_uuid_norm(dashed.clone()) {
+            let u = match parse_uuid_any(e.uuid.clone()) { .Some(v) => v, .None => uuid }
+            return .Some((e.name.clone(), u, []))
+        }
+    }
+    .None
+}
+
 pub fn handle_extra_command(
     mut srv: ServerState,
     conn_id: xb_net.ConnId,
@@ -5197,6 +6030,427 @@ pub fn handle_extra_command(
                 let _ = rb_send_update_recipes(mut srv, xb_net.ConnId { raw: cid })
             }
             "Reloading!"
+        },
+        .Compute { source, integer, provider, scale } => {
+            if extra_op_level(srv, conn_id.raw) < 2u8 {
+                return "You do not have permission to use this command"
+            }
+            let base_ctx = extra_make_ctx(srv, conn_id.raw, player_name, px, py, pz, yaw, pitch)
+            let cctx = ExtraComputeCtx {
+                source_name: player_name.clone(),
+                entity_name: "",
+                has_entity: false,
+                has_block: false,
+                block_state: 0u32,
+            }
+            match source {
+                .Default => {},
+                .Block(coord) => {
+                    let bpos = s7_resolve_block_pos(coord, base_ctx)
+                    if !s7_valid_block_xz(bpos.x, bpos.z)
+                        || bpos.y < srv.light.min_y() || bpos.y >= srv.light.max_y() {
+                        return "That position is not loaded"
+                    }
+                    let cpos = bpos.chunk_pos()
+                    if !dim_has_chunk(srv, s8_dim_to_u8(base_ctx.dim), cpos) {
+                        return "That position is not loaded"
+                    }
+                    let previous_dim = dim_suspend(mut srv)
+                    let _ = dim_enter(mut srv, base_ctx.dim)
+                    cctx.has_block = true
+                    cctx.block_state = srv.world.get_block(bpos)
+                    dim_leave(mut srv)
+                    dim_resume(mut srv, previous_dim)
+                },
+                .Entity(sel) => {
+                    let eids = extra_resolve_entities(mut srv, sel, conn_id.raw, player_name, px, py, pz, yaw, pitch)
+                    if eids.is_empty() {
+                        return "No entity was found"
+                    }
+                    if eids.len() > 1u64 {
+                        return "Only one entity is allowed, but the provided selector allows more than one"
+                    }
+                    cctx.has_entity = true
+                    cctx.entity_name = s7_entity_name(srv, eids[0])
+                },
+            }
+            let named = !extra_cmp_provider_is_inline(provider.clone())
+            let label = extra_cmp_provider_label(provider.clone())
+            if integer {
+                let eval_res: Result<i32, str> = match extra_cmp_parse_provider(provider.clone()) {
+                    .Ok(ptag) => {
+                        let steps = 128u32
+                        let trials = 4096u32
+                        extra_eval_int_provider(mut srv, cctx, ptag, mut steps, mut trials, 0u32)
+                    },
+                    .Err(e) => .Err(move e),
+                }
+                match eval_res {
+                    .Ok(v) => {
+                        srv.extra.last_result_value = v
+                        srv.extra.last_result_success = 1
+                        if named {
+                            extra_tr_fmt(
+                                srv,
+                                "commands.compute.result.named.exact",
+                                "%s returned value %s",
+                                [label, s7_num_i32(v)],
+                            )
+                        } else {
+                            extra_tr_fmt(
+                                srv,
+                                "commands.compute.result.unnamed.exact",
+                                "Number provider returned value %s",
+                                [s7_num_i32(v)],
+                            )
+                        }
+                    },
+                    .Err(e) => {
+                        srv.extra.last_result_success = 0
+                        extra_cmp_invalid_reply(srv, named, label, e)
+                    },
+                }
+            } else {
+                let eval_res: Result<f32, str> = match extra_cmp_parse_provider(provider.clone()) {
+                    .Ok(ptag) => {
+                        let steps = 128u32
+                        let trials = 4096u32
+                        extra_eval_float_provider(mut srv, cctx, ptag, mut steps, mut trials, 0u32)
+                    },
+                    .Err(e) => .Err(move e),
+                }
+                match eval_res {
+                    .Ok(v) => {
+                        if !std.f32.is_finite(v) {
+                            srv.extra.last_result_success = 0
+                            let msg = "${v}"
+                            extra_cmp_invalid_reply(srv, named, label, msg)
+                        } else {
+                            let scaled = v * scale
+                            let result = if !std.f32.is_finite(scaled) {
+                                if scaled < 0.0f32 { -2147483648i32 } else { 2147483647i32 }
+                            } else {
+                                let fl = std.f64.floor(scaled.to_f64())
+                                if fl > 2147483647.0 { 2147483647i32 }
+                                else if fl < -2147483648.0 { -2147483648i32 }
+                                else { fl.to_i32() }
+                            }
+                            srv.extra.last_result_value = result
+                            srv.extra.last_result_success = 1
+                            let vtext = "${v}"
+                            let rtext = s7_num_i32(result)
+                            if result.to_f32() == v {
+                                if named {
+                                    extra_tr_fmt(
+                                        srv,
+                                        "commands.compute.result.named.exact",
+                                        "%s returned value %s",
+                                        [label, rtext],
+                                    )
+                                } else {
+                                    extra_tr_fmt(
+                                        srv,
+                                        "commands.compute.result.unnamed.exact",
+                                        "Number provider returned value %s",
+                                        [rtext],
+                                    )
+                                }
+                            } else if named {
+                                extra_tr_fmt(
+                                    srv,
+                                    "commands.compute.result.named.rounded",
+                                    "%s returned value %s (rounded to %s)",
+                                    [label, vtext, rtext],
+                                )
+                            } else {
+                                extra_tr_fmt(
+                                    srv,
+                                    "commands.compute.result.unnamed.rounded",
+                                    "Number provider returned value %s (rounded to %s)",
+                                    [vtext, rtext],
+                                )
+                            }
+                        }
+                    },
+                    .Err(e) => {
+                        srv.extra.last_result_success = 0
+                        extra_cmp_invalid_reply(srv, named, label, e)
+                    },
+                }
+            }
+        },
+        .FetchProfile(cmd) => {
+            if extra_op_level(srv, conn_id.raw) < 2u8 {
+                return "You do not have permission to use this command"
+            }
+            match cmd {
+                .Name(name) => {
+                    match extra_profile_lookup_name(srv, name.clone()) {
+                        .Some(found) => {
+                            let profile = extra_profile_display(found.0, found.1, found.2.view_of())
+                            return extra_tr_fmt(
+                                srv,
+                                "commands.fetchprofile.name.success",
+                                "Resolved profile for name %s: %s",
+                                [name, profile],
+                            )
+                        },
+                        .None => {
+                            return extra_tr_fmt(
+                                srv,
+                                "commands.fetchprofile.name.failure",
+                                "Failed to resolve profile for name %s",
+                                [name],
+                            )
+                        },
+                    }
+                },
+                .Id(raw_id) => {
+                    let dashed = xb_commands.ascii_lower_str(raw_id.clone())
+                    let .Some(uuid) = parse_uuid_any(raw_id.clone()) else {
+                        return extra_tr_fmt(
+                            srv,
+                            "commands.fetchprofile.id.failure",
+                            "Failed to resolve profile for ID %s",
+                            [dashed],
+                        )
+                    }
+                    let id_text = uuid.to_dashed_str()
+                    match extra_profile_lookup_uuid(srv, uuid) {
+                        .Some(found) => {
+                            let profile = extra_profile_display(found.0, found.1, found.2.view_of())
+                            return extra_tr_fmt(
+                                srv,
+                                "commands.fetchprofile.id.success",
+                                "Resolved profile for ID %s: %s",
+                                [id_text, profile],
+                            )
+                        },
+                        .None => {
+                            return extra_tr_fmt(
+                                srv,
+                                "commands.fetchprofile.id.failure",
+                                "Failed to resolve profile for ID %s",
+                                [id_text],
+                            )
+                        },
+                    }
+                },
+                .Entity(sel) => {
+                    let eids = extra_resolve_entities(mut srv, sel, conn_id.raw, player_name, px, py, pz, yaw, pitch)
+                    if eids.is_empty() {
+                        return "No entity was found"
+                    }
+                    if eids.len() > 1u64 {
+                        return "Only one entity is allowed, but the provided selector allows more than one"
+                    }
+                    let eid = eids[0]
+                    let keys = srv.sessions.keys_view()
+                    let found_conn = 0u64
+                    for i in 0..keys.len() {
+                        if srv.sessions.get_view(keys[i]) is .Some(ts) {
+                            if ts.entity_id == eid {
+                                found_conn = keys[i]
+                                break
+                            }
+                        }
+                    }
+                    if found_conn != 0u64 {
+                        if srv.sessions.get_view(found_conn) is .Some(ts) {
+                            let props: Vec<xb_proto.ProfileProperty> = []
+                            for j in 0..ts.properties.len() {
+                                props.push(xb_proto.ProfileProperty {
+                                    name: ts.properties[j].name.clone(),
+                                    value: ts.properties[j].value.clone(),
+                                    signature: ts.properties[j].signature.clone(),
+                                })
+                            }
+                            let profile = extra_profile_display(ts.name.clone(), ts.uuid, props.view_of())
+                            return extra_tr_fmt(
+                                srv,
+                                "commands.fetchprofile.entity.success",
+                                "Resolved profile for entity %s: %s",
+                                [ts.name.clone(), profile],
+                            )
+                        }
+                    }
+                    let ename = s7_entity_name(srv, eid)
+                    extra_tr_fmt(
+                        srv,
+                        "commands.fetchprofile.no_profile",
+                        "Entity %s has no profile",
+                        [ename],
+                    )
+                },
+            }
+        },
+        .PostEffect(cmd) => {
+            if extra_op_level(srv, conn_id.raw) < 2u8 {
+                return "You do not have permission to use this command"
+            }
+            match cmd {
+                .Add { targets, effect } => {
+                    let conns = extra_resolve_targets(mut srv, targets, conn_id.raw, player_name, px, py, pz, yaw, pitch)
+                    if conns.is_empty() {
+                        return "No player was found"
+                    }
+                    let changed = 0u64
+                    let single_name = ""
+                    for i in 0..conns.len() {
+                        let .Some(s) = srv.sessions.remove(conns[i]) else { continue }
+                        let exists = s.post_effects.contains(effect.clone())
+                        if !exists && s.post_effects.len() < 64u64 {
+                            s.post_effects.push(effect.clone())
+                            changed += 1u64
+                            single_name = s.name.clone()
+                            extra_send_post_effects(mut srv, xb_net.ConnId { raw: conns[i] }, s.post_effects.view_of())
+                        }
+                        srv.sessions.insert(conns[i], move s)
+                    }
+                    if changed == 0u64 {
+                        return extra_tr_fmt(
+                            srv,
+                            "commands.posteffect.add.failed",
+                            "Player already has the specified post effect",
+                            [],
+                        )
+                    }
+                    if changed == 1u64 {
+                        return extra_tr_fmt(
+                            srv,
+                            "commands.posteffect.add.success.single",
+                            "Added post effect %s to %s",
+                            [effect, single_name],
+                        )
+                    }
+                    extra_tr_fmt(
+                        srv,
+                        "commands.posteffect.add.success.multiple",
+                        "Added post effect %s to %s players",
+                        [effect, s7_num(changed)],
+                    )
+                },
+                .Remove { targets, effect } => {
+                    let conns = extra_resolve_targets(mut srv, targets, conn_id.raw, player_name, px, py, pz, yaw, pitch)
+                    if conns.is_empty() {
+                        return "No player was found"
+                    }
+                    let changed = 0u64
+                    let single_name = ""
+                    for i in 0..conns.len() {
+                        let .Some(s) = srv.sessions.remove(conns[i]) else { continue }
+                        let out: Vec<str> = []
+                        let removed = false
+                        for j in 0..s.post_effects.len() {
+                            if s.post_effects[j] == effect {
+                                removed = true
+                            } else {
+                                out.push(s.post_effects[j].clone())
+                            }
+                        }
+                        if removed {
+                            s.post_effects = move out
+                            changed += 1u64
+                            single_name = s.name.clone()
+                            extra_send_post_effects(mut srv, xb_net.ConnId { raw: conns[i] }, s.post_effects.view_of())
+                        }
+                        srv.sessions.insert(conns[i], move s)
+                    }
+                    if changed == 0u64 {
+                        return extra_tr_fmt(
+                            srv,
+                            "commands.posteffect.remove.failed",
+                            "Player does not have the specified post effect",
+                            [],
+                        )
+                    }
+                    if changed == 1u64 {
+                        return extra_tr_fmt(
+                            srv,
+                            "commands.posteffect.remove.success.single",
+                            "Removed post effect %s from %s",
+                            [effect, single_name],
+                        )
+                    }
+                    extra_tr_fmt(
+                        srv,
+                        "commands.posteffect.remove.success.multiple",
+                        "Removed post effect %s from %s players",
+                        [effect, s7_num(changed)],
+                    )
+                },
+                .Clear { targets } => {
+                    let conns = extra_resolve_targets(mut srv, targets, conn_id.raw, player_name, px, py, pz, yaw, pitch)
+                    if conns.is_empty() {
+                        return "No player was found"
+                    }
+                    let changed = 0u64
+                    let single_name = ""
+                    for i in 0..conns.len() {
+                        let .Some(s) = srv.sessions.remove(conns[i]) else { continue }
+                        if !s.post_effects.is_empty() {
+                            s.post_effects = []
+                            changed += 1u64
+                            single_name = s.name.clone()
+                            extra_send_post_effects(mut srv, xb_net.ConnId { raw: conns[i] }, [])
+                        }
+                        srv.sessions.insert(conns[i], move s)
+                    }
+                    if changed == 0u64 {
+                        return extra_tr_fmt(
+                            srv,
+                            "commands.posteffect.clear.failed",
+                            "Player does not have any post effects to remove",
+                            [],
+                        )
+                    }
+                    if changed == 1u64 {
+                        return extra_tr_fmt(
+                            srv,
+                            "commands.posteffect.clear.success.single",
+                            "Removed all post effects from %s",
+                            [single_name],
+                        )
+                    }
+                    extra_tr_fmt(
+                        srv,
+                        "commands.posteffect.clear.success.multiple",
+                        "Removed all post effects from %s players",
+                        [s7_num(changed)],
+                    )
+                },
+                .List { target } => {
+                    let conns = extra_resolve_targets(mut srv, target, conn_id.raw, player_name, px, py, pz, yaw, pitch)
+                    if conns.is_empty() {
+                        return "No player was found"
+                    }
+                    if conns.len() > 1u64 {
+                        return "Only one player is allowed, but the provided selector allows more than one"
+                    }
+                    let .Some(ts) = srv.sessions.get_view(conns[0]) else { return "No player was found" }
+                    let name = ts.name.clone()
+                    let effects: Vec<str> = []
+                    for i in 0..ts.post_effects.len() {
+                        effects.push(ts.post_effects[i].clone())
+                    }
+                    if effects.is_empty() {
+                        return extra_tr_fmt(
+                            srv,
+                            "commands.posteffect.list.empty",
+                            "Player %s does not have any post effects",
+                            [name],
+                        )
+                    }
+                    let count = effects.len()
+                    let joined = std.text.join(effects, ", ")
+                    extra_tr_fmt(
+                        srv,
+                        "commands.posteffect.list.success",
+                        "Player %s has %s post effect(s): %s",
+                        [name, s7_num(count), joined],
+                    )
+                },
+            }
         },
         .Unsupported { root, args } => {
             let _ = root

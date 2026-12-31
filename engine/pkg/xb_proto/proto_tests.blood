@@ -2080,3 +2080,237 @@ test "commands_packet_roundtrip" {
     assert back.entries[4].parser_id == 58
     assert back.entries[4].props.len() == 5u64 && back.entries[4].props[1] == 1u8
 }
+
+test "post_effects_and_mapmaking_edit_codecs" {
+    // ClientboundPostEffectsPacket: VarInt count + Identifier strings.
+    let w = PacketWriter.new()
+    PostEffectsCb { post_effects: ["minecraft:invert", "minecraft:panorama"] }.encode(mut w)
+    let raw = w.view_of()
+    assert raw[0] == 2u8
+    let rpe = PacketReader.new(raw)
+    let pe = PostEffectsCb.decode(mut rpe)?
+    assert pe.post_effects.len() == 2u64
+    assert pe.post_effects[0] == "minecraft:invert"
+    assert pe.post_effects[1] == "minecraft:panorama"
+    assert rpe.is_empty()
+    w.clear()
+    encode_cb_post_effects(["minecraft:color_convolve"], mut w)
+    let rpe2 = PacketReader.new(w.view_of())
+    let pe2 = PostEffectsCb.decode(mut rpe2)?
+    assert pe2.post_effects == ["minecraft:color_convolve"]
+    // Invalid identifiers are filtered out fail-closed on encode.
+    w.clear()
+    encode_cb_post_effects(["minecraft:invert", "Bad:Id", "..:leak"], mut w)
+    let rpe3 = PacketReader.new(w.view_of())
+    let pe3 = PostEffectsCb.decode(mut rpe3)?
+    assert pe3.post_effects == ["minecraft:invert"] && rpe3.is_empty()
+
+    // ServerboundSetCommandMinecartPacket: VarInt entity | utf8 command | bool.
+    w.clear()
+    SbSetCommandMinecart { entity: 42, command: "say hi", track_output: true }.encode(mut w)
+    let raw_mc = w.view_of()
+    assert raw_mc.len() == 9u64
+    assert raw_mc[0] == 42u8 && raw_mc[1] == 6u8
+    assert raw_mc[2] == 115u8 && raw_mc[3] == 97u8 && raw_mc[4] == 121u8
+    assert raw_mc[5] == 32u8 && raw_mc[6] == 104u8 && raw_mc[7] == 105u8
+    assert raw_mc[8] == 1u8
+    let rmc = PacketReader.new(raw_mc)
+    let mc = SbSetCommandMinecart.decode(mut rmc)?
+    assert mc.entity == 42 && mc.command == "say hi" && mc.track_output && rmc.is_empty()
+
+    // ServerboundSetStructureBlockPacket raw clamping and flags.
+    let pos = xb_math.BlockPos.new(1, 70, -3)
+    w.clear()
+    w.write_position(pos)
+    w.write_varint(1)
+    w.write_varint(2)
+    w.write_str("demo:house")
+    w.write_i8(100i8)
+    w.write_i8(-100i8)
+    w.write_i8(5i8)
+    w.write_i8(99i8)
+    w.write_i8(-5i8)
+    w.write_i8(12i8)
+    w.write_varint(1)
+    w.write_varint(6)
+    w.write_str("meta")
+    w.write_f32_be(2.0f32)
+    w.write_varlong(-7i64)
+    w.write_u8(15u8)
+    let rsb = PacketReader.new(w.view_of())
+    let sb = SbSetStructureBlock.decode(mut rsb)?
+    assert sb.pos == pos
+    assert sb.update_type == 1 && sb.mode == 2 && sb.name == "demo:house"
+    assert sb.offset_x == 48 && sb.offset_y == -48 && sb.offset_z == 5
+    assert sb.size_x == 48 && sb.size_y == 0 && sb.size_z == 12
+    assert sb.mirror == 1 && sb.rotation == 2
+    assert sb.data == "meta" && sb.integrity == 1.0f32 && sb.seed == -7i64
+    assert sb.ignore_entities && sb.show_air && sb.show_bounding_box && sb.strict
+    assert rsb.is_empty()
+    w.clear()
+    SbSetStructureBlock {
+        pos,
+        update_type: 0,
+        mode: 0,
+        name: "minecraft:box",
+        offset_x: -8,
+        offset_y: 2,
+        offset_z: 0,
+        size_x: 5,
+        size_y: 7,
+        size_z: 9,
+        mirror: 2,
+        rotation: 3,
+        data: "",
+        ignore_entities: false,
+        strict: false,
+        show_air: false,
+        show_bounding_box: true,
+        integrity: 0.5f32,
+        seed: 1234567890123i64,
+    }.encode(mut w)
+    let rsb2 = PacketReader.new(w.view_of())
+    let sb2 = SbSetStructureBlock.decode(mut rsb2)?
+    assert sb2.name == "minecraft:box" && sb2.size_x == 5 && sb2.rotation == 3 && sb2.seed == 1234567890123i64
+
+    // ServerboundSetJigsawBlockPacket.
+    w.clear()
+    SbSetJigsawBlock {
+        pos,
+        name: "minecraft:building_entrance",
+        target: "minecraft:building_entrance",
+        pool: "minecraft:village/plains/houses",
+        final_state: "minecraft:oak_planks",
+        joint: "aligned",
+        selection_priority: 3,
+        placement_priority: -2,
+    }.encode(mut w)
+    let rjb = PacketReader.new(w.view_of())
+    let jb = SbSetJigsawBlock.decode(mut rjb)?
+    assert jb.pos == pos && jb.name == "minecraft:building_entrance"
+    assert jb.target == "minecraft:building_entrance" && jb.pool == "minecraft:village/plains/houses"
+    assert jb.final_state == "minecraft:oak_planks" && jb.joint == "aligned"
+    assert jb.selection_priority == 3 && jb.placement_priority == -2 && rjb.is_empty()
+    // Unknown joint values default to aligned.
+    w.clear()
+    w.write_position(pos)
+    w.write_str("minecraft:a")
+    w.write_str("minecraft:b")
+    w.write_str("minecraft:c")
+    w.write_str("minecraft:air")
+    w.write_str("weird")
+    w.write_varint(0)
+    w.write_varint(0)
+    let rjb2 = PacketReader.new(w.view_of())
+    let jb2 = SbSetJigsawBlock.decode(mut rjb2)?
+    assert jb2.joint == "aligned" && rjb2.is_empty()
+    // Trailing bytes fail closed on A15 decoders.
+    w.clear()
+    SbJigsawGenerate { pos, levels: 4, keep_jigsaws: true }.encode(mut w)
+    w.write_u8(0u8)
+    let trailing_fail: bool = try {
+        let r_jg_bad = PacketReader.new(w.view_of())
+        let _ = SbJigsawGenerate.decode(mut r_jg_bad)?
+        false
+    } catch {
+        _ => true,
+    }
+    assert trailing_fail
+
+    // ServerboundJigsawGeneratePacket.
+    w.clear()
+    SbJigsawGenerate { pos, levels: 4, keep_jigsaws: true }.encode(mut w)
+    let rjg = PacketReader.new(w.view_of())
+    let jg = SbJigsawGenerate.decode(mut rjg)?
+    assert jg.pos == pos && jg.levels == 4 && jg.keep_jigsaws && rjg.is_empty()
+
+    // ServerboundSetTestBlockPacket.
+    w.clear()
+    SbSetTestBlock { pos, mode: 3, message: "ok" }.encode(mut w)
+    let rtb = PacketReader.new(w.view_of())
+    let tb = SbSetTestBlock.decode(mut rtb)?
+    assert tb.pos == pos && tb.mode == 3 && tb.message == "ok" && rtb.is_empty()
+    w.clear()
+    w.write_position(pos)
+    w.write_varint(99)
+    w.write_str("x")
+    let rtb2 = PacketReader.new(w.view_of())
+    let tb2 = SbSetTestBlock.decode(mut rtb2)?
+    assert tb2.mode == 0 && tb2.message == "x"
+
+    // ServerboundTestInstanceBlockActionPacket with full Data payload.
+    w.clear()
+    let err_tag: xb_nbt.NbtTag = xb_nbt.NbtTag.String("boom")
+    let action = SbTestInstanceBlockAction {
+        pos,
+        action: 2,
+        data: SbTestInstanceData {
+            test_id: .Some("minecraft:demo_test"),
+            size_x: 3, size_y: 4, size_z: 5,
+            rotation: 5,
+            ignore_entities: true,
+            status: 1,
+            error_message: .Some(move err_tag),
+        },
+    }
+    action.encode(mut w)?
+    let rtia = PacketReader.new(w.view_of())
+    let tia = SbTestInstanceBlockAction.decode(mut rtia)?
+    assert tia.pos == pos && tia.action == 2
+    assert tia.data.test_id is .Some("minecraft:demo_test")
+    assert tia.data.size_x == 3 && tia.data.size_y == 4 && tia.data.size_z == 5
+    assert tia.data.rotation == 1 && tia.data.ignore_entities && tia.data.status == 1
+    match tia.data.error_message {
+        .Some(tag) => assert xb_nbt.eq_tag(tag, .String("boom")),
+        .None => assert false,
+    }
+    assert rtia.is_empty()
+
+    // Test instance sizes clamp to 0..=48 on decode and invalid test IDs fail.
+    w.clear()
+    w.write_position(pos)
+    w.write_varint(2)
+    w.write_bool(true)
+    w.write_str("minecraft:demo_test")
+    w.write_varint(99)
+    w.write_varint(-7)
+    w.write_varint(48)
+    w.write_varint(0)
+    w.write_bool(false)
+    w.write_varint(0)
+    w.write_bool(false)
+    let rtia_clamp = PacketReader.new(w.view_of())
+    let tia_clamp = SbTestInstanceBlockAction.decode(mut rtia_clamp)?
+    assert tia_clamp.data.size_x == 48 && tia_clamp.data.size_y == 0 && tia_clamp.data.size_z == 48
+    assert rtia_clamp.is_empty()
+    let bad_tid: bool = try {
+        w.clear()
+        w.write_position(pos)
+        w.write_varint(2)
+        w.write_bool(true)
+        w.write_str("..:invert")
+        w.write_varint(1)
+        w.write_varint(1)
+        w.write_varint(1)
+        w.write_varint(0)
+        w.write_bool(false)
+        w.write_varint(0)
+        w.write_bool(false)
+        let r_bad_tid = PacketReader.new(w.view_of())
+        let _ = SbTestInstanceBlockAction.decode(mut r_bad_tid)?
+        false
+    } catch {
+        _ => true,
+    }
+    assert bad_tid
+
+    // ClientboundTestInstanceBlockStatus body.
+    w.clear()
+    encode_cb_test_instance_block_status(.String("No such test"), .Some((1, 2, 3)), mut w)
+    let rts = PacketReader.new(w.view_of())
+    let status_tag = rts.read_nbt_network_tag()?
+    assert xb_nbt.eq_tag(status_tag, .String("No such test"))
+    assert rts.read_bool()?
+    assert rts.read_varint()? == 1 && rts.read_varint()? == 2 && rts.read_varint()? == 3
+    assert rts.is_empty()
+}

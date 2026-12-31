@@ -582,6 +582,28 @@ pub fn extra_command_nodes() -> Vec<CommandNodeSpec> {
     nodes
 }
 
+/// Context source for `/compute`.
+pub enum ComputeSource {
+    Default
+    Block(Coord3)
+    Entity(EntitySelector)
+}
+
+/// `/fetchprofile` subcommands.
+pub enum FetchProfileCmd {
+    Name(str)
+    Id(str)
+    Entity(EntitySelector)
+}
+
+/// `/posteffect` subcommands.
+pub enum PostEffectCmd {
+    Add { targets: EntitySelector, effect: str }
+    Remove { targets: EntitySelector, effect: str }
+    Clear { targets: EntitySelector }
+    List { target: EntitySelector }
+}
+
 /// A parsed command outside the core `ParsedCommand` enum.
 pub enum ExtraCommand {
     Title { targets: EntitySelector, action: str, text: str, fade_in: i32, stay: i32, fade_out: i32 }
@@ -629,6 +651,9 @@ pub enum ExtraCommand {
     Datapack { action: str, name: str }
     Stopwatch { action: str, id: str, scale: f64 }
     Waypoint { action: str, targets: Option<EntitySelector>, sub: str, value: str }
+    Compute { source: ComputeSource, integer: bool, provider: str, scale: f32 }
+    FetchProfile(FetchProfileCmd)
+    PostEffect(PostEffectCmd)
     Unsupported { root: str, args: str }
 }
 
@@ -648,7 +673,7 @@ pub fn extra_command_roots() -> Vec<str> {
         "setidletimeout", "random", "transfer", "playsound", "stopsound", "spectate",
         "spreadplayers", "rotate", "swing", "ride", "recipe", "fillbiome", "locate", "reload",
         "loot", "particle", "schedule", "function", "return", "trigger",
-        "stopwatch", "waypoint", "datapack",
+        "stopwatch", "waypoint", "datapack", "compute", "fetchprofile", "posteffect",
         "ban", "ban-ip", "banlist", "pardon", "pardon-ip", "whitelist",
     ]
 }
@@ -1641,9 +1666,120 @@ pub fn parse_extra_command(raw: str) -> ExtraCommand fails { ParseError } {
         } else {
             fail cmd_err(r.cursor, "Expected list or modify")
         }
+    } else if name == "compute" {
+        r.expect_whitespace()?
+        let sub_pos = r.cursor
+        let sub = ascii_lower_str(r.read_word())
+        let source: ComputeSource = if sub == "default" {
+            ComputeSource.Default
+        } else if sub == "block" {
+            r.expect_whitespace()?
+            .Block(r.read_coord3()?)
+        } else if sub == "entity" {
+            r.expect_whitespace()?
+            .Entity(parse_selector(mut r)?)
+        } else {
+            fail cmd_err(sub_pos, "Expected default, block or entity")
+        }
+        r.expect_whitespace()?
+        let kind_pos = r.cursor
+        let kind_word = ascii_lower_str(r.read_word())
+        let integer = if kind_word == "integer" {
+            true
+        } else if kind_word == "float" {
+            false
+        } else {
+            fail cmd_err(kind_pos, "Expected integer or float")
+        }
+        r.expect_whitespace()?
+        let provider = read_provider_raw(mut r)?
+        let scale = 1.0f32
+        if !integer {
+            r.skip_whitespace()
+            if r.can_read() {
+                scale = r.read_float()?
+            }
+        }
+        ensure_end(mut r)?
+        return ExtraCommand.Compute { source, integer, provider, scale }
+    } else if name == "fetchprofile" {
+        r.expect_whitespace()?
+        let act_pos = r.cursor
+        let sub = ascii_lower_str(r.read_word())
+        if sub == "name" {
+            r.expect_whitespace()?
+            let nm = r.read_greedy().trim().clone()
+            if nm.is_empty() {
+                fail cmd_err(r.cursor, "Expected name")
+            }
+            return ExtraCommand.FetchProfile(FetchProfileCmd.Name(nm))
+        } else if sub == "id" {
+            r.expect_whitespace()?
+            let id_pos = r.cursor
+            let tok = r.read_word()
+            if !is_uuid_str(tok.clone()) {
+                fail cmd_err(id_pos, "Invalid UUID")
+            }
+            ensure_end(mut r)?
+            return ExtraCommand.FetchProfile(FetchProfileCmd.Id(tok))
+        } else if sub == "entity" {
+            r.expect_whitespace()?
+            let sel = parse_selector(mut r)?
+            ensure_end(mut r)?
+            return ExtraCommand.FetchProfile(FetchProfileCmd.Entity(sel))
+        } else {
+            fail cmd_err(act_pos, "Expected name, id or entity")
+        }
+    } else if name == "posteffect" {
+        r.expect_whitespace()?
+        let act_pos = r.cursor
+        let sub = ascii_lower_str(r.read_word())
+        if sub == "add" || sub == "remove" {
+            r.expect_whitespace()?
+            let targets = parse_selector(mut r)?
+            r.expect_whitespace()?
+            let effect = r.read_resource_location()?
+            ensure_end(mut r)?
+            if sub == "add" {
+                return ExtraCommand.PostEffect(PostEffectCmd.Add { targets, effect })
+            }
+            return ExtraCommand.PostEffect(PostEffectCmd.Remove { targets, effect })
+        } else if sub == "clear" {
+            r.expect_whitespace()?
+            let targets = parse_selector(mut r)?
+            ensure_end(mut r)?
+            return ExtraCommand.PostEffect(PostEffectCmd.Clear { targets })
+        } else if sub == "list" {
+            r.expect_whitespace()?
+            let target = parse_selector(mut r)?
+            ensure_end(mut r)?
+            return ExtraCommand.PostEffect(PostEffectCmd.List { target })
+        } else {
+            fail cmd_err(act_pos, "Expected add, remove, clear or list")
+        }
     }
     let rest = if r.can_read() { r.read_greedy() } else { "" }
     ExtraCommand.Unsupported { root: name.clone(), args: rest }
+}
+
+priv fn read_provider_raw(mut r: CmdReader) -> str fails { ParseError } {
+    if !r.can_read() {
+        fail cmd_err(r.cursor, "Expected number provider")
+    }
+    if r.peek() == 123u8 { // '{' SNBT provider
+        let comp = r.read_snbt_compound()?
+        let text = xb_nbt.to_snbt_sorted(.Compound(comp))
+        if text.is_empty() {
+            fail cmd_err(r.cursor, "Expected number provider")
+        }
+        return text
+    }
+    let start = r.cursor
+    let token = r.read_word()
+    if token.is_empty() {
+        fail cmd_err(start, "Expected number provider")
+    }
+    token
 }
 
 priv fn parse_time_ticks(raw: str) -> i64 fails { ParseError } {
