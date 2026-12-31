@@ -39,6 +39,75 @@ struct CliOptions {
     marrow_required: bool,
 }
 
+priv struct MarrowDataPacks {
+    blobs: Vec<xb_marrow.PackDataBlob>,
+}
+
+priv struct MarrowDeferredBatch {
+    dim: i32,
+    entries: Vec<xb_marrow.MarrowBlockEdit>,
+    flags: u16,
+}
+
+priv struct MarrowDeferredCmds {
+    batches: Vec<MarrowDeferredBatch>,
+    edit_count: u64,
+}
+
+const MARROW_CMD_PER_TICK_CAP: u32 = 256u32
+const MARROW_BLOCK_EDITS_PER_TICK_CAP: u64 = 4096u64
+const MARROW_MALFORMED_LOG_CAP: u32 = 4u32
+const MARROW_DEFERRED_MAX_BATCHES: u64 = 64u64
+const MARROW_DEFERRED_MAX_EDITS: u64 = 16_384u64
+
+priv fn MarrowDeferredCmds.new() -> MarrowDeferredCmds {
+    MarrowDeferredCmds {
+        batches: Vec.new<MarrowDeferredBatch>(),
+        edit_count: 0u64,
+    }
+}
+
+priv fn MarrowDeferredCmds.enqueue_batch(
+    mut q: MarrowDeferredCmds,
+    dim: i32,
+    move entries: Vec<xb_marrow.MarrowBlockEdit>,
+    flags: u16,
+) -> bool {
+    if entries.is_empty() {
+        return true
+    }
+    if q.batches.len() >= MARROW_DEFERRED_MAX_BATCHES {
+        return false
+    }
+    let n = entries.len()
+    if n > MARROW_DEFERRED_MAX_EDITS - q.edit_count {
+        return false
+    }
+    q.edit_count += n
+    q.batches.push(MarrowDeferredBatch {
+        dim: dim,
+        entries: move entries,
+        flags: flags,
+    })
+    true
+}
+
+priv fn marrow_deferred_set_block_entry(
+    x: i32,
+    y: i32,
+    z: i32,
+    state_id: u32,
+) -> xb_marrow.MarrowBlockEdit {
+    xb_marrow.MarrowBlockEdit {
+        pos64: 0u64,
+        x: x,
+        y: y,
+        z: z,
+        state_id: state_id,
+        state_meta: 0u16,
+    }
+}
+
 fn write_out_str(s: str) needs { std.sys.Stdio } {
     try {
         std.sys.Stdio.write_out(s)?
@@ -1007,7 +1076,7 @@ priv fn marrow_clot_basename(path: str) -> str {
     path[start..n].clone()
 }
 
-priv fn marrow_manifest_json(server_name: str) -> str {
+priv fn marrow_clean_server_name(server_name: str) -> str {
     let clean = std.bytes.Bytes.with_capacity(128u64)
     let limit: u64 = if server_name.len() > 128u64 { 128u64 } else { server_name.len() }
     for i in 0..limit {
@@ -1018,11 +1087,216 @@ priv fn marrow_manifest_json(server_name: str) -> str {
             clean.push_byte(b)
         }
     }
-    let out = std.text.Builder.with_capacity(64u64 + limit)
+    clean.into_str_lossy()
+}
+
+priv fn marrow_manifest_json(server_name: str) -> str {
+    let clean = marrow_clean_server_name(server_name)
+    let out = std.text.Builder.with_capacity(64u64 + clean.len())
     out.push_str("{\"schema\":1,\"server_name\":\"")
-    out.push_str(marrow_json_escape(clean.into_str_lossy()))
+    out.push_str(marrow_json_escape(clean))
     out.push_str("\",\"entries\":[]}")
     out.finish()
+}
+
+priv fn marrow_data_id_valid(s: str) -> bool {
+    let raw: [u8] = s
+    if raw.len() < 2u64 || raw.len() > 63u64 {
+        return false
+    }
+    if raw[0u64] < 97u8 || raw[0u64] > 122u8 {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < raw.len() {
+        let c: u8 = raw[i]
+        let ok = (c >= 97u8 && c <= 122u8)
+            || (c >= 48u8 && c <= 57u8)
+            || c == 95u8
+            || c == 45u8
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn marrow_data_id_from_path(path: str) -> str {
+    let base = marrow_clot_basename(path)
+    let n = base.len()
+    let stem_end: u64 = if n > 5u64 && base.ends_with(".clot") { n - 5u64 } else { n }
+    if stem_end == 0u64 {
+        return "clot-data"
+    }
+    let out = std.bytes.Bytes.with_capacity(stem_end + 8u64)
+    for i in 0..stem_end {
+        let b = base.byte(i)
+        let lower = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        let ok = (lower >= 97u8 && lower <= 122u8)
+            || (lower >= 48u8 && lower <= 57u8)
+            || lower == 95u8
+            || lower == 45u8
+        out.push_byte(if ok { lower } else { 45u8 })
+    }
+    let raw = out.into_str_lossy()
+    let first_ok = raw.len() > 0u64 && raw.byte(0u64) >= 97u8 && raw.byte(0u64) <= 122u8
+    let prefixed = if first_ok { raw } else { "clot-$raw" }
+    let limited: str = if prefixed.len() > 63u64 { prefixed[0..63u64].clone() } else { prefixed }
+    if marrow_data_id_valid(limited) {
+        return limited
+    }
+    "clot-data"
+}
+
+priv fn marrow_semver_plausible(s: str) -> bool {
+    let raw: [u8] = s
+    if raw.len() == 0u64 || raw.len() > 64u64 {
+        return false
+    }
+    let dots: u32 = 0u32
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b == 46u8 {
+            dots += 1u32
+        } else if !((b >= 48u8 && b <= 57u8)
+            || (b >= 97u8 && b <= 122u8)
+            || (b >= 65u8 && b <= 90u8)
+            || b == 45u8
+            || b == 43u8)
+        {
+            return false
+        }
+        i += 1u64
+    }
+    dots >= 2u32
+}
+
+priv fn marrow_hex32(digest: [u8; 32]) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0..32u64 {
+        let b: u8 = digest[i]
+        let hi: u8 = b >> 4u8
+        let lo: u8 = b & 0x0Fu8
+        out.push_byte(if hi < 10u8 { 48u8 + hi } else { 97u8 + hi - 10u8 })
+        out.push_byte(if lo < 10u8 { 48u8 + lo } else { 97u8 + lo - 10u8 })
+    }
+    out.into_str_lossy()
+}
+
+/// Inspects each `--marrow-clot` file (bounded to 32 MiB per blob and 64 MiB
+/// total) and admits only eligible `data_only` clots into the `MPS1` manifest.
+/// `std.hash.blake3` supplies the 64-hex digest. Each candidate entry is
+/// strictly validated before admission; a bad clot is logged and skipped
+/// without discarding the remaining valid `data_only` clots.
+priv fn marrow_build_manifest_and_blobs(
+    server_name: str,
+    clots: [str],
+) -> (str, MarrowDataPacks) needs { std.sys.Fs, std.sys.Stdio } {
+    let entries: Vec<xb_marrow.Mps1ManifestEntry> = Vec.new<xb_marrow.Mps1ManifestEntry>()
+    let blobs: Vec<xb_marrow.PackDataBlob> = Vec.new<xb_marrow.PackDataBlob>()
+    let ids: Vec<str> = Vec.new<str>()
+    let total_bytes: u64 = 0u64
+    let clean_name = marrow_clean_server_name(server_name)
+    for ci in 0..clots.len() {
+        let path = clots[ci]
+        if entries.len() >= xb_marrow.MPS1_MAX_ENTRIES {
+            break
+        }
+        let st = try { std.sys.Fs.stat(path)? } catch { std.sys.IoError { .. } => continue }
+        if st.len == 0u64 || st.len > xb_marrow.MPS1_MAX_DATA_ENTRY_BYTES {
+            write_err("warning: marrow clot $path skipped: invalid blob size ${st.len}\n")
+            continue
+        }
+        if st.len > xb_marrow.MPS1_MAX_DATA_TOTAL_BYTES - total_bytes {
+            write_err("warning: marrow clot $path skipped: data_only total byte budget exceeded\n")
+            continue
+        }
+        let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => continue }
+        let sz = bytes.len()
+        if sz == 0u64 || sz > xb_marrow.MPS1_MAX_DATA_ENTRY_BYTES {
+            continue
+        }
+        if sz > xb_marrow.MPS1_MAX_DATA_TOTAL_BYTES - total_bytes {
+            continue
+        }
+        let info = match xb_marrow.inspect_clot_bytes(bytes.view_of()) {
+            .Ok(v) => v,
+            .Err(_) => continue,
+        }
+        if !info.is_eligible_data_only {
+            continue
+        }
+        let mut_id: str = if info.mods.len() > 0u64 && marrow_data_id_valid(info.mods[0].id.clone()) {
+            info.mods[0].id.clone()
+        } else {
+            marrow_data_id_from_path(path)
+        }
+        if !marrow_data_id_valid(mut_id) {
+            mut_id = marrow_data_id_from_path(path)
+        }
+        if !marrow_data_id_valid(mut_id) {
+            write_err("warning: marrow clot $path skipped: invalid data_only id\n")
+            continue
+        }
+        let duplicate = for di in 0..ids.len() {
+            if ids[di] == mut_id {
+                break true
+            }
+        } else {
+            false
+        }
+        if duplicate {
+            write_err("warning: marrow clot $path skipped: duplicate data_only id $mut_id\n")
+            continue
+        }
+        let ver: str = if info.mods.len() > 0u64 && marrow_semver_plausible(info.mods[0].version.clone()) {
+            info.mods[0].version.clone()
+        } else {
+            "1.0.0"
+        }
+        let digest: [u8; 32] = std.hash.blake3(bytes.view_of())
+        let digest_hex = marrow_hex32(digest)
+        let candidate = xb_marrow.Mps1ManifestEntry.data_only(
+            mut_id.clone(),
+            ver.clone(),
+            digest_hex.clone(),
+            sz.to_u32(),
+        )
+        let one: [xb_marrow.Mps1ManifestEntry; 1] = [candidate]
+        match xb_marrow.build_mps1_manifest_json(clean_name.clone(), one) {
+            .Ok(_) => {},
+            .Err(err) => {
+                write_err("warning: marrow clot $path skipped: invalid data_only manifest entry: ${std.text.show(err)}\n")
+                continue
+            },
+        }
+        let entry_idx = entries.len().to_u16()
+        entries.push(xb_marrow.Mps1ManifestEntry.data_only(
+            mut_id.clone(),
+            ver,
+            digest_hex,
+            sz.to_u32(),
+        ))
+        ids.push(mut_id)
+        total_bytes += sz
+        blobs.push(xb_marrow.PackDataBlob {
+            entry_idx: entry_idx,
+            is_source: false,
+            bytes: bytes,
+        })
+    }
+    if entries.is_empty() {
+        return (marrow_manifest_json(server_name), MarrowDataPacks { blobs: blobs })
+    }
+    match xb_marrow.build_mps1_manifest_json(clean_name, entries.view_of()) {
+        .Ok(json) => (json, MarrowDataPacks { blobs: blobs }),
+        .Err(err) => {
+            write_err("warning: marrow manifest build failed: ${std.text.show(err)}\n")
+            (marrow_manifest_json(server_name), MarrowDataPacks { blobs: Vec.new<xb_marrow.PackDataBlob>() })
+        },
+    }
 }
 
 priv fn marrow_pack_hash(clots: [str]) -> u64 needs { std.sys.Fs } {
@@ -1115,7 +1389,9 @@ priv fn marrow_tick_pump(
     mut srv: xb_server.ServerState,
     mut mh_opt: Option<xb_marrow.MarrowHost>,
     mut pack_sessions: Map<u64, xb_marrow.MarrowPackSyncSession>,
-) needs { xb_marrow.MarrowDl, xb_net.NetTransport } {
+    data_packs: MarrowDataPacks,
+    mut deferred_cmds: MarrowDeferredCmds,
+) needs { xb_marrow.MarrowDl, xb_net.NetTransport, std.sys.Fs, xb_plugins.HotLoader } {
     if !srv.marrow.enabled {
         return
     }
@@ -1145,6 +1421,7 @@ priv fn marrow_tick_pump(
         let conn_raw = waiting[i]
         if !pack_sessions.contains(conn_raw) {
             if srv.marrow.config_waiting.get_view(conn_raw) is .Some(gate) {
+                let has_data = data_packs.blobs.len() > 0u64
                 let sess = xb_marrow.MarrowPackSyncSession.new(
                     gate.nonce.cast_unsigned(),
                     xb_marrow.MC_26_4_1,
@@ -1155,7 +1432,7 @@ priv fn marrow_tick_pump(
                     0u64,
                     srv.marrow.manifest_json.clone(),
                     srv.marrow.required,
-                    false,
+                    has_data,
                     false,
                 )
                 if srv.marrow.cfg_snapshot_bytes.len() > 0u64 {
@@ -1173,7 +1450,10 @@ priv fn marrow_tick_pump(
         match config_msgs[i] {
             .PackSync { conn_raw, payload } => {
                 if pack_sessions.remove(conn_raw) is .Some(sess) {
-                    let actions = sess.handle_mps1(payload.view_of())
+                    let actions = sess.handle_mps1_with_blobs(
+                        payload.view_of(),
+                        data_packs.blobs.view_of(),
+                    )
                     marrow_apply_pack_actions(mut srv, mut pack_sessions, conn_raw, mut actions)
                     if sess.is_terminal() {
                         marrow_finish_terminal_session(mut srv, conn_raw, sess)
@@ -1331,6 +1611,40 @@ priv fn marrow_tick_pump(
         srv.stage7.world_time.day_time,
         srv.play_conns.len().to_u32(),
     )
+    let block_budget: u64 = MARROW_BLOCK_EDITS_PER_TICK_CAP
+    let cmd_seen: u32 = 0u32
+    let malformed_logged: u32 = 0u32
+    let deferred_drop_logged = false
+    // Drain deferred block commands first within this tick's edit budget.
+    while block_budget > 0u64 && deferred_cmds.batches.len() > 0u64 {
+        let batch_dim = deferred_cmds.batches[0].dim
+        let batch_len = deferred_cmds.batches[0].entries.len()
+        let applied = 0u64
+        while applied < batch_len && block_budget > 0u64 {
+            let e = deferred_cmds.batches[0].entries[applied]
+            block_budget -= 1u64
+            if deferred_cmds.edit_count > 0u64 {
+                deferred_cmds.edit_count -= 1u64
+            }
+            let _ = srv.marrow_exec_set_block(batch_dim, e.x, e.y, e.z, e.state_id)
+            applied += 1u64
+        }
+        if applied >= batch_len {
+            try {
+                let _ = deferred_cmds.batches.remove(0u64)?
+            } catch {
+                std.NotFound { .. } => {},
+            }
+        } else {
+            let tail: Vec<xb_marrow.MarrowBlockEdit> = Vec.with_capacity(batch_len - applied)
+            let ti = applied
+            while ti < batch_len {
+                tail.push(deferred_cmds.batches[0].entries[ti])
+                ti += 1u64
+            }
+            deferred_cmds.batches[0].entries = move tail
+        }
+    }
     for i in 0..cmds.len() {
         let cmd = cmds[i]
         if cmd.source == xb_marrow.MARROW_CMD_SOURCE_S2C_PACKET {
@@ -1352,15 +1666,144 @@ priv fn marrow_tick_pump(
                     srv.log_line("marrow s2c payload encode failed")
                 },
             }
-        } else if cmd.opcode == xb_marrow.CMD_CHAT {
-            let text = std.bytes.to_str(cmd.payload.view_of()) catch {
-                std.Malformed { .. } => "",
+        } else if cmd.source == xb_marrow.MARROW_CMD_SOURCE_CMD_RING
+            && cmd_seen < MARROW_CMD_PER_TICK_CAP
+        {
+            cmd_seen += 1u32
+            let cmd_opcode = cmd.opcode
+            let cmd_len = cmd.payload.len()
+            let mcmd = xb_marrow.MarrowCmd.new(cmd.opcode, cmd.flags, cmd.payload.view_of())
+            match xb_marrow.decode_server_cmd(mcmd) {
+                .Ok(decoded) => {
+                    match decoded {
+                        .SetBlock { dim, x, y, z, state_id, flags } => {
+                            if block_budget == 0u64 {
+                                let one: Vec<xb_marrow.MarrowBlockEdit> = Vec.with_capacity(1)
+                                one.push(marrow_deferred_set_block_entry(x, y, z, state_id))
+                                if !deferred_cmds.enqueue_batch(dim, move one, flags) {
+                                    if !deferred_drop_logged {
+                                        srv.log_line("marrow deferred command queue full; block edit dropped")
+                                        deferred_drop_logged = true
+                                    }
+                                }
+                            } else {
+                                block_budget -= 1u64
+                                let _ = srv.marrow_exec_set_block(dim, x, y, z, state_id)
+                            }
+                        },
+                        .BlockBatch { dim, entries, flags } => {
+                            let total = entries.len()
+                            let applied = 0u64
+                            while applied < total && block_budget > 0u64 {
+                                let e = entries[applied]
+                                block_budget -= 1u64
+                                let _ = srv.marrow_exec_set_block(dim, e.x, e.y, e.z, e.state_id)
+                                applied += 1u64
+                            }
+                            if applied < total {
+                                let tail: Vec<xb_marrow.MarrowBlockEdit> = Vec.with_capacity(total - applied)
+                                let ti = applied
+                                while ti < total {
+                                    tail.push(entries[ti])
+                                    ti += 1u64
+                                }
+                                if !deferred_cmds.enqueue_batch(dim, move tail, flags) {
+                                    if !deferred_drop_logged {
+                                        srv.log_line("marrow deferred command queue full; block batch remainder dropped")
+                                        deferred_drop_logged = true
+                                    }
+                                }
+                            }
+                        },
+                        .Chat { flags: _, message } => {
+                            srv.marrow_exec_chat(message)
+                        },
+                        .Teleport { entity_id, dim, x, y, z, yaw, pitch, flags: _ } => {
+                            let _ = srv.marrow_exec_teleport(entity_id, dim, x, y, z, yaw, pitch)
+                        },
+                        .Exec { flags: _, command } => {
+                            let _ = srv.marrow_exec_command(command)
+                        },
+                        .EntityDespawn { entity_id, flags: _ } => {
+                            let _ = srv.marrow_exec_entity_despawn(entity_id)
+                        },
+                        .ApplyDamage { entity_id, amount, damage_type: _, attacker_id: _, flags: _ } => {
+                            if entity_id <= 0xFFFF_FFFFu64 {
+                                let _ = srv.marrow_exec_apply_damage(entity_id.to_u32(), amount)
+                            }
+                        },
+                        .EffectSync { entity_id, effect_id, duration, amplifier, effect_flags: _, flags: _ } => {
+                            if entity_id <= 0xFFFF_FFFFu64 && effect_id <= 0xFFFFu32 {
+                                let remove = duration == 0i32
+                                let _ = srv.marrow_exec_effect_sync(
+                                    entity_id.to_u32(),
+                                    effect_id.to_u16(),
+                                    duration,
+                                    amplifier,
+                                    remove,
+                                )
+                            }
+                        },
+                        .GrantAdvancement { player_id: _, advancement_id: _, criterion: _ } => {},
+                        .ChunkForce { dim, cx, cz, force } => {
+                            let _ = srv.marrow_exec_chunk_force(dim, cx, cz, force)
+                        },
+                        .PlayerXp { player_id, delta, mode } => {
+                            let _ = srv.marrow_exec_player_xp(player_id, delta, mode)
+                        },
+                        .ServerSound { sound_hash: _, dim, x, y, z, vol_q8, pitch_q8, flags: _ } => {
+                            srv.marrow_exec_server_sound(dim, x, y, z, vol_q8, pitch_q8)
+                        },
+                        .PlayerOp { sub_op, flags, player_id, payload } => {
+                            match xb_marrow.decode_player_op_body(sub_op, flags, player_id, payload.view_of()) {
+                                .Ok(op) => {
+                                    match op {
+                                        .AddExhaustion { player_id, flags: _, delta } => {
+                                            let _ = srv.marrow_exec_add_exhaustion(player_id, delta)
+                                        },
+                                        .SetFood { player_id, flags, food, saturation, exhaustion } => {
+                                            let _ = srv.marrow_exec_player_set_food(
+                                                player_id,
+                                                flags,
+                                                food,
+                                                saturation,
+                                                exhaustion,
+                                            )
+                                        },
+                                        .Heal { player_id, flags: _, amount } => {
+                                            let _ = srv.marrow_exec_player_heal(player_id, amount)
+                                        },
+                                        .SetHealth { player_id, flags: _, health } => {
+                                            let _ = srv.marrow_exec_player_set_health(player_id, health)
+                                        },
+                                        .SpawnXpOrb { player_id: _, flags: _, dim, amount, x, y, z } => {
+                                            let _ = srv.marrow_exec_spawn_xp_orbs(dim, x, y, z, amount)
+                                        },
+                                        .EntityHeal { .. } => {},
+                                        .EntitySetFire { .. } => {},
+                                        .EntityKnockback { .. } => {},
+                                        .GrantAdvancement { .. } => {},
+                                        .Unknown { .. } => {},
+                                    }
+                                },
+                                .Err(err) => {
+                                    if malformed_logged < MARROW_MALFORMED_LOG_CAP {
+                                        srv.log_line("marrow malformed player op sub_op=${sub_op}: ${std.text.show(err)}")
+                                        malformed_logged += 1u32
+                                    }
+                                },
+                            }
+                        },
+                        .Unknown { opcode: _, flags: _, payload_len: _ } => {},
+                    }
+                },
+                .Err(err) => {
+                    if malformed_logged < MARROW_MALFORMED_LOG_CAP {
+                        srv.log_line("marrow malformed cmd opcode=${cmd_opcode} len=${cmd_len}: ${std.text.show(err)}")
+                        malformed_logged += 1u32
+                    }
+                },
             }
-            if !text.is_empty() {
-                srv.marrow_send_chat(0u64, text)
-            }
-        } else {
-            srv.log_line("marrow cmd opcode=${cmd.opcode} flags=${cmd.flags} len=${cmd.payload.len()}")
         }
     }
     srv.marrow_reset_tick_caps()
@@ -1372,6 +1815,7 @@ fn run_loop(
     mut rcon_opt: Option<xb_rcon.RconServer>,
     mut mgmt_opt: Option<xb_mgmt.MgmtServer>,
     mut marrow_host: Option<xb_marrow.MarrowHost>,
+    marrow_data_packs: MarrowDataPacks,
     tui_enabled: bool,
     max_ticks: Option<u64>,
     gen_pool: xb_server.GenPool,
@@ -1381,6 +1825,7 @@ fn run_loop(
 ) needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, xb_net.SessionWire, std.sys.Stdio, xb_net.NetTransport, xb_plugins.HotLoader, xb_marrow.MarrowDl } {
     let cmd_buf: Vec<xb_rcon.RconCommand> = Vec.with_capacity(8)
     let marrow_pack_sessions: Map<u64, xb_marrow.MarrowPackSyncSession> = Map.new()
+    let marrow_deferred_cmds = MarrowDeferredCmds.new()
     let rcon_eager = 0u32
     let tick_count = 0u64
     // Only short, explicitly instrumented runs collect a trace. Emit
@@ -1471,7 +1916,7 @@ fn run_loop(
         max_save_ns = std.num.max(max_save_ns, save_ns)
         if save_ns > 10_000_000 { busy_saves += 1 }
         xb_server.step_tick_timed(mut srv, .Some(0u64)) { std.sys.Clock.now() }
-        marrow_tick_pump(mut srv, mut marrow_host, mut marrow_pack_sessions)
+        marrow_tick_pump(mut srv, mut marrow_host, mut marrow_pack_sessions, marrow_data_packs, mut marrow_deferred_cmds)
         let game_ns = t0.elapsed_ns()
         poll_rcon_once(mut rcon_opt, mut srv, mut cmd_buf)
         if mgmt_opt.is_some() {
@@ -1584,6 +2029,7 @@ priv fn run_live_session(
     mut srv: xb_server.ServerState,
     mut rcon_opt: Option<xb_rcon.RconServer>,
     mut marrow_host: Option<xb_marrow.MarrowHost>,
+    marrow_data_packs: MarrowDataPacks,
     tui_enabled: bool,
     max_ticks: Option<u64>,
     actual_port: u16,
@@ -1672,7 +2118,7 @@ priv fn run_live_session(
                                 mgmt_opt = .Some(move m)
                             }
                             write_out_str("READY port=$actual_port rcon_port=$actual_rcon_port forwarding=$fwd_str vanilla_data=$vd_str\n")
-                            run_loop(mut srv, mut rcon_opt, mut mgmt_opt, mut marrow_host, tui_enabled, max_ticks, gen_pool, save_pool, frames, layer_reactor)
+                            run_loop(mut srv, mut rcon_opt, mut mgmt_opt, mut marrow_host, marrow_data_packs, tui_enabled, max_ticks, gen_pool, save_pool, frames, layer_reactor)
                             mgmt_shutdown(mut mgmt_opt, mut srv)
                             if std.mem.replace(mut marrow_host, .None) is .Some(mh) {
                                 mh.shutdown()
@@ -1878,6 +2324,7 @@ priv fn start_live_or_standby(
         return 1u8
     }
     let marrow_host: Option<xb_marrow.MarrowHost> = .None
+    let marrow_data_packs = MarrowDataPacks { blobs: Vec.new<xb_marrow.PackDataBlob>() }
     if marrow_runtime is .Some(rt_path) {
         let marrow_game_dir = srv.config.work_dir.clone()
         let marrow_world_dir = match srv.config.world_dir {
@@ -1895,7 +2342,11 @@ priv fn start_live_or_standby(
                 let clot_hash = marrow_pack_hash(marrow_clots.view_of())
                 let wire_pack_hash: u64 = 0u64
                 let mhs1 = xb_marrow.encode_mhs1(xb_marrow.MC_26_4_1, wire_pack_hash)
-                let manifest = marrow_manifest_json(srv.config.motd.clone())
+                let (manifest, built_data_packs) = marrow_build_manifest_and_blobs(
+                    srv.config.motd.clone(),
+                    marrow_clots.view_of(),
+                )
+                marrow_data_packs = move built_data_packs
                 let offer_res = xb_marrow.encode_mps1_offer(
                     1u32,
                     xb_marrow.MC_26_4_1,
@@ -2009,6 +2460,7 @@ priv fn start_live_or_standby(
             mut srv,
             mut rcon_opt,
             mut marrow_host,
+            marrow_data_packs,
             tui_enabled,
             max_ticks,
             actual_port,

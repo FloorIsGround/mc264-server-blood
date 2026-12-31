@@ -121,6 +121,9 @@ pub struct MarrowBridgeState {
     pub inbound_play_payloads: Vec<MarrowPlayPayload> = [],
     pub play_msg_counts: Map<u64, u16> = Map.new(),
     pub next_nonce: u32 = 1u32,
+    /// True while a Marrow `CMD_EXEC` is running, suppressing `CommandExec`
+    /// re-emission into the Marrow inbound event queue.
+    pub in_mod_command: bool = false,
 }
 
 pub fn MarrowBridgeState.disabled() -> MarrowBridgeState {
@@ -139,6 +142,7 @@ pub fn MarrowBridgeState.disabled() -> MarrowBridgeState {
         inbound_play_payloads: [],
         play_msg_counts: Map.new(),
         next_nonce: 1u32,
+        in_mod_command: false,
     }
 }
 
@@ -583,4 +587,742 @@ pub fn ServerState.marrow_on_command_exec(
         op_level: op_level,
         raw: move cmd,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Wave 12B: pure-Blood Marrow server CommandRing execution helpers
+// ---------------------------------------------------------------------------
+
+pub const MARROW_MAX_CHAT_BYTES: u64 = 4096u64
+pub const MARROW_MAX_FORCED_CHUNKS: u64 = 256u64
+pub const MARROW_MAX_FORCED_COORD: i32 = 1_874_999i32
+pub const MARROW_WORLD_BORDER: f64 = 29_999_984.0
+pub const MARROW_FALLBACK_SOUND_ID: str = "minecraft:block.note_block.pling"
+
+priv fn marrow_dim_code(dim_i32: i32) -> Option<u8> {
+    if dim_i32 == 0i32 {
+        .Some(0u8)
+    } else if dim_i32 == -1i32 {
+        .Some(1u8)
+    } else if dim_i32 == 1i32 {
+        .Some(2u8)
+    } else {
+        .None
+    }
+}
+
+priv fn marrow_dim_kind(dim_i32: i32) -> Option<xb_survival.SurvivalDim> {
+    if dim_i32 == 0i32 {
+        .Some(.Overworld)
+    } else if dim_i32 == -1i32 {
+        .Some(.Nether)
+    } else if dim_i32 == 1i32 {
+        .Some(.TheEnd)
+    } else {
+        .None
+    }
+}
+
+priv fn marrow_y_in_bounds(code: u8, y: i32) -> bool {
+    if code == 0u8 {
+        let max_y = xb_world_core.OVERWORLD_MIN_Y + (xb_world_core.OVERWORLD_SECTIONS * 16u64).to_i32()
+        return y >= xb_world_core.OVERWORLD_MIN_Y && y < max_y
+    }
+    let sections = if code == 1u8 { S10_NETHER_SECTIONS } else { S10_END_SECTIONS }
+    let min_y = if code == 1u8 { S10_NETHER_MIN_Y } else { S10_END_MIN_Y }
+    let max_y = min_y + (sections * 16u64).to_i32()
+    y >= min_y && y < max_y
+}
+
+priv fn marrow_find_online_conn(srv: ServerState, entity_id: u32) -> Option<u64> {
+    if entity_id > 0x7FFF_FFFFu32 {
+        return .None
+    }
+    let ids = srv.play_conns.items_view()
+    for i in 0..ids.len() {
+        let cid = ids[i]
+        if srv.sessions.get_view(cid) is .Some(s) {
+            if s.entity_id.cast_unsigned() == entity_id {
+                return .Some(cid)
+            }
+        }
+    }
+    .None
+}
+
+/// Applies one Marrow `CMD_SET_BLOCK` edit in its dimension, through the live
+/// block-change broadcast/dirty path. Unknown dimensions, out-of-range Y, and
+/// unloaded chunks fail closed.
+pub fn ServerState.marrow_exec_set_block(
+    mut srv: ServerState,
+    dim_i32: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    state_id: u32,
+) -> bool needs { xb_net.NetTransport } {
+    let .Some(code) = marrow_dim_code(dim_i32) else { return false }
+    if !marrow_y_in_bounds(code, y) {
+        return false
+    }
+    let pos = xb_math.BlockPos { x: x, y: y, z: z }
+    let cp = pos.chunk_pos()
+    if !dim_has_chunk(srv, code, cp) {
+        return false
+    }
+    let prev = srv.active_dim
+    if prev != code {
+        if prev != 0u8 {
+            return false
+        }
+        if !dim_enter_code(mut srv, code) {
+            return false
+        }
+    }
+    let old = srv.world.get_block(pos)
+    let changed = set_block_and_propagate(mut srv, pos, state_id)
+    if changed {
+        stage6_on_block_mutated(mut srv, pos, old, state_id)
+    }
+    if prev != code {
+        dim_leave(mut srv)
+    }
+    changed || old == state_id
+}
+
+/// Broadcasts a bounded, control-free system chat line to all online Play sessions.
+pub fn ServerState.marrow_exec_chat(
+    mut srv: ServerState,
+    message: str,
+) needs { xb_net.NetTransport } {
+    let raw: [u8] = message
+    if raw.len() == 0u64 {
+        return
+    }
+    let limit: u64 = if raw.len() > MARROW_MAX_CHAT_BYTES {
+        MARROW_MAX_CHAT_BYTES
+    } else {
+        raw.len()
+    }
+    let out = std.bytes.Bytes.with_capacity(limit)
+    let i: u64 = 0u64
+    while i < limit {
+        let b: u8 = raw[i]
+        let c1_pair = b == 0xC2u8 && i + 1u64 < limit
+            && raw[i + 1u64] >= 0x80u8 && raw[i + 1u64] <= 0x9Fu8
+        if c1_pair {
+            out.push_byte(32u8)
+            out.push_byte(32u8)
+            i += 2u64
+        } else {
+            if b < 0x20u8 || b == 0x7Fu8 {
+                out.push_byte(32u8)
+            } else {
+                out.push_byte(b)
+            }
+            i += 1u64
+        }
+    }
+    let clean = out.into_str_lossy()
+    if clean.is_empty() {
+        return
+    }
+    broadcast_system_chat(mut srv, clean, .None, false)
+}
+
+/// Executes a Marrow `CMD_EXEC` line at console operator level, silently.
+pub fn ServerState.marrow_exec_command(
+    mut srv: ServerState,
+    command: str,
+) -> str needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    srv.marrow.in_mod_command = true
+    let (reply, _stop) = execute_command_line(
+        mut srv,
+        xb_net.ConnId { raw: 0u64 },
+        "",
+        0.0,
+        0.0,
+        0.0,
+        0.0f32,
+        0.0f32,
+        command,
+        true,
+        true,
+    )
+    srv.marrow.in_mod_command = false
+    reply
+}
+
+/// Teleports an online player (matched by entity id) with finite world-border
+/// coordinate validation and a client position sync packet.
+pub fn ServerState.marrow_exec_teleport(
+    mut srv: ServerState,
+    player_entity_id: u32,
+    dim_i32: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+) -> bool needs { std.sys.Fs, xb_net.NetTransport } {
+    if player_entity_id > 0x7FFF_FFFFu32 {
+        return false
+    }
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(z) {
+        return false
+    }
+    if x < -MARROW_WORLD_BORDER || x > MARROW_WORLD_BORDER
+        || y < -MARROW_WORLD_BORDER || y > MARROW_WORLD_BORDER
+        || z < -MARROW_WORLD_BORDER || z > MARROW_WORLD_BORDER
+    {
+        return false
+    }
+    if !std.f32.is_finite(yaw) || !std.f32.is_finite(pitch) {
+        return false
+    }
+    let .Some(to_dim) = marrow_dim_kind(dim_i32) else { return false }
+    let .Some(cid) = marrow_find_online_conn(srv, player_entity_id) else { return false }
+    let clamped_pitch = xb_math.clamp_finite_f32(pitch, -90.0f32, 90.0f32)
+    let cur_dim = stage10_player_dim(srv.stage10, cid)
+    if cur_dim == to_dim {
+        if cur_dim == .Overworld {
+            teleport_player_raw(mut srv, cid, x, y, z, yaw, clamped_pitch)
+            return true
+        }
+        // Same-dimension Nether/End teleport: move the secondary streamer
+        // window through `handle_player_chunk_center_change` (which calls
+        // `dim_move_center`), never the Overworld-only `s10_reset_streamer_center`.
+        let .Some(s) = srv.sessions.remove(cid) else { return false }
+        s.x = x
+        s.y = y
+        s.z = z
+        s.last_tick_x = x
+        s.last_tick_y = y
+        s.last_tick_z = z
+        s.yaw = yaw
+        s.pitch = clamped_pitch
+        s.on_ground = true
+        s.fall_distance = 0.0
+        let sy = s.yaw
+        let sp = s.pitch
+        let sg = s.on_ground
+        let conn_id = s.conn_id
+        sync_session_to_entity_table(mut srv, s)
+        srv.writer.clear()
+        xb_proto.PlayerPosition {
+            teleport_id: srv.next_teleport_id,
+            change: xb_proto.PositionMoveRotation {
+                x: x,
+                y: y,
+                z: z,
+                dx: 0.0,
+                dy: 0.0,
+                dz: 0.0,
+                y_rot: sy,
+                x_rot: sp,
+            },
+            relatives: 0,
+        }.encode(mut srv.writer)
+        srv.next_teleport_id += 1
+        if srv.next_teleport_id <= 0 {
+            srv.next_teleport_id = 1
+        }
+        let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_PLAYER_POSITION)
+        players_cache_update_pose(mut srv.players_cache, cid, x, y, z, sy, sp, sg)
+        srv.sessions.insert(cid, move s)
+        handle_player_chunk_center_change(mut srv, conn_id, x, y, z)
+        return true
+    }
+    let .Some(s) = srv.sessions.remove(cid) else { return false }
+    let prev_gm = s.vitals.gamemode.to_wire_u8().to_i32()
+    let previous_mode = s.previous_mode
+    let entity_id_u32 = s.entity_id.cast_unsigned()
+    let conn_id = s.conn_id
+    if to_dim == .Overworld {
+        let _ = srv.stage10.player_dims.remove(cid)
+    } else {
+        srv.stage10.player_dims.insert(cid, to_dim)
+    }
+    s.x = x
+    s.y = y
+    s.z = z
+    s.last_tick_x = x
+    s.last_tick_y = y
+    s.last_tick_z = z
+    s.yaw = yaw
+    s.pitch = clamped_pitch
+    s.on_ground = true
+    s.fall_distance = 0.0
+    let sy = s.yaw
+    let sp = s.pitch
+    let sg = s.on_ground
+    sync_session_to_entity_table(mut srv, s)
+    srv.sessions.insert(cid, move s)
+    players_cache_update_pose(mut srv.players_cache, cid, x, y, z, sy, sp, sg)
+    let delay = srv.stage10.portal_tracker.cooldown_remaining(entity_id_u32)
+    let to_name = s10_dim_name(to_dim)
+    let dim_type = s10_dim_type_id(srv.stage10, to_dim).cast_signed()
+    let is_flat = !srv.stage9.enabled
+    let sea_level = s10_dim_sea_level(srv, to_dim)
+    srv.writer.clear()
+    xb_proto.Respawn {
+        common: xb_proto.CommonPlayerSpawnInfo {
+            dimension_type: dim_type,
+            dimension: to_name.clone(),
+            game_type: prev_gm,
+            previous_game_type: previous_mode,
+            is_flat: is_flat,
+            last_death_location: last_death_of(srv, cid),
+            portal_cooldown: delay.cast_signed(),
+            sea_level: sea_level,
+        },
+        data_to_keep: xb_proto.RESPAWN_KEEP_ALL_DATA,
+    }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_RESPAWN)
+    let tid = srv.next_teleport_id
+    srv.next_teleport_id += 1
+    if srv.next_teleport_id <= 0 {
+        srv.next_teleport_id = 1
+    }
+    srv.writer.clear()
+    xb_proto.PlayerPosition {
+        teleport_id: tid,
+        change: xb_proto.PositionMoveRotation {
+            x: x,
+            y: y,
+            z: z,
+            dx: 0.0,
+            dy: 0.0,
+            dz: 0.0,
+            y_rot: sy,
+            x_rot: sp,
+        },
+        relatives: 0,
+    }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_PLAYER_POSITION)
+    s10_send_dim_chunks(mut srv, conn_id, to_dim, x, z)
+    await_dimension_landing(mut srv, conn_id.raw, tid, x, z)
+    tr_mark_all_scan_now(mut srv)
+    true
+}
+
+/// Adds raw XP points (`mode == 0`) or levels (`mode == 1`) to an online player.
+pub fn ServerState.marrow_exec_player_xp(
+    mut srv: ServerState,
+    player_entity_id: u32,
+    delta: i32,
+    mode: u32,
+) -> bool needs { xb_net.NetTransport } {
+    if mode != 0u32 && mode != 1u32 {
+        return false
+    }
+    let .Some(cid) = marrow_find_online_conn(srv, player_entity_id) else { return false }
+    let .Some(s) = srv.sessions.remove(cid) else { return false }
+    if mode == 0u32 {
+        give_xp_points(mut srv, mut s, delta)
+    } else {
+        give_xp_levels(mut srv, mut s, delta)
+    }
+    let _ = send_set_experience(mut srv, s.conn_id, s.xp_progress, s.xp_level, s.xp_total)
+    sync_session_to_entity_table(mut srv, s)
+    flush_player_metadata_if_dirty(mut srv, mut s)
+    srv.sessions.insert(cid, move s)
+    true
+}
+
+/// Heals an online player by a finite non-negative amount, clamped to max health.
+pub fn ServerState.marrow_exec_player_heal(
+    mut srv: ServerState,
+    player_entity_id: u32,
+    amount: f32,
+) -> bool needs { xb_net.NetTransport } {
+    if !std.f32.is_finite(amount) || amount < 0.0f32 {
+        return false
+    }
+    let .Some(cid) = marrow_find_online_conn(srv, player_entity_id) else { return false }
+    let .Some(s) = srv.sessions.remove(cid) else { return false }
+    if s.vitals.dead {
+        srv.sessions.insert(cid, move s)
+        return false
+    }
+    let before = s.vitals.health
+    s.vitals.health = xb_math.clamp_finite_f32(before + amount, 0.0f32, s.vitals.max_health)
+    let conn_id = s.conn_id
+    sync_session_to_entity_table(mut srv, s)
+    let _ = send_set_health(mut srv, conn_id, s.vitals)
+    flush_player_metadata_if_dirty(mut srv, mut s)
+    srv.sessions.insert(cid, move s)
+    true
+}
+
+/// Sets an online player's health, clamped to `0..=max_health`. Setting zero
+/// routes through the live damage/death path so the session dies cleanly.
+pub fn ServerState.marrow_exec_player_set_health(
+    mut srv: ServerState,
+    player_entity_id: u32,
+    health: f32,
+) -> bool needs { xb_net.NetTransport } {
+    if !std.f32.is_finite(health) {
+        return false
+    }
+    let .Some(cid) = marrow_find_online_conn(srv, player_entity_id) else { return false }
+    if health <= 0.0f32 {
+        let (cur_hp, cur_abs, already_dead) = match srv.sessions.get_view(cid) {
+            .Some(s) => (s.vitals.health, s.vitals.absorption, s.vitals.dead),
+            .None => return false,
+        }
+        if already_dead {
+            return true
+        }
+        if cur_hp <= 0.0f32 {
+            if srv.sessions.remove(cid) is .Some(s) {
+                s.vitals.health = 0.5f32
+                srv.sessions.insert(cid, move s)
+            }
+        }
+        let abs_pos = if cur_abs > 0.0f32 { cur_abs } else { 0.0f32 }
+        let hp_pos = if cur_hp > 0.0f32 { cur_hp } else { 0.5f32 }
+        let kill_amount = hp_pos + abs_pos + 1.0f32
+        let _ = srv.marrow_apply_damage_with_kind(player_entity_id, kill_amount, .GenericKill)
+        return match srv.sessions.get_view(cid) {
+            .Some(s) => s.vitals.dead,
+            .None => true,
+        }
+    }
+    let .Some(s) = srv.sessions.remove(cid) else { return false }
+    s.vitals.health = xb_math.clamp_finite_f32(health, 0.0f32, s.vitals.max_health)
+    let conn_id = s.conn_id
+    sync_session_to_entity_table(mut srv, s)
+    let _ = send_set_health(mut srv, conn_id, s.vitals)
+    flush_player_metadata_if_dirty(mut srv, mut s)
+    srv.sessions.insert(cid, move s)
+    true
+}
+
+/// Applies requested food/saturation/exhaustion fields (`1`/`2`/`4`) with
+/// vanilla clamping and syncs the health/food packet.
+pub fn ServerState.marrow_exec_player_set_food(
+    mut srv: ServerState,
+    player_entity_id: u32,
+    flags: u16,
+    food: i32,
+    sat: f32,
+    exh: f32,
+) -> bool needs { xb_net.NetTransport } {
+    let fields = flags & 7u16
+    if fields == 0u16 {
+        return false
+    }
+    if (fields & 2u16) != 0u16 && !std.f32.is_finite(sat) {
+        return false
+    }
+    if (fields & 4u16) != 0u16 && !std.f32.is_finite(exh) {
+        return false
+    }
+    let .Some(cid) = marrow_find_online_conn(srv, player_entity_id) else { return false }
+    let .Some(s) = srv.sessions.remove(cid) else { return false }
+    if (fields & 1u16) != 0u16 {
+        s.vitals.food.food = xb_math.clamp_i32(food, 0, xb_player.MAX_FOOD_LEVEL)
+    }
+    if (fields & 2u16) != 0u16 {
+        s.vitals.food.saturation = xb_math.clamp_finite_f32(sat, 0.0f32, s.vitals.food.food.to_f32())
+    } else {
+        s.vitals.food.saturation = xb_math.clamp_finite_f32(
+            s.vitals.food.saturation,
+            0.0f32,
+            s.vitals.food.food.to_f32(),
+        )
+    }
+    if (fields & 4u16) != 0u16 {
+        s.vitals.food.exhaustion = xb_math.clamp_finite_f32(exh, 0.0f32, xb_player.MAX_EXHAUSTION)
+    }
+    let conn_id = s.conn_id
+    sync_session_to_entity_table(mut srv, s)
+    let _ = send_set_health(mut srv, conn_id, s.vitals)
+    flush_player_metadata_if_dirty(mut srv, mut s)
+    srv.sessions.insert(cid, move s)
+    true
+}
+
+/// Adds optional exhaustion to an online player's food state.
+pub fn ServerState.marrow_exec_add_exhaustion(
+    mut srv: ServerState,
+    player_entity_id: u32,
+    delta: f32,
+) -> bool needs { xb_net.NetTransport } {
+    if !std.f32.is_finite(delta) {
+        return false
+    }
+    let .Some(cid) = marrow_find_online_conn(srv, player_entity_id) else { return false }
+    let .Some(s) = srv.sessions.remove(cid) else { return false }
+    xb_player.add_exhaustion(mut s.vitals.food, delta)
+    let conn_id = s.conn_id
+    sync_session_to_entity_table(mut srv, s)
+    let _ = send_set_health(mut srv, conn_id, s.vitals)
+    flush_player_metadata_if_dirty(mut srv, mut s)
+    srv.sessions.insert(cid, move s)
+    true
+}
+
+/// Applies finite positive damage to an online player or live mob safely.
+pub fn ServerState.marrow_exec_apply_damage(
+    mut srv: ServerState,
+    target_entity_id: u32,
+    amount: f32,
+) -> bool needs { xb_net.NetTransport } {
+    srv.marrow_apply_damage_with_kind(target_entity_id, amount, .Generic)
+}
+
+priv fn ServerState.marrow_apply_damage_with_kind(
+    mut srv: ServerState,
+    target_entity_id: u32,
+    amount: f32,
+    kind: xb_combat.DamageKind,
+) -> bool needs { xb_net.NetTransport } {
+    if !std.f32.is_finite(amount) || amount <= 0.0f32 {
+        return false
+    }
+    if target_entity_id > 0x7FFF_FFFFu32 {
+        return false
+    }
+    if marrow_find_online_conn(srv, target_entity_id) is .Some(cid) {
+        let .Some(s) = srv.sessions.remove(cid) else { return false }
+        if s.vitals.dead || player_ignores_damage(srv, s, kind) {
+            srv.sessions.insert(cid, move s)
+            return false
+        }
+        let hurt = session_hurt_state(srv, s)
+        let armor = armor_profile_for_damage(srv, s, kind)
+        let res = xb_combat.apply_hurt_with_iframes(hurt, amount, kind, armor, .None)
+        if !res.applied {
+            srv.sessions.insert(cid, move s)
+            return false
+        }
+        let pname = s.name.clone()
+        apply_hurt_resolution_to_session(
+            mut srv,
+            mut s,
+            res,
+            kind,
+            -1i32,
+            -1i32,
+            .None,
+            0.0f32,
+            "$pname was damaged",
+        )
+        srv.sessions.insert(cid, move s)
+        return true
+    }
+    let ueid = target_entity_id
+    if !srv.stage8.mobs.contains(ueid) {
+        return false
+    }
+    let .Some(row) = srv.stage8.mobs.row_of(ueid) else { return false }
+    let alive = row < srv.stage8.mobs.hot.len() && srv.stage8.mobs.hot.view_of().alive[row]
+    if !alive {
+        return false
+    }
+    let .Some((mx, _my, mz)) = srv.stage8.mobs.pos_of(ueid) else { return false }
+    let res = hurt_mob(mut srv, ueid, MobHit {
+        amount: amount,
+        kind: kind,
+        from_x: mx,
+        from_z: mz,
+    })
+    res.applied || res.died
+}
+
+/// Applies or removes a status effect on an online player.
+pub fn ServerState.marrow_exec_effect_sync(
+    mut srv: ServerState,
+    entity_id: u32,
+    effect_id: u16,
+    duration: i32,
+    amplifier: u8,
+    remove: bool,
+) -> bool needs { xb_net.NetTransport } {
+    let .Some(kind) = xb_player.EffectKind.from_mc_id(effect_id.to_u32()) else { return false }
+    let .Some(cid) = marrow_find_online_conn(srv, entity_id) else { return false }
+    let .Some(s) = srv.sessions.remove(cid) else { return false }
+    if remove {
+        let removed = xb_player.remove_effect(mut s.vitals, kind)
+        if removed {
+            let _ = send_remove_mob_effect(mut srv, s.conn_id, s.entity_id, kind)
+            sync_player_attributes_if_changed(mut srv, mut s)
+            let _ = send_set_health(mut srv, s.conn_id, s.vitals)
+            flush_player_metadata_if_dirty(mut srv, mut s)
+            adv_on_effects_changed_session(mut srv, s, -1i32)
+        }
+        sync_session_to_entity_table(mut srv, s)
+        srv.sessions.insert(cid, move s)
+        return true
+    }
+    let dur: i32 = if duration < 0i32 { -1i32 } else { duration }
+    let inst = xb_player.EffectInstance.new(kind, amplifier, dur)
+    apply_visible_effect(mut srv, mut s, inst)
+    if kind == .Absorption {
+        let grant = xb_player.absorption_for_amplifier(amplifier.to_i32())
+        if grant > s.vitals.absorption {
+            s.vitals.absorption = grant
+        }
+    }
+    sync_session_to_entity_table(mut srv, s)
+    let _ = send_set_health(mut srv, s.conn_id, s.vitals)
+    flush_player_metadata_if_dirty(mut srv, mut s)
+    adv_on_effects_changed_session(mut srv, s, -1i32)
+    srv.sessions.insert(cid, move s)
+    true
+}
+
+/// Updates forced-chunk tickets for one Marrow dimension with a global cap.
+pub fn ServerState.marrow_exec_chunk_force(
+    mut srv: ServerState,
+    dim_i32: i32,
+    cx: i32,
+    cz: i32,
+    force: bool,
+) -> bool {
+    let .Some(dim) = marrow_dim_kind(dim_i32) else { return false }
+    if cx < -MARROW_MAX_FORCED_COORD || cx > MARROW_MAX_FORCED_COORD
+        || cz < -MARROW_MAX_FORCED_COORD || cz > MARROW_MAX_FORCED_COORD
+    {
+        return false
+    }
+    let code: i64 = match dim {
+        .Overworld => 0i64,
+        .Nether => 1i64,
+        .TheEnd => 2i64,
+    }
+    let cp = xb_math.ChunkPos.new(cx, cz)
+    let key = cp.pack_long()
+    let already = match srv.stage7.forced_chunks.get_view(code) {
+        .Some(set) => set.contains(key),
+        .None => false,
+    }
+    if force && !already {
+        let total: u64 = 0u64
+        let mkeys = srv.stage7.forced_chunks.keys_view()
+        for i in 0..mkeys.len() {
+            if srv.stage7.forced_chunks.get_view(mkeys[i]) is .Some(other) {
+                total += other.len()
+            }
+        }
+        if total >= MARROW_MAX_FORCED_CHUNKS {
+            return false
+        }
+    }
+    let set = match srv.stage7.forced_chunks.remove(code) {
+        .Some(v) => v,
+        .None => Set.new(),
+    }
+    if force {
+        let _ = set.insert(key)
+    } else {
+        let _ = set.remove(key)
+    }
+    srv.stage7.forced_chunks.insert(code, move set)
+    if dim == .Overworld {
+        if force {
+            let _ = srv.tickets.add_ticket(cp, .Forced, .None)
+        } else {
+            let _ = srv.tickets.remove_ticket(cp, .Forced)
+        }
+    }
+    true
+}
+
+/// Broadcasts a positional sound packet in the target Marrow dimension.
+pub fn ServerState.marrow_exec_server_sound(
+    mut srv: ServerState,
+    dim_i32: i32,
+    x: f32,
+    y: f32,
+    z: f32,
+    vol_q8: u16,
+    pitch_q8: u16,
+) needs { xb_net.NetTransport } {
+    let .Some(code) = marrow_dim_code(dim_i32) else { return }
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) || !std.f32.is_finite(z) {
+        return
+    }
+    let vol = xb_math.clamp_finite_f32(
+        vol_q8.to_u32().to_f32() / 256.0f32,
+        0.0f32,
+        16.0f32,
+    )
+    let raw_pitch = pitch_q8.to_u32().to_f32() / 256.0f32
+    let pitch = if raw_pitch <= 0.0f32 {
+        1.0f32
+    } else {
+        xb_math.clamp_finite_f32(raw_pitch, 0.01f32, 4.0f32)
+    }
+    broadcast_dimension_sound(
+        mut srv,
+        .Some(code),
+        MARROW_FALLBACK_SOUND_ID,
+        xb_proto.SOUND_SRC_MASTER,
+        x.to_f64(),
+        y.to_f64(),
+        z.to_f64(),
+        vol,
+        pitch,
+        .None,
+    )
+}
+
+/// Safely despawns a mob/extra entity; live player sessions are never touched.
+pub fn ServerState.marrow_exec_entity_despawn(
+    mut srv: ServerState,
+    entity_id: u64,
+) -> bool needs { xb_net.NetTransport } {
+    if entity_id == 0u64 || entity_id > 0x7FFF_FFFFu64 {
+        return false
+    }
+    let eid = entity_id.to_i32()
+    let sids = srv.sessions.keys_view()
+    for i in 0..sids.len() {
+        if srv.sessions.get_view(sids[i]) is .Some(s) {
+            if s.entity_id == eid {
+                return false
+            }
+        }
+    }
+    if srv.entity_to_conn.lookup(eid).is_some() {
+        return false
+    }
+    let ueid = entity_id.to_u32()
+    if srv.stage8.mobs.contains(ueid) && srv.stage8.mobs.kind_of(ueid).is_some() {
+        s8_remove_entity_tree(mut srv, ueid)
+        return true
+    }
+    if s8_kill_extra_by_eid(mut srv, eid) {
+        return true
+    }
+    if s8_kill_orb_by_eid(mut srv, eid) {
+        return true
+    }
+    false
+}
+
+pub const MARROW_MAX_XP_ORB_AMOUNT: i32 = 100_000i32
+
+/// Spawns XP orbs at a Marrow dimension/position (used by `PlayerOp` spawn orb).
+pub fn ServerState.marrow_exec_spawn_xp_orbs(
+    mut srv: ServerState,
+    dim_i32: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    amount: i32,
+) -> bool needs { xb_net.NetTransport } {
+    let .Some(code) = marrow_dim_code(dim_i32) else { return false }
+    if amount <= 0i32 || !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(z) {
+        return false
+    }
+    let capped = if amount > MARROW_MAX_XP_ORB_AMOUNT { MARROW_MAX_XP_ORB_AMOUNT } else { amount }
+    let prev = srv.stage8.pending_dim
+    srv.stage8.pending_dim = code
+    spawn_xp_orbs(mut srv, x, y, z, capped)
+    srv.stage8.pending_dim = prev
+    true
 }

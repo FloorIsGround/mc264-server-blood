@@ -691,3 +691,541 @@ test "P0 marrow config disconnect is recorded when inbound_config_msgs is satura
     assert srv.marrow.inbound_config_disconnects[1] == 56u64
     assert srv.marrow.inbound_config_msgs.len() == MARROW_QUEUE_CAP
 }
+
+// ---------------------------------------------------------------------------
+// Wave 12B: pure-Blood Marrow CmdRing execution helpers
+// ---------------------------------------------------------------------------
+
+priv fn p0m_insert_ow_chunk(mut srv: ServerState) {
+    let col = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), -64, 24, 0)
+    let _ = srv.world.insert_chunk(move col)
+}
+
+priv fn p0m_insert_nether_chunk(mut srv: ServerState) {
+    let col = xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(0, 0), 0, 16, 0)
+    let _ = srv.stage10.nether_world.insert_chunk(move col)
+}
+
+test "P0 marrow exec set block overworld nether invalid dim and dirty chunk" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        p0m_insert_ow_chunk(mut srv)
+        p0m_insert_nether_chunk(mut srv)
+
+        let pos = xb_math.BlockPos.new(2, 64, 3)
+        assert srv.world.get_block(pos) == 0u32
+        assert srv.marrow_exec_set_block(0i32, 2, 64, 3, DEFAULT_STONE_STATE_ID)
+        assert srv.world.get_block(pos) == DEFAULT_STONE_STATE_ID
+        assert srv.stage6.block_updates_pending
+        if srv.world.get_chunk_view(pos.chunk_pos()) is .Some(col) {
+            assert col.dirty
+        } else {
+            assert false
+        }
+
+        // Idempotent write succeeds without re-dirtying.
+        assert srv.marrow_exec_set_block(0i32, 2, 64, 3, DEFAULT_STONE_STATE_ID)
+
+        // Nether (-1) enters, mutates, and leaves cleanly.
+        let npos = xb_math.BlockPos.new(1, 64, 2)
+        assert srv.marrow_exec_set_block(-1i32, 1, 64, 2, 4u32)
+        assert srv.active_dim == 0u8
+        assert srv.stage10.nether_world.get_block(npos) == 4u32
+        if srv.stage10.nether_world.get_chunk_view(npos.chunk_pos()) is .Some(col) {
+            assert col.dirty
+        } else {
+            assert false
+        }
+
+        // Unknown dim, out-of-range Y, and unloaded chunk fail closed.
+        assert !srv.marrow_exec_set_block(99i32, 2, 64, 3, DEFAULT_STONE_STATE_ID)
+        assert !srv.marrow_exec_set_block(0i32, 2, 400, 3, DEFAULT_STONE_STATE_ID)
+        assert !srv.marrow_exec_set_block(0i32, 200, 64, 200, DEFAULT_STONE_STATE_ID)
+        assert srv.active_dim == 0u8
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 marrow exec chat broadcasts sanitized system chat to online players" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let bob = join_offline_player(mut srv, hub, "Bob")
+        let _ = drain_s2c(hub, alice)
+        let _ = drain_s2c(hub, bob)
+
+        srv.marrow_exec_chat("marrow hello")
+        let alice_chats = drain_system_chats(hub, alice)
+        let bob_chats = drain_system_chats(hub, bob)
+        assert chats_contain(alice_chats.view_of(), "marrow hello")
+        assert chats_contain(bob_chats.view_of(), "marrow hello")
+
+        srv.marrow_exec_chat("line1\nline2")
+        let clean = drain_system_chats(hub, alice)
+        assert chats_contain(clean.view_of(), "line1 line2")
+        assert !chats_contain(clean.view_of(), "\n")
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 marrow exec command runs at console op level" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let reply = srv.marrow_exec_command("time set 6000")
+        assert !reply.is_empty()
+        assert srv.stage7.world_time.day_time == 6000i64
+        assert !srv.play_conns.contains(0u64)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 marrow exec teleport updates player rejects nonfinite and syncs position" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = drain_s2c(hub, alice)
+        let eid: u32 = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => s.entity_id.cast_unsigned(),
+            .None => {
+                assert false
+                0u32
+            },
+        }
+        assert eid != 0u32
+        assert srv.marrow_exec_teleport(eid, 0i32, 10.5, 70.0, -4.25, 90.0f32, 15.0f32)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert s.x == 10.5 && s.y == 70.0 && s.z == -4.25
+            assert s.yaw == 90.0f32 && s.pitch == 15.0f32
+        } else {
+            assert false
+        }
+        let frames = drain_s2c(hub, alice)
+        assert has_packet_id(frames.view_of(), xb_proto.PLAY_CB_PLAYER_POSITION)
+
+        let nan = std.f64.from_bits(0x7FF8_0000_0000_0000u64)
+        assert !srv.marrow_exec_teleport(eid, 0i32, nan, 70.0, 0.0, 0.0f32, 0.0f32)
+        assert !srv.marrow_exec_teleport(eid, 0i32, 0.0, std.f64.INFINITY, 0.0, 0.0f32, 0.0f32)
+        assert !srv.marrow_exec_teleport(eid, 0i32, 29_999_985.0, 70.0, 0.0, 0.0f32, 0.0f32)
+        assert !srv.marrow_exec_teleport(eid, 99i32, 1.0, 70.0, 1.0, 0.0f32, 0.0f32)
+        assert !srv.marrow_exec_teleport(999_999u32, 0i32, 1.0, 70.0, 1.0, 0.0f32, 0.0f32)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert s.x == 10.5 && s.y == 70.0 && s.z == -4.25
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 marrow exec player xp heal set health and set food" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = drain_s2c(hub, alice)
+        let eid: u32 = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => s.entity_id.cast_unsigned(),
+            .None => {
+                assert false
+                0u32
+            },
+        }
+        assert eid != 0u32
+
+        assert srv.marrow_exec_player_xp(eid, 50, 0u32)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert s.xp_total >= 50
+        } else {
+            assert false
+        }
+        assert srv.marrow_exec_player_xp(eid, 3, 1u32)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert s.xp_level == 7
+        } else {
+            assert false
+        }
+        assert !srv.marrow_exec_player_xp(eid, 1, 2u32)
+        let xp_frames = drain_s2c(hub, alice)
+        assert has_packet_id(xp_frames.view_of(), xb_proto.PLAY_CB_SET_EXPERIENCE)
+
+        assert srv.marrow_exec_player_set_health(eid, 7.5f32)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert s.vitals.health == 7.5f32
+        } else {
+            assert false
+        }
+        let health_frames = drain_s2c(hub, alice)
+        assert has_packet_id(health_frames.view_of(), xb_proto.PLAY_CB_SET_HEALTH)
+        assert srv.marrow_exec_player_set_health(eid, 999.0f32)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert s.vitals.health == s.vitals.max_health
+        } else {
+            assert false
+        }
+        assert !srv.marrow_exec_player_set_health(eid, std.f32.INFINITY)
+
+        assert srv.marrow_exec_player_set_health(eid, 10.0f32)
+        assert srv.marrow_exec_player_heal(eid, 5.0f32)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert s.vitals.health == 15.0f32
+        } else {
+            assert false
+        }
+        assert srv.marrow_exec_player_heal(eid, 100.0f32)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert s.vitals.health == s.vitals.max_health
+        } else {
+            assert false
+        }
+        assert !srv.marrow_exec_player_heal(eid, -1.0f32)
+        assert !srv.marrow_exec_player_heal(eid, std.f32.INFINITY)
+
+        assert srv.marrow_exec_player_set_food(eid, 7u16, 12, 3.5f32, 2.25f32)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert s.vitals.food.food == 12
+            assert s.vitals.food.saturation == 3.5f32
+            assert s.vitals.food.exhaustion == 2.25f32
+        } else {
+            assert false
+        }
+        assert srv.marrow_exec_player_set_food(eid, 7u16, 999, 999.0f32, 999.0f32)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert s.vitals.food.food == 20
+            assert s.vitals.food.saturation == 20.0f32
+            assert s.vitals.food.exhaustion == xb_player.MAX_EXHAUSTION
+        } else {
+            assert false
+        }
+        assert srv.marrow_exec_player_set_food(eid, 1u16, 6, 999.0f32, 0.0f32)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert s.vitals.food.food == 6
+            assert s.vitals.food.saturation <= 6.0f32
+        } else {
+            assert false
+        }
+        assert !srv.marrow_exec_player_set_food(eid, 0u16, 6, 1.0f32, 1.0f32)
+        assert !srv.marrow_exec_player_set_food(eid, 2u16, 6, std.f32.INFINITY, 1.0f32)
+        let food_frames = drain_s2c(hub, alice)
+        assert has_packet_id(food_frames.view_of(), xb_proto.PLAY_CB_SET_HEALTH)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 marrow exec damage effects chunk force sound and despawn safety" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = drain_s2c(hub, alice)
+        let peid: u32 = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => s.entity_id.cast_unsigned(),
+            .None => {
+                assert false
+                0u32
+            },
+        }
+        assert peid != 0u32
+
+        // Mob damage and despawn, while live player despawn is refused.
+        let mob_res = summon_mob_raw(mut srv, "minecraft:pig", 2.5, 64.0, 2.5)
+        let mob_eid: u32 = match mob_res {
+            .Ok(pair) => pair.1,
+            .Err(_) => {
+                assert false
+                0u32
+            },
+        }
+        assert mob_eid != 0u32
+        let hp_before = srv.stage8.mobs.hp_of(mob_eid) ?? 0.0f32
+        assert srv.marrow_exec_apply_damage(mob_eid, 2.0f32)
+        let hp_after = srv.stage8.mobs.hp_of(mob_eid) ?? 0.0f32
+        assert hp_after < hp_before
+        assert !srv.marrow_exec_apply_damage(mob_eid, -1.0f32)
+        assert !srv.marrow_exec_apply_damage(mob_eid, std.f32.INFINITY)
+        assert srv.marrow_exec_entity_despawn(mob_eid.to_u64())
+        assert !srv.stage8.mobs.contains(mob_eid)
+        assert !srv.marrow_exec_entity_despawn(peid.to_u64())
+        assert srv.play_conns.contains(alice.raw)
+        assert srv.sessions.contains(alice.raw)
+        assert !srv.marrow_exec_entity_despawn(0u64)
+
+        // Player damage uses normal hurt resolution and syncs health.
+        let _ = drain_s2c(hub, alice)
+        assert srv.marrow_exec_apply_damage(peid, 4.0f32)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert s.vitals.health == 16.0f32
+        } else {
+            assert false
+        }
+        let hurt_frames = drain_s2c(hub, alice)
+        assert has_packet_id(hurt_frames.view_of(), xb_proto.PLAY_CB_SET_HEALTH)
+
+        // Status effect apply/remove on the online player.
+        assert srv.marrow_exec_effect_sync(peid, 0u16, 200, 1u8, false)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            let eff = xb_player.get_effect(s.vitals.effects, .Speed)
+            assert eff is .Some(_)
+            if eff is .Some(inst) {
+                assert inst.amplifier == 1u8 && inst.duration_ticks == 200
+            }
+        } else {
+            assert false
+        }
+        let eff_frames = drain_s2c(hub, alice)
+        assert has_packet_id(eff_frames.view_of(), xb_proto.PLAY_CB_UPDATE_MOB_EFFECT)
+        assert srv.marrow_exec_effect_sync(peid, 0u16, 0, 0u8, true)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert xb_player.get_effect(s.vitals.effects, .Speed) is .None
+        } else {
+            assert false
+        }
+        let rm_frames = drain_s2c(hub, alice)
+        assert has_packet_id(rm_frames.view_of(), xb_proto.PLAY_CB_REMOVE_MOB_EFFECT)
+        assert !srv.marrow_exec_effect_sync(peid, 255u16, 20, 0u8, false)
+
+        // Chunk force add/remove and invalid dimension reject.
+        assert srv.marrow_exec_chunk_force(0i32, 3, -4, true)
+        if srv.stage7.forced_chunks.get_view(0i64) is .Some(set) {
+            assert set.contains(xb_math.ChunkPos.new(3, -4).pack_long())
+        } else {
+            assert false
+        }
+        assert !srv.marrow_exec_chunk_force(99i32, 3, -4, true)
+        assert !srv.marrow_exec_chunk_force(0i32, 2_000_000, 0, true)
+        assert srv.marrow_exec_chunk_force(0i32, 3, -4, false)
+        if srv.stage7.forced_chunks.get_view(0i64) is .Some(set) {
+            assert !set.contains(xb_math.ChunkPos.new(3, -4).pack_long())
+        } else {
+            assert false
+        }
+
+        // Sound broadcast is delivered only to players in the target dimension.
+        let psx: f32 = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => s.x.to_f32(),
+            .None => 0.0f32,
+        }
+        let psy: f32 = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => s.y.to_f32(),
+            .None => 70.0f32,
+        }
+        let psz: f32 = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => s.z.to_f32(),
+            .None => 0.0f32,
+        }
+        let _ = drain_s2c(hub, alice)
+        srv.marrow_exec_server_sound(0i32, psx, psy, psz, 256u16, 256u16)
+        let sound_frames = drain_s2c(hub, alice)
+        assert has_packet_id(sound_frames.view_of(), xb_proto.PLAY_CB_SOUND)
+        let _ = drain_s2c(hub, alice)
+        srv.marrow_exec_server_sound(-1i32, psx, psy, psz, 256u16, 256u16)
+        let nether_frames = drain_s2c(hub, alice)
+        assert !has_packet_id(nether_frames.view_of(), xb_proto.PLAY_CB_SOUND)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 marrow exec teleport cross dimension nether roundtrip keeps streamers valid" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        p0m_insert_ow_chunk(mut srv)
+        p0m_insert_nether_chunk(mut srv)
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = drain_s2c(hub, alice)
+        let eid: u32 = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => s.entity_id.cast_unsigned(),
+            .None => {
+                assert false
+                0u32
+            },
+        }
+        assert eid != 0u32
+
+        // Overworld -> Nether: old Overworld streamer is dropped, the
+        // secondary streamer tracks the Nether center, and a landing waits.
+        assert srv.marrow_exec_teleport(eid, -1i32, 8.5, 64.0, 8.5, 0.0f32, 0.0f32)
+        assert stage10_player_dim(srv.stage10, alice.raw) == .Nether
+        assert srv.streamer.get_player_view(alice.raw) is .None
+        assert srv.stage10.dim_streamer.get_player_view(alice.raw) is .Some(_)
+        if srv.stage10.dim_streamer.get_player_view(alice.raw) is .Some(v) {
+            assert v.center == xb_math.ChunkPos.new(0, 0)
+        }
+        assert srv.landings.get_view(alice.raw) is .Some(_)
+        if srv.landings.get_view(alice.raw) is .Some(l) {
+            assert l.target == xb_math.ChunkPos.new(0, 0)
+        }
+        let to_nether = drain_s2c(hub, alice)
+        assert has_packet_id(to_nether.view_of(), xb_proto.PLAY_CB_RESPAWN)
+        assert has_packet_id(to_nether.view_of(), xb_proto.PLAY_CB_PLAYER_POSITION)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert s.y == 64.0
+        } else {
+            assert false
+        }
+
+        // Same-dimension Nether teleport moves the secondary streamer window.
+        assert srv.marrow_exec_teleport(eid, -1i32, 40.5, 64.0, 24.5, 15.0f32, 5.0f32)
+        assert stage10_player_dim(srv.stage10, alice.raw) == .Nether
+        if srv.stage10.dim_streamer.get_player_view(alice.raw) is .Some(v) {
+            assert v.center == xb_math.ChunkPos.new(2, 1)
+        } else {
+            assert false
+        }
+
+        // Nether -> Overworld: secondary tracking is removed cleanly and the
+        // Overworld streamer resumes at the destination chunk.
+        assert srv.marrow_exec_teleport(eid, 0i32, 8.5, 70.0, 8.5, 0.0f32, 0.0f32)
+        assert stage10_player_dim(srv.stage10, alice.raw) == .Overworld
+        assert srv.stage10.dim_streamer.get_player_view(alice.raw) is .None
+        assert srv.streamer.get_player_view(alice.raw) is .Some(_)
+        if srv.streamer.get_player_view(alice.raw) is .Some(v) {
+            assert v.center == xb_math.ChunkPos.new(0, 0)
+        }
+        assert srv.landings.get_view(alice.raw) is .Some(_)
+        if srv.landings.get_view(alice.raw) is .Some(l) {
+            assert l.target == xb_math.ChunkPos.new(0, 0)
+        }
+        let to_ow = drain_s2c(hub, alice)
+        assert has_packet_id(to_ow.view_of(), xb_proto.PLAY_CB_RESPAWN)
+        assert has_packet_id(to_ow.view_of(), xb_proto.PLAY_CB_PLAYER_POSITION)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert s.x == 8.5 && s.y == 70.0 && s.z == 8.5
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 marrow exec spawn xp orbs caps amount per command" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        assert srv.marrow_exec_spawn_xp_orbs(
+            0i32,
+            0.5,
+            64.0,
+            0.5,
+            MARROW_MAX_XP_ORB_AMOUNT * 100i32,
+        )
+        assert srv.stage8.xp_orbs.len() > 0u64
+        assert srv.stage8.xp_orbs.len() <= 64u64
+        let total_xp: i64 = 0i64
+        for i in 0..srv.stage8.xp_orbs.len() {
+            let orb = srv.stage8.xp_orbs[i]
+            total_xp += orb.value.to_i64() * orb.count.to_i64()
+        }
+        assert total_xp == MARROW_MAX_XP_ORB_AMOUNT.to_i64()
+        assert !srv.marrow_exec_spawn_xp_orbs(0i32, 0.5, 64.0, 0.5, 0i32)
+        assert !srv.marrow_exec_spawn_xp_orbs(0i32, 0.5, 64.0, 0.5, -5i32)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 marrow exec player set health zero routes through live death path" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = drain_s2c(hub, alice)
+        let eid: u32 = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => s.entity_id.cast_unsigned(),
+            .None => {
+                assert false
+                0u32
+            },
+        }
+        assert eid != 0u32
+        assert srv.marrow_exec_player_set_health(eid, 8.0f32)
+        assert srv.marrow_exec_player_set_health(eid, 0.0f32)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert s.vitals.dead
+            assert s.vitals.health == 0.0f32
+            assert s.last_death.is_some()
+        } else {
+            assert false
+        }
+        let frames = drain_s2c(hub, alice)
+        assert has_packet_id(frames.view_of(), xb_proto.PLAY_CB_PLAYER_COMBAT_KILL)
+        assert has_packet_id(frames.view_of(), xb_proto.PLAY_CB_ENTITY_EVENT)
+        assert has_packet_id(frames.view_of(), xb_proto.PLAY_CB_SET_HEALTH)
+        // Idempotent on an already-dead session.
+        assert srv.marrow_exec_player_set_health(eid, 0.0f32)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert s.vitals.dead
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 marrow exec command suppresses nested CommandExec event" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        srv.marrow.enabled = true
+        let before = srv.marrow.inbound_events.len()
+        let reply = srv.marrow_exec_command("time set 6000")
+        assert !reply.is_empty()
+        assert srv.marrow.inbound_events.len() == before
+        assert !srv.marrow.in_mod_command
+        assert srv.stage7.world_time.day_time == 6000i64
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+

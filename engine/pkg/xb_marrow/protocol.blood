@@ -1841,6 +1841,18 @@ pub fn MarrowPackSyncSession.handle_mps1(
     mut s: MarrowPackSyncSession,
     raw: [u8],
 ) -> Vec<PackSyncAction> {
+    let no_blobs: [PackDataBlob; 0] = []
+    s.handle_mps1_with_blobs(raw, no_blobs)
+}
+
+/// Handles one C2S `MPS1` frame, resolving `DATA_REQ` chunks directly from
+/// the shared server-wide blob table before falling back to per-session blobs.
+/// Shared blobs are never copied into the session and are not re-inspected.
+pub fn MarrowPackSyncSession.handle_mps1_with_blobs(
+    mut s: MarrowPackSyncSession,
+    raw: [u8],
+    shared_blobs: [PackDataBlob],
+) -> Vec<PackSyncAction> {
     let out: Vec<PackSyncAction> = Vec.new<PackSyncAction>()
     if s.state == .Pending || s.is_terminal() {
         return out
@@ -1856,7 +1868,7 @@ pub fn MarrowPackSyncSession.handle_mps1(
     match msg {
         .Hello(h) => s.on_hello(h),
         .Progress(p) => s.on_progress(p),
-        .DataReq(r) => s.on_data_req(r),
+        .DataReq(r) => s.on_data_req_with_blobs(r, shared_blobs),
         .Ready(r) => s.on_ready(r),
         .Decline(d) => s.on_decline(d),
         .Offer(_) => out,
@@ -1921,6 +1933,17 @@ pub fn MarrowPackSyncSession.on_data_req(
     mut s: MarrowPackSyncSession,
     r: Mps1DataReq,
 ) -> Vec<PackSyncAction> {
+    let no_blobs: [PackDataBlob; 0] = []
+    s.on_data_req_with_blobs(r, no_blobs)
+}
+
+/// Resolves one `DATA_REQ` from `shared_blobs` (when present) or the
+/// session's own blobs, without copying or re-inspecting shared entries.
+pub fn MarrowPackSyncSession.on_data_req_with_blobs(
+    mut s: MarrowPackSyncSession,
+    r: Mps1DataReq,
+    shared_blobs: [PackDataBlob],
+) -> Vec<PackSyncAction> {
     let out: Vec<PackSyncAction> = Vec.new<PackSyncAction>()
     if s.state != .AwaitingSync {
         return out
@@ -1941,35 +1964,55 @@ pub fn MarrowPackSyncSession.on_data_req(
     }
     s.data_req_count += 1u32
     s.data_req_tick_count += 1u32
-    let found: i64 = -1i64
-    let bi: u64 = 0u64
-    while bi < s.data_blobs.len() {
-        if s.data_blobs[bi].entry_idx == r.entry_idx {
-            found = bi.to_i64()
+    let shared_idx: i64 = -1i64
+    let sb: u64 = 0u64
+    while sb < shared_blobs.len() {
+        if shared_blobs[sb].entry_idx == r.entry_idx {
+            shared_idx = sb.to_i64()
             break
         }
-        bi += 1u64
+        sb += 1u64
     }
-    if found < 0i64 {
+    let local_idx: i64 = -1i64
+    if shared_idx < 0i64 {
+        let bi: u64 = 0u64
+        while bi < s.data_blobs.len() {
+            if s.data_blobs[bi].entry_idx == r.entry_idx {
+                local_idx = bi.to_i64()
+                break
+            }
+            bi += 1u64
+        }
+    }
+    if shared_idx < 0i64 && local_idx < 0i64 {
         let msg: str = "Requested unknown pack transfer entry ${r.entry_idx.to_u64()}."
         return fail_session(mut s, "PACK_SYNC_DATA_INVALID", msg)
     }
-    let idx: u64 = found.to_u64()
-    if s.data_blobs[idx].is_source && (s.client_flags & MPS1_CLIENT_FLAG_ALLOW_SOURCE_MODS) == 0u32 {
+    let idx: u64 = if shared_idx >= 0i64 { shared_idx.to_u64() } else { local_idx.to_u64() }
+    let is_source: bool = if shared_idx >= 0i64 {
+        shared_blobs[idx].is_source
+    } else {
+        s.data_blobs[idx].is_source
+    }
+    if is_source && (s.client_flags & MPS1_CLIENT_FLAG_ALLOW_SOURCE_MODS) == 0u32 {
         return fail_session(
             mut s,
             "PACK_SYNC_NO_SOURCE_MODS",
             "Client did not opt in to remote source-mod sync.",
         )
     }
-    if !s.data_blobs[idx].is_source && (s.client_flags & MPS1_CLIENT_FLAG_DATA_ONLY) == 0u32 {
+    if !is_source && (s.client_flags & MPS1_CLIENT_FLAG_DATA_ONLY) == 0u32 {
         return fail_session(
             mut s,
             "PACK_SYNC_NO_DATA_ONLY",
             "Client does not support data-only Marrow pack sync.",
         )
     }
-    let total: u64 = s.data_blobs[idx].bytes.len()
+    let total: u64 = if shared_idx >= 0i64 {
+        shared_blobs[idx].bytes.len()
+    } else {
+        s.data_blobs[idx].bytes.len()
+    }
     if total < 1u64 || total > MPS1_MAX_DATA_ENTRY_BYTES || r.offset.to_u64() >= total {
         return fail_session(
             mut s,
@@ -1990,14 +2033,26 @@ pub fn MarrowPackSyncSession.on_data_req(
         )
     }
     s.data_bytes_sent += chunk_len
-    let blob_slice: [u8] = s.data_blobs[idx].bytes[off..(off + chunk_len)]
-    let chunk = match encode_mps1_data_chunk(
-        r.nonce,
-        r.entry_idx,
-        r.offset,
-        total.to_u32(),
-        blob_slice,
-    ) {
+    let chunk_res: Result<Vec<u8>, MarrowProtoError> = if shared_idx >= 0i64 {
+        let blob_slice: [u8] = shared_blobs[idx].bytes[off..(off + chunk_len)]
+        encode_mps1_data_chunk(
+            r.nonce,
+            r.entry_idx,
+            r.offset,
+            total.to_u32(),
+            blob_slice,
+        )
+    } else {
+        let blob_slice: [u8] = s.data_blobs[idx].bytes[off..(off + chunk_len)]
+        encode_mps1_data_chunk(
+            r.nonce,
+            r.entry_idx,
+            r.offset,
+            total.to_u32(),
+            blob_slice,
+        )
+    }
+    let chunk = match chunk_res {
         .Ok(b) => b,
         .Err(_) => {
             return fail_session(
