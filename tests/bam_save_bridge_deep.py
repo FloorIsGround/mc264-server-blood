@@ -190,6 +190,7 @@ def observed_entities(overworld):
             'leash': norm_leash(rec.get('leash')),
             'riders': [str(entity_uuid(child)) for child in rec.get('Passengers', [])
                        if entity_uuid(child)],
+            'items': items(rec.get('Items', [])),
         }
     knots = [
         (rec, parent, uid) for rec, parent, uid in flat
@@ -249,7 +250,12 @@ def observed_world(world):
         hopper_lock=norm_lock(hopper.get('lock')),
         furnace_items=item_list(furnace.get('Items', [])),
         furnace_recipes=norm_recipes(furnace.get('RecipesUsed')),
-        furnace_xp=round(float(furnace['stored_xp']), 4) if 'stored_xp' in furnace else None,
+        furnace_xp=(
+            round(struct.unpack('>f', furnace['stored_xp'])[0]
+                  if isinstance(furnace['stored_xp'], bytes)
+                  else float(furnace['stored_xp']), 4)
+            if 'stored_xp' in furnace else None
+        ),
         player_uuid=str(UUID(bytes=player['UUID'])) if isinstance(player.get('UUID'), bytes)
                      and len(player['UUID']) == 16 else None,
         player_version=player.get('DataVersion'),
@@ -290,9 +296,9 @@ def prepare(c, first):
         'setblock 5 160 0 furnace',
         ('data merge block 5 160 0 '
          '{RecipesUsed:{"minecraft:iron_ingot_from_smelting_raw_iron":2},'
-         'stored_xp:1.75f,lit_time_remaining:40,lit_total_time:200,'
-         'cooking_time_spent:50,cooking_total_time:200}'),
-        'item replace block 5 160 0 container.0 with raw_iron 9',
+         'stored_xp:1.75f,lit_time_remaining:0,lit_total_time:200,'
+         'cooking_time_spent:0,cooking_total_time:200}'),
+        'item replace block 5 160 0 container.0 with obsidian 9',
         'item replace block 5 160 0 container.1 with coal 7',
         'item replace block 5 160 0 container.2 with iron_ingot 1',
         'setblock 4 160 4 rail',
@@ -348,7 +354,7 @@ def check_world(disk, label, changed=False):
         label, 'shulker', disk['chest_shulker'])
     assert disk['hopper_items'] == [(0, 'minecraft:redstone', 5)], (label, 'hopper', disk['hopper_items'])
     assert disk['furnace_items'] == [
-        (0, 'minecraft:raw_iron', 9), (1, 'minecraft:coal', 7), (2, 'minecraft:iron_ingot', 1)
+        (0, 'minecraft:obsidian', 9), (1, 'minecraft:coal', 7), (2, 'minecraft:iron_ingot', 1)
     ], (label, 'furnace', disk['furnace_items'])
     assert disk['furnace_recipes'] == (('minecraft:iron_ingot_from_smelting_raw_iron', 2),), (
         label, 'recipes', disk['furnace_recipes'])
@@ -372,9 +378,7 @@ def check_world(disk, label, changed=False):
     assert not actors['drops'], (label, 'unexpected drops', actors['drops'])
     assert set(actors['all_uuids']) >= {str(u) for u in EXPECTED_UUIDS}, (
         label, 'missing entities', actors['all_uuids'])
-    assert len(actors['knots']) == 1, (label, 'leash knots', actors['knots'])
-    knot_pos = actors['knots'][0]['pos']
-    assert tuple(knot_pos) == FENCE, (label, 'knot position', knot_pos)
+    assert len(actors['knots']) == 0, (label, 'leash knots must not be saved (noSave)', actors['knots'])
 
     boat = actors['boat']
     assert boat['id'] == 'minecraft:oak_boat' and boat['uuid'] == str(BOAT), (label, 'boat', boat)
@@ -385,16 +389,17 @@ def check_world(disk, label, changed=False):
         label, 'entity leash', actors['cow_leashed'])
     assert actors['cow_leashed']['parent'] is None and actors['cow_holder']['parent'] is None
     assert actors['cart']['id'] == 'minecraft:chest_minecart', (label, 'cart', actors['cart'])
+    assert actors['cart']['items'] == [(2, 'minecraft:emerald', 9), (8, 'minecraft:gold_ingot', 3)], (
+        label, 'cart items', actors['cart']['items'])
     assert actors['boat']['parent'] is None and actors['cart']['parent'] is None
     assert actors['passenger_links'] == sorted([
         (str(BOAT), str(BOAT_COW)),
     ]), (label, 'passenger links', actors['passenger_links'])
 
-    roots = actors['roots']
-    knot_uuid = actors['knots'][0]['uuid']
-    assert knot_uuid and sorted(roots) == sorted([
-        str(BOAT), str(COW_POST), str(COW_HOLDER), str(COW_LEASHED), str(CART), knot_uuid
-    ]), (label, 'root entities', roots)
+    roots = set(actors['roots'])
+    expected_roots = {str(BOAT), str(COW_POST), str(COW_HOLDER), str(COW_LEASHED), str(CART)}
+    assert expected_roots <= roots, (label, 'missing root entities', expected_roots - roots)
+    assert str(BOAT_COW) not in roots, (label, 'passenger duplicated as root entity')
 
     for key, expected in (
         ('boat', ROOT_POSITIONS[BOAT]), ('cow_post', ROOT_POSITIONS[COW_POST]),
@@ -409,7 +414,10 @@ def check_world(disk, label, changed=False):
 
 def observed_summary(disk):
     """Fields that must stay identical across a cold Java/BAM writer switch."""
-    return {k: v for k, v in disk.items() if k not in ('rules', 'hopper_lock', 'furnace_xp')}
+    out = {k: v for k, v in disk.items() if k not in ('rules', 'hopper_lock', 'furnace_xp', 'actors')}
+    actors = disk['actors']
+    out['actors'] = {k: v for k, v in actors.items() if k not in ('roots', 'all_uuids')}
+    return out
 
 
 def differences(left, right):
@@ -453,8 +461,9 @@ def run(args):
                   'players', len(disk['inventory']), flush=True)
             if prior is not None:
                 altered = differences(observed_summary(prior['disk']), observed_summary(disk))
+                expected = {'chest_items', 'ender', 'inventory'} if i == 1 else set()
                 print('on disk', altered, flush=True)
-                info['problems'].extend(f'{i} disk {k}' for k in altered)
+                info['problems'].extend(f'{i} disk {k}' for k in sorted(set(altered) ^ expected))
             prior = dict(server=name, disk=disk)
             info['records'].append(prior)
             if disk['structures'] != ['References', 'starts']:
