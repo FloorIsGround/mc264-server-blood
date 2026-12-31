@@ -1,0 +1,1179 @@
+/// Unit and live `libmarrow.so` integration tests for xb_marrow.
+namespace xb_marrow
+
+priv fn repeat_bytes(b: u8, n: u64) -> Vec<u8> {
+    Vec.filled<u8>(n, b)
+}
+
+priv fn ascii_str(b: u8, n: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push_byte(b)
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn unwrap_hs(move res: Result<Mhs1Handshake, MarrowProtoError>) -> Mhs1Handshake {
+    match res {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            Mhs1Handshake {
+                net_abi_version: 0u32,
+                mc_code: 0u32,
+                bmod_abi: 0u32,
+                required_pack_hash: 0u64,
+            }
+        },
+    }
+}
+
+priv fn unwrap_vec(move res: Result<Vec<u8>, MarrowProtoError>) -> Vec<u8> {
+    match res {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            Vec.new<u8>()
+        },
+    }
+}
+
+priv fn unwrap_mps1(move res: Result<Mps1Message, MarrowProtoError>) -> Mps1Message {
+    match res {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            Mps1Message.Progress(Mps1Progress { nonce: 0u32, phase: 0u8, pct: 0u8 })
+        },
+    }
+}
+
+priv fn unwrap_mcs1(move res: Result<Mcs1Frame, MarrowProtoError>) -> Mcs1Frame {
+    match res {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            Mcs1Frame {
+                msg_type: 0u8,
+                flags: 0u8,
+                gen: 0u32,
+                sets: Vec.new<Mcs1Entry>(),
+                unsets: Vec.new<str>(),
+            }
+        },
+    }
+}
+
+priv fn unwrap_raw(move res: Result<MarrowRawFrame, MarrowProtoError>) -> MarrowRawFrame {
+    match res {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            MarrowRawFrame { channel_hash: 0u64, peer_or_slot: 0u32, payload: Vec.new<u8>() }
+        },
+    }
+}
+
+priv fn unwrap_cmd_hdr(opt: Option<CmdHeader>) -> CmdHeader {
+    match opt {
+        .Some(h) => h,
+        .None => {
+            assert false
+            CmdHeader { opcode: 0u16, flags: 0u16, payload_len: 0u32 }
+        },
+    }
+}
+
+priv fn unwrap_action(mut actions: Vec<PackSyncAction>) -> PackSyncAction {
+    match actions.try_pop() {
+        .Some(a) => a,
+        .None => {
+            assert false
+            PackSyncAction.SendPing(0u32)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wire layout and ring tests
+// ---------------------------------------------------------------------------
+
+test "wire_constants_and_host_frame_layout" {
+    assert ABI_VERSION == 1i32
+    assert ABI_SCHEMA_HASH == 0x85489C13272F9C82u64
+    assert FRAME_MAGIC == 0x4D525731u32
+    assert HOST_FRAME_BYTES == 4096u64
+    assert EVENT_RING_BYTES == 65536u64
+    assert CMD_RING_BYTES == 65536u64
+    assert PACKET_ARENA_BYTES == 262144u64
+    assert RING_WRITE_OFF == 0u64
+    assert RING_READ_OFF == 128u64
+    assert RING_LIMIT_OFF == 192u64
+    assert RING_DATA_OFF == 256u64
+    assert EVENT_RECORD_BYTES == 16u64
+    assert EVENT_RING_CAP == 4080u64
+    assert CMD_HEADER_BYTES == 8u64
+    assert CMD_RING_DATA_BYTES == 65280u64
+    assert CMD_MAX_PAYLOAD_BYTES == 65272u64
+    assert PACKET_HALF_BYTES == 131072u64
+    assert PACKET_C2S_OFF == 0u64
+    assert PACKET_S2C_OFF == 131072u64
+    assert PACKET_HEADER_BYTES == 16u64
+    assert PACKET_RING_DATA_BYTES == 130816u64
+    assert PACKET_MAX_PAYLOAD_BYTES == 130800u64
+    assert HF_MAGIC == 0x000u64
+    assert HF_ABI_VERSION == 0x004u64
+    assert HF_MC_VERSION_ID == 0x008u64
+    assert HF_HOST_FLAGS == 0x00Cu64
+    assert HF_ACTIVE_HOOKS_MASK == 0x010u64
+    assert HF_OUT_FLAGS == 0x018u64
+    assert HF_EVENT_RING_ADDR == 0x068u64
+    assert HF_CMD_RING_ADDR == 0x070u64
+    assert HF_PACKET_ARENA_ADDR == 0x078u64
+    assert HF_OUT_FOV_SCALE == 0x360u64
+    assert HF_CLIENT_EVENT_RING_ADDR == 0x3D0u64
+    assert HF_SERVER_EVENT_RING_ADDR == 0x3D8u64
+    assert HF_STATUS_LEN == 0xD00u64
+    assert HF_STATUS_DATA == 0xD04u64
+    assert HOOK_INIT == 1u64
+    assert HOOK_SHUTDOWN == 2u64
+    assert HOOK_SERVER_TICK == 8u64
+    assert HOOK_WORLD_LOAD == (1u64 << 25u64)
+    assert HOOK_WORLD_SAVE == (1u64 << 26u64)
+    assert HOOK_COMMAND_EXEC == (1u64 << 39u64)
+    assert OUT_CANCEL_EVENT == 1u32
+    assert OUT_QUIT == 32u32
+
+    let f: Vec<u8> = repeat_bytes(0xAAu8, HOST_FRAME_BYTES)
+    host_frame_init(
+        mut f.view_of_mut(),
+        MC_26_4_1,
+        HOST_FLAG_SERVER | HOST_FLAG_HEADLESS,
+    )
+    let fv = f.view_of()
+    assert get_u32_le(fv, HF_MAGIC) == FRAME_MAGIC
+    assert get_u32_le(fv, HF_ABI_VERSION) == ABI_VERSION.to_u32()
+    assert get_u32_le(fv, HF_MC_VERSION_ID) == MC_26_4_1
+    assert get_u32_le(fv, HF_HOST_FLAGS) == (HOST_FLAG_SERVER | HOST_FLAG_HEADLESS)
+    assert get_f32_le(fv, HF_OUT_FOV_SCALE) == 1.0f32
+    assert get_u16_le(fv, HF_BAKE_ICON_CAP) == 256u16
+
+    host_frame_set_rings(mut f.view_of_mut(), 0x1000u64, 0x2000u64, 0x3000u64)
+    host_frame_set_tick(
+        mut f.view_of_mut(),
+        77u64,
+        77u64,
+        12_345u64,
+        0.05f32,
+        0.5f32,
+        -6000i64,
+    )
+    let fv2 = f.view_of()
+    assert get_u64_le(fv2, HF_EVENT_RING_ADDR) == 0x1000u64
+    assert get_u64_le(fv2, HF_CMD_RING_ADDR) == 0x2000u64
+    assert get_u64_le(fv2, HF_PACKET_ARENA_ADDR) == 0x3000u64
+    assert get_u64_le(fv2, HF_SERVER_TICK) == 77u64
+    assert get_i64_le(fv2, HF_WORLD_TIME_TICKS) == -6000i64
+
+    let msg: [u8] = "hello-status"
+    assert host_status_write(mut f.view_of_mut(), msg) == 12u32
+    assert get_u32_le(f.view_of(), HF_STATUS_LEN) == 12u32
+    let read_status = host_status_read(f.view_of())
+    assert read_status.len() == 12u64
+    assert std.bytes.eq(read_status, msg)
+
+    // Packed block position matches canonical 26-bit X / 26-bit Z / 12-bit Y layout.
+    let p = pack_block_pos64(-100i32, 64i32, 250i32)
+    let (px, py, pz) = unpack_block_pos64(p)
+    assert px == -100i32 && py == 64i32 && pz == 250i32
+    assert pack_interact_mods(5u8, 1u8, true) == (5u16 | 8u16 | 16u16)
+    assert pack_state_payload(0x12345u32, 0xABCu32) == ((0xABCu32 << 20u32) | 0x12345u32)
+}
+
+test "wire_event_cmd_packet_ring_roundtrip" {
+    // EventRing
+    let ev_ring: Vec<u8> = Vec.filled<u8>(EVENT_RING_BYTES, 0u8)
+    assert event_pop(mut ev_ring.view_of_mut()) is .None
+    let ev: EventRecord = EventRecord {
+        kind: EV_BLOCK_PLACE,
+        mods: 3u16,
+        a: -7i32,
+        b: 42i32,
+        c: 0xABCDu32,
+    }
+    assert event_push(mut ev_ring.view_of_mut(), ev)
+    match event_pop(mut ev_ring.view_of_mut()) {
+        .Some(got) => {
+            assert got.kind == ev.kind
+            assert got.mods == ev.mods
+            assert got.a == ev.a
+            assert got.b == ev.b
+            assert got.c == ev.c
+        },
+        .None => assert false,
+    }
+    let push_i: u64 = 0u64
+    while push_i < EVENT_RING_CAP {
+        let e: EventRecord = EventRecord {
+            kind: EV_KEY,
+            mods: 0u16,
+            a: push_i.to_i32(),
+            b: 0i32,
+            c: push_i.to_u32(),
+        }
+        assert event_push(mut ev_ring.view_of_mut(), e)
+        push_i += 1u64
+    }
+    let e_full: EventRecord = EventRecord { kind: EV_KEY, mods: 0, a: 0, b: 0, c: 0 }
+    assert !event_push(mut ev_ring.view_of_mut(), e_full)
+    assert event_pop(mut ev_ring.view_of_mut()) is .Some(_)
+    assert event_push(mut ev_ring.view_of_mut(), e_full)
+
+    // CmdRing seamless wrap: push 50,000 B, drain, then push 20,000 B across the ring end.
+    let cmd_ring: Vec<u8> = Vec.filled<u8>(CMD_RING_BYTES, 0u8)
+    let out_buf: Vec<u8> = Vec.filled<u8>(CMD_MAX_PAYLOAD_BYTES, 0u8)
+    let big: Vec<u8> = repeat_bytes(0x5Au8, 50000u64)
+    assert cmd_push(mut cmd_ring.view_of_mut(), CMD_CHAT, 0u16, big.view_of())
+    let hdr1 = unwrap_cmd_hdr(cmd_pop_into(mut cmd_ring.view_of_mut(), mut out_buf.view_of_mut()))
+    assert hdr1.opcode == CMD_CHAT && hdr1.payload_len == 50000u32
+    assert std.bytes.eq(out_buf.view_of()[0u64..50000u64], big.view_of())
+    let wrapped: Vec<u8> = repeat_bytes(0x3Cu8, 20000u64)
+    assert cmd_push(mut cmd_ring.view_of_mut(), CMD_SET_BLOCK, 7u16, wrapped.view_of())
+    let hdr2 = unwrap_cmd_hdr(cmd_pop_into(mut cmd_ring.view_of_mut(), mut out_buf.view_of_mut()))
+    assert hdr2.opcode == CMD_SET_BLOCK && hdr2.flags == 7u16 && hdr2.payload_len == 20000u32
+    assert std.bytes.eq(out_buf.view_of()[0u64..20000u64], wrapped.view_of())
+    assert cmd_pop_into(mut cmd_ring.view_of_mut(), mut out_buf.view_of_mut()) is .None
+
+    // PacketArena half-ring seamless wrap.
+    let pkt_ring: Vec<u8> = Vec.filled<u8>(PACKET_HALF_BYTES, 0u8)
+    let pkt_buf: Vec<u8> = Vec.filled<u8>(PACKET_MAX_PAYLOAD_BYTES, 0u8)
+    let p1: Vec<u8> = repeat_bytes(0x11u8, 100000u64)
+    assert packet_push(mut pkt_ring.view_of_mut(), 0xCAFEBABEu64, 9u32, p1.view_of())
+    match packet_pop_into(mut pkt_ring.view_of_mut(), mut pkt_buf.view_of_mut()) {
+        .Some(meta) => {
+            assert meta.0 == 0xCAFEBABEu64 && meta.1 == 9u32 && meta.2 == 100000u32
+            assert std.bytes.eq(pkt_buf.view_of()[0u64..100000u64], p1.view_of())
+        },
+        .None => assert false,
+    }
+    let p2: Vec<u8> = repeat_bytes(0x22u8, 40000u64)
+    assert packet_push(mut pkt_ring.view_of_mut(), 0x12345678u64, 3u32, p2.view_of())
+    match packet_pop_into(mut pkt_ring.view_of_mut(), mut pkt_buf.view_of_mut()) {
+        .Some(meta2) => {
+            assert meta2.0 == 0x12345678u64 && meta2.1 == 3u32 && meta2.2 == 40000u32
+            assert std.bytes.eq(pkt_buf.view_of()[0u64..40000u64], p2.view_of())
+        },
+        .None => assert false,
+    }
+    assert packet_pop_into(mut pkt_ring.view_of_mut(), mut pkt_buf.view_of_mut()) is .None
+}
+
+// ---------------------------------------------------------------------------
+// Protocol tests
+// ---------------------------------------------------------------------------
+
+test "mhs1_roundtrip_and_verification" {
+    let pack_hash: u64 = 0x1122334455667788u64
+    let frame = encode_mhs1(MC_26_4_1, pack_hash)
+    assert frame.len() == 24u64
+    let raw = frame.view_of()
+    assert raw[0] == 0x4Du8 && raw[1] == 0x48u8 && raw[2] == 0x53u8 && raw[3] == 0x31u8
+    assert get_u32_le(raw, 0u64) == 0x3153_484Du32
+    assert get_u32_le(raw, 4u64) == NET_ABI_VERSION
+    assert get_u32_le(raw, 8u64) == MC_26_4_1
+    assert get_u32_le(raw, 12u64) == BMOD_ABI_VERSION
+    assert get_u64_le(raw, 16u64) == pack_hash
+
+    let hs = unwrap_hs(decode_mhs1(raw))
+    assert hs.net_abi_version == NET_ABI_VERSION
+    assert hs.mc_code == MC_26_4_1
+    assert hs.bmod_abi == BMOD_ABI_VERSION
+    assert hs.required_pack_hash == pack_hash
+
+    assert decode_mhs1(raw[0u64..23u64]).is_err()
+    let too_long: Vec<u8> = Vec.filled<u8>(25u64, 0u8)
+    assert decode_mhs1(too_long.view_of()).is_err()
+    let bad_magic = frame.clone()
+    bad_magic[0u64] = 0u8
+    assert decode_mhs1(bad_magic.view_of()).is_err()
+
+    let ok = verify_mhs1_handshake(NET_ABI_VERSION, MC_26_4_1, pack_hash, hs)
+    assert ok.ok && ok.code == "" && ok.message == ""
+    // Server with no required pack accepts any client pack hash.
+    let ok_zero = verify_mhs1_handshake(NET_ABI_VERSION, MC_26_4_1, 0u64, hs)
+    assert ok_zero.ok
+    let mc_bad = verify_mhs1_handshake(NET_ABI_VERSION, MC_26_1_2, pack_hash, hs)
+    assert !mc_bad.ok && mc_bad.code == "NET_HANDSHAKE_MC"
+    let abi_hs = unwrap_hs(decode_mhs1(encode_mhs1_ex(2u32, MC_26_4_1, BMOD_ABI_VERSION, pack_hash).view_of()))
+    let abi_bad = verify_mhs1_handshake(NET_ABI_VERSION, MC_26_4_1, pack_hash, abi_hs)
+    assert !abi_bad.ok && abi_bad.code == "NET_HANDSHAKE_ABI"
+    let pack_bad = verify_mhs1_handshake(NET_ABI_VERSION, MC_26_4_1, 0x9999u64, hs)
+    assert !pack_bad.ok && pack_bad.code == "NET_HANDSHAKE_PACK"
+    let malformed = verify_mhs1_frame(NET_ABI_VERSION, MC_26_4_1, pack_hash, raw[0u64..8u64])
+    assert !malformed.ok && malformed.code == "NET_HANDSHAKE_ABI"
+}
+
+test "mps1_messages_roundtrip_and_strict_validation" {
+    let manifest = "{\"schema\":1,\"entries\":[]}"
+    let manifest_bytes: [u8] = manifest
+    let offer_v = unwrap_vec(encode_mps1_offer(
+        7u32,
+        MC_26_4_1,
+        4u32,
+        0x1111_2222_3333_4444u64,
+        0x5555_6666_7777_8888u64,
+        0x9999_AAAA_BBBB_CCCCu64,
+        0xDDDD_EEEE_FFFF_0001u64,
+        manifest,
+    ))
+    assert offer_v.len() == 56u64 + manifest_bytes.len()
+    let ob = offer_v.view_of()
+    assert get_u32_le(ob, 0u64) == 0x3153_504Du32
+    assert get_u16_le(ob, 4u64) == 1u16
+    assert ob[6] == 1u8 && ob[7] == 0u8
+    assert get_u32_le(ob, 8u64) == 7u32
+    assert get_u32_le(ob, 12u64) == MC_26_4_1
+    assert get_u32_le(ob, 16u64) == 4u32
+    assert get_u64_le(ob, 20u64) == 0x1111_2222_3333_4444u64
+    assert get_u64_le(ob, 28u64) == 0x5555_6666_7777_8888u64
+    assert get_u64_le(ob, 36u64) == 0x9999_AAAA_BBBB_CCCCu64
+    assert get_u64_le(ob, 44u64) == 0xDDDD_EEEE_FFFF_0001u64
+    assert get_u32_le(ob, 52u64) == manifest_bytes.len().to_u32()
+    match unwrap_mps1(decode_mps1(ob)) {
+        .Offer(o) => {
+            assert o.nonce == 7u32 && o.mc_code == MC_26_4_1 && o.bmod_abi == 4u32
+            assert o.required_pack_hash == 0x1111_2222_3333_4444u64
+            assert o.canonical_content_hash == 0x5555_6666_7777_8888u64
+            assert o.registry_id_digest == 0x9999_AAAA_BBBB_CCCCu64
+            assert o.sdk_schema_hash == 0xDDDD_EEEE_FFFF_0001u64
+            assert o.manifest_json == manifest
+        },
+        _ => assert false,
+    }
+    assert decode_mps1(ob[0u64..55u64]).is_err()
+    let bad_offer_magic = offer_v.clone()
+    bad_offer_magic[0u64] = 0u8
+    assert decode_mps1(bad_offer_magic.view_of()).is_err()
+    let trailing_offer = offer_v.clone()
+    trailing_offer.push(0u8)
+    assert decode_mps1(trailing_offer.view_of()).is_err()
+    let bad_json_len = offer_v.clone()
+    put_u32_le(mut bad_json_len.view_of_mut(), 52u64, 262_145u32)
+    assert decode_mps1(bad_json_len.view_of()).is_err()
+    assert encode_mps1_offer(7u32, MC_26_4_1, 4u32, 0, 0, 0, 0, "[]").is_err()
+    assert encode_mps1_offer(7u32, MC_26_4_1, 4u32, 0, 0, 0, 0, "{\"entries\":[]}").is_err()
+    assert encode_mps1_offer(7u32, MC_26_4_1, 4u32, 0, 0, 0, 0, "{\"schema\":2,\"entries\":[]}").is_err()
+    assert encode_mps1_offer(7u32, MC_26_4_1, 4u32, 0, 0, 0, 0, "{\"schema\":1,\"url\":\"https://x\"}").is_err()
+    assert encode_mps1_offer(7u32, MC_26_4_1, 4u32, 0, 0, 0, 0, "{\"schema\":1,\"URL\":\"https://x\"}").is_err()
+    assert encode_mps1_offer(7u32, MC_26_4_1, 4u32, 0, 0, 0, 0, "{\"schema\":1,\"registry\":\"r\"}").is_err()
+    assert encode_mps1_offer(7u32, MC_26_4_1, 4u32, 0, 0, 0, 0, "{\"schema\":1,\"host\":\"h\"}").is_err()
+    let deep_out = std.bytes.Bytes.with_capacity(96u64)
+    deep_out.push_str("{\"schema\":1,\"x\":")
+    let di: u64 = 0u64
+    while di < 17u64 {
+        deep_out.push_byte(91u8)
+        di += 1u64
+    }
+    deep_out.push_byte(49u8)
+    let di2: u64 = 0u64
+    while di2 < 17u64 {
+        deep_out.push_byte(93u8)
+        di2 += 1u64
+    }
+    deep_out.push_byte(125u8)
+    let deep_json: str = deep_out.into_str_lossy()
+    assert encode_mps1_offer(7u32, MC_26_4_1, 4u32, 0, 0, 0, 0, deep_json).is_err()
+    let del_out = std.bytes.Bytes.with_capacity(64u64)
+    del_out.push_str("{\"schema\":1,\"x\":\"a")
+    del_out.push_byte(0x7Fu8)
+    del_out.push_str("b\"}")
+    let del_json: str = del_out.into_str_lossy()
+    assert encode_mps1_offer(7u32, MC_26_4_1, 4u32, 0, 0, 0, 0, del_json).is_err()
+
+    // HELLO (25 + target)
+    let target = "marrow-cli-1"
+    let tb: [u8] = target
+    let hello_v = unwrap_vec(encode_mps1_hello(7u32, MC_26_4_1, 4u32, 1u32, target))
+    assert hello_v.len() == 25u64 + tb.len()
+    let hb = hello_v.view_of()
+    assert get_u32_le(hb, 20u64) == 1u32
+    assert hb[24] == tb.len().to_u8()
+    match unwrap_mps1(decode_mps1(hb)) {
+        .Hello(h) => {
+            assert h.nonce == 7u32 && h.mc_code == MC_26_4_1 && h.bmod_abi == 4u32
+            assert h.client_flags == 1u32 && h.target == target
+        },
+        _ => assert false,
+    }
+    assert encode_mps1_hello(7u32, MC_26_4_1, 4u32, 4u32, "x").is_err()
+    assert encode_mps1_hello(7u32, MC_26_4_1, 4u32, 0u32, "").is_err()
+    assert encode_mps1_hello(7u32, MC_26_4_1, 4u32, 0u32, "bad\ntarget").is_err()
+    assert decode_mps1(hello_v.view_of()[0u64..(hello_v.len() - 1u64)]).is_err()
+    assert decode_mps1_dir(hello_v.view_of(), false).is_err()
+    assert decode_mps1_dir(ob, true).is_err()
+
+    // PROGRESS (14 B)
+    let prog_v = unwrap_vec(encode_mps1_progress(7u32, MPS1_PHASE_DOWNLOADING, 42u8))
+    assert prog_v.len() == 14u64
+    match unwrap_mps1(decode_mps1(prog_v.view_of())) {
+        .Progress(p) => assert p.nonce == 7u32 && p.phase == 3u8 && p.pct == 42u8,
+        _ => assert false,
+    }
+    assert encode_mps1_progress(7u32, 0u8, 1u8).is_err()
+    assert encode_mps1_progress(7u32, 8u8, 1u8).is_err()
+    assert encode_mps1_progress(7u32, 1u8, 101u8).is_err()
+
+    // READY (36 B)
+    let ready_v = encode_mps1_ready(7u32, 0xAAAAu64, 0xBBBBu64, 0xCCCCu64)
+    assert ready_v.len() == 36u64
+    match unwrap_mps1(decode_mps1(ready_v.view_of())) {
+        .Ready(r) => {
+            assert r.nonce == 7u32 && r.required_pack_hash == 0xAAAAu64
+            assert r.canonical_content_hash == 0xBBBBu64 && r.registry_id_digest == 0xCCCCu64
+        },
+        _ => assert false,
+    }
+    assert decode_mps1(ready_v.view_of()[0u64..35u64]).is_err()
+
+    // DECLINE (16 + msg)
+    let decline_msg = "nope"
+    let decline_v = unwrap_vec(encode_mps1_decline(7u32, MPS1_DECLINE_POLICY_REJECT, decline_msg))
+    assert decline_v.len() == 20u64
+    let db = decline_v.view_of()
+    assert get_u16_le(db, 12u64) == 2u16
+    assert get_u16_le(db, 14u64) == 4u16
+    match unwrap_mps1(decode_mps1(db)) {
+        .Decline(d) => assert d.nonce == 7u32 && d.reason_code == 2u16 && d.message == decline_msg,
+        _ => assert false,
+    }
+    assert encode_mps1_decline(7u32, 0u16, "x").is_err()
+    assert encode_mps1_decline(7u32, 9u16, "x").is_err()
+    assert encode_mps1_decline(7u32, 1u16, "bad\nmsg").is_err()
+    let long_msg = ascii_str(97u8, 513u64)
+    assert encode_mps1_decline(7u32, 1u16, long_msg).is_err()
+
+    // DATA_REQ (18 B)
+    let dreq_v = unwrap_vec(encode_mps1_data_req(7u32, 500u16, 12345u32))
+    assert dreq_v.len() == 18u64
+    match unwrap_mps1(decode_mps1(dreq_v.view_of())) {
+        .DataReq(r) => assert r.nonce == 7u32 && r.entry_idx == 500u16 && r.offset == 12345u32,
+        _ => assert false,
+    }
+    assert encode_mps1_data_req(7u32, 512u16, 0u32).is_err()
+    assert encode_mps1_data_req(7u32, 0u16, 33_554_432u32).is_err()
+
+    // DATA_CHUNK (26 + chunk)
+    let chunk_bytes: [u8; 5] = [1u8, 2u8, 3u8, 4u8, 5u8]
+    let chunk_v = unwrap_vec(encode_mps1_data_chunk(7u32, 3u16, 10u32, 20u32, chunk_bytes))
+    assert chunk_v.len() == 31u64
+    let cb = chunk_v.view_of()
+    assert get_u16_le(cb, 12u64) == 3u16
+    assert get_u32_le(cb, 14u64) == 10u32
+    assert get_u32_le(cb, 18u64) == 20u32
+    assert get_u32_le(cb, 22u64) == 5u32
+    match unwrap_mps1(decode_mps1(cb)) {
+        .DataChunk(c) => {
+            assert c.nonce == 7u32 && c.entry_idx == 3u16 && c.offset == 10u32 && c.total_size == 20u32
+            assert c.bytes.len() == 5u64
+            assert std.bytes.eq(c.bytes.view_of(), chunk_bytes)
+        },
+        _ => assert false,
+    }
+    assert encode_mps1_data_chunk(7u32, 3u16, 0u32, 0u32, chunk_bytes).is_err()
+    assert encode_mps1_data_chunk(7u32, 3u16, 21u32, 20u32, chunk_bytes).is_err()
+    assert encode_mps1_data_chunk(7u32, 512u16, 0u32, 100u32, chunk_bytes).is_err()
+    let big_chunk_len = chunk_v.clone()
+    put_u32_le(mut big_chunk_len.view_of_mut(), 22u64, 524_289u32)
+    assert decode_mps1(big_chunk_len.view_of()).is_err()
+}
+
+test "mcs1_snapshot_delta_roundtrip_and_validation" {
+    let sets: [Mcs1Entry; 2] = [
+        Mcs1Entry { key: "server.motd", value: "hello blood" },
+        Mcs1Entry { key: "empty.key", value: "" },
+    ]
+    let unsets: [str; 1] = ["old.key"]
+    let snap = unwrap_vec(encode_mcs1(MCS1_CFG_MSG_SNAPSHOT, MCS1_CFG_FLAG_FIRE_RELOAD, 42u32, sets, unsets))
+    let sb = snap.view_of()
+    assert get_u32_le(sb, 0u64) == 0x3153_434Du32
+    assert get_u16_le(sb, 4u64) == 1u16
+    assert sb[6] == MCS1_CFG_MSG_SNAPSHOT
+    assert sb[7] == MCS1_CFG_FLAG_FIRE_RELOAD
+    assert get_u32_le(sb, 8u64) == 42u32
+    assert get_u16_le(sb, 12u64) == 2u16
+    assert get_u16_le(sb, 14u64) == 1u16
+    let frame = unwrap_mcs1(decode_mcs1(sb))
+    assert frame.msg_type == MCS1_CFG_MSG_SNAPSHOT
+    assert frame.flags == MCS1_CFG_FLAG_FIRE_RELOAD
+    assert frame.gen == 42u32
+    assert frame.sets.len() == 2u64
+    assert frame.sets[0].key == "server.motd" && frame.sets[0].value == "hello blood"
+    assert frame.sets[1].key == "empty.key" && frame.sets[1].value == ""
+    assert frame.unsets.len() == 1u64 && frame.unsets[0] == "old.key"
+
+    let delta_sets: [Mcs1Entry; 1] = [Mcs1Entry { key: "render.distance", value: "12" }]
+    let no_unsets: [str; 0] = []
+    let delta = unwrap_vec(encode_mcs1(MCS1_CFG_MSG_DELTA, 0u8, 43u32, delta_sets, no_unsets))
+    let db = delta.view_of()
+    assert db[6] == MCS1_CFG_MSG_DELTA && db[7] == 0u8
+    let df = unwrap_mcs1(decode_mcs1(db))
+    assert df.msg_type == MCS1_CFG_MSG_DELTA && df.gen == 43u32
+    assert df.sets.len() == 1u64 && df.sets[0].key == "render.distance" && df.sets[0].value == "12"
+    assert df.unsets.len() == 0u64
+
+    assert encode_mcs1(3u8, 0u8, 1u32, sets, unsets).is_err()
+    assert encode_mcs1(MCS1_CFG_MSG_SNAPSHOT, 2u8, 1u32, sets, unsets).is_err()
+    let bad_key_sets: [Mcs1Entry; 1] = [Mcs1Entry { key: "bad\nkey", value: "v" }]
+    assert encode_mcs1(MCS1_CFG_MSG_SNAPSHOT, 0u8, 1u32, bad_key_sets, no_unsets).is_err()
+    let long_key = ascii_str(97u8, 257u64)
+    let long_key_sets: [Mcs1Entry; 1] = [Mcs1Entry { key: long_key, value: "v" }]
+    assert encode_mcs1(MCS1_CFG_MSG_SNAPSHOT, 0u8, 1u32, long_key_sets, no_unsets).is_err()
+    let trailing = snap.clone()
+    trailing.push(0u8)
+    assert decode_mcs1(trailing.view_of()).is_err()
+    let bad_magic = snap.clone()
+    bad_magic[0u64] = 0u8
+    assert decode_mcs1(bad_magic.view_of()).is_err()
+    assert decode_mcs1(sb[0u64..15u64]).is_err()
+}
+
+test "marrow_raw_envelope_roundtrip_and_caps" {
+    let payload: [u8; 5] = [1u8, 2u8, 3u8, 4u8, 5u8]
+    let chan: u64 = 0x0102_0304_0506_0708u64
+    let env = unwrap_vec(encode_marrow_raw(chan, 0x1122_3344u32, payload, true))
+    assert env.len() == 21u64
+    let eb = env.view_of()
+    assert get_u64_le(eb, 0u64) == chan
+    assert get_u32_le(eb, 8u64) == 0x1122_3344u32
+    assert get_u32_le(eb, 12u64) == 5u32
+    assert std.bytes.eq(eb[16u64..21u64], payload)
+    let dec = unwrap_raw(decode_marrow_raw(eb, true))
+    assert dec.channel_hash == chan && dec.peer_or_slot == 0x1122_3344u32
+    assert dec.payload.len() == 5u64 && std.bytes.eq(dec.payload.view_of(), payload)
+    // Small payload round-trips in either direction.
+    assert decode_marrow_raw(eb, false).is_ok()
+
+    let c2s_max: Vec<u8> = repeat_bytes(0xA5u8, 32_751u64)
+    let c2s_ok = unwrap_vec(encode_marrow_raw(chan, 1u32, c2s_max.view_of(), true))
+    assert c2s_ok.len() == 32_767u64
+    assert decode_marrow_raw(c2s_ok.view_of(), true).is_ok()
+    let c2s_too_big: Vec<u8> = repeat_bytes(0xA5u8, 32_752u64)
+    assert encode_marrow_raw(chan, 1u32, c2s_too_big.view_of(), true).is_err()
+    // 32,752 B is valid S2C.
+    assert encode_marrow_raw(chan, 1u32, c2s_too_big.view_of(), false).is_ok()
+    let s2c_too_big: Vec<u8> = repeat_bytes(0x5Au8, 1_048_577u64)
+    assert encode_marrow_raw(chan, 1u32, s2c_too_big.view_of(), false).is_err()
+
+    assert decode_marrow_raw(eb[0u64..15u64], true).is_err()
+    let bad_len = env.clone()
+    put_u32_le(mut bad_len.view_of_mut(), 12u64, 6u32)
+    assert decode_marrow_raw(bad_len.view_of(), true).is_err()
+    let over_cap = env.clone()
+    put_u32_le(mut over_cap.view_of_mut(), 12u64, 32_752u32)
+    assert decode_marrow_raw(over_cap.view_of(), true).is_err()
+
+    // Reserved host channels are rejected by exact XXH64(seed=0) hash.
+    let reserved: [str; 10] = [
+        "marrow:handshake",
+        "marrow:pack_sync",
+        "marrow:cfg_sync",
+        "marrow:xray",
+        "marrow:screen",
+        "marrow:world_id",
+        "marrow:traits",
+        "marrow:block_sync",
+        "marrow:bulk",
+        "marrow:udp",
+    ]
+    let ri: u64 = 0u64
+    while ri < reserved.len() {
+        let rc = reserved[ri]
+        assert is_reserved_channel(rc)
+        let rh: u64 = xxh64_seed0(rc)
+        assert rh == std.hash.xxh64(rc, 0u64)
+        assert is_reserved_channel_hash(rh)
+        assert encode_marrow_raw(rh, 1u32, payload, true).is_err()
+        assert encode_marrow_raw(rh, 1u32, payload, false).is_err()
+        let forged = unwrap_vec(encode_marrow_raw(chan, 1u32, payload, true))
+        put_u64_le(mut forged.view_of_mut(), 0u64, rh)
+        assert decode_marrow_raw(forged.view_of(), true).is_err()
+        assert decode_marrow_raw(forged.view_of(), false).is_err()
+        ri += 1u64
+    }
+    assert !is_reserved_channel("example:custom_channel")
+    assert !is_reserved_channel_hash(xxh64_seed0("example:custom_channel"))
+
+    // S2C envelope max frame is exactly 1 MiB including the 16-byte header.
+    assert MARROW_RAW_MAX_S2C_FRAME_BYTES == 1_048_576u64
+    assert MARROW_RAW_MAX_S2C_PAYLOAD_BYTES == 1_048_560u64
+    let s2c_max: Vec<u8> = repeat_bytes(0x33u8, 1_048_560u64)
+    let s2c_max_frame = unwrap_vec(encode_marrow_raw(chan, 2u32, s2c_max.view_of(), false))
+    assert s2c_max_frame.len() == 1_048_576u64
+    assert decode_marrow_raw(s2c_max_frame.view_of(), false).is_ok()
+    let s2c_over: Vec<u8> = repeat_bytes(0x33u8, 1_048_561u64)
+    assert encode_marrow_raw(chan, 2u32, s2c_over.view_of(), false).is_err()
+}
+
+// ---------------------------------------------------------------------------
+// Pack-sync session state machine tests
+// ---------------------------------------------------------------------------
+
+test "pack_sync_session_1rtt_vanilla_pass_and_required_reject" {
+    let manifest = "{\"schema\":1,\"entries\":[]}"
+    // Optional server: vanilla PONG passes immediately.
+    let s = MarrowPackSyncSession.new(
+        42u32,
+        MC_26_4_1,
+        4u32,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        manifest,
+        false,
+        false,
+        false,
+    )
+    assert s.state == .Pending
+    let actions = s.start()
+    assert actions.len() == 3u64
+    match unwrap_action(mut actions) {
+        .SendPing(id) => assert id == 42u32,
+        _ => assert false,
+    }
+    match unwrap_action(mut actions) {
+        .SendHandshake(hs_frame) => {
+            let hs = unwrap_hs(decode_mhs1(hs_frame.view_of()))
+            assert hs.mc_code == MC_26_4_1 && hs.net_abi_version == NET_ABI_VERSION
+        },
+        _ => assert false,
+    }
+    match unwrap_action(mut actions) {
+        .SendPackSync(offer_frame) => match unwrap_mps1(decode_mps1(offer_frame.view_of())) {
+            .Offer(o) => assert o.nonce == 42u32 && o.mc_code == MC_26_4_1,
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+    assert s.state == .AwaitingHello
+    // Wrong ping id is ignored.
+    assert s.handle_pong(41u32).len() == 0u64
+    assert s.state == .AwaitingHello
+    // Vanilla PONG completes without sync.
+    assert s.handle_pong(42u32).len() == 0u64
+    assert s.state == .Done
+    assert s.is_terminal()
+
+    // Required server: vanilla PONG fails cleanly with a disconnect.
+    let s_req = MarrowPackSyncSession.new(
+        43u32,
+        MC_26_4_1,
+        4u32,
+        0xDEAD_BEEF_CAFE_BABEu64,
+        0x1111u64,
+        0x2222u64,
+        0x3333u64,
+        manifest,
+        true,
+        false,
+        false,
+    )
+    let start_req = s_req.start()
+    assert start_req.len() == 3u64
+    let disc = s_req.handle_pong(43u32)
+    assert disc.len() == 1u64
+    match unwrap_action(mut disc) {
+        .Disconnect(msg) => assert msg.contains("Install Marrow"),
+        _ => assert false,
+    }
+    assert s_req.state == .Failed
+    assert s_req.failure_code == "NET_HANDSHAKE_TIMEOUT"
+
+    // Optional server accepts a compatible legacy (pre-MPS1) MHS1 client.
+    let s_leg = MarrowPackSyncSession.new(
+        44u32,
+        MC_26_4_1,
+        4u32,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        manifest,
+        false,
+        false,
+        false,
+    )
+    let _ = s_leg.start()
+    s_leg.handle_legacy_handshake(unwrap_hs(decode_mhs1(encode_mhs1(MC_26_4_1, 0u64).view_of())))
+    assert s_leg.handle_pong(44u32).len() == 0u64
+    assert s_leg.state == .Done
+
+    // AwaitingHello timeout resolves like PONG for an optional server.
+    let s_to = MarrowPackSyncSession.new(
+        45u32,
+        MC_26_4_1,
+        4u32,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        manifest,
+        false,
+        false,
+        false,
+    )
+    let _ = s_to.start()
+    let ti: u32 = 0u32
+    while ti < 199u32 {
+        assert s_to.tick().len() == 0u64
+        ti += 1u32
+    }
+    assert s_to.state == .AwaitingHello
+    assert s_to.tick().len() == 0u64
+    assert s_to.state == .Done
+}
+
+test "pack_sync_session_hello_progress_data_ready_cfg_and_decline" {
+    let manifest = "{\"schema\":1,\"entries\":[]}"
+    let s = MarrowPackSyncSession.new(
+        55u32,
+        MC_26_4_1,
+        4u32,
+        0xAAAAu64,
+        0xBBBBu64,
+        0xCCCCu64,
+        0xDDDDu64,
+        manifest,
+        true,
+        true,
+        false,
+    )
+    let blob: [u8; 10] = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8]
+    s.add_data_blob(5u16, blob, false)
+    let snap_sets: [Mcs1Entry; 1] = [Mcs1Entry { key: "server.motd", value: "blood" }]
+    let no_unsets: [str; 0] = []
+    let snap = unwrap_vec(encode_mcs1(MCS1_CFG_MSG_SNAPSHOT, 0u8, 9u32, snap_sets, no_unsets))
+    s.set_cfg_snapshot(snap.view_of())
+
+    let start_actions = s.start()
+    assert start_actions.len() == 3u64
+    // Drain the three initial actions (Ping, Handshake, Offer).
+    let _ = start_actions.try_pop()
+    let _ = start_actions.try_pop()
+    let _ = start_actions.try_pop()
+
+    // HELLO with DATA_ONLY capability.
+    let hello = unwrap_vec(encode_mps1_hello(55u32, MC_26_4_1, 4u32, 1u32, "marrow-client"))
+    assert s.handle_mps1(hello.view_of()).len() == 0u64
+    assert s.state == .AwaitingSync
+    assert s.client_target == "marrow-client"
+    assert s.client_flags == 1u32
+
+    // PROGRESS updates phase/pct.
+    let progress = unwrap_vec(encode_mps1_progress(55u32, MPS1_PHASE_DOWNLOADING, 25u8))
+    assert s.handle_mps1(progress.view_of()).len() == 0u64
+    assert s.last_phase == 3u8 && s.last_pct == 25u8
+
+    // DATA_REQ returns a DATA_CHUNK starting at the requested offset.
+    let dreq = unwrap_vec(encode_mps1_data_req(55u32, 5u16, 2u32))
+    let chunk_actions = s.handle_mps1(dreq.view_of())
+    assert chunk_actions.len() == 1u64
+    match unwrap_action(mut chunk_actions) {
+        .SendPackSync(chunk_frame) => match unwrap_mps1(decode_mps1(chunk_frame.view_of())) {
+            .DataChunk(c) => {
+                assert c.nonce == 55u32 && c.entry_idx == 5u16
+                assert c.offset == 2u32 && c.total_size == 10u32
+                assert c.bytes.len() == 8u64
+                assert std.bytes.eq(c.bytes.view_of(), blob[2u64..10u64])
+            },
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+
+    // READY succeeds and emits the MCS1 snapshot.
+    let ready = encode_mps1_ready(55u32, 0xAAAAu64, 0xBBBBu64, 0xCCCCu64)
+    let ready_actions = s.handle_mps1(ready.view_of())
+    assert ready_actions.len() == 1u64
+    match unwrap_action(mut ready_actions) {
+        .SendCfgSync(cfg_frame) => assert std.bytes.eq(cfg_frame.view_of(), snap.view_of()),
+        _ => assert false,
+    }
+    assert s.state == .Done
+    assert s.is_terminal()
+
+    // Decline path reports PACK_SYNC_DECLINED with a disconnect action.
+    let s2 = MarrowPackSyncSession.new(
+        56u32,
+        MC_26_4_1,
+        4u32,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        manifest,
+        true,
+        false,
+        false,
+    )
+    let a2 = s2.start()
+    assert a2.len() == 3u64
+    let hello2 = unwrap_vec(encode_mps1_hello(56u32, MC_26_4_1, 4u32, 0u32, "c"))
+    assert s2.handle_mps1(hello2.view_of()).len() == 0u64
+    let decline = unwrap_vec(encode_mps1_decline(56u32, MPS1_DECLINE_POLICY_REJECT, "policy"))
+    let decl_actions = s2.handle_mps1(decline.view_of())
+    assert decl_actions.len() == 1u64
+    match unwrap_action(mut decl_actions) {
+        .Disconnect(msg) => assert msg.contains("Modpack sync declined: policy"),
+        _ => assert false,
+    }
+    assert s2.state == .Failed && s2.failure_code == "PACK_SYNC_DECLINED"
+
+    // A data-only server rejects a client that lacks the DATA_ONLY flag.
+    let s3 = MarrowPackSyncSession.new(
+        57u32,
+        MC_26_4_1,
+        4u32,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        manifest,
+        true,
+        true,
+        false,
+    )
+    let _ = s3.start()
+    let hello3 = unwrap_vec(encode_mps1_hello(57u32, MC_26_4_1, 4u32, 0u32, "c"))
+    let h3_actions = s3.handle_mps1(hello3.view_of())
+    assert h3_actions.len() == 1u64
+    match unwrap_action(mut h3_actions) {
+        .Disconnect(msg) => assert msg.contains("data-only"),
+        _ => assert false,
+    }
+    assert s3.state == .Failed && s3.failure_code == "PACK_SYNC_NO_DATA_ONLY"
+
+    // Registry/content mismatch on READY fails with a clean disconnect.
+    let s4 = MarrowPackSyncSession.new(
+        58u32,
+        MC_26_4_1,
+        4u32,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        manifest,
+        true,
+        false,
+        false,
+    )
+    let _ = s4.start()
+    let hello4 = unwrap_vec(encode_mps1_hello(58u32, MC_26_4_1, 4u32, 0u32, "c"))
+    assert s4.handle_mps1(hello4.view_of()).len() == 0u64
+    let bad_ready = encode_mps1_ready(58u32, 0u64, 0u64, 0x1234u64)
+    let ready4_actions = s4.handle_mps1(bad_ready.view_of())
+    assert ready4_actions.len() == 1u64
+    assert s4.state == .Failed && s4.failure_code == "PACK_SYNC_REG_MISMATCH"
+}
+
+test "pack_sync_session_awaiting_sync_idle_and_hard_timeouts" {
+    let manifest = "{\"schema\":1,\"entries\":[]}"
+    let s = MarrowPackSyncSession.new(
+        60u32,
+        MC_26_4_1,
+        4u32,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        manifest,
+        true,
+        false,
+        false,
+    )
+    let _ = s.start()
+    let hello = unwrap_vec(encode_mps1_hello(60u32, MC_26_4_1, 4u32, 0u32, "c"))
+    assert s.handle_mps1(hello.view_of()).len() == 0u64
+    assert s.state == .AwaitingSync
+    let ti: u32 = 0u32
+    while ti < 5_999u32 {
+        assert s.tick().len() == 0u64
+        assert s.state == .AwaitingSync
+        ti += 1u32
+    }
+    let idle_actions = s.tick()
+    assert idle_actions.len() == 1u64
+    assert s.state == .Failed && s.failure_code == "PACK_SYNC_IDLE_TIMEOUT"
+    match unwrap_action(mut idle_actions) {
+        .Disconnect(msg) => assert msg.contains("timed out"),
+        _ => assert false,
+    }
+
+    let sh = MarrowPackSyncSession.new(
+        61u32,
+        MC_26_4_1,
+        4u32,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        manifest,
+        true,
+        false,
+        false,
+    )
+    let _ = sh.start()
+    let hello2 = unwrap_vec(encode_mps1_hello(61u32, MC_26_4_1, 4u32, 0u32, "c"))
+    assert sh.handle_mps1(hello2.view_of()).len() == 0u64
+    let ti2: u32 = 0u32
+    while ti2 < 35_999u32 {
+        assert sh.tick().len() == 0u64
+        if (ti2 % 1_000u32) == 999u32 {
+            let prog = unwrap_vec(encode_mps1_progress(61u32, MPS1_PHASE_DOWNLOADING, 1u8))
+            assert sh.handle_mps1(prog.view_of()).len() == 0u64
+        }
+        ti2 += 1u32
+    }
+    assert sh.state == .AwaitingSync
+    let hard_actions = sh.tick()
+    assert hard_actions.len() == 1u64
+    assert sh.state == .Failed && sh.failure_code == "PACK_SYNC_HARD_TIMEOUT"
+}
+
+test "pack_sync_session_data_req_source_opt_in_and_blob_validation" {
+    let manifest = "{\"schema\":1,\"entries\":[]}"
+    let blob: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    let s = MarrowPackSyncSession.new(
+        70u32,
+        MC_26_4_1,
+        4u32,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        manifest,
+        true,
+        false,
+        false,
+    )
+    // Invalid index, empty, oversized, and duplicate blobs are rejected.
+    s.add_data_blob(512u16, blob, false)
+    assert s.data_blobs.len() == 0u64
+    s.add_data_blob(7u16, blob, true)
+    assert s.data_blobs.len() == 1u64
+    assert s.data_blobs[0].is_source
+    s.add_data_blob(7u16, blob, false)
+    assert s.data_blobs.len() == 1u64
+    let empty: [u8; 0] = []
+    s.add_data_blob(8u16, empty, false)
+    assert s.data_blobs.len() == 1u64
+    let over: Vec<u8> = Vec.filled<u8>(MPS1_MAX_DATA_ENTRY_BYTES + 1u64, 0u8)
+    s.add_data_blob(9u16, over.view_of(), false)
+    assert s.data_blobs.len() == 1u64
+
+    let _ = s.start()
+    let hello = unwrap_vec(encode_mps1_hello(70u32, MC_26_4_1, 4u32, 0u32, "c"))
+    assert s.handle_mps1(hello.view_of()).len() == 0u64
+    assert s.state == .AwaitingSync
+    // Source blob below the old 256 entry threshold is still opt-in gated.
+    let req = unwrap_vec(encode_mps1_data_req(70u32, 7u16, 0u32))
+    let acts = s.handle_mps1(req.view_of())
+    assert acts.len() == 1u64
+    match unwrap_action(mut acts) {
+        .Disconnect(msg) => assert msg.contains("opt in"),
+        _ => assert false,
+    }
+    assert s.state == .Failed && s.failure_code == "PACK_SYNC_NO_SOURCE_MODS"
+
+    // Per-tick/total DATA_REQ cap fails closed after four requests in one tick.
+    let sr = MarrowPackSyncSession.new(
+        71u32,
+        MC_26_4_1,
+        4u32,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        manifest,
+        true,
+        true,
+        false,
+    )
+    sr.add_data_blob(1u16, blob, false)
+    let _ = sr.start()
+    let hello_r = unwrap_vec(encode_mps1_hello(71u32, MC_26_4_1, 4u32, 1u32, "c"))
+    assert sr.handle_mps1(hello_r.view_of()).len() == 0u64
+    let dreq = unwrap_vec(encode_mps1_data_req(71u32, 1u16, 0u32))
+    let r0: u32 = 0u32
+    while r0 < 4u32 {
+        assert sr.handle_mps1(dreq.view_of()).len() == 1u64
+        r0 += 1u32
+    }
+    let capped = sr.handle_mps1(dreq.view_of())
+    assert capped.len() == 1u64
+    assert sr.state == .Failed && sr.failure_code == "PACK_SYNC_DATA_ABUSE"
+}
+
+test "pack_sync_session_decline_state_and_reason_sanitize" {
+    let manifest = "{\"schema\":1,\"entries\":[]}"
+    let s = MarrowPackSyncSession.new(
+        80u32,
+        MC_26_4_1,
+        4u32,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        manifest,
+        true,
+        false,
+        false,
+    )
+    // Decline is ignored while Pending.
+    let pending_acts = s.on_decline(Mps1Decline {
+        nonce: 80u32,
+        reason_code: MPS1_DECLINE_POLICY_REJECT,
+        message: "ignored",
+    })
+    assert pending_acts.len() == 0u64
+    assert s.state == .Pending
+    let _ = s.start()
+    let dirty_b = std.bytes.Bytes.with_capacity(64u64)
+    dirty_b.push_str("  bad\nmsg")
+    dirty_b.push_byte(0xC2u8)
+    dirty_b.push_byte(0xA7u8)
+    dirty_b.push_str("tail  ")
+    let dirty: str = dirty_b.into_str_lossy()
+    assert sanitize_reason(dirty) == "bad msg tail"
+    let acts = s.on_decline(Mps1Decline {
+        nonce: 80u32,
+        reason_code: MPS1_DECLINE_POLICY_REJECT,
+        message: dirty,
+    })
+    assert acts.len() == 1u64
+    assert s.state == .Failed && s.failure_code == "PACK_SYNC_DECLINED"
+    assert s.failure_reason == "Modpack sync declined: bad msg tail"
+}
+
+// ---------------------------------------------------------------------------
+// Host loader tests (including live libmarrow.so)
+// ---------------------------------------------------------------------------
+
+test "load_rejects_empty_and_missing_runtime" {
+    provide { MarrowDl } {
+        let empty_res: Result<MarrowHost, str> = MarrowHost.load("", "", "", [])
+        assert empty_res.is_err()
+        let missing_res: Result<MarrowHost, str> =
+            MarrowHost.load("/nonexistent/libmarrow-not-here.so", "", "", [])
+        assert missing_res.is_err()
+    }
+}
+
+test "live_libmarrow_0_3_26_headless_bridge" {
+    let lib_path = "/home/floor/.local/share/marrow/runtimes/0.3.26/lib/libmarrow.so"
+    provide { std.sys.SystemFs, MarrowDl } {
+        let present = try {
+            std.sys.Fs.exists(lib_path)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !present {
+            return
+        }
+        let h: MarrowHost = match MarrowHost.load(lib_path, "", "", []) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        defer h.shutdown()
+        assert h.handle != 0u64
+        assert h.arena_base != 0u64
+        assert h.initialized
+        assert h.clot_count == 0u32
+        // Only one initialized Marrow runtime singleton may exist at a time.
+        let second_live: Result<MarrowHost, str> = MarrowHost.load(lib_path, "", "", [])
+        assert second_live.is_err()
+        let frame_bytes = h.frame.view_of()
+        assert get_u32_le(frame_bytes, HF_MAGIC) == FRAME_MAGIC
+        assert get_u32_le(frame_bytes, HF_ABI_VERSION) == 1u32
+        assert get_u64_le(frame_bytes, HF_EVENT_RING_ADDR) == h.event_addr
+        assert get_u64_le(frame_bytes, HF_CMD_RING_ADDR) == h.cmd_addr
+        assert get_u64_le(frame_bytes, HF_PACKET_ARENA_ADDR) == h.packet_addr
+        assert get_u32_le(frame_bytes, HF_HOST_FLAGS) == (HOST_FLAG_HEADLESS | HOST_FLAG_SERVER)
+
+        let cmds = h.tick(7u64, 12345i64, 2u32)
+        assert cmds.len() == 0u64
+        assert get_u64_le(h.frame.view_of(), HF_SERVER_TICK) == 7u64
+        assert get_i64_le(h.frame.view_of(), HF_WORLD_TIME_TICKS) == 12345i64
+
+        let boot = h.query(QUERY_BOOT_US, 0u64)
+        assert boot.len() == 8u64
+        let mods = h.query(QUERY_MOD_LIST_JSON, 0u64)
+        assert mods.len() >= 2u64
+        let abi_hash = h.query(QUERY_ABI_SCHEMA_HASH, 0u64)
+        assert abi_hash.len() == 8u64
+
+        let _ = h.poll_control()
+
+        let closed_handle: u64 = h.handle
+        h.shutdown()
+        assert h.handle == 0u64
+        assert h.arena_base == 0u64
+        assert !h.initialized
+        // Double close and use-after-free/stale-handle rejection.
+        assert MarrowDl.close(closed_handle) != 0i32
+        assert MarrowDl.close(closed_handle) != 0i32
+        assert MarrowDl.close(0u64) != 0i32
+        assert MarrowDl.close(0xDEAD_BEEF_DEAD_BEEFu64) != 0i32
+        let stale_out: Vec<u8> = Vec.filled<u8>(64u64, 0u8)
+        assert MarrowDl.query(
+            closed_handle,
+            QUERY_BOOT_US,
+            0u64,
+            mut stale_out.view_of_mut(),
+        ) < 0i64
+        let stale_key: [u8] = "k"
+        let stale_val: [u8] = "v"
+        assert MarrowDl.set_config(closed_handle, 0u64, stale_key, stale_val) < 0i32
+        assert MarrowDl.dispatch(closed_handle, 0u64, HOOK_INIT) == 0u32
+        // Idempotent second shutdown.
+        h.shutdown()
+        assert h.handle == 0u64
+    }
+}
+
+test "arena_bounds_overflow_free_and_atomic_ops" {
+    provide { MarrowDl } {
+        assert MarrowDl.alloc_arena(0u64) == 0u64
+        assert MarrowDl.alloc_arena(0xFFFF_FFFF_FFFF_FFFFu64) == 0u64
+        assert MarrowDl.alloc_arena(268_435_457u64) == 0u64
+        let base: u64 = MarrowDl.alloc_arena(256u64)
+        assert base != 0u64
+        let src: [u8; 8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+        assert MarrowDl.write_bytes(base + 8u64, src) == 8u64
+        let dst: Vec<u8> = Vec.filled<u8>(8u64, 0u8)
+        assert MarrowDl.read_bytes(base + 8u64, mut dst.view_of_mut()) == 8u64
+        assert std.bytes.eq(dst.view_of(), src)
+        // Out-of-bounds reads/writes fail closed.
+        assert MarrowDl.write_bytes(base + 252u64, src) == 0u64
+        assert MarrowDl.read_bytes(base + 252u64, mut dst.view_of_mut()) == 0u64
+        assert MarrowDl.write_bytes(base + 256u64, src) == 0u64
+        assert MarrowDl.read_bytes(base + 0xFFFF_FFFFu64, mut dst.view_of_mut()) == 0u64
+        // C11 atomic cursor helpers enforce alignment and region bounds.
+        assert MarrowDl.atomic_store_u64(base, 0x1122_3344_5566_7788u64) == 0i32
+        assert MarrowDl.atomic_load_u64(base) == 0x1122_3344_5566_7788u64
+        assert MarrowDl.atomic_load_u64(base + 4u64) == 0u64
+        assert MarrowDl.atomic_store_u64(base + 4u64, 1u64) != 0i32
+        assert MarrowDl.atomic_store_u64(base + 256u64, 1u64) != 0i32
+        // Freed arena pointers are rejected (post-free read/write/free).
+        MarrowDl.free_arena(base)
+        assert MarrowDl.read_bytes(base, mut dst.view_of_mut()) == 0u64
+        assert MarrowDl.write_bytes(base, src) == 0u64
+        MarrowDl.free_arena(base)
+        assert MarrowDl.atomic_load_u64(base) == 0u64
+    }
+}

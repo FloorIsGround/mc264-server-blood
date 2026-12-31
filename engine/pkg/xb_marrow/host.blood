@@ -1,0 +1,896 @@
+/// High-level native Marrow runtime bridge: dynamic `libmarrow.so` loading,
+/// aligned off-heap HostFrame/EventRing/CmdRing/PacketArena wiring, lifecycle
+/// dispatch, ticks, events, C2S payloads, queries, and clean shutdown.
+namespace xb_marrow
+
+// ---------------------------------------------------------------------------
+// Low-level C FFI (marrow_dl.c)
+// ---------------------------------------------------------------------------
+
+pub extern service MarrowDl {
+    fn open(path: [u8]) -> u64 = "xb_marrow_open";
+    fn close(handle: u64) -> i32 = "xb_marrow_close";
+    fn set_config(handle: u64, flags: u64, key: [u8], val: [u8]) -> i32 = "xb_marrow_set_config";
+    fn init(handle: u64, frame_ptr: u64) -> i32 = "xb_marrow_init";
+    fn mmap_clot(handle: u64, slot: u64, path: [u8]) -> i64 = "xb_marrow_mmap_clot";
+    fn dispatch(handle: u64, frame_ptr: u64, hook_bit: u64) -> u32 = "xb_marrow_dispatch";
+    fn query(handle: u64, kind: u64, arg: u64, mut out: [u8]) -> i64 = "xb_marrow_query";
+    fn poll_control(handle: u64, frame_ptr: u64) -> i32 = "xb_marrow_poll_control";
+    fn alloc_arena(bytes: u64) -> u64 = "xb_marrow_alloc_arena";
+    fn free_arena(ptr: u64) = "xb_marrow_free_arena";
+    fn read_bytes(addr: u64, mut dst: [u8]) -> u64 = "xb_marrow_read_bytes";
+    fn write_bytes(addr: u64, src: [u8]) -> u64 = "xb_marrow_write_bytes";
+    fn atomic_load_u64(addr: u64) -> u64 = "xb_marrow_atomic_load_u64";
+    fn atomic_store_u64(addr: u64, val: u64) -> i32 = "xb_marrow_atomic_store_u64";
+    fn last_error(mut out: [u8]) -> u64 = "xb_marrow_last_error";
+}
+
+// ---------------------------------------------------------------------------
+// Arena layout constants
+// ---------------------------------------------------------------------------
+
+pub const MARROW_ARENA_BYTES: u64 =
+    HOST_FRAME_BYTES + EVENT_RING_BYTES + CMD_RING_BYTES + PACKET_ARENA_BYTES
+pub const MARROW_EVENT_OFFSET: u64 = HOST_FRAME_BYTES
+pub const MARROW_CMD_OFFSET: u64 = MARROW_EVENT_OFFSET + EVENT_RING_BYTES
+pub const MARROW_PACKET_OFFSET: u64 = MARROW_CMD_OFFSET + CMD_RING_BYTES
+pub const MARROW_MAX_CLOTS: u64 = 1024u64
+pub const MARROW_DRAIN_LIMIT: u32 = 256u32
+pub const MARROW_QUERY_MAX_BYTES: u64 = 16_777_216u64
+
+pub const MARROW_CMD_SOURCE_CMD_RING: u8 = 0u8
+pub const MARROW_CMD_SOURCE_S2C_PACKET: u8 = 1u8
+
+// ---------------------------------------------------------------------------
+// Public state types
+// ---------------------------------------------------------------------------
+
+/// One command drained from the `CmdRing` or one mod payload drained from the
+/// `PacketArena` S2C half-ring during `MarrowHost.tick`.
+pub struct MarrowHostCmd {
+    /// `MARROW_CMD_SOURCE_CMD_RING` (0) or `MARROW_CMD_SOURCE_S2C_PACKET` (1).
+    pub source: u8
+    /// `CmdHeader.opcode` when `source == 0`.
+    pub opcode: u16
+    /// `CmdHeader.flags` when `source == 0`.
+    pub flags: u16
+    /// `PacketArena` channel hash when `source == 1`.
+    pub channel_hash: u64
+    /// `PacketArena` sender/peer id when `source == 1`.
+    pub sender: u32
+    pub payload: Vec<u8>
+}
+
+pub fn MarrowHostCmd.is_cmd(c: MarrowHostCmd) -> bool {
+    c.source == MARROW_CMD_SOURCE_CMD_RING
+}
+
+pub fn MarrowHostCmd.is_packet(c: MarrowHostCmd) -> bool {
+    c.source == MARROW_CMD_SOURCE_S2C_PACKET
+}
+
+/// Live Marrow native runtime bridge with owned off-heap shared-memory arena.
+pub struct MarrowHost {
+    pub handle: u64
+    pub arena_base: u64
+    pub frame_addr: u64
+    pub event_addr: u64
+    pub cmd_addr: u64
+    pub packet_addr: u64
+    pub frame: Vec<u8>
+    pub event_ring: Vec<u8>
+    pub cmd_ring: Vec<u8>
+    pub c2s_ring: Vec<u8>
+    pub s2c_ring: Vec<u8>
+    pub initialized: bool
+    pub last_out_flags: u32
+    pub player_count: u32
+    pub runtime_path: str
+    pub game_dir: str
+    pub world_dir: str
+    pub clot_count: u32
+}
+
+// ---------------------------------------------------------------------------
+// Private helpers
+// ---------------------------------------------------------------------------
+
+priv fn copy_prefix(src: [u8], n: u64) -> Vec<u8> {
+    let limit: u64 = if n > src.len() { src.len() } else { n }
+    let out: Vec<u8> = Vec.with_capacity(limit)
+    let i: u64 = 0u64
+    while i < limit {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn last_error_text() -> str needs { MarrowDl } {
+    let buf: Vec<u8> = Vec.filled<u8>(1024u64, 0u8)
+    let n: u64 = MarrowDl.last_error(mut buf.view_of_mut())
+    let text = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n && i < buf.len() {
+        text.push_byte(buf[i])
+        i += 1u64
+    }
+    text.into_str_lossy()
+}
+
+priv fn u64_lo_i32(v: u64) -> i32 {
+    (v & 0xFFFF_FFFFu64).to_u32().to_i32()
+}
+
+priv fn u64_hi_i32(v: u64) -> i32 {
+    ((v >> 32u64) & 0xFFFF_FFFFu64).to_u32().to_i32()
+}
+
+// Targeted HostFrame field staging: writes only the touched field to the
+// off-heap HostFrame so fields populated by `marrow_init` or background Marrow
+// threads are never clobbered by a full-frame snapshot.
+priv fn stage_u64(mut h: MarrowHost, off: u64, v: u64) needs { MarrowDl } {
+    put_u64_le(mut h.frame.view_of_mut(), off, v)
+    if h.frame_addr != 0u64 {
+        let b: [u8; 8] = [0u8; 8]
+        put_u64_le(mut b, 0u64, v)
+        let _ = MarrowDl.write_bytes(h.frame_addr + off, b)
+    }
+}
+
+priv fn stage_i64(mut h: MarrowHost, off: u64, v: i64) needs { MarrowDl } {
+    put_i64_le(mut h.frame.view_of_mut(), off, v)
+    if h.frame_addr != 0u64 {
+        let b: [u8; 8] = [0u8; 8]
+        put_i64_le(mut b, 0u64, v)
+        let _ = MarrowDl.write_bytes(h.frame_addr + off, b)
+    }
+}
+
+priv fn stage_u32(mut h: MarrowHost, off: u64, v: u32) needs { MarrowDl } {
+    put_u32_le(mut h.frame.view_of_mut(), off, v)
+    if h.frame_addr != 0u64 {
+        let b: [u8; 4] = [0u8; 4]
+        put_u32_le(mut b, 0u64, v)
+        let _ = MarrowDl.write_bytes(h.frame_addr + off, b)
+    }
+}
+
+priv fn stage_i32(mut h: MarrowHost, off: u64, v: i32) needs { MarrowDl } {
+    put_i32_le(mut h.frame.view_of_mut(), off, v)
+    if h.frame_addr != 0u64 {
+        let b: [u8; 4] = [0u8; 4]
+        put_i32_le(mut b, 0u64, v)
+        let _ = MarrowDl.write_bytes(h.frame_addr + off, b)
+    }
+}
+
+priv fn stage_f32(mut h: MarrowHost, off: u64, v: f32) needs { MarrowDl } {
+    put_f32_le(mut h.frame.view_of_mut(), off, v)
+    if h.frame_addr != 0u64 {
+        let b: [u8; 4] = [0u8; 4]
+        put_f32_le(mut b, 0u64, v)
+        let _ = MarrowDl.write_bytes(h.frame_addr + off, b)
+    }
+}
+
+priv fn stage_u8(mut h: MarrowHost, off: u64, v: u8) needs { MarrowDl } {
+    put_u8(mut h.frame.view_of_mut(), off, v)
+    if h.frame_addr != 0u64 {
+        let b: [u8; 1] = [0u8; 1]
+        put_u8(mut b, 0u64, v)
+        let _ = MarrowDl.write_bytes(h.frame_addr + off, b)
+    }
+}
+
+priv fn stage_status(mut h: MarrowHost, raw: [u8]) -> u32 needs { MarrowDl } {
+    let written: u32 = host_status_write(mut h.frame.view_of_mut(), raw)
+    if h.frame_addr != 0u64 {
+        let lb: [u8; 4] = [0u8; 4]
+        put_u32_le(mut lb, 0u64, written)
+        let _ = MarrowDl.write_bytes(h.frame_addr + HF_STATUS_LEN, lb)
+        if written > 0u32 {
+            let n: u64 = written.to_u64()
+            let _ = MarrowDl.write_bytes(h.frame_addr + HF_STATUS_DATA, raw[0u64..n])
+        }
+    }
+    written
+}
+
+// Bounded direct-arena circular ring primitives. Each helper touches only the
+// exact ring slot/payload range requested; cursors use C11 atomics.
+priv fn arena_ring_write(
+    data_addr: u64,
+    capacity: u64,
+    pos_in: u64,
+    src: [u8],
+    len: u64,
+) -> bool needs { MarrowDl } {
+    if len == 0u64 {
+        return true
+    }
+    if capacity == 0u64 || len > src.len() {
+        return false
+    }
+    let pos: u64 = pos_in % capacity
+    let (first, second) = ring_wrap_split(pos, len, capacity)
+    if first > 0u64 {
+        if MarrowDl.write_bytes(data_addr + pos, src[0u64..first]) != first {
+            return false
+        }
+    }
+    if second > 0u64 {
+        if MarrowDl.write_bytes(data_addr, src[first..len]) != second {
+            return false
+        }
+    }
+    true
+}
+
+priv fn arena_ring_zero(
+    data_addr: u64,
+    capacity: u64,
+    pos: u64,
+    len: u64,
+) -> bool needs { MarrowDl } {
+    if len == 0u64 {
+        return true
+    }
+    if len > 8u64 {
+        return false
+    }
+    let zeros: [u8; 8] = [0u8; 8]
+    arena_ring_write(data_addr, capacity, pos, zeros, len)
+}
+
+priv fn arena_ring_read_vec(
+    data_addr: u64,
+    capacity: u64,
+    pos_in: u64,
+    len: u64,
+) -> Option<Vec<u8>> needs { MarrowDl } {
+    if capacity == 0u64 {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    if len == 0u64 {
+        return .Some(out)
+    }
+    let pos: u64 = pos_in % capacity
+    let (first, second) = ring_wrap_split(pos, len, capacity)
+    if first > 0u64 {
+        let seg: Vec<u8> = Vec.filled<u8>(first, 0u8)
+        if MarrowDl.read_bytes(data_addr + pos, mut seg.view_of_mut()) != first {
+            return .None
+        }
+        let i: u64 = 0u64
+        while i < first {
+            out.push(seg[i])
+            i += 1u64
+        }
+    }
+    if second > 0u64 {
+        let seg2: Vec<u8> = Vec.filled<u8>(second, 0u8)
+        if MarrowDl.read_bytes(data_addr, mut seg2.view_of_mut()) != second {
+            return .None
+        }
+        let j: u64 = 0u64
+        while j < second {
+            out.push(seg2[j])
+            j += 1u64
+        }
+    }
+    .Some(out)
+}
+
+priv fn event_push_arena(h: MarrowHost, ev: EventRecord) -> bool needs { MarrowDl } {
+    if h.handle == 0u64 || h.event_addr == 0u64 {
+        return false
+    }
+    let w: u64 = MarrowDl.atomic_load_u64(h.event_addr + RING_WRITE_OFF)
+    let r: u64 = MarrowDl.atomic_load_u64(h.event_addr + RING_READ_OFF)
+    if w < r || (w - r) >= EVENT_RING_CAP || w == 0xFFFF_FFFF_FFFF_FFFFu64 {
+        return false
+    }
+    let slot: u64 = w % EVENT_RING_CAP
+    let off: u64 = RING_DATA_OFF + slot * EVENT_RECORD_BYTES
+    let rec: [u8; 16] = [0u8; 16]
+    if event_record_encode(mut rec, ev) != EVENT_RECORD_BYTES {
+        return false
+    }
+    if MarrowDl.write_bytes(h.event_addr + off, rec) != EVENT_RECORD_BYTES {
+        return false
+    }
+    if MarrowDl.atomic_store_u64(h.event_addr + RING_WRITE_OFF, w + 1u64) != 0i32 {
+        return false
+    }
+    true
+}
+
+priv fn cmd_pop_arena(h: MarrowHost) -> Option<(CmdHeader, Vec<u8>)> needs { MarrowDl } {
+    if h.handle == 0u64 || h.cmd_addr == 0u64 {
+        return .None
+    }
+    let w: u64 = MarrowDl.atomic_load_u64(h.cmd_addr + RING_WRITE_OFF)
+    let r: u64 = MarrowDl.atomic_load_u64(h.cmd_addr + RING_READ_OFF)
+    if w < r || (w & 7u64) != 0u64 || (r & 7u64) != 0u64 {
+        return .None
+    }
+    let avail: u64 = w - r
+    if avail == 0u64 || avail > CMD_RING_DATA_BYTES || avail < CMD_HEADER_BYTES {
+        return .None
+    }
+    let r_pos: u64 = r % CMD_RING_DATA_BYTES
+    let data_addr: u64 = h.cmd_addr + RING_DATA_OFF
+    let hdr_buf: Vec<u8> = match arena_ring_read_vec(
+        data_addr,
+        CMD_RING_DATA_BYTES,
+        r_pos,
+        CMD_HEADER_BYTES,
+    ) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let hdr: CmdHeader = cmd_header_decode(hdr_buf.view_of())
+    if hdr.opcode == CMD_WRAP {
+        return .None
+    }
+    let plen: u64 = hdr.payload_len.to_u64()
+    if plen > CMD_MAX_PAYLOAD_BYTES {
+        return .None
+    }
+    let rec_bytes: u64 = CMD_HEADER_BYTES + align8(plen)
+    if rec_bytes > avail || r > 0xFFFF_FFFF_FFFF_FFFFu64 - rec_bytes {
+        return .None
+    }
+    let p_pos: u64 = (r_pos + CMD_HEADER_BYTES) % CMD_RING_DATA_BYTES
+    let payload: Vec<u8> = match arena_ring_read_vec(
+        data_addr,
+        CMD_RING_DATA_BYTES,
+        p_pos,
+        plen,
+    ) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if MarrowDl.atomic_store_u64(h.cmd_addr + RING_READ_OFF, r + rec_bytes) != 0i32 {
+        return .None
+    }
+    .Some((hdr, payload))
+}
+
+priv fn packet_pop_arena(h: MarrowHost, half_base: u64) -> Option<(u64, u32, Vec<u8>)> needs { MarrowDl } {
+    if h.handle == 0u64 || h.packet_addr == 0u64 || half_base == 0u64 {
+        return .None
+    }
+    let w: u64 = MarrowDl.atomic_load_u64(half_base + RING_WRITE_OFF)
+    let r: u64 = MarrowDl.atomic_load_u64(half_base + RING_READ_OFF)
+    if w < r || (w & 7u64) != 0u64 || (r & 7u64) != 0u64 {
+        return .None
+    }
+    let avail: u64 = w - r
+    if avail == 0u64 || avail > PACKET_RING_DATA_BYTES || avail < PACKET_HEADER_BYTES {
+        return .None
+    }
+    let r_pos: u64 = r % PACKET_RING_DATA_BYTES
+    let data_addr: u64 = half_base + RING_DATA_OFF
+    let hdr_buf: Vec<u8> = match arena_ring_read_vec(
+        data_addr,
+        PACKET_RING_DATA_BYTES,
+        r_pos,
+        PACKET_HEADER_BYTES,
+    ) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let (chan_hash, sender, plen_u32) = packet_header_decode(hdr_buf.view_of())
+    let plen: u64 = plen_u32.to_u64()
+    if plen > PACKET_MAX_PAYLOAD_BYTES {
+        return .None
+    }
+    let rec_bytes: u64 = PACKET_HEADER_BYTES + align8(plen)
+    if rec_bytes > avail || r > 0xFFFF_FFFF_FFFF_FFFFu64 - rec_bytes {
+        return .None
+    }
+    let p_pos: u64 = (r_pos + PACKET_HEADER_BYTES) % PACKET_RING_DATA_BYTES
+    let payload: Vec<u8> = match arena_ring_read_vec(
+        data_addr,
+        PACKET_RING_DATA_BYTES,
+        p_pos,
+        plen,
+    ) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if MarrowDl.atomic_store_u64(half_base + RING_READ_OFF, r + rec_bytes) != 0i32 {
+        return .None
+    }
+    .Some((chan_hash, sender, payload))
+}
+
+priv fn packet_push_arena(
+    h: MarrowHost,
+    half_base: u64,
+    chan_hash: u64,
+    sender: u32,
+    payload: [u8],
+) -> bool needs { MarrowDl } {
+    if h.handle == 0u64 || h.packet_addr == 0u64 || half_base == 0u64 {
+        return false
+    }
+    let plen: u64 = payload.len()
+    if plen > PACKET_MAX_PAYLOAD_BYTES {
+        return false
+    }
+    let w: u64 = MarrowDl.atomic_load_u64(half_base + RING_WRITE_OFF)
+    let r: u64 = MarrowDl.atomic_load_u64(half_base + RING_READ_OFF)
+    if w < r || (w & 7u64) != 0u64 || (r & 7u64) != 0u64 {
+        return false
+    }
+    let used: u64 = w - r
+    if used > PACKET_RING_DATA_BYTES {
+        return false
+    }
+    let free: u64 = PACKET_RING_DATA_BYTES - used
+    let padded: u64 = align8(plen)
+    let rec_bytes: u64 = PACKET_HEADER_BYTES + padded
+    if rec_bytes > free || rec_bytes > 0xFFFF_FFFF_FFFF_FFFFu64 - w {
+        return false
+    }
+    let hdr: [u8; 16] = [0u8; 16]
+    if packet_header_encode(mut hdr, chan_hash, sender, plen.to_u32()) != PACKET_HEADER_BYTES {
+        return false
+    }
+    let data_addr: u64 = half_base + RING_DATA_OFF
+    let pos: u64 = w % PACKET_RING_DATA_BYTES
+    if !arena_ring_write(data_addr, PACKET_RING_DATA_BYTES, pos, hdr, PACKET_HEADER_BYTES) {
+        return false
+    }
+    let p_pos: u64 = (pos + PACKET_HEADER_BYTES) % PACKET_RING_DATA_BYTES
+    if !arena_ring_write(data_addr, PACKET_RING_DATA_BYTES, p_pos, payload, plen) {
+        return false
+    }
+    let pad_pos: u64 = (p_pos + plen) % PACKET_RING_DATA_BYTES
+    if padded > plen {
+        if !arena_ring_zero(data_addr, PACKET_RING_DATA_BYTES, pad_pos, padded - plen) {
+            return false
+        }
+    }
+    if MarrowDl.atomic_store_u64(half_base + RING_WRITE_OFF, w + rec_bytes) != 0i32 {
+        return false
+    }
+    true
+}
+
+priv fn release_host(mut h: MarrowHost) needs { MarrowDl } {
+    if h.handle != 0u64 {
+        let _ = MarrowDl.close(h.handle)
+        h.handle = 0u64
+    }
+    if h.arena_base != 0u64 {
+        MarrowDl.free_arena(h.arena_base)
+        h.arena_base = 0u64
+    }
+    h.initialized = false
+}
+
+// ---------------------------------------------------------------------------
+// Load / initialise
+// ---------------------------------------------------------------------------
+
+/// Loads `libmarrow.so` / `marrow.dll`, verifies ABI v1, allocates and wires the
+/// off-heap shared-memory arena, sets `game_dir` / `world_dir`, initializes
+/// headless (`gl_loader = 0`), maps each `.clot`, and dispatches
+/// `HOOK_INIT` + `HOOK_WORLD_LOAD`.
+pub fn MarrowHost.load(
+    runtime_path: str,
+    game_dir: str,
+    world_dir: str,
+    clots: [str],
+) -> Result<MarrowHost, str> needs { MarrowDl } {
+    if runtime_path.len() == 0u64 {
+        return .Err("marrow runtime path cannot be empty")
+    }
+    if clots.len() > MARROW_MAX_CLOTS {
+        return .Err("too many .clot paths (max ${MARROW_MAX_CLOTS})")
+    }
+    let path_bytes: [u8] = runtime_path
+    let handle: u64 = MarrowDl.open(path_bytes)
+    if handle == 0u64 {
+        return .Err("marrow open failed: ${last_error_text()}")
+    }
+    let arena: u64 = MarrowDl.alloc_arena(MARROW_ARENA_BYTES)
+    if arena == 0u64 {
+        let _ = MarrowDl.close(handle)
+        return .Err("marrow arena allocation failed: ${last_error_text()}")
+    }
+    let frame_addr: u64 = arena
+    let event_addr: u64 = arena + MARROW_EVENT_OFFSET
+    let cmd_addr: u64 = arena + MARROW_CMD_OFFSET
+    let packet_addr: u64 = arena + MARROW_PACKET_OFFSET
+    let frame: Vec<u8> = Vec.filled<u8>(HOST_FRAME_BYTES, 0u8)
+    host_frame_init(
+        mut frame.view_of_mut(),
+        MC_26_4_1,
+        HOST_FLAG_HEADLESS | HOST_FLAG_SERVER,
+    )
+    host_frame_set_rings(mut frame.view_of_mut(), event_addr, cmd_addr, packet_addr)
+    if MarrowDl.write_bytes(frame_addr, frame.view_of()) != HOST_FRAME_BYTES {
+        let _ = MarrowDl.close(handle)
+        MarrowDl.free_arena(arena)
+        return .Err("marrow arena frame write failed: ${last_error_text()}")
+    }
+    let cfg_flags: u64 = (HOST_FLAG_HEADLESS | HOST_FLAG_SERVER).to_u64()
+    if game_dir.len() > 0u64 {
+        let kb: [u8] = "game_dir"
+        let vb: [u8] = game_dir
+        let rc: i32 = MarrowDl.set_config(handle, cfg_flags, kb, vb)
+        if rc != 0i32 {
+            let _ = MarrowDl.close(handle)
+            MarrowDl.free_arena(arena)
+            return .Err("marrow_set_config(game_dir) failed with status ${rc}")
+        }
+    }
+    if world_dir.len() > 0u64 {
+        let kb: [u8] = "world_dir"
+        let vb: [u8] = world_dir
+        let rc: i32 = MarrowDl.set_config(handle, cfg_flags, kb, vb)
+        if rc != 0i32 {
+            let _ = MarrowDl.close(handle)
+            MarrowDl.free_arena(arena)
+            return .Err("marrow_set_config(world_dir) failed with status ${rc}")
+        }
+    }
+    let init_rc: i32 = MarrowDl.init(handle, frame_addr)
+    if init_rc != 0i32 {
+        let _ = MarrowDl.close(handle)
+        MarrowDl.free_arena(arena)
+        return .Err("marrow_init failed with status ${init_rc}: ${last_error_text()}")
+    }
+    if MarrowDl.read_bytes(frame_addr, mut frame.view_of_mut()) != HOST_FRAME_BYTES {
+        let _ = MarrowDl.close(handle)
+        MarrowDl.free_arena(arena)
+        return .Err("marrow arena frame readback failed: ${last_error_text()}")
+    }
+    let ci: u64 = 0u64
+    while ci < clots.len() {
+        let cl_path: [u8] = clots[ci]
+        let mapped: i64 = MarrowDl.mmap_clot(handle, ci, cl_path)
+        if mapped < 0i64 {
+            let _ = MarrowDl.close(handle)
+            MarrowDl.free_arena(arena)
+            return .Err("marrow_mmap_clot(slot ${ci}) failed with status ${mapped}")
+        }
+        ci += 1u64
+    }
+    let h: MarrowHost = MarrowHost {
+        handle: handle,
+        arena_base: arena,
+        frame_addr: frame_addr,
+        event_addr: event_addr,
+        cmd_addr: cmd_addr,
+        packet_addr: packet_addr,
+        frame: frame,
+        event_ring: Vec.filled<u8>(EVENT_RING_BYTES, 0u8),
+        cmd_ring: Vec.filled<u8>(CMD_RING_BYTES, 0u8),
+        c2s_ring: Vec.filled<u8>(PACKET_HALF_BYTES, 0u8),
+        s2c_ring: Vec.filled<u8>(PACKET_HALF_BYTES, 0u8),
+        initialized: true,
+        last_out_flags: 0u32,
+        player_count: 0u32,
+        runtime_path: runtime_path.clone(),
+        game_dir: game_dir.clone(),
+        world_dir: world_dir.clone(),
+        clot_count: clots.len().to_u32(),
+    }
+    let _ = h.dispatch_hook(HOOK_INIT)
+    let _ = h.dispatch_hook(HOOK_WORLD_LOAD)
+    .Ok(h)
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch / tick / query / shutdown
+// ---------------------------------------------------------------------------
+
+/// Dispatches one hook against the live off-heap arena. Returns the native
+/// `OUT_*`/dispatch flag word.
+pub fn MarrowHost.dispatch_hook(mut h: MarrowHost, hook_bit: u64) -> u32 needs { MarrowDl } {
+    if h.handle == 0u64 || !h.initialized {
+        return 0u32
+    }
+    let out: u32 = MarrowDl.dispatch(h.handle, h.frame_addr, hook_bit)
+    h.last_out_flags = out
+    out
+}
+
+priv fn drain_cmd_ring(mut h: MarrowHost, mut out: Vec<MarrowHostCmd>) needs { MarrowDl } {
+    let more: bool = true
+    let n: u32 = 0u32
+    while more && n < MARROW_DRAIN_LIMIT {
+        match cmd_pop_arena(h) {
+            .Some(step) => {
+                let (hdr, payload) = step
+                out.push(MarrowHostCmd {
+                    source: MARROW_CMD_SOURCE_CMD_RING,
+                    opcode: hdr.opcode,
+                    flags: hdr.flags,
+                    channel_hash: 0u64,
+                    sender: 0u32,
+                    payload: payload,
+                })
+                n += 1u32
+            },
+            .None => more = false,
+        }
+    }
+}
+
+priv fn drain_s2c_ring(mut h: MarrowHost, mut out: Vec<MarrowHostCmd>) needs { MarrowDl } {
+    let more: bool = true
+    let n: u32 = 0u32
+    while more && n < MARROW_DRAIN_LIMIT {
+        let half_base: u64 = h.packet_addr + PACKET_S2C_OFF
+        match packet_pop_arena(h, half_base) {
+            .Some(meta) => {
+                let (chan_hash, sender, payload) = meta
+                out.push(MarrowHostCmd {
+                    source: MARROW_CMD_SOURCE_S2C_PACKET,
+                    opcode: 0u16,
+                    flags: 0u16,
+                    channel_hash: chan_hash,
+                    sender: sender,
+                    payload: payload,
+                })
+                n += 1u32
+            },
+            .None => more = false,
+        }
+    }
+}
+
+/// Updates the exact `HostFrame` timing fields in the off-heap arena, dispatches
+/// `HOOK_SERVER_TICK`, and returns all pending `CmdRing` commands plus
+/// `PacketArena` S2C mod payloads.
+pub fn MarrowHost.tick(
+    mut h: MarrowHost,
+    tick: u64,
+    day_time: i64,
+    player_count: u32,
+) -> Vec<MarrowHostCmd> needs { MarrowDl } {
+    let out: Vec<MarrowHostCmd> = Vec.new<MarrowHostCmd>()
+    if h.handle == 0u64 || !h.initialized {
+        return out
+    }
+    h.player_count = player_count
+    let wall_ns: u64 = tick * 50_000_000u64
+    stage_u64(mut h, HF_FRAME_INDEX, tick)
+    stage_u64(mut h, HF_SERVER_TICK, tick)
+    stage_u64(mut h, HF_WALL_TIME_NS, wall_ns)
+    stage_f32(mut h, HF_DT_SEC, 0.05f32)
+    stage_f32(mut h, HF_PARTIAL_TICK, 0.0f32)
+    stage_i64(mut h, HF_WORLD_TIME_TICKS, day_time)
+    let _ = h.dispatch_hook(HOOK_SERVER_TICK)
+    drain_cmd_ring(mut h, mut out)
+    drain_s2c_ring(mut h, mut out)
+    out
+}
+
+/// Performs a two-step `(NULL, 0)` sizing probe then copies the response bytes.
+pub fn MarrowHost.query(mut h: MarrowHost, kind: u64, arg: u64) -> Vec<u8> needs { MarrowDl } {
+    let empty: Vec<u8> = Vec.new<u8>()
+    if h.handle == 0u64 {
+        return empty
+    }
+    let need: i64 = MarrowDl.query(h.handle, kind, arg, mut empty.view_of_mut())
+    if need <= 0i64 {
+        return empty
+    }
+    let need_u: u64 = need.to_u64()
+    if need_u > MARROW_QUERY_MAX_BYTES {
+        return empty
+    }
+    let buf: Vec<u8> = Vec.filled<u8>(need_u, 0u8)
+    let got: i64 = MarrowDl.query(h.handle, kind, arg, mut buf.view_of_mut())
+    if got < 0i64 {
+        return empty
+    }
+    let n: u64 = if got.to_u64() > need_u { need_u } else { got.to_u64() }
+    copy_prefix(buf.view_of(), n)
+}
+
+/// Polls the loopback agent control server once (when the host has an agent).
+pub fn MarrowHost.poll_control(mut h: MarrowHost) -> i32 needs { MarrowDl } {
+    if h.handle == 0u64 || !h.initialized {
+        return -1i32
+    }
+    MarrowDl.poll_control(h.handle, h.frame_addr)
+}
+
+// ---------------------------------------------------------------------------
+// Event / payload push helpers
+// ---------------------------------------------------------------------------
+
+/// Pushes one raw `EventRecord` into the host `EventRing`.
+pub fn MarrowHost.push_event(mut h: MarrowHost, ev: EventRecord) -> bool needs { MarrowDl } {
+    event_push_arena(h, ev)
+}
+
+/// Pushes a `EV_PLAYER_JOIN` record (64-bit entity id split across `a`/`b`, `c = dim`).
+pub fn MarrowHost.push_player_join(
+    mut h: MarrowHost,
+    entity_id: u64,
+    dim: i32,
+) -> bool needs { MarrowDl } {
+    stage_u64(mut h, HF_COMBAT_LOOT_ACTOR, entity_id)
+    stage_i32(mut h, HF_DIMENSION_ID, dim)
+    let ev: EventRecord = EventRecord {
+        kind: EV_PLAYER_JOIN,
+        mods: 0u16,
+        a: u64_lo_i32(entity_id),
+        b: u64_hi_i32(entity_id),
+        c: dim.to_u32(),
+    }
+    event_push_arena(h, ev)
+}
+
+/// Pushes an `EV_PLAYER_LEAVE` record.
+pub fn MarrowHost.push_player_leave(
+    mut h: MarrowHost,
+    entity_id: u64,
+    dim: i32,
+) -> bool needs { MarrowDl } {
+    stage_u64(mut h, HF_COMBAT_LOOT_ACTOR, entity_id)
+    stage_i32(mut h, HF_DIMENSION_ID, dim)
+    let ev: EventRecord = EventRecord {
+        kind: EV_PLAYER_LEAVE,
+        mods: 0u16,
+        a: u64_lo_i32(entity_id),
+        b: u64_hi_i32(entity_id),
+        c: dim.to_u32(),
+    }
+    event_push_arena(h, ev)
+}
+
+priv fn stage_block_frame(
+    mut h: MarrowHost,
+    player_id: u64,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    pos64: u64,
+    face: u8,
+    hand: u8,
+    sneaking: bool,
+) needs { MarrowDl } {
+    stage_u64(mut h, HF_COMBAT_LOOT_ACTOR, player_id)
+    stage_i32(mut h, HF_DIMENSION_ID, dim)
+    stage_u64(mut h, HF_COMBAT_LOOT_POS64, pos64)
+    let interact_flags: u32 = (if sneaking { 1u32 } else { 0u32 }) | ((hand & 1u8).to_u32() << 1u32)
+    stage_u32(mut h, HF_INTERACT_FLAGS, interact_flags)
+    stage_i32(mut h, HF_CLICKED_FACE, face.to_i32())
+}
+
+/// Pushes an `EV_BLOCK_BREAK` record with canonical packed position and modifiers.
+pub fn MarrowHost.push_block_break(
+    mut h: MarrowHost,
+    player_id: u64,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    block_state_id: u32,
+    face: u8,
+    hand: u8,
+    sneaking: bool,
+) -> bool needs { MarrowDl } {
+    let pos64: u64 = pack_block_pos64(x, y, z)
+    stage_block_frame(mut h, player_id, dim, x, y, z, pos64, face, hand, sneaking)
+    let ev: EventRecord = EventRecord {
+        kind: EV_BLOCK_BREAK,
+        mods: pack_interact_mods(face, hand, sneaking),
+        a: u64_lo_i32(pos64),
+        b: u64_hi_i32(pos64),
+        c: pack_state_payload(block_state_id, 0u32),
+    }
+    event_push_arena(h, ev)
+}
+
+/// Pushes an `EV_BLOCK_PLACE` record with canonical packed position and modifiers.
+pub fn MarrowHost.push_block_place(
+    mut h: MarrowHost,
+    player_id: u64,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    block_state_id: u32,
+    face: u8,
+    hand: u8,
+    sneaking: bool,
+) -> bool needs { MarrowDl } {
+    let pos64: u64 = pack_block_pos64(x, y, z)
+    stage_block_frame(mut h, player_id, dim, x, y, z, pos64, face, hand, sneaking)
+    let ev: EventRecord = EventRecord {
+        kind: EV_BLOCK_PLACE,
+        mods: pack_interact_mods(face, hand, sneaking),
+        a: u64_lo_i32(pos64),
+        b: u64_hi_i32(pos64),
+        c: pack_state_payload(block_state_id, 0u32),
+    }
+    event_push_arena(h, ev)
+}
+
+/// Stages a command in `HostFrame` (actor, permission, `HF_STATUS_DATA`/`LEN`)
+/// and queues an `EV_COMMAND_EXEC` record.
+pub fn MarrowHost.push_command(
+    mut h: MarrowHost,
+    sender_entity_id: u64,
+    permission_level: u8,
+    raw_command: str,
+) -> bool needs { MarrowDl } {
+    let raw: [u8] = raw_command
+    let written: u32 = stage_status(mut h, raw)
+    stage_u64(mut h, HF_COMBAT_LOOT_ACTOR, sender_entity_id)
+    stage_u8(mut h, HF_COMBAT_LOOT_FLAGS, permission_level)
+    stage_u64(mut h, HF_COMBAT_LOOT_HASH, 0u64)
+    let ev: EventRecord = EventRecord {
+        kind: EV_COMMAND_EXEC,
+        mods: 0u16,
+        a: u64_lo_i32(sender_entity_id),
+        b: u64_hi_i32(sender_entity_id),
+        c: written,
+    }
+    event_push_arena(h, ev)
+}
+
+/// Convenience: stages a command and immediately dispatches `HOOK_COMMAND_EXEC`.
+pub fn MarrowHost.dispatch_command(
+    mut h: MarrowHost,
+    sender_entity_id: u64,
+    permission_level: u8,
+    raw_command: str,
+) -> u32 needs { MarrowDl } {
+    let _ = h.push_command(sender_entity_id, permission_level, raw_command)
+    h.dispatch_hook(HOOK_COMMAND_EXEC)
+}
+
+/// Pushes a mod custom payload into the `PacketArena` C2S ring.
+pub fn MarrowHost.push_c2s_payload(
+    mut h: MarrowHost,
+    sender: u32,
+    channel_hash: u64,
+    payload: [u8],
+) -> bool needs { MarrowDl } {
+    if payload.len() > PACKET_MAX_PAYLOAD_BYTES {
+        return false
+    }
+    packet_push_arena(h, h.packet_addr + PACKET_C2S_OFF, channel_hash, sender, payload)
+}
+
+// ---------------------------------------------------------------------------
+// Shutdown
+// ---------------------------------------------------------------------------
+
+/// Dispatches `HOOK_WORLD_SAVE` + `HOOK_SHUTDOWN` (draining any final
+/// CmdRing/S2C frames they emit), closes the runtime (calling
+/// `marrow_shutdown`), and frees the off-heap arena. Idempotent.
+pub fn MarrowHost.shutdown(mut h: MarrowHost) needs { MarrowDl } {
+    if h.handle == 0u64 || !h.initialized {
+        if h.arena_base != 0u64 {
+            MarrowDl.free_arena(h.arena_base)
+            h.arena_base = 0u64
+        }
+        h.handle = 0u64
+        h.initialized = false
+        return
+    }
+    let final_cmds: Vec<MarrowHostCmd> = Vec.new<MarrowHostCmd>()
+    let _ = h.dispatch_hook(HOOK_WORLD_SAVE)
+    drain_cmd_ring(mut h, mut final_cmds)
+    drain_s2c_ring(mut h, mut final_cmds)
+    let _ = h.dispatch_hook(HOOK_SHUTDOWN)
+    drain_cmd_ring(mut h, mut final_cmds)
+    drain_s2c_ring(mut h, mut final_cmds)
+    release_host(mut h)
+}
