@@ -656,7 +656,7 @@ priv fn apply_cli_overrides(
             continue(next_i)
         } else if flag == "--view-distance" {
             let (val, next_i) = take_flag_val(args, i, flag, inline_val)?
-            let v = parse_u64_range(flag, val, 1u64, 16u64)?
+            let v = parse_u64_range(flag, val, 1u64, 32u64)?
             out_cfg.view_distance = v.to_u8()
             continue(next_i)
         } else if flag == "--simulation-distance" {
@@ -875,6 +875,98 @@ fn poll_rcon_once(
         }
     }
     rcon_opt = .Some(move rcon)
+}
+
+fn mgmt_error_text(err: xb_mgmt.MgmtError) -> str {
+    match err {
+        xb_mgmt.MgmtError.BindFailed {} => "failed to bind management server listener",
+        xb_mgmt.MgmtError.PollFailed {} => "failed to create management server poller",
+        xb_mgmt.MgmtError.InvalidSecret {} => "management_server_secret must be 40 ASCII alphanumeric characters",
+        xb_mgmt.MgmtError.SecretRandomFailed {} => "failed to generate management server secret",
+        xb_mgmt.MgmtError.TlsKeystoreMissing {} => "management_server_tls_enabled requires management_server_tls_keystore",
+        xb_mgmt.MgmtError.TlsUnsupported {} => "management server TLS is unavailable in this build; refusing plaintext downgrade",
+    }
+}
+
+fn bind_mgmt_for_live(srv: xb_server.ServerState) -> Result<Option<xb_mgmt.MgmtServer>, str> needs {
+    std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random,
+} {
+    if !srv.config.management_server_enabled {
+        return .Ok(.None)
+    }
+    let mcfg = match xb_server.mgmt_config_from_server(srv.config) {
+        .Ok(v) => v,
+        .Err(msg) => return .Err(msg),
+    }
+    let bound: Result<xb_mgmt.MgmtServer, xb_mgmt.MgmtError> = try {
+        .Ok(xb_mgmt.MgmtServer.bind(mcfg)?)
+    } catch {
+        err => .Err(err),
+    }
+    match bound {
+        .Ok(m) => .Ok(.Some(move m)),
+        .Err(err) => .Err(mgmt_error_text(err)),
+    }
+}
+
+fn poll_mgmt_once(
+    mut mgmt_opt: Option<xb_mgmt.MgmtServer>,
+    mut srv: xb_server.ServerState,
+) needs {
+    std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader,
+} {
+    let held = std.mem.replace(mut mgmt_opt, .None)
+    let .Some(mgmt) = held else { return }
+    let reqs: Vec<xb_mgmt.MgmtRequest> = Vec.with_capacity(8u64)
+    xb_mgmt.poll_requests(mut mgmt, mut reqs)
+    for i in 0..reqs.len() {
+        let req = reqs[i]
+        match xb_server.mgmt_dispatch_text(mut srv, req.message.clone()) {
+            .Some(resp) => xb_mgmt.send_response(mut mgmt, req.conn_id, resp),
+            .None => (),
+        }
+    }
+    let notes = xb_server.mgmt_drain_notifications(mut srv)
+    for i in 0..notes.len() {
+        if notes[i].0 == "server/stopping" {
+            // The shutdown path broadcasts server/stopping exactly once after run_loop exits.
+            continue
+        }
+        let _ = xb_mgmt.broadcast_notification(mut mgmt, notes[i].0.clone(), notes[i].1.clone())
+    }
+    let hb_secs: u32 = if srv.config.status_heartbeat_interval > 0i32 {
+        srv.config.status_heartbeat_interval.to_u32()
+    } else {
+        0u32
+    }
+    xb_mgmt.set_heartbeat_interval_secs(mut mgmt, hb_secs)
+    if xb_mgmt.poll_heartbeat(mut mgmt) {
+        let sj = xb_server.mgmt_status_json(srv)
+        let wrapped = std.bytes.Bytes.with_capacity(sj.len() + 2u64)
+        wrapped.push_byte(91u8)
+        wrapped.push_str(sj)
+        wrapped.push_byte(93u8)
+        let _ = xb_mgmt.broadcast_notification(mut mgmt, "server/status", wrapped.into_str_lossy())
+    }
+    mgmt_opt = .Some(move mgmt)
+}
+
+fn mgmt_shutdown(
+    mut mgmt_opt: Option<xb_mgmt.MgmtServer>,
+    mut srv: xb_server.ServerState,
+) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let held = std.mem.replace(mut mgmt_opt, .None)
+    let .Some(mgmt) = held else { return }
+    let notes = xb_server.mgmt_drain_notifications(mut srv)
+    let stopping_seen = false
+    for i in 0..notes.len() {
+        if notes[i].0 == "server/stopping" { stopping_seen = true }
+        let _ = xb_mgmt.broadcast_notification(mut mgmt, notes[i].0.clone(), notes[i].1.clone())
+    }
+    if !stopping_seen {
+        let _ = xb_mgmt.broadcast_notification(mut mgmt, "server/stopping", "[]")
+    }
+    xb_mgmt.close(mut mgmt)
 }
 
 priv fn marrow_json_escape(s: str) -> str {
@@ -1278,6 +1370,7 @@ priv fn marrow_tick_pump(
 fn run_loop(
     mut srv: xb_server.ServerState,
     mut rcon_opt: Option<xb_rcon.RconServer>,
+    mut mgmt_opt: Option<xb_mgmt.MgmtServer>,
     mut marrow_host: Option<xb_marrow.MarrowHost>,
     tui_enabled: bool,
     max_ticks: Option<u64>,
@@ -1327,15 +1420,20 @@ fn run_loop(
             }
         }
         if xb_server.hot_restart_poll(mut srv) {
-            if srv.marrow.enabled {
+            if srv.marrow.enabled || srv.config.management_server_enabled {
                 if srv.hot_standby is .Some((sock, child_pid, _)) {
                     xb_hot_restart.close_fd(sock)
                     let _ = xb_hot_restart.kill_pid(child_pid, xb_hot_restart.SIGKILL)
                     let _ = xb_hot_restart.reap_pid(child_pid)
                     srv.hot_standby = .None
                 }
-                srv.log_line("Hot restart is disabled while Marrow runtime is active; perform a cold restart")
-                write_out_str("HOT_RESTART_ABORTED marrow_active\n")
+                if srv.marrow.enabled {
+                    srv.log_line("Hot restart is disabled while Marrow runtime is active; perform a cold restart")
+                    write_out_str("HOT_RESTART_ABORTED marrow_active\n")
+                } else {
+                    srv.log_line("Hot restart is disabled while management server is active; perform a cold restart")
+                    write_out_str("HOT_RESTART_ABORTED mgmt_active\n")
+                }
             } else if !srv.should_stop {
                 xb_server.flush_handoff_predictions(mut srv)
                 xb_net.FramePool.drain(frames, layer_reactor)
@@ -1376,6 +1474,9 @@ fn run_loop(
         marrow_tick_pump(mut srv, mut marrow_host, mut marrow_pack_sessions)
         let game_ns = t0.elapsed_ns()
         poll_rcon_once(mut rcon_opt, mut srv, mut cmd_buf)
+        if mgmt_opt.is_some() {
+            poll_mgmt_once(mut mgmt_opt, mut srv)
+        }
         xb_net.FramePool.flush_ready(frames, layer_reactor)
 
         let elapsed_ns = t0.elapsed_ns()
@@ -1438,7 +1539,7 @@ fn run_loop(
             // A console client that just sent a command usually sends the next one right after the reply.
             let poll_ns = if rcon_eager > 0u32 {
                 RCON_EAGER_POLL_NS
-            } else if rcon_opt.is_some() {
+            } else if rcon_opt.is_some() || mgmt_opt.is_some() {
                 RCON_IDLE_POLL_NS
             } else {
                 SUB_POLL_NS
@@ -1446,6 +1547,9 @@ fn run_loop(
             let wait_ns = if rem > poll_ns { poll_ns } else { rem }
             xb_server.process_io_once(mut srv, .Some(wait_ns))
             poll_rcon_once(mut rcon_opt, mut srv, mut cmd_buf)
+            if mgmt_opt.is_some() {
+                poll_mgmt_once(mut mgmt_opt, mut srv)
+            }
             if !cmd_buf.is_empty() {
                 rcon_eager = RCON_EAGER_POLLS
             } else if rcon_eager > 0u32 {
@@ -1486,7 +1590,7 @@ priv fn run_live_session(
     actual_rcon_port: u16,
     fwd_str: str,
     vd_str: str,
-) -> u8 needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, xb_net.SessionWire, std.sys.Stdio, std.tasks.Tasks, xb_plugins.HotLoader, xb_native_host.NativeDl, xb_marrow.MarrowDl } {
+) -> u8 needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Random, xb_net.SessionWire, std.sys.Stdio, std.tasks.Tasks, xb_plugins.HotLoader, xb_native_host.NativeDl, xb_marrow.MarrowDl } {
     let exit_code: u8 = scope {
         let t_frames = fork { frames.run() }
         let workers = srv.config.chunk_workers
@@ -1532,12 +1636,48 @@ priv fn run_live_session(
                     1u8
                 },
                 .Ok(_) => {
-                    xb_server.dispatch_plugin_server_start(mut srv)
-                    xb_server.flush_pending_console_cmds(mut srv)
-                    write_out_str("READY port=$actual_port rcon_port=$actual_rcon_port forwarding=$fwd_str vanilla_data=$vd_str\n")
-                    run_loop(mut srv, mut rcon_opt, mut marrow_host, tui_enabled, max_ticks, gen_pool, save_pool, frames, layer_reactor)
-                    if std.mem.replace(mut marrow_host, .None) is .Some(mh) {
-                        mh.shutdown()
+                    let mgmt_opt: Option<xb_mgmt.MgmtServer> = .None
+                    match bind_mgmt_for_live(srv) {
+                        .Err(msg) => {
+                            write_err("error: $msg")
+                            if std.mem.replace(mut marrow_host, .None) is .Some(mh) {
+                                mh.shutdown()
+                            }
+                            match std.mem.replace(mut rcon_opt, .None) {
+                                .Some(rcon) => xb_rcon.close(mut rcon),
+                                .None => {},
+                            }
+                            xb_native_host.shutdown_native_addons(mut srv)
+                            xb_server.shutdown_plugins(mut srv)
+                            xb_server.shutdown_world(mut srv)
+                            xb_server.ops_shutdown_live(mut srv)
+                            xb_net.NetTransport.shutdown()
+                            1u8
+                        },
+                        .Ok(bound) => {
+                            mgmt_opt = bound
+                            if mgmt_opt is .Some(m0) {
+                                let port = xb_mgmt.local_port(m0)
+                                let line = "Management server listening on ${srv.config.management_server_host}:$port"
+                                write_out_str("$line\n")
+                                srv.log_line(line)
+                            }
+                            xb_server.dispatch_plugin_server_start(mut srv)
+                            xb_server.flush_pending_console_cmds(mut srv)
+                            // server/started fires once the server is ready for players.
+                            let start_held = std.mem.replace(mut mgmt_opt, .None)
+                            if start_held is .Some(m0) {
+                                let m = m0
+                                let _ = xb_mgmt.broadcast_notification(mut m, "server/started", "[]")
+                                mgmt_opt = .Some(move m)
+                            }
+                            write_out_str("READY port=$actual_port rcon_port=$actual_rcon_port forwarding=$fwd_str vanilla_data=$vd_str\n")
+                            run_loop(mut srv, mut rcon_opt, mut mgmt_opt, mut marrow_host, tui_enabled, max_ticks, gen_pool, save_pool, frames, layer_reactor)
+                            mgmt_shutdown(mut mgmt_opt, mut srv)
+                            if std.mem.replace(mut marrow_host, .None) is .Some(mh) {
+                                mh.shutdown()
+                            }
+                        },
                     }
                     xb_native_host.shutdown_native_addons(mut srv)
                     xb_server.shutdown_plugins(mut srv)
@@ -1601,7 +1741,7 @@ priv fn start_live_or_standby(
     move cfg_in: xb_server.ServerConfig,
     move synced: xb_synced_reg.SyncedRegistries,
     move vdata: Option<xb_data.VanillaData>,
-) -> u8 needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, xb_net.SessionWire, std.sys.Stdio, std.tasks.Tasks, xb_plugins.HotLoader, xb_native_host.NativeDl, xb_http_tls.Native, xb_marrow.MarrowDl } {
+) -> u8 needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Random, xb_net.SessionWire, std.sys.Stdio, std.tasks.Tasks, xb_plugins.HotLoader, xb_native_host.NativeDl, xb_http_tls.Native, xb_marrow.MarrowDl } {
     let cfg = cfg_in
     let mojang_public_keys: Vec<Vec<u8>> = []
     let mojang_keys_warn = false
@@ -1899,7 +2039,7 @@ priv fn run_with_drivers(
     move cfg: xb_server.ServerConfig,
     move synced: xb_synced_reg.SyncedRegistries,
     move vdata: Option<xb_data.VanillaData>,
-) -> u8 needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, xb_plugins.HotLoader, xb_native_host.NativeDl, xb_http_tls.Native, xb_net.SessionWire, xb_marrow.MarrowDl } {
+) -> u8 needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, xb_plugins.HotLoader, xb_native_host.NativeDl, xb_http_tls.Native, xb_net.SessionWire, xb_marrow.MarrowDl } {
     scope {
         let relay_task = fork { relay.run() }
         let rc: u8 = provide { xb_net.PeerTracking(peer_key) } {
@@ -1949,7 +2089,7 @@ Core Options:
   --generator <flat|vanilla>         World terrain generator mode
   --seed <i64>                       World seed
   --dimension <overworld|nether|the_end>
-  --view-distance <1..=16>           View distance in chunks
+  --view-distance <1..=32>           View distance in chunks
   --simulation-distance <1..=32>     Simulation distance in chunks
   --difficulty <0..=3|name>          Difficulty level
   --gamemode <0..=3|name>            Default gamemode

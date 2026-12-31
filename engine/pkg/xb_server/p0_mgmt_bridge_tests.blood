@@ -1,0 +1,590 @@
+/// Wave 10B (`R17`/`R12`/`R14`) focused tests for the JSON-RPC management
+/// server bridge wired into `xb_server` and live config parity.
+namespace xb_server
+
+priv fn p0mgmt_req(id: i32, method: str, params: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(160u64)
+    b.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    b.push_i64(id.to_i64())
+    b.push_str(",\"method\":")
+    std.json.push_str(mut b, method)
+    if !params.is_empty() {
+        b.push_str(",\"params\":")
+        b.push_str(params)
+    }
+    b.push_byte(125u8)
+    b.into_str_lossy()
+}
+
+priv fn p0mgmt_notif(method: str, params: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(160u64)
+    b.push_str("{\"jsonrpc\":\"2.0\",\"method\":")
+    std.json.push_str(mut b, method)
+    if !params.is_empty() {
+        b.push_str(",\"params\":")
+        b.push_str(params)
+    }
+    b.push_byte(125u8)
+    b.into_str_lossy()
+}
+
+priv fn p0mgmt_call(mut srv: ServerState, req: str) -> str needs {
+    std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader,
+} {
+    match mgmt_dispatch_text(mut srv, req) {
+        .Some(r) => r,
+        .None => {
+            assert false
+            "".clone()
+        },
+    }
+}
+
+priv fn p0mgmt_player_obj(id: str, name: str) -> str {
+    "{\"id\":\"$id\",\"name\":\"$name\"}"
+}
+
+priv fn p0mgmt_add_player(
+    mut srv: ServerState,
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    name: str,
+    eid: i32,
+) -> u64 {
+    let cid = xb_net.client_connect(hub, "127.0.0.1:45000")
+    let s = Session.new(cid, "127.0.0.1:45000")
+    s.phase = .Play
+    s.loaded = true
+    s.name = name.clone()
+    s.uuid = xb_proto.Uuid.offline_player(name)
+    s.entity_id = eid
+    s.x = 0.5
+    s.y = 64.0
+    s.z = 0.5
+    s.on_ground = true
+    s.vitals.gamemode = .Survival
+    srv.sessions.insert(cid.raw, s)
+    let _ = srv.play_conns.insert(cid.raw)
+    cid.raw
+}
+
+priv fn p0mgmt_drain_has(mut srv: ServerState, method: str) -> bool {
+    let notes = mgmt_drain_notifications(mut srv)
+    for i in 0..notes.len() {
+        if notes[i].0 == method {
+            return true
+        }
+    }
+    false
+}
+
+priv fn p0mgmt_result_raw(resp: str) -> str {
+    let bytes = std.bytes.of_str(resp)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let f_opt: Option<std.json.Cursor> = try {
+        root.get_field("result")?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(f) = f_opt else { return "" }
+    let raw_opt: Option<[u8]> = try {
+        .Some(f.raw()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(raw) = raw_opt else { return "" }
+    std.text.from_utf8_lossy(raw)
+}
+
+priv fn p0mgmt_error_code(resp: str) -> i32 {
+    if resp.contains("\"code\":-32600") { return -32600i32 }
+    if resp.contains("\"code\":-32601") { return -32601i32 }
+    if resp.contains("\"code\":-32602") { return -32602i32 }
+    if resp.contains("\"code\":-32700") { return -32700i32 }
+    if resp.contains("\"code\":-32603") { return -32603i32 }
+    0i32
+}
+
+test "P0 mgmt all 69 incoming methods dispatch and never return method not found" {
+    let cfg = ServerConfig.default()
+    cfg.work_dir = "/mgmt69".clone()
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let specs = xb_mgmt.incoming_specs()
+        assert specs.len() == 69u64
+        for i in 0..specs.len() {
+            let method = specs[i].name.clone()
+            let req = p0mgmt_req(1, method.clone(), "[]")
+            let resp = p0mgmt_call(mut srv, req)
+            assert !resp.is_empty()
+            assert p0mgmt_error_code(resp) != -32601i32
+            if !specs[i].param_name.is_empty() {
+                assert p0mgmt_error_code(resp) == -32602i32
+            }
+            srv.should_stop = false
+        }
+        // Canonical `minecraft:` forms resolve too.
+        assert !p0mgmt_call(mut srv, p0mgmt_req(2, "minecraft:rpc.discover", "")).contains("-32601")
+        assert !p0mgmt_call(mut srv, p0mgmt_req(3, "minecraft:players", "")).contains("-32601")
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 mgmt rpc.discover server status batching and envelope error codes" {
+    let cfg = ServerConfig.default()
+    cfg.work_dir = "/mgmt_env".clone()
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let _ = p0mgmt_add_player(mut srv, hub, "EnvPlayer", 1)
+        let disc = p0mgmt_call(mut srv, p0mgmt_req(1, "rpc.discover", "[]"))
+        assert p0mgmt_result_raw(disc).contains("\"openrpc\":\"1.3.2\"")
+        assert p0mgmt_result_raw(disc).contains("minecraft:allowlist")
+        assert mgmt_dispatch_text(mut srv, p0mgmt_req(1, "rpc.discover", "[1]")) is .Some(r1) && p0mgmt_error_code(r1) == -32602i32
+
+        let status = p0mgmt_call(mut srv, p0mgmt_req(2, "server/status", ""))
+        let sr = p0mgmt_result_raw(status)
+        assert sr.contains("\"started\":true")
+        assert sr.contains("EnvPlayer")
+        assert sr.contains("\"name\":\"26.4.1\"")
+        assert sr.contains("\"protocol\":779")
+        let sj = mgmt_status_json(srv)
+        assert sj.contains("\"started\":true") && sj.contains("EnvPlayer")
+
+        // Invalid identifier syntax (-32600) vs unknown valid method (-32601).
+        let bad_id = p0mgmt_call(mut srv, p0mgmt_req(3, ":allowlist", ""))
+        assert p0mgmt_error_code(bad_id) == -32600i32
+        let bad_id2 = p0mgmt_call(mut srv, p0mgmt_req(3, "Allowlist", ""))
+        assert p0mgmt_error_code(bad_id2) == -32600i32
+        let unknown = p0mgmt_call(mut srv, p0mgmt_req(4, "allowlist/unknown", ""))
+        assert p0mgmt_error_code(unknown) == -32601i32
+        let unknown2 = p0mgmt_call(mut srv, p0mgmt_req(4, "minecraft:unknown", ""))
+        assert p0mgmt_error_code(unknown2) == -32601i32
+
+        // Single notification and all-notification batch produce no response.
+        assert mgmt_dispatch_text(mut srv, p0mgmt_notif("players", "")) is .None
+        assert mgmt_dispatch_text(mut srv, p0mgmt_notif("unknown/method", "")) is .None
+        assert mgmt_dispatch_text(mut srv, p0mgmt_notif("players", "7")) is .None
+        let all_notes = "[{\"jsonrpc\":\"2.0\",\"method\":\"players\"},{\"jsonrpc\":\"2.0\",\"method\":\"server/status\"}]"
+        assert mgmt_dispatch_text(mut srv, all_notes) is .None
+
+        // Batch [request, notification, request] returns exactly two responses.
+        let batch = "[${p0mgmt_req(10, "server/status", "")},${p0mgmt_notif("players", "")},${p0mgmt_req(11, "rpc.discover", "[]")}]"
+        let batch_resp = p0mgmt_call(mut srv, batch)
+        assert batch_resp.starts_with("[")
+        assert batch_resp.contains("\"id\":10")
+        assert batch_resp.contains("\"id\":11")
+        assert !batch_resp.contains("\"method\"")
+
+        // Notification errors in a mixed batch are suppressed; invalid items still answer.
+        let mixed = "[${p0mgmt_notif("allowlist/unknown", "")},${p0mgmt_notif("players", "7")},${p0mgmt_req(12, "players", "")}]"
+        let mixed_resp = p0mgmt_call(mut srv, mixed)
+        assert mixed_resp.contains("\"id\":12")
+        assert !mixed_resp.contains("-32601")
+        assert !mixed_resp.contains("-32602")
+
+        // Top-level parse/structural failures.
+        let parse_err = p0mgmt_call(mut srv, "{not json")
+        assert p0mgmt_error_code(parse_err) == -32700i32
+        let invalid_req = p0mgmt_call(mut srv, "{\"jsonrpc\":\"1.0\",\"id\":2,\"method\":\"players\"}")
+        assert p0mgmt_error_code(invalid_req) == -32600i32
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 mgmt allowlist bans ip_bans and operators CRUD persistence and notifications" {
+    let cfg = ServerConfig.default()
+    cfg.work_dir = "/mgmt_access".clone()
+    let srv = ServerState.minimal(move cfg)
+    srv.unix_millis = 1_700_000_000_000i64
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let alice_u = xb_proto.Uuid.offline_player("Alice").to_dashed_str()
+        let bob_u = xb_proto.Uuid.offline_player("Bob").to_dashed_str()
+        let carol_u = xb_proto.Uuid.offline_player("Carol").to_dashed_str()
+        let alice = p0mgmt_player_obj(alice_u.clone(), "Alice".clone())
+        let bob = p0mgmt_player_obj(bob_u.clone(), "Bob".clone())
+        let carol = p0mgmt_player_obj(carol_u.clone(), "Carol".clone())
+
+        // allowlist add / get / set / remove / clear + persistence + notifications.
+        let r_add = p0mgmt_call(mut srv, p0mgmt_req(1, "allowlist/add", "[[$alice]]"))
+        assert p0mgmt_result_raw(r_add).contains("\"name\":\"Alice\"")
+        assert srv.access.whitelist.len() == 1u64
+        assert p0mgmt_drain_has(mut srv, "allowlist/added")
+        let wl_disk = std.sys.Fs.read_text("/mgmt_access/whitelist.json") ?? ""
+        assert wl_disk.contains("Alice")
+        let r_get = p0mgmt_call(mut srv, p0mgmt_req(2, "allowlist", ""))
+        assert p0mgmt_result_raw(r_get).contains("Alice")
+        let r_set = p0mgmt_call(mut srv, p0mgmt_req(3, "allowlist/set", "[[$bob]]"))
+        let set_raw = p0mgmt_result_raw(r_set)
+        assert set_raw.contains("Bob") && !set_raw.contains("Alice")
+        assert srv.access.whitelist.len() == 1u64
+        let set_notes = mgmt_drain_notifications(mut srv)
+        let saw_rm = false
+        let saw_add = false
+        for i in 0..set_notes.len() {
+            if set_notes[i].0 == "allowlist/removed" { saw_rm = true }
+            if set_notes[i].0 == "allowlist/added" { saw_add = true }
+        }
+        assert saw_rm && saw_add
+        let r_rm = p0mgmt_call(mut srv, p0mgmt_req(4, "allowlist/remove", "[[$bob]]"))
+        assert p0mgmt_result_raw(r_rm) == "[]"
+        assert p0mgmt_drain_has(mut srv, "allowlist/removed")
+        let _ = p0mgmt_call(mut srv, p0mgmt_req(5, "allowlist/add", "{\"add\":[$carol]}"))
+        assert srv.access.whitelist.len() == 1u64
+        let _ = mgmt_drain_notifications(mut srv)
+        let r_clear = p0mgmt_call(mut srv, p0mgmt_req(6, "allowlist/clear", ""))
+        assert p0mgmt_result_raw(r_clear) == "[]"
+        assert srv.access.whitelist.is_empty()
+        assert p0mgmt_drain_has(mut srv, "allowlist/removed")
+
+        // bans add / get / remove / clear, persistence and disconnect.
+        let bad_u = xb_proto.Uuid.offline_player("BadGuy").to_dashed_str()
+        let bad_conn = p0mgmt_add_player(mut srv, hub, "BadGuy", 20)
+        let bad_ban = "{\"player\":{\"id\":\"$bad_u\",\"name\":\"BadGuy\"},\"reason\":\"cheating\",\"source\":\"Console\"}"
+        let rb_add = p0mgmt_call(mut srv, p0mgmt_req(7, "bans/add", "[[$bad_ban]]"))
+        let rb_raw = p0mgmt_result_raw(rb_add)
+        assert rb_raw.contains("BadGuy") && rb_raw.contains("cheating") && rb_raw.contains("Console")
+        assert srv.access.banned_players.len() == 1u64
+        assert !srv.sessions.contains(bad_conn)
+        assert p0mgmt_drain_has(mut srv, "bans/added")
+        let bans_disk = std.sys.Fs.read_text("/mgmt_access/banned-players.json") ?? ""
+        assert bans_disk.contains("BadGuy")
+        let rb_get = p0mgmt_call(mut srv, p0mgmt_req(8, "bans", ""))
+        assert p0mgmt_result_raw(rb_get).contains("BadGuy")
+        let bad_player = p0mgmt_player_obj(bad_u.clone(), "BadGuy".clone())
+        let rb_rm = p0mgmt_call(mut srv, p0mgmt_req(9, "bans/remove", "[[$bad_player]]"))
+        assert p0mgmt_result_raw(rb_rm) == "[]"
+        assert srv.access.banned_players.is_empty()
+        assert p0mgmt_drain_has(mut srv, "bans/removed")
+        let _ = p0mgmt_call(mut srv, p0mgmt_req(10, "bans/set", "[[$bad_ban]]"))
+        assert srv.access.banned_players.len() == 1u64
+        let rb_clear = p0mgmt_call(mut srv, p0mgmt_req(11, "bans/clear", ""))
+        assert p0mgmt_result_raw(rb_clear) == "[]"
+        assert srv.access.banned_players.is_empty()
+        let _ = mgmt_drain_notifications(mut srv)
+
+        // ip_bans add / get / remove / set / clear.
+        let ip = "192.0.2.10"
+        let r_ip_add = p0mgmt_call(mut srv, p0mgmt_req(12, "ip_bans/add", "[[{\"ip\":\"$ip\",\"reason\":\"scan\",\"source\":\"Console\"}]]"))
+        let ip_raw = p0mgmt_result_raw(r_ip_add)
+        assert ip_raw.contains(ip) && ip_raw.contains("scan")
+        assert srv.access.banned_ips.len() == 1u64
+        assert p0mgmt_drain_has(mut srv, "ip_bans/added")
+        let ip_disk = std.sys.Fs.read_text("/mgmt_access/banned-ips.json") ?? ""
+        assert ip_disk.contains(ip)
+        assert p0mgmt_result_raw(p0mgmt_call(mut srv, p0mgmt_req(13, "ip_bans", ""))).contains(ip)
+        let r_ip_rm = p0mgmt_call(mut srv, p0mgmt_req(14, "ip_bans/remove", "[[\"$ip\"]]"))
+        assert p0mgmt_result_raw(r_ip_rm) == "[]"
+        assert srv.access.banned_ips.is_empty()
+        assert p0mgmt_drain_has(mut srv, "ip_bans/removed")
+        let _ = p0mgmt_call(mut srv, p0mgmt_req(15, "ip_bans/set", "[[{\"ip\":\"198.51.100.7\",\"reason\":\"set\"}]]"))
+        assert srv.access.banned_ips.len() == 1u64
+        assert srv.access.banned_ips[0].ip == "198.51.100.7"
+        let _ = mgmt_drain_notifications(mut srv)
+        let r_ip_clear = p0mgmt_call(mut srv, p0mgmt_req(16, "ip_bans/clear", ""))
+        assert p0mgmt_result_raw(r_ip_clear) == "[]"
+        assert srv.access.banned_ips.is_empty()
+        assert p0mgmt_drain_has(mut srv, "ip_bans/removed")
+
+        // operators add / get / set / remove / clear.
+        let op_u = xb_proto.Uuid.offline_player("OpUser").to_dashed_str()
+        let op2_u = xb_proto.Uuid.offline_player("OpTwo").to_dashed_str()
+        let op_obj = "{\"player\":{\"id\":\"$op_u\",\"name\":\"OpUser\"},\"permissionLevel\":3,\"bypassesPlayerLimit\":true}"
+        let r_op_add = p0mgmt_call(mut srv, p0mgmt_req(17, "operators/add", "[[$op_obj]]"))
+        let op_raw = p0mgmt_result_raw(r_op_add)
+        assert op_raw.contains("OpUser") && op_raw.contains("\"permissionLevel\":3") && op_raw.contains("\"bypassesPlayerLimit\":true")
+        assert srv.access.ops.len() == 1u64
+        assert srv.ops.contains("OpUser".clone())
+        assert p0mgmt_drain_has(mut srv, "operators/added")
+        let ops_disk = std.sys.Fs.read_text("/mgmt_access/ops.json") ?? ""
+        assert ops_disk.contains("OpUser") && ops_disk.contains("bypassesPlayerLimit")
+        assert p0mgmt_result_raw(p0mgmt_call(mut srv, p0mgmt_req(18, "operators", ""))).contains("OpUser")
+        let op2_obj = "{\"player\":{\"id\":\"$op2_u\",\"name\":\"OpTwo\"},\"permissionLevel\":3}"
+        let r_op_set = p0mgmt_call(mut srv, p0mgmt_req(19, "operators/set", "[[$op2_obj]]"))
+        assert p0mgmt_result_raw(r_op_set).contains("OpTwo")
+        assert srv.access.ops.len() == 1u64
+        let op_notes = mgmt_drain_notifications(mut srv)
+        let op_rm_seen = false
+        let op_add_seen = false
+        for i in 0..op_notes.len() {
+            if op_notes[i].0 == "operators/removed" { op_rm_seen = true }
+            if op_notes[i].0 == "operators/added" { op_add_seen = true }
+        }
+        assert op_rm_seen && op_add_seen
+        let op2_player = p0mgmt_player_obj(op2_u.clone(), "OpTwo".clone())
+        let r_op_rm = p0mgmt_call(mut srv, p0mgmt_req(20, "operators/remove", "[[$op2_player]]"))
+        assert p0mgmt_result_raw(r_op_rm) == "[]"
+        assert srv.access.ops.is_empty()
+        assert p0mgmt_drain_has(mut srv, "operators/removed")
+        let _ = p0mgmt_call(mut srv, p0mgmt_req(21, "operators/add", "[[$op_obj]]"))
+        let _ = mgmt_drain_notifications(mut srv)
+        let r_op_clear = p0mgmt_call(mut srv, p0mgmt_req(22, "operators/clear", ""))
+        assert p0mgmt_result_raw(r_op_clear) == "[]"
+        assert srv.access.ops.is_empty()
+        assert p0mgmt_drain_has(mut srv, "operators/removed")
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 mgmt players kick system message gamerules serversettings validation" {
+    let cfg = ServerConfig.default()
+    cfg.work_dir = "/mgmt_settings".clone()
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let bob_conn = p0mgmt_add_player(mut srv, hub, "Bob", 30)
+        let bob_u = xb_proto.Uuid.offline_player("Bob").to_dashed_str()
+        let players_resp = p0mgmt_call(mut srv, p0mgmt_req(1, "players", ""))
+        let pl_raw = p0mgmt_result_raw(players_resp)
+        assert pl_raw.contains("Bob") && pl_raw.contains(bob_u)
+
+        // players/kick with custom message.
+        let kick_req = p0mgmt_req(2, "players/kick", "[[{\"player\":{\"name\":\"Bob\"},\"message\":{\"literal\":\"bye\"}}]]")
+        let kick_resp = p0mgmt_call(mut srv, kick_req)
+        assert p0mgmt_result_raw(kick_resp).contains("Bob")
+        assert !srv.sessions.contains(bob_conn)
+        assert srv.play_conns.is_empty()
+        // Nothing to kick for an offline player.
+        let miss_kick = p0mgmt_call(mut srv, p0mgmt_req(3, "players/kick", "[[{\"player\":{\"name\":\"Nobody\"}}]]"))
+        assert p0mgmt_result_raw(miss_kick) == "[]"
+
+        // server/system_message broadcast, targeted, and empty-target/empty-text false.
+        let _ = p0mgmt_add_player(mut srv, hub, "Carol", 31)
+        let sm = p0mgmt_call(mut srv, p0mgmt_req(4, "server/system_message", "[{\"message\":{\"literal\":\"hello\"},\"overlay\":false}]"))
+        assert p0mgmt_result_raw(sm) == "true"
+        let sm_empty = p0mgmt_call(mut srv, p0mgmt_req(5, "server/system_message", "[{\"message\":{\"literal\":\"x\"},\"overlay\":false,\"receivingPlayers\":[]}]"))
+        assert p0mgmt_result_raw(sm_empty) == "false"
+        let sm_none = p0mgmt_call(mut srv, p0mgmt_req(6, "server/system_message", "[{\"message\":{},\"overlay\":false}]"))
+        assert p0mgmt_result_raw(sm_none) == "false"
+        let carol_obj = p0mgmt_player_obj(xb_proto.Uuid.offline_player("Carol").to_dashed_str(), "Carol".clone())
+        let sm_one = p0mgmt_call(mut srv, p0mgmt_req(7, "server/system_message", "[{\"message\":{\"literal\":\"hi\"},\"overlay\":true,\"receivingPlayers\":[$carol_obj]}]"))
+        assert p0mgmt_result_raw(sm_one) == "true"
+
+        // gamerules list and update.
+        let gr = p0mgmt_call(mut srv, p0mgmt_req(8, "gamerules", ""))
+        let gr_raw = p0mgmt_result_raw(gr)
+        assert gr_raw.contains("minecraft:keep_inventory")
+        assert gr_raw.contains("minecraft:random_tick_speed")
+        assert gr_raw.contains("\"type\":\"boolean\"")
+        assert gr_raw.contains("\"type\":\"integer\"")
+        assert !gr_raw.contains("max_minecart_speed")
+        let _ = mgmt_drain_notifications(mut srv)
+        let gr_upd = p0mgmt_call(mut srv, p0mgmt_req(9, "gamerules/update", "[{\"key\":\"keep_inventory\",\"value\":true}]"))
+        let gr_upd_raw = p0mgmt_result_raw(gr_upd)
+        assert gr_upd_raw.contains("\"key\":\"minecraft:keep_inventory\"")
+        assert gr_upd_raw.contains("\"value\":true")
+        assert gr_upd_raw.contains("\"type\":\"boolean\"")
+        assert srv.stage7.gamerules.keep_inventory
+        assert p0mgmt_drain_has(mut srv, "gamerules/updated")
+        let gr_int = p0mgmt_call(mut srv, p0mgmt_req(10, "gamerules/update", "[{\"key\":\"minecraft:random_tick_speed\",\"value\":7}]"))
+        assert p0mgmt_result_raw(gr_int).contains("\"value\":7")
+        assert srv.stage7.gamerules.random_tick_speed == 7
+        assert p0mgmt_drain_has(mut srv, "gamerules/updated")
+        // Out of bounds, wrong value type, unknown and inactive rule -> -32602.
+        assert p0mgmt_error_code(p0mgmt_call(mut srv, p0mgmt_req(11, "gamerules/update", "[{\"key\":\"max_snow_accumulation_height\",\"value\":9}]"))) == -32602i32
+        assert p0mgmt_error_code(p0mgmt_call(mut srv, p0mgmt_req(12, "gamerules/update", "[{\"key\":\"random_tick_speed\",\"value\":true}]"))) == -32602i32
+        assert p0mgmt_error_code(p0mgmt_call(mut srv, p0mgmt_req(13, "gamerules/update", "[{\"key\":\"keep_inventory\",\"value\":1}]"))) == -32602i32
+        assert p0mgmt_error_code(p0mgmt_call(mut srv, p0mgmt_req(14, "gamerules/update", "[{\"key\":\"not_a_rule\",\"value\":true}]"))) == -32602i32
+        assert p0mgmt_error_code(p0mgmt_call(mut srv, p0mgmt_req(15, "gamerules/update", "[{\"key\":\"max_minecart_speed\",\"value\":5}]"))) == -32602i32
+
+        // serversettings getters/setters.
+        assert p0mgmt_result_raw(p0mgmt_call(mut srv, p0mgmt_req(20, "serversettings/autosave/set", "[false]"))) == "false"
+        assert p0mgmt_result_raw(p0mgmt_call(mut srv, p0mgmt_req(21, "serversettings/autosave", ""))) == "false"
+        assert p0mgmt_result_raw(p0mgmt_call(mut srv, p0mgmt_req(22, "serversettings/difficulty/set", "[\"hard\"]"))) == "\"hard\""
+        assert srv.difficulty == 3u8 && srv.config.difficulty == 3u8 && srv.stage8.difficulty == 3u8
+        assert p0mgmt_result_raw(p0mgmt_call(mut srv, p0mgmt_req(23, "serversettings/difficulty", ""))) == "\"hard\""
+        assert p0mgmt_result_raw(p0mgmt_call(mut srv, p0mgmt_req(24, "serversettings/enforce_allowlist/set", "[true]"))) == "true"
+        assert p0mgmt_result_raw(p0mgmt_call(mut srv, p0mgmt_req(25, "serversettings/enforce_allowlist", ""))) == "true"
+        assert srv.access.enforce_whitelist
+        assert p0mgmt_result_raw(p0mgmt_call(mut srv, p0mgmt_req(26, "serversettings/use_allowlist/set", "[true]"))) == "true"
+        assert p0mgmt_result_raw(p0mgmt_call(mut srv, p0mgmt_req(27, "serversettings/use_allowlist", ""))) == "true"
+        assert srv.access.whitelist_enabled
+        assert p0mgmt_result_raw(p0mgmt_call(mut srv, p0mgmt_req(28, "serversettings/max_players/set", "[42]"))) == "42"
+        assert srv.config.max_players == 42u32
+        assert p0mgmt_result_raw(p0mgmt_call(mut srv, p0mgmt_req(29, "serversettings/max_players", ""))) == "42"
+        assert p0mgmt_result_raw(p0mgmt_call(mut srv, p0mgmt_req(30, "serversettings/pause_when_empty_seconds/set", "[-1]"))) == "-1"
+        assert srv.config.pause_when_empty_seconds == -1
+        assert p0mgmt_result_raw(p0mgmt_call(mut srv, p0mgmt_req(31, "serversettings/player_idle_timeout/set", "[15]"))) == "15"
+        assert srv.config.player_idle_timeout == 15 && srv.extra.idle_timeout_minutes == 15
+        assert p0mgmt_result_raw(p0mgmt_call(mut srv, p0mgmt_req(32, "serversettings/allow_flight/set", "[true]"))) == "true"
+        assert srv.config.allow_flight
+        assert p0mgmt_result_raw(p0mgmt_call(mut srv, p0mgmt_req(33, "serversettings/motd/set", "{\"message\":\"Named Motd\"}"))) == "\"Named Motd\""
+        assert srv.config.motd == "Named Motd"
+        assert p0mgmt_result_raw(p0mgmt_call(mut srv, p0mgmt_req(34, "serversettings/spawn_protection_radius/set", "[8]"))) == "8"
+        assert srv.config.spawn_protection == 8u32
+        assert p0mgmt_result_raw(p0mgmt_call(mut srv, p0mgmt_req(35, "serversettings/force_game_mode/set", "[true]"))) == "true"
+        assert srv.config.force_gamemode
+        assert p0mgmt_result_raw(p0mgmt_call(mut srv, p0mgmt_req(36, "serversettings/game_mode/set", "[\"creative\"]"))) == "\"creative\""
+        assert srv.config.gamemode == 1u8 && srv.extra.default_gamemode == 1u8
+        assert p0mgmt_result_raw(p0mgmt_call(mut srv, p0mgmt_req(37, "serversettings/game_mode", ""))) == "\"creative\""
+        assert p0mgmt_result_raw(p0mgmt_call(mut srv, p0mgmt_req(38, "serversettings/view_distance/set", "[32]"))) == "32"
+        assert srv.config.view_distance == 32u8
+        assert p0mgmt_result_raw(p0mgmt_call(mut srv, p0mgmt_req(39, "serversettings/simulation_distance/set", "[32]"))) == "32"
+        assert srv.config.simulation_distance == .Some(32u8)
+        assert p0mgmt_result_raw(p0mgmt_call(mut srv, p0mgmt_req(40, "serversettings/accept_transfers/set", "[true]"))) == "true"
+        assert srv.config.joining.accepts_transfers
+        assert p0mgmt_result_raw(p0mgmt_call(mut srv, p0mgmt_req(41, "serversettings/status_heartbeat_interval/set", "[5]"))) == "5"
+        assert srv.config.status_heartbeat_interval == 5
+        assert p0mgmt_result_raw(p0mgmt_call(mut srv, p0mgmt_req(42, "serversettings/operator_user_permission_level/set", "[3]"))) == "3"
+        assert srv.config.op_permission_level == 3u8
+        assert p0mgmt_result_raw(p0mgmt_call(mut srv, p0mgmt_req(43, "serversettings/hide_online_players/set", "[true]"))) == "true"
+        assert srv.config.joining.hide_players
+        assert p0mgmt_result_raw(p0mgmt_call(mut srv, p0mgmt_req(44, "serversettings/status_replies/set", "[false]"))) == "false"
+        assert !srv.config.joining.status_enabled
+        assert p0mgmt_result_raw(p0mgmt_call(mut srv, p0mgmt_req(45, "serversettings/entity_broadcast_range/set", "[250]"))) == "250"
+        assert srv.config.entity_broadcast_range_percentage == 250
+
+        // serversettings invalid values / bad enum / bad type / missing params.
+        assert p0mgmt_error_code(p0mgmt_call(mut srv, p0mgmt_req(50, "serversettings/view_distance/set", "[33]"))) == -32602i32
+        assert p0mgmt_error_code(p0mgmt_call(mut srv, p0mgmt_req(51, "serversettings/view_distance/set", "[0]"))) == -32602i32
+        assert p0mgmt_error_code(p0mgmt_call(mut srv, p0mgmt_req(52, "serversettings/simulation_distance/set", "[33]"))) == -32602i32
+        assert p0mgmt_error_code(p0mgmt_call(mut srv, p0mgmt_req(53, "serversettings/max_players/set", "[0]"))) == -32602i32
+        assert p0mgmt_error_code(p0mgmt_call(mut srv, p0mgmt_req(54, "serversettings/max_players/set", "[2147483648]"))) == -32602i32
+        assert p0mgmt_error_code(p0mgmt_call(mut srv, p0mgmt_req(55, "serversettings/difficulty/set", "[\"impossible\"]"))) == -32602i32
+        assert p0mgmt_error_code(p0mgmt_call(mut srv, p0mgmt_req(56, "serversettings/game_mode/set", "[\"hardcore\"]"))) == -32602i32
+        assert p0mgmt_error_code(p0mgmt_call(mut srv, p0mgmt_req(57, "serversettings/entity_broadcast_range/set", "[5]"))) == -32602i32
+        assert p0mgmt_error_code(p0mgmt_call(mut srv, p0mgmt_req(58, "serversettings/entity_broadcast_range/set", "[1001]"))) == -32602i32
+        assert p0mgmt_error_code(p0mgmt_call(mut srv, p0mgmt_req(59, "serversettings/operator_user_permission_level/set", "[5]"))) == -32602i32
+        assert p0mgmt_error_code(p0mgmt_call(mut srv, p0mgmt_req(60, "serversettings/status_heartbeat_interval/set", "[-1]"))) == -32602i32
+        assert p0mgmt_error_code(p0mgmt_call(mut srv, p0mgmt_req(61, "serversettings/spawn_protection_radius/set", "[30000001]"))) == -32602i32
+        assert p0mgmt_error_code(p0mgmt_call(mut srv, p0mgmt_req(62, "serversettings/player_idle_timeout/set", "[-1]"))) == -32602i32
+        assert p0mgmt_error_code(p0mgmt_call(mut srv, p0mgmt_req(63, "serversettings/autosave/set", "[\"true\"]"))) == -32602i32
+        assert p0mgmt_error_code(p0mgmt_call(mut srv, p0mgmt_req(64, "serversettings/autosave/set", ""))) == -32602i32
+        assert p0mgmt_error_code(p0mgmt_call(mut srv, p0mgmt_req(65, "players", "[1]"))) == -32602i32
+
+        // server/save and server/stop notifications/flags.
+        let _ = mgmt_drain_notifications(mut srv)
+        let save_resp = p0mgmt_call(mut srv, p0mgmt_req(70, "server/save", "[true]"))
+        assert p0mgmt_result_raw(save_resp) == "true"
+        let save_notes = mgmt_drain_notifications(mut srv)
+        let saw_saving = false
+        let saw_saved = false
+        for i in 0..save_notes.len() {
+            if save_notes[i].0 == "server/saving" { saw_saving = true }
+            if save_notes[i].0 == "server/saved" { saw_saved = true }
+        }
+        assert saw_saving && saw_saved
+        let stop_resp = p0mgmt_call(mut srv, p0mgmt_req(71, "server/stop", ""))
+        assert p0mgmt_result_raw(stop_resp) == "true"
+        assert srv.should_stop
+        assert p0mgmt_drain_has(mut srv, "server/stopping")
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 mgmt ServerConfig parity defaults loading parsing and notification cap" {
+    let def = ServerConfig.default()
+    assert MAX_VIEW_DISTANCE == 32u8
+    assert def.view_distance == DEFAULT_VIEW_DISTANCE
+    assert !def.management_server_enabled
+    assert def.management_server_host == "localhost"
+    assert def.management_server_port == 0u16
+    assert def.management_server_secret == ""
+    assert def.management_server_tls_enabled
+    assert def.management_server_tls_keystore == ""
+    assert def.management_server_tls_keystore_password == ""
+    assert def.management_server_allowed_origins == ""
+    assert def.announce_player_achievements == .None
+    assert !def.query_enabled && !def.enable_query && def.query_port == 25565u16
+    assert def.broadcast_rcon_to_ops && def.broadcast_console_to_ops
+    assert def.max_chained_neighbor_updates == 1_000_000i32
+    assert def.command_spam_threshold_seconds == 10i32
+    assert def.chat_spam_threshold_seconds == 10i32
+    assert def.region_file_compression == "deflate"
+    assert !def.enable_jmx_monitoring
+    assert def.enable_legacy_status
+    assert def.use_native_transport
+    assert def.text_filtering_config == "" && def.text_filtering_version == 0
+    assert def.initial_enabled_packs.len() == 1u64 && def.initial_enabled_packs[0] == "vanilla"
+    assert def.initial_disabled_packs.is_empty()
+    assert def.log_ips
+    assert def.status_heartbeat_interval == 0
+    assert def.allowed_connection_ids == ""
+    assert def.key_rotation_period_seconds == 60i32
+    assert !def.debug
+
+    def.view_distance = 32u8
+    assert def.clamped_view_distance() == 32u8
+    def.view_distance = 33u8
+    assert def.clamped_view_distance() == 32u8
+    def.view_distance = 0u8
+    assert def.clamped_view_distance() == MIN_VIEW_DISTANCE
+
+    // Host parsing and MgmtConfig projection.
+    assert (match mgmt_parse_bind_ip("localhost") { .Ok(v) => v, .Err(_) => 1u32 }) == 2_130_706_433u32
+    assert (match mgmt_parse_bind_ip("127.0.0.1") { .Ok(v) => v, .Err(_) => 1u32 }) == 2_130_706_433u32
+    assert (match mgmt_parse_bind_ip("0.0.0.0") { .Ok(v) => v, .Err(_) => 1u32 }) == 0u32
+    assert mgmt_parse_bind_ip("not-an-ip").is_err()
+
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/mgmt_cfg")?
+        let props = "management-server-enabled=true\nmanagement-server-host=127.0.0.1\nmanagement-server-port=25585\nmanagement-server-secret=0123456789abcdefghijklmnopqrstuvwxyzABCD\nmanagement-server-tls-enabled=false\nmanagement-server-tls-keystore=/etc/keystore.p12\nmanagement-server-tls-keystore-password=keystorepw\nmanagement-server-allowed-origins=https://example.test\nannounce-player-achievements=false\nenable-query=true\nquery.port=25567\nbroadcast-rcon-to-ops=false\nbroadcast-console-to-ops=false\nmax-chained-neighbor-updates=123456\ncommand-spam-threshold-seconds=11\nchat-spam-threshold-seconds=12\nregion-file-compression=lz4\nenable-jmx-monitoring=true\nenable-legacy-status=false\nuse-native-transport=false\ntext-filtering-config=cfg\ntext-filtering-version=2\ninitial-enabled-packs=vanilla,foo\ninitial-disabled-packs=bar\nlog-ips=false\nstatus-heartbeat-interval=5\nallowed-connection-ids=id1,id2\nkey-rotation-period-seconds=90\nview-distance=32\nsimulation-distance=32\ndebug=true\n"
+        std.sys.write_text("/mgmt_cfg/server.properties", props)?
+        let .Ok(cfg) = load_server_config("/mgmt_cfg", .None, false) else {
+            assert false
+            return
+        }
+        assert cfg.management_server_enabled
+        assert cfg.management_server_host == "127.0.0.1"
+        assert cfg.management_server_port == 25585u16
+        assert cfg.management_server_secret == "0123456789abcdefghijklmnopqrstuvwxyzABCD"
+        assert !cfg.management_server_tls_enabled
+        assert cfg.management_server_tls_keystore == "/etc/keystore.p12"
+        assert cfg.management_server_tls_keystore_password == "keystorepw"
+        assert cfg.management_server_allowed_origins == "https://example.test"
+        assert cfg.announce_player_achievements == .Some(false)
+        assert cfg.query_enabled && cfg.enable_query && cfg.query_port == 25567u16
+        assert !cfg.broadcast_rcon_to_ops && !cfg.broadcast_console_to_ops
+        assert cfg.max_chained_neighbor_updates == 123456
+        assert cfg.command_spam_threshold_seconds == 11
+        assert cfg.chat_spam_threshold_seconds == 12
+        assert cfg.region_file_compression == "lz4"
+        assert cfg.enable_jmx_monitoring
+        assert !cfg.enable_legacy_status
+        assert !cfg.use_native_transport
+        assert cfg.text_filtering_config == "cfg" && cfg.text_filtering_version == 2
+        assert cfg.initial_enabled_packs.len() == 2u64 && cfg.initial_enabled_packs[1] == "foo"
+        assert cfg.initial_disabled_packs.len() == 1u64 && cfg.initial_disabled_packs[0] == "bar"
+        assert !cfg.log_ips
+        assert cfg.status_heartbeat_interval == 5
+        assert cfg.allowed_connection_ids == "id1,id2"
+        assert cfg.key_rotation_period_seconds == 90
+        assert cfg.view_distance == 32u8 && cfg.simulation_distance == .Some(32u8)
+        assert cfg.debug
+        let mcfg = match mgmt_config_from_server(cfg) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        assert mcfg.enabled
+        assert mcfg.bind_ip == 2_130_706_433u32
+        assert mcfg.port == 25585u16
+        assert mcfg.secret == "0123456789abcdefghijklmnopqrstuvwxyzABCD"
+        assert mcfg.allowed_origins == "https://example.test"
+        assert !mcfg.tls_enabled
+        assert mcfg.tls_keystore == "/etc/keystore.p12"
+        assert mcfg.tls_keystore_password == "keystorepw"
+        assert mcfg.heartbeat_interval_ms == 5000u64
+    }
+
+    let cfg2 = ServerConfig.default()
+    cfg2.work_dir = "/mgmt_cap".clone()
+    let srv2 = ServerState.minimal(move cfg2)
+    for i in 0..300u64 {
+        mgmt_queue_notification(mut srv2, "server/status", "[]")
+    }
+    let drained = mgmt_drain_notifications(mut srv2)
+    assert drained.len() == MGMT_NOTIFICATION_CAP
+    assert mgmt_drain_notifications(mut srv2).is_empty()
+}

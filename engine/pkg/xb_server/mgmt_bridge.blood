@@ -1,0 +1,2216 @@
+/// Wave 10B (`R17`): JSON-RPC 2.0 management server dispatch against the live
+/// `ServerState` plus MC 26.4.1 outgoing notification queue helpers.
+namespace xb_server
+
+pub const MGMT_NOTIFICATION_CAP: u64 = 256u64;
+pub const MGMT_DEFAULT_BAN_SOURCE: str = "Management server";
+pub const MGMT_MIN_ENTITY_BROADCAST: i32 = 10i32;
+pub const MGMT_MAX_ENTITY_BROADCAST: i32 = 1000i32;
+
+/// Adds an outgoing notification `(method, params_json)` to the bounded queue.
+/// `params_json` is the full JSON params array (for example `[]`, `[{"id":...}]`).
+pub fn mgmt_queue_notification(mut srv: ServerState, method: str, params_json: str) {
+    if srv.extra.mgmt_notifications.len() >= MGMT_NOTIFICATION_CAP {
+        return
+    }
+    srv.extra.mgmt_notifications.push((method.clone(), params_json.clone()))
+}
+
+pub fn mgmt_queue_notify_1(mut srv: ServerState, method: str, param_json: str) {
+    mgmt_queue_notification(mut srv, method, mgmt_wrap_param(param_json))
+}
+
+pub fn mgmt_queue_notify_0(mut srv: ServerState, method: str) {
+    mgmt_queue_notification(mut srv, method, "[]")
+}
+
+pub fn mgmt_drain_notifications(mut srv: ServerState) -> Vec<(str, str)> {
+    std.mem.replace(mut srv.extra.mgmt_notifications, [])
+}
+
+// ---------------------------------------------------------------------------
+// Config / host helpers for `apps/bam`
+// ---------------------------------------------------------------------------
+
+pub fn mgmt_parse_bind_ip(host: str) -> Result<u32, str> {
+    let t = host.trim()
+    if t.is_empty() || ac_eq_ignore_case(t, "localhost") {
+        return .Ok(xb_mgmt.DEFAULT_BIND_IP)
+    }
+    let res: Result<u32, str> = try {
+        .Ok(std.sys.Ipv4Addr.parse(t)?.bits())
+    } catch {
+        _ => .Err("invalid management_server_host (expected localhost or IPv4 address): $host"),
+    }
+    res
+}
+
+pub fn mgmt_config_from_server(cfg: ServerConfig) -> Result<xb_mgmt.MgmtConfig, str> {
+    let bind_ip = mgmt_parse_bind_ip(cfg.management_server_host)?
+    let hb_secs = cfg.status_heartbeat_interval
+    let hb_ms: u64 = if hb_secs > 0 { hb_secs.to_u64() * 1000u64 } else { 0u64 }
+    .Ok(xb_mgmt.MgmtConfig {
+        enabled: true,
+        bind_ip: bind_ip,
+        port: cfg.management_server_port,
+        secret: cfg.management_server_secret.clone(),
+        allowed_origins: cfg.management_server_allowed_origins.clone(),
+        max_clients: xb_mgmt.DEFAULT_MAX_CLIENTS,
+        handshake_timeout_ms: xb_mgmt.HANDSHAKE_TIMEOUT_MILLIS,
+        heartbeat_interval_ms: hb_ms,
+        tls_enabled: cfg.management_server_tls_enabled,
+        tls_keystore: cfg.management_server_tls_keystore.clone(),
+        tls_keystore_password: cfg.management_server_tls_keystore_password.clone(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Small JSON helpers
+// ---------------------------------------------------------------------------
+
+priv fn mgmt_json_bool(v: bool) -> str {
+    if v { "true" } else { "false" }
+}
+
+priv fn mgmt_json_i64(v: i64) -> str {
+    "${v}"
+}
+
+priv fn mgmt_json_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2u64)
+    std.json.push_str(mut out, s)
+    out.into_str_lossy()
+}
+
+priv fn mgmt_json_array(items: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_byte(91u8)
+    for i in 0..items.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(items[i])
+    }
+    out.push_byte(93u8)
+    out.into_str_lossy()
+}
+
+priv fn mgmt_json_obj(fields: Vec<(str, str)>) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_byte(123u8)
+    for i in 0..fields.len() {
+        if i > 0u64 { out.push_byte(44u8) }
+        out.push_str(mgmt_json_str(fields[i].0))
+        out.push_byte(58u8)
+        out.push_str(fields[i].1)
+    }
+    out.push_byte(125u8)
+    out.into_str_lossy()
+}
+
+priv fn mgmt_wrap_param(param_json: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(param_json.len() + 2u64)
+    out.push_byte(91u8)
+    out.push_str(param_json)
+    out.push_byte(93u8)
+    out.into_str_lossy()
+}
+
+priv fn mgmt_cursor_kind(raw: str) -> Option<std.json.Kind> {
+    let bytes = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(bytes.view_of())
+    try {
+        .Some(c.kind()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn mgmt_parse_bool_raw(raw: str) -> Option<bool> {
+    let bytes = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(bytes.view_of())
+    try {
+        .Some(c.as_bool()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn mgmt_parse_i64_raw(raw: str) -> Option<i64> {
+    let bytes = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(bytes.view_of())
+    try {
+        .Some(c.as_i64()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn mgmt_parse_str_raw(raw: str) -> Option<str> {
+    let bytes = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(bytes.view_of())
+    try {
+        .Some(c.as_str()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn mgmt_is_null_raw(raw: str) -> bool {
+    match mgmt_cursor_kind(raw) {
+        .Some(.Null) => true,
+        _ => false,
+    }
+}
+
+/// Returns the raw JSON text of an object member, `.None` when absent.
+priv fn mgmt_obj_field(raw: str, key: str) -> Result<Option<str>, str> {
+    match mgmt_cursor_kind(raw) {
+        .Some(.Object) => (),
+        .Some(_) => return .Err("expected JSON object"),
+        .None => return .Err("malformed JSON"),
+    }
+    let bytes = std.bytes.of_str(raw)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let f_opt: Option<std.json.Cursor> = try {
+        root.get_field(key)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    match f_opt {
+        .Some(f) => {
+            let r_opt: Option<[u8]> = try {
+                .Some(f.raw()?)
+            } catch {
+                std.json.Bad { .. } => .None,
+            }
+            let .Some(r) = r_opt else { return .Err("malformed JSON field") }
+            .Ok(.Some(std.text.from_utf8_lossy(r)))
+        },
+        .None => .Ok(.None),
+    }
+}
+
+priv fn mgmt_array_elems(raw: str) -> Result<Vec<str>, str> {
+    match mgmt_cursor_kind(raw) {
+        .Some(.Array) => (),
+        .Some(_) => return .Err("expected JSON array"),
+        .None => return .Err("malformed JSON"),
+    }
+    let bytes = std.bytes.of_str(raw)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let it = root
+    let out: Vec<str> = []
+    loop {
+        let e_opt: Option<std.json.Cursor> = try {
+            it.next_elem()?
+        } catch {
+            std.json.Bad { .. } => return .Err("malformed JSON array"),
+        }
+        let .Some(e) = e_opt else { break }
+        let r_opt: Option<[u8]> = try {
+            .Some(e.raw()?)
+        } catch {
+            std.json.Bad { .. } => .None,
+        }
+        let .Some(r) = r_opt else { return .Err("malformed JSON array element") }
+        out.push(std.text.from_utf8_lossy(r))
+    }
+    .Ok(move out)
+}
+
+priv fn mgmt_req_field(raw: str, key: str) -> Result<str, str> {
+    let f_opt = mgmt_obj_field(raw, key)?
+    match f_opt {
+        .Some(v) => if mgmt_is_null_raw(v) { .Err("missing required field [$key]") } else { .Ok(v) },
+        .None => .Err("missing required field [$key]"),
+    }
+}
+
+priv fn mgmt_opt_str_field(raw: str, key: str) -> Result<Option<str>, str> {
+    let f_opt = mgmt_obj_field(raw, key)?
+    let .Some(v) = f_opt else { return .Ok(.None) }
+    if mgmt_is_null_raw(v) { return .Ok(.None) }
+    match mgmt_parse_str_raw(v) {
+        .Some(s) => .Ok(.Some(s)),
+        .None => .Err("field [$key] must be a string"),
+    }
+}
+
+priv fn mgmt_req_str_field(raw: str, key: str) -> Result<str, str> {
+    match mgmt_opt_str_field(raw, key)? {
+        .Some(s) => .Ok(s),
+        .None => .Err("missing required field [$key]"),
+    }
+}
+
+priv fn mgmt_opt_bool_field(raw: str, key: str) -> Result<Option<bool>, str> {
+    let f_opt = mgmt_obj_field(raw, key)?
+    let .Some(v) = f_opt else { return .Ok(.None) }
+    if mgmt_is_null_raw(v) { return .Ok(.None) }
+    match mgmt_parse_bool_raw(v) {
+        .Some(b) => .Ok(.Some(b)),
+        .None => .Err("field [$key] must be a boolean"),
+    }
+}
+
+priv fn mgmt_req_bool_field(raw: str, key: str) -> Result<bool, str> {
+    match mgmt_opt_bool_field(raw, key)? {
+        .Some(b) => .Ok(b),
+        .None => .Err("missing required boolean field [$key]"),
+    }
+}
+
+priv fn mgmt_opt_i64_field(raw: str, key: str) -> Result<Option<i64>, str> {
+    let f_opt = mgmt_obj_field(raw, key)?
+    let .Some(v) = f_opt else { return .Ok(.None) }
+    if mgmt_is_null_raw(v) { return .Ok(.None) }
+    match mgmt_parse_i64_raw(v) {
+        .Some(n) => .Ok(.Some(n)),
+        .None => .Err("field [$key] must be an integer"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Params validation (MC `IncomingRpcMethod` envelope rules)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv enum MgmtFailure {
+    InvalidParams { data: str }
+    Internal { data: str }
+}
+
+priv fn mgmt_bad_params(data: str) -> MgmtFailure {
+    MgmtFailure.InvalidParams { data: data.clone() }
+}
+
+priv fn mgmt_require_no_params(kind: xb_mgmt.RpcParamsKind, json: str) -> Result<(), MgmtFailure> {
+    match kind {
+        .None => .Ok(()),
+        .Array => {
+            let elems = match mgmt_array_elems(json) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(mgmt_bad_params(e)),
+            }
+            if elems.is_empty() {
+                .Ok(())
+            } else {
+                .Err(mgmt_bad_params("Expected no params, or an empty array"))
+            }
+        },
+        .Object => .Err(mgmt_bad_params("Expected no params, or an empty array")),
+    }
+}
+
+priv fn mgmt_param_raw(
+    kind: xb_mgmt.RpcParamsKind,
+    json: str,
+    name: str,
+) -> Result<str, MgmtFailure> {
+    match kind {
+        .None => .Err(mgmt_bad_params("Expected params as array or named")),
+        .Array => {
+            let elems = match mgmt_array_elems(json) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(mgmt_bad_params(e)),
+            }
+            if elems.len() != 1u64 {
+                return .Err(mgmt_bad_params("Expected exactly one element in the params array"))
+            }
+            .Ok(elems[0].clone())
+        },
+        .Object => {
+            let f_opt = match mgmt_obj_field(json, name) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(mgmt_bad_params(e)),
+            }
+            match f_opt {
+                .Some(v) => .Ok(v),
+                .None => .Err(mgmt_bad_params("Params passed by-name, but expected param [$name] does not exist")),
+            }
+        },
+    }
+}
+
+priv fn mgmt_param_bool(
+    kind: xb_mgmt.RpcParamsKind,
+    json: str,
+    name: str,
+) -> Result<bool, MgmtFailure> {
+    let raw = mgmt_param_raw(kind, json, name)?
+    match mgmt_parse_bool_raw(raw) {
+        .Some(v) => .Ok(v),
+        .None => .Err(mgmt_bad_params("Expected boolean for param [$name]")),
+    }
+}
+
+priv fn mgmt_param_i32(
+    kind: xb_mgmt.RpcParamsKind,
+    json: str,
+    name: str,
+) -> Result<i32, MgmtFailure> {
+    let raw = mgmt_param_raw(kind, json, name)?
+    match mgmt_parse_i64_raw(raw) {
+        .Some(n) => {
+            if n < i32.MIN.to_i64() || n > i32.MAX.to_i64() {
+                return .Err(mgmt_bad_params("Integer param [$name] out of range"))
+            }
+            .Ok(n.to_i32())
+        },
+        .None => .Err(mgmt_bad_params("Expected integer for param [$name]")),
+    }
+}
+
+priv fn mgmt_param_str(
+    kind: xb_mgmt.RpcParamsKind,
+    json: str,
+    name: str,
+) -> Result<str, MgmtFailure> {
+    let raw = mgmt_param_raw(kind, json, name)?
+    match mgmt_parse_str_raw(raw) {
+        .Some(v) => .Ok(v),
+        .None => .Err(mgmt_bad_params("Expected string for param [$name]")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Player identity / DTO helpers
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+priv struct MgmtPlayer {
+    pub id: str,
+    pub name: str,
+}
+
+@derive(Eq, Show)
+priv struct MgmtMessage {
+    pub literal: Option<str>,
+    pub translatable: Option<str>,
+    pub params: Vec<str>,
+}
+
+@derive(Eq, Show)
+priv struct MgmtOp {
+    pub player: MgmtPlayer,
+    pub level: u8,
+    pub bypasses_limit: bool,
+}
+
+@derive(Eq, Show)
+priv struct MgmtBanDto {
+    pub player: MgmtPlayer,
+    pub reason: Option<str>,
+    pub source: Option<str>,
+    pub expires: Option<str>,
+}
+
+@derive(Eq, Show)
+priv struct MgmtIpBanDto {
+    pub ip: str,
+    pub reason: Option<str>,
+    pub source: Option<str>,
+    pub expires: Option<str>,
+}
+
+@derive(Eq, Show)
+priv struct MgmtIncomingIpBanDto {
+    pub player: Option<MgmtPlayer>,
+    pub ip: Option<str>,
+    pub reason: Option<str>,
+    pub source: Option<str>,
+    pub expires: Option<str>,
+}
+
+@derive(Eq, Show)
+priv struct MgmtKickDto {
+    pub player: MgmtPlayer,
+    pub message: Option<MgmtMessage>,
+}
+
+priv fn mgmt_hex_value(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 { (b - 48u8).to_i32() }
+    else if b >= 97u8 && b <= 102u8 { (b - 97u8 + 10u8).to_i32() }
+    else if b >= 65u8 && b <= 70u8 { (b - 65u8 + 10u8).to_i32() }
+    else { -1i32 }
+}
+
+priv fn mgmt_normalize_uuid(raw: str) -> Option<str> {
+    let norm = ac_uuid_norm(raw)
+    if norm.len() != 32u64 { return .None }
+    for i in 0..32u64 {
+        if mgmt_hex_value(norm.byte(i)) < 0 { return .None }
+    }
+    let out = std.bytes.Bytes.with_capacity(36u64)
+    for i in 0..32u64 {
+        if i == 8u64 || i == 12u64 || i == 16u64 || i == 20u64 {
+            out.push_byte(45u8)
+        }
+        out.push_byte(norm.byte(i))
+    }
+    .Some(out.into_str_lossy())
+}
+
+priv fn mgmt_find_session_by_uuid(srv: ServerState, uuid_dashed: str) -> u64 {
+    let key = ac_uuid_norm(uuid_dashed)
+    if key.is_empty() { return 0u64 }
+    let keys = srv.sessions.keys_view()
+    for i in 0..keys.len() {
+        if srv.sessions.get_view(keys[i]) is .Some(s) {
+            if ac_uuid_norm(s.uuid.to_dashed_str()) == key {
+                return keys[i]
+            }
+        }
+    }
+    0u64
+}
+
+priv fn mgmt_find_session_by_name(srv: ServerState, name: str) -> u64 {
+    if name.is_empty() { return 0u64 }
+    let keys = srv.sessions.keys_view()
+    for i in 0..keys.len() {
+        if srv.sessions.get_view(keys[i]) is .Some(s) {
+            if ac_eq_ignore_case(s.name, name) {
+                return keys[i]
+            }
+        }
+    }
+    0u64
+}
+
+priv fn mgmt_find_stored_name_by_uuid(srv: ServerState, uuid_dashed: str) -> str {
+    let key = ac_uuid_norm(uuid_dashed)
+    if key.is_empty() { return "" }
+    for i in 0..srv.access.whitelist.len() {
+        let e = srv.access.whitelist[i]
+        if ac_uuid_norm(e.uuid) == key && !e.name.is_empty() { return e.name.clone() }
+    }
+    for i in 0..srv.access.ops.len() {
+        let e = srv.access.ops[i]
+        if ac_uuid_norm(e.uuid) == key && !e.name.is_empty() { return e.name.clone() }
+    }
+    for i in 0..srv.access.banned_players.len() {
+        let e = srv.access.banned_players[i]
+        if ac_uuid_norm(e.uuid) == key && !e.name.is_empty() { return e.name.clone() }
+    }
+    ""
+}
+
+priv fn mgmt_parse_player_dto(srv: ServerState, raw: str) -> Result<MgmtPlayer, str> {
+    match mgmt_cursor_kind(raw) {
+        .Some(.Object) => (),
+        .Some(_) => return .Err("player must be a JSON object"),
+        .None => return .Err("malformed player JSON"),
+    }
+    let id_opt = mgmt_opt_str_field(raw, "id")?
+    let name_opt = mgmt_opt_str_field(raw, "name")?
+    if id_opt.is_none() && name_opt.is_none() {
+        return .Err("player requires id or name")
+    }
+    let id = "".clone()
+    let name = "".clone()
+    match id_opt {
+        .Some(raw_id) => {
+            match mgmt_normalize_uuid(raw_id) {
+                .Some(u) => id = u,
+                .None => return .Err("invalid player id UUID"),
+            }
+            match name_opt {
+                .Some(n) => name = n,
+                .None => {
+                    let conn = mgmt_find_session_by_uuid(srv, id)
+                    if conn != 0u64 {
+                        if srv.sessions.get_view(conn) is .Some(s) {
+                            name = s.name.clone()
+                        }
+                    } else {
+                        name = mgmt_find_stored_name_by_uuid(srv, id)
+                    }
+                },
+            }
+        },
+        .None => {
+            let .Some(n) = name_opt else { return .Err("player requires id or name") }
+            name = n
+            let conn = mgmt_find_session_by_name(srv, name)
+            if conn != 0u64 {
+                if srv.sessions.get_view(conn) is .Some(s) {
+                    id = s.uuid.to_dashed_str()
+                }
+            }
+            if id.is_empty() {
+                id = xb_proto.Uuid.offline_player(name).to_dashed_str()
+            }
+        },
+    }
+    .Ok(MgmtPlayer { id: id, name: name })
+}
+
+priv fn mgmt_entry_player(srv: ServerState, uuid: str, name: str) -> MgmtPlayer {
+    let id = "".clone()
+    let nm = name.clone()
+    if !uuid.trim().is_empty() {
+        id = mgmt_normalize_uuid(uuid) ?? uuid.trim().clone()
+        if nm.is_empty() {
+            let conn = mgmt_find_session_by_uuid(srv, id)
+            if conn != 0u64 {
+                if srv.sessions.get_view(conn) is .Some(s) {
+                    nm = s.name.clone()
+                }
+            } else {
+                nm = mgmt_find_stored_name_by_uuid(srv, id)
+            }
+        }
+    } else if !nm.is_empty() {
+        let conn = mgmt_find_session_by_name(srv, nm)
+        if conn != 0u64 {
+            if srv.sessions.get_view(conn) is .Some(s) {
+                id = s.uuid.to_dashed_str()
+            }
+        }
+        if id.is_empty() {
+            id = xb_proto.Uuid.offline_player(nm).to_dashed_str()
+        }
+    } else {
+        id = xb_proto.Uuid.nil().to_dashed_str()
+    }
+    MgmtPlayer { id: id, name: nm }
+}
+
+priv fn mgmt_player_json(p: MgmtPlayer) -> str {
+    let fields: Vec<(str, str)> = []
+    fields.push(("id".clone(), mgmt_json_str(p.id)))
+    fields.push(("name".clone(), mgmt_json_str(p.name)))
+    mgmt_json_obj(fields)
+}
+
+priv fn mgmt_player_identity_match(a: MgmtPlayer, b: MgmtPlayer) -> bool {
+    let ai = ac_uuid_norm(a.id)
+    let bi = ac_uuid_norm(b.id)
+    if !ai.is_empty() && !bi.is_empty() {
+        return ai == bi
+    }
+    !a.name.is_empty() && !b.name.is_empty() && ac_eq_ignore_case(a.name, b.name)
+}
+
+priv fn mgmt_profile_identity_match(stored_uuid: str, stored_name: str, want: MgmtPlayer) -> bool {
+    let sk = ac_uuid_norm(stored_uuid)
+    let wk = ac_uuid_norm(want.id)
+    if !sk.is_empty() && !wk.is_empty() {
+        return sk == wk
+    }
+    !stored_name.is_empty() && !want.name.is_empty() && ac_eq_ignore_case(stored_name, want.name)
+}
+
+priv fn mgmt_online_conns(srv: ServerState) -> Vec<u64> {
+    let keys = srv.sessions.keys_view()
+    let out: Vec<u64> = []
+    for i in 0..keys.len() {
+        let raw = keys[i]
+        if srv.sessions.get_view(raw) is .Some(s) {
+            let is_play = match s.phase {
+                .Play => true,
+                _ => false,
+            }
+            if srv.play_conns.contains(raw) || (is_play && s.entity_id != 0) {
+                out.push(raw)
+            }
+        }
+    }
+    out
+}
+
+priv fn mgmt_players_json(srv: ServerState) -> str {
+    let conns = mgmt_online_conns(srv)
+    let items: Vec<str> = []
+    for i in 0..conns.len() {
+        if srv.sessions.get_view(conns[i]) is .Some(s) {
+            items.push(mgmt_player_json(MgmtPlayer {
+                id: s.uuid.to_dashed_str(),
+                name: s.name.clone(),
+            }))
+        }
+    }
+    mgmt_json_array(items)
+}
+
+pub fn mgmt_status_json(srv: ServerState) -> str {
+    let players = mgmt_players_json(srv)
+    let version = mgmt_json_obj([
+        ("name".clone(), mgmt_json_str(VERSION_NAME)),
+        ("protocol".clone(), mgmt_json_i64(xb_proto.PROTOCOL_VERSION.to_i64())),
+    ])
+    mgmt_json_obj([
+        ("started".clone(), "true".clone()),
+        ("players".clone(), players),
+        ("version".clone(), version),
+    ])
+}
+
+priv fn mgmt_find_online_by_player(srv: ServerState, p: MgmtPlayer) -> u64 {
+    let pk = ac_uuid_norm(p.id)
+    let conns = mgmt_online_conns(srv)
+    for i in 0..conns.len() {
+        if srv.sessions.get_view(conns[i]) is .Some(s) {
+            if !pk.is_empty() && ac_uuid_norm(s.uuid.to_dashed_str()) == pk {
+                return conns[i]
+            }
+            if !p.name.is_empty() && ac_eq_ignore_case(s.name, p.name) {
+                return conns[i]
+            }
+        }
+    }
+    0u64
+}
+
+// ---------------------------------------------------------------------------
+// Message / list parsing
+// ---------------------------------------------------------------------------
+
+priv fn mgmt_parse_message_dto(raw: str) -> Result<MgmtMessage, str> {
+    match mgmt_cursor_kind(raw) {
+        .Some(.Object) => (),
+        .Some(_) => return .Err("message must be a JSON object"),
+        .None => return .Err("malformed message JSON"),
+    }
+    let literal = mgmt_opt_str_field(raw, "literal")?
+    let translatable = mgmt_opt_str_field(raw, "translatable")?
+    let params: Vec<str> = []
+    let p_opt = mgmt_obj_field(raw, "translatableParams")?
+    if p_opt is .Some(praw) && !mgmt_is_null_raw(praw) {
+        let elems = mgmt_array_elems(praw)?
+        for i in 0..elems.len() {
+            match mgmt_parse_str_raw(elems[i]) {
+                .Some(x) => params.push(x),
+                .None => return .Err("translatableParams must contain strings"),
+            }
+        }
+    }
+    .Ok(MgmtMessage { literal: literal, translatable: translatable, params: move params })
+}
+
+priv fn mgmt_parse_player_list(srv: ServerState, raw: str) -> Result<Vec<MgmtPlayer>, str> {
+    let elems = mgmt_array_elems(raw)?
+    let out: Vec<MgmtPlayer> = []
+    for i in 0..elems.len() {
+        let p = mgmt_parse_player_dto(srv, elems[i])?
+        out.push(move p)
+    }
+    .Ok(move out)
+}
+
+priv fn mgmt_parse_ban_list(srv: ServerState, raw: str) -> Result<Vec<MgmtBanDto>, str> {
+    let elems = mgmt_array_elems(raw)?
+    let out: Vec<MgmtBanDto> = []
+    for i in 0..elems.len() {
+        let el = elems[i]
+        match mgmt_cursor_kind(el) {
+            .Some(.Object) => (),
+            _ => return .Err("ban entries must be JSON objects"),
+        }
+        let p_raw = mgmt_req_field(el, "player")?
+        let player = mgmt_parse_player_dto(srv, p_raw)?
+        out.push(MgmtBanDto {
+            player: player,
+            reason: mgmt_opt_str_field(el, "reason")?,
+            source: mgmt_opt_str_field(el, "source")?,
+            expires: mgmt_opt_str_field(el, "expires")?,
+        })
+    }
+    .Ok(move out)
+}
+
+priv fn mgmt_parse_ip_ban_set_list(raw: str) -> Result<Vec<MgmtIpBanDto>, str> {
+    let elems = mgmt_array_elems(raw)?
+    let out: Vec<MgmtIpBanDto> = []
+    for i in 0..elems.len() {
+        let el = elems[i]
+        match mgmt_cursor_kind(el) {
+            .Some(.Object) => (),
+            _ => return .Err("ip ban entries must be JSON objects"),
+        }
+        out.push(MgmtIpBanDto {
+            ip: mgmt_req_str_field(el, "ip")?,
+            reason: mgmt_opt_str_field(el, "reason")?,
+            source: mgmt_opt_str_field(el, "source")?,
+            expires: mgmt_opt_str_field(el, "expires")?,
+        })
+    }
+    .Ok(move out)
+}
+
+priv fn mgmt_parse_incoming_ip_ban_list(srv: ServerState, raw: str) -> Result<Vec<MgmtIncomingIpBanDto>, str> {
+    let elems = mgmt_array_elems(raw)?
+    let out: Vec<MgmtIncomingIpBanDto> = []
+    for i in 0..elems.len() {
+        let el = elems[i]
+        match mgmt_cursor_kind(el) {
+            .Some(.Object) => (),
+            _ => return .Err("ip ban entries must be JSON objects"),
+        }
+        let player: Option<MgmtPlayer> = .None
+        let p_field = mgmt_obj_field(el, "player")?
+        if p_field is .Some(praw) && !mgmt_is_null_raw(praw) {
+            let p = mgmt_parse_player_dto(srv, praw)?
+            player = .Some(move p)
+        }
+        out.push(MgmtIncomingIpBanDto {
+            player: move player,
+            ip: mgmt_opt_str_field(el, "ip")?,
+            reason: mgmt_opt_str_field(el, "reason")?,
+            source: mgmt_opt_str_field(el, "source")?,
+            expires: mgmt_opt_str_field(el, "expires")?,
+        })
+    }
+    .Ok(move out)
+}
+
+priv fn mgmt_parse_op_list(srv: ServerState, raw: str, def_level: i32) -> Result<Vec<MgmtOp>, str> {
+    let elems = mgmt_array_elems(raw)?
+    let out: Vec<MgmtOp> = []
+    for i in 0..elems.len() {
+        let el = elems[i]
+        match mgmt_cursor_kind(el) {
+            .Some(.Object) => (),
+            _ => return .Err("operator entries must be JSON objects"),
+        }
+        let p_raw = mgmt_req_field(el, "player")?
+        let player = mgmt_parse_player_dto(srv, p_raw)?
+        let lvl_opt = mgmt_opt_i64_field(el, "permissionLevel")?
+        let lvl: i32 = match lvl_opt {
+            .Some(n) => {
+                if n < 0i64 || n > 4i64 { return .Err("permissionLevel must be in 0..=4") }
+                n.to_i32()
+            },
+            .None => def_level,
+        }
+        let bypass = mgmt_opt_bool_field(el, "bypassesPlayerLimit")? ?? false
+        out.push(MgmtOp {
+            player: player,
+            level: lvl.to_u8(),
+            bypasses_limit: bypass,
+        })
+    }
+    .Ok(move out)
+}
+
+priv fn mgmt_parse_kick_list(srv: ServerState, raw: str) -> Result<Vec<MgmtKickDto>, str> {
+    let elems = mgmt_array_elems(raw)?
+    let out: Vec<MgmtKickDto> = []
+    for i in 0..elems.len() {
+        let el = elems[i]
+        match mgmt_cursor_kind(el) {
+            .Some(.Object) => (),
+            _ => return .Err("kick entries must be JSON objects"),
+        }
+        let p_raw = mgmt_req_field(el, "player")?
+        let player = mgmt_parse_player_dto(srv, p_raw)?
+        let msg: Option<MgmtMessage> = .None
+        let m_opt = mgmt_obj_field(el, "message")?
+        if m_opt is .Some(mraw) && !mgmt_is_null_raw(mraw) {
+            let m = mgmt_parse_message_dto(mraw)?
+            msg = .Some(move m)
+        }
+        out.push(MgmtKickDto { player: player, message: move msg })
+    }
+    .Ok(move out)
+}
+
+priv fn mgmt_param_player_list(
+    srv: ServerState,
+    kind: xb_mgmt.RpcParamsKind,
+    json: str,
+    name: str,
+) -> Result<Vec<MgmtPlayer>, MgmtFailure> {
+    let raw = mgmt_param_raw(kind, json, name)?
+    match mgmt_parse_player_list(srv, raw) {
+        .Ok(v) => .Ok(move v),
+        .Err(e) => .Err(mgmt_bad_params("Param [$name]: $e")),
+    }
+}
+
+priv fn mgmt_param_ban_list(
+    srv: ServerState,
+    kind: xb_mgmt.RpcParamsKind,
+    json: str,
+    name: str,
+) -> Result<Vec<MgmtBanDto>, MgmtFailure> {
+    let raw = mgmt_param_raw(kind, json, name)?
+    match mgmt_parse_ban_list(srv, raw) {
+        .Ok(v) => .Ok(move v),
+        .Err(e) => .Err(mgmt_bad_params("Param [$name]: $e")),
+    }
+}
+
+priv fn mgmt_param_ip_ban_set_list(
+    kind: xb_mgmt.RpcParamsKind,
+    json: str,
+    name: str,
+) -> Result<Vec<MgmtIpBanDto>, MgmtFailure> {
+    let raw = mgmt_param_raw(kind, json, name)?
+    match mgmt_parse_ip_ban_set_list(raw) {
+        .Ok(v) => .Ok(move v),
+        .Err(e) => .Err(mgmt_bad_params("Param [$name]: $e")),
+    }
+}
+
+priv fn mgmt_param_incoming_ip_ban_list(
+    srv: ServerState,
+    kind: xb_mgmt.RpcParamsKind,
+    json: str,
+    name: str,
+) -> Result<Vec<MgmtIncomingIpBanDto>, MgmtFailure> {
+    let raw = mgmt_param_raw(kind, json, name)?
+    match mgmt_parse_incoming_ip_ban_list(srv, raw) {
+        .Ok(v) => .Ok(move v),
+        .Err(e) => .Err(mgmt_bad_params("Param [$name]: $e")),
+    }
+}
+
+priv fn mgmt_param_op_list(
+    srv: ServerState,
+    kind: xb_mgmt.RpcParamsKind,
+    json: str,
+    name: str,
+    def_level: i32,
+) -> Result<Vec<MgmtOp>, MgmtFailure> {
+    let raw = mgmt_param_raw(kind, json, name)?
+    match mgmt_parse_op_list(srv, raw, def_level) {
+        .Ok(v) => .Ok(move v),
+        .Err(e) => .Err(mgmt_bad_params("Param [$name]: $e")),
+    }
+}
+
+priv fn mgmt_param_kick_list(
+    srv: ServerState,
+    kind: xb_mgmt.RpcParamsKind,
+    json: str,
+    name: str,
+) -> Result<Vec<MgmtKickDto>, MgmtFailure> {
+    let raw = mgmt_param_raw(kind, json, name)?
+    match mgmt_parse_kick_list(srv, raw) {
+        .Ok(v) => .Ok(move v),
+        .Err(e) => .Err(mgmt_bad_params("Param [$name]: $e")),
+    }
+}
+
+priv fn mgmt_message_text(srv: ServerState, m: MgmtMessage) -> str {
+    match m.literal {
+        .Some(x) => x.clone(),
+        .None => match m.translatable {
+            .Some(key) => {
+                if key == "multiplayer.disconnect.kicked" {
+                    "Kicked by an operator.".clone()
+                } else if key == "multiplayer.disconnect.banned" {
+                    "You are banned from this server.".clone()
+                } else if key == "multiplayer.disconnect.ip_banned" {
+                    "Your IP address is banned from this server.".clone()
+                } else if key == "multiplayer.disconnect.not_whitelisted" {
+                    "You are not white-listed on this server!".clone()
+                } else if m.params.is_empty() {
+                    extra_tr_or(srv, key, [], key.clone())
+                } else {
+                    let b = std.text.Builder.with_capacity(64u64)
+                    b.push_str(key)
+                    for i in 0..m.params.len() {
+                        b.push_str(" ")
+                        b.push_str(m.params[i])
+                    }
+                    b.finish()
+                }
+            },
+            .None => "".clone(),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Outgoing JSON builders
+// ---------------------------------------------------------------------------
+
+priv fn mgmt_expires_iso(expires: str) -> Option<str> {
+    let s = expires.trim()
+    if s.is_empty() || s == AC_FOREVER {
+        return .None
+    }
+    if s.len() >= 19u64 && s.byte(4u64) == 45u8 && s.byte(7u64) == 45u8
+        && s.byte(10u64) == 32u8 && s.byte(13u64) == 58u8 && s.byte(16u64) == 58u8 {
+        let b = std.bytes.Bytes.with_capacity(40u64)
+        for i in 0..10u64 { b.push_byte(s.byte(i)) }
+        b.push_byte(84u8)
+        for i in 11u64..19u64 { b.push_byte(s.byte(i)) }
+        let rest = s[19u64..s.len()].trim()
+        if rest.is_empty() || rest == "+0000" || rest == "+00:00" || rest == "Z" || rest == "z" {
+            b.push_byte(90u8)
+        } else if rest.len() == 5u64 && (rest.byte(0u64) == 43u8 || rest.byte(0u64) == 45u8) {
+            b.push_byte(rest.byte(0u64))
+            b.push_str(rest[1u64..3u64].clone())
+            b.push_byte(58u8)
+            b.push_str(rest[3u64..5u64].clone())
+        } else {
+            b.push_byte(90u8)
+        }
+        return .Some(b.into_str_lossy())
+    }
+    .Some(s.clone())
+}
+
+priv fn mgmt_user_ban_json_fields(p: MgmtPlayer, reason: str, source: str, expires: Option<str>) -> str {
+    let fields: Vec<(str, str)> = []
+    fields.push(("player".clone(), mgmt_player_json(p)))
+    if !reason.is_empty() {
+        fields.push(("reason".clone(), mgmt_json_str(reason)))
+    }
+    if !source.is_empty() {
+        fields.push(("source".clone(), mgmt_json_str(source)))
+    }
+    if expires is .Some(exp) {
+        if mgmt_expires_iso(exp) is .Some(iso) {
+            fields.push(("expires".clone(), mgmt_json_str(iso)))
+        }
+    }
+    mgmt_json_obj(fields)
+}
+
+priv fn mgmt_user_ban_json_entry(srv: ServerState, e: AcBanEntry) -> str {
+    let p = mgmt_entry_player(srv, e.uuid.clone(), e.name.clone())
+    mgmt_user_ban_json_fields(p, e.reason.clone(), e.source.clone(), .Some(e.expires.clone()))
+}
+
+priv fn mgmt_ip_ban_json_fields(ip: str, reason: str, source: str, expires: Option<str>) -> str {
+    let fields: Vec<(str, str)> = []
+    fields.push(("ip".clone(), mgmt_json_str(ip)))
+    if !reason.is_empty() {
+        fields.push(("reason".clone(), mgmt_json_str(reason)))
+    }
+    if !source.is_empty() {
+        fields.push(("source".clone(), mgmt_json_str(source)))
+    }
+    if expires is .Some(exp) {
+        if mgmt_expires_iso(exp) is .Some(iso) {
+            fields.push(("expires".clone(), mgmt_json_str(iso)))
+        }
+    }
+    mgmt_json_obj(fields)
+}
+
+priv fn mgmt_ip_ban_json_entry(e: AcBanEntry) -> str {
+    mgmt_ip_ban_json_fields(e.ip.clone(), e.reason.clone(), e.source.clone(), .Some(e.expires.clone()))
+}
+
+priv fn mgmt_op_json(op: MgmtOp) -> str {
+    let fields: Vec<(str, str)> = []
+    fields.push(("player".clone(), mgmt_player_json(op.player)))
+    fields.push(("permissionLevel".clone(), mgmt_json_i64(op.level.to_i64())))
+    fields.push(("bypassesPlayerLimit".clone(), mgmt_json_bool(op.bypasses_limit)))
+    mgmt_json_obj(fields)
+}
+
+priv fn mgmt_op_from_entry(srv: ServerState, e: AcOpEntry) -> MgmtOp {
+    MgmtOp {
+        player: mgmt_entry_player(srv, e.uuid.clone(), e.name.clone()),
+        level: e.level,
+        bypasses_limit: e.bypasses_player_limit,
+    }
+}
+
+priv fn mgmt_typed_rule_json(name: str, is_int: bool, value_json: str) -> str {
+    let key = if name.contains(":") { name.clone() } else { "minecraft:$name" }
+    let ty = if is_int { "integer" } else { "boolean" }
+    mgmt_json_obj([
+        ("key".clone(), mgmt_json_str(key)),
+        ("value".clone(), value_json.clone()),
+        ("type".clone(), mgmt_json_str(ty)),
+    ])
+}
+
+// ---------------------------------------------------------------------------
+// Access-list services
+// ---------------------------------------------------------------------------
+
+priv fn mgmt_allowlist_json(srv: ServerState) -> str {
+    let items: Vec<str> = []
+    for i in 0..srv.access.whitelist.len() {
+        let e = srv.access.whitelist[i]
+        items.push(mgmt_player_json(mgmt_entry_player(srv, e.uuid.clone(), e.name.clone())))
+    }
+    mgmt_json_array(items)
+}
+
+priv fn mgmt_bans_json(srv: ServerState) -> str {
+    let items: Vec<str> = []
+    for i in 0..srv.access.banned_players.len() {
+        let e = srv.access.banned_players[i]
+        items.push(mgmt_user_ban_json_entry(srv, e))
+    }
+    mgmt_json_array(items)
+}
+
+priv fn mgmt_ip_bans_json(srv: ServerState) -> str {
+    let items: Vec<str> = []
+    for i in 0..srv.access.banned_ips.len() {
+        let e = srv.access.banned_ips[i]
+        items.push(mgmt_ip_ban_json_entry(e))
+    }
+    mgmt_json_array(items)
+}
+
+priv fn mgmt_ops_json(srv: ServerState) -> str {
+    let items: Vec<str> = []
+    for i in 0..srv.access.ops.len() {
+        let e = srv.access.ops[i]
+        items.push(mgmt_op_json(mgmt_op_from_entry(srv, e)))
+    }
+    mgmt_json_array(items)
+}
+
+priv fn mgmt_op_allowlist(
+    mut srv: ServerState,
+    method: str,
+    kind: xb_mgmt.RpcParamsKind,
+    json: str,
+) -> Result<str, MgmtFailure> needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    match method {
+        "allowlist" => {
+            mgmt_require_no_params(kind, json)?
+            access_ensure_loaded(mut srv)
+            .Ok(mgmt_allowlist_json(srv))
+        },
+        "allowlist/add" => {
+            let players = mgmt_param_player_list(srv, kind, json, "add")?
+            access_ensure_loaded(mut srv)
+            for i in 0..players.len() {
+                let p = players[i]
+                if access_whitelist_add(mut srv, p.id.clone(), p.name.clone()) {
+                    mgmt_queue_notify_1(mut srv, "allowlist/added", mgmt_player_json(p))
+                }
+            }
+            .Ok(mgmt_allowlist_json(srv))
+        },
+        "allowlist/remove" => {
+            let players = mgmt_param_player_list(srv, kind, json, "remove")?
+            access_ensure_loaded(mut srv)
+            for i in 0..players.len() {
+                let p = players[i]
+                if access_whitelist_remove(mut srv, p.id.clone(), p.name.clone()) {
+                    mgmt_queue_notify_1(mut srv, "allowlist/removed", mgmt_player_json(p))
+                }
+            }
+            let _ = access_kick_unlisted(mut srv)
+            .Ok(mgmt_allowlist_json(srv))
+        },
+        "allowlist/clear" => {
+            mgmt_require_no_params(kind, json)?
+            access_ensure_loaded(mut srv)
+            if srv.access.whitelist_protected {
+                return .Err(.Internal { data: "allowlist file is protected".clone() })
+            }
+            let old: Vec<MgmtPlayer> = []
+            for i in 0..srv.access.whitelist.len() {
+                let e = srv.access.whitelist[i]
+                old.push(mgmt_entry_player(srv, e.uuid.clone(), e.name.clone()))
+            }
+            for i in 0..old.len() {
+                mgmt_queue_notify_1(mut srv, "allowlist/removed", mgmt_player_json(old[i]))
+            }
+            srv.access.whitelist.clear()
+            access_save_whitelist(mut srv)
+            let _ = access_kick_unlisted(mut srv)
+            .Ok(mgmt_allowlist_json(srv))
+        },
+        "allowlist/set" => {
+            let desired = mgmt_param_player_list(srv, kind, json, "players")?
+            access_ensure_loaded(mut srv)
+            let old: Vec<MgmtPlayer> = []
+            for i in 0..srv.access.whitelist.len() {
+                let e = srv.access.whitelist[i]
+                old.push(mgmt_entry_player(srv, e.uuid.clone(), e.name.clone()))
+            }
+            for i in 0..old.len() {
+                let p = old[i]
+                let still = false
+                for j in 0..desired.len() {
+                    if mgmt_player_identity_match(p, desired[j]) { still = true }
+                }
+                if !still {
+                    if access_whitelist_remove(mut srv, p.id.clone(), p.name.clone()) {
+                        mgmt_queue_notify_1(mut srv, "allowlist/removed", mgmt_player_json(p))
+                    }
+                }
+            }
+            for i in 0..desired.len() {
+                let p = desired[i]
+                let had = false
+                for j in 0..old.len() {
+                    if mgmt_player_identity_match(p, old[j]) { had = true }
+                }
+                if !had {
+                    if access_whitelist_add(mut srv, p.id.clone(), p.name.clone()) {
+                        mgmt_queue_notify_1(mut srv, "allowlist/added", mgmt_player_json(p))
+                    }
+                }
+            }
+            let _ = access_kick_unlisted(mut srv)
+            .Ok(mgmt_allowlist_json(srv))
+        },
+        _ => .Err(.Internal { data: "unhandled allowlist method".clone() }),
+    }
+}
+
+priv fn mgmt_remove_player_ban(mut srv: ServerState, p: MgmtPlayer) -> bool needs { std.sys.Fs } {
+    access_ensure_loaded(mut srv)
+    if srv.access.bans_protected {
+        return false
+    }
+    let kept: Vec<AcBanEntry> = []
+    let changed = false
+    for i in 0..srv.access.banned_players.len() {
+        let b = srv.access.banned_players[i]
+        if mgmt_profile_identity_match(b.uuid.clone(), b.name.clone(), p) {
+            changed = true
+        } else {
+            kept.push(b.clone())
+        }
+    }
+    if !changed { return false }
+    srv.access.banned_players = move kept
+    access_save_banned_players(mut srv)
+    true
+}
+
+priv fn mgmt_disconnect_player(mut srv: ServerState, p: MgmtPlayer, key: str) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let conn = mgmt_find_online_by_player(srv, p)
+    if conn == 0u64 { return }
+    play_disconnect_key(mut srv, xb_net.ConnId { raw: conn }, key)
+    remove_session(mut srv, conn)
+}
+
+priv fn mgmt_op_bans(
+    mut srv: ServerState,
+    method: str,
+    kind: xb_mgmt.RpcParamsKind,
+    json: str,
+) -> Result<str, MgmtFailure> needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    match method {
+        "bans" => {
+            mgmt_require_no_params(kind, json)?
+            access_ensure_loaded(mut srv)
+            .Ok(mgmt_bans_json(srv))
+        },
+        "bans/add" => {
+            let bans = mgmt_param_ban_list(srv, kind, json, "add")?
+            access_ensure_loaded(mut srv)
+            for i in 0..bans.len() {
+                let dto = bans[i]
+                let reason = dto.reason ?? "".clone()
+                let source = dto.source ?? MGMT_DEFAULT_BAN_SOURCE.clone()
+                if access_ban_player(mut srv, dto.player.id.clone(), dto.player.name.clone(), source.clone(), reason.clone()) {
+                    let note = mgmt_user_ban_json_fields(dto.player, reason, source, .None)
+                    mgmt_queue_notify_1(mut srv, "bans/added", note)
+                    mgmt_disconnect_player(mut srv, dto.player, "multiplayer.disconnect.banned")
+                }
+            }
+            .Ok(mgmt_bans_json(srv))
+        },
+        "bans/remove" => {
+            let players = mgmt_param_player_list(srv, kind, json, "remove")?
+            access_ensure_loaded(mut srv)
+            for i in 0..players.len() {
+                let p = players[i]
+                if mgmt_remove_player_ban(mut srv, p) {
+                    mgmt_queue_notify_1(mut srv, "bans/removed", mgmt_player_json(p))
+                }
+            }
+            .Ok(mgmt_bans_json(srv))
+        },
+        "bans/clear" => {
+            mgmt_require_no_params(kind, json)?
+            access_ensure_loaded(mut srv)
+            if srv.access.bans_protected {
+                return .Err(.Internal { data: "banned-players file is protected".clone() })
+            }
+            for i in 0..srv.access.banned_players.len() {
+                let e = srv.access.banned_players[i]
+                let p = mgmt_entry_player(srv, e.uuid.clone(), e.name.clone())
+                mgmt_queue_notify_1(mut srv, "bans/removed", mgmt_player_json(p))
+            }
+            srv.access.banned_players.clear()
+            access_save_banned_players(mut srv)
+            .Ok(mgmt_bans_json(srv))
+        },
+        "bans/set" => {
+            let desired = mgmt_param_ban_list(srv, kind, json, "bans")?
+            access_ensure_loaded(mut srv)
+            let old: Vec<MgmtPlayer> = []
+            for i in 0..srv.access.banned_players.len() {
+                let e = srv.access.banned_players[i]
+                old.push(mgmt_entry_player(srv, e.uuid.clone(), e.name.clone()))
+            }
+            for i in 0..old.len() {
+                let p = old[i]
+                let still = false
+                for j in 0..desired.len() {
+                    if mgmt_player_identity_match(p, desired[j].player) { still = true }
+                }
+                if !still {
+                    if mgmt_remove_player_ban(mut srv, p) {
+                        mgmt_queue_notify_1(mut srv, "bans/removed", mgmt_player_json(p))
+                    }
+                }
+            }
+            for i in 0..desired.len() {
+                let dto = desired[i]
+                let had = false
+                for j in 0..old.len() {
+                    if mgmt_player_identity_match(dto.player, old[j]) { had = true }
+                }
+                if !had {
+                    let reason = dto.reason ?? "".clone()
+                    let source = dto.source ?? MGMT_DEFAULT_BAN_SOURCE.clone()
+                    if access_ban_player(mut srv, dto.player.id.clone(), dto.player.name.clone(), source.clone(), reason.clone()) {
+                        let note = mgmt_user_ban_json_fields(dto.player, reason, source, dto.expires)
+                        mgmt_queue_notify_1(mut srv, "bans/added", note)
+                        mgmt_disconnect_player(mut srv, dto.player, "multiplayer.disconnect.banned")
+                    }
+                }
+            }
+            .Ok(mgmt_bans_json(srv))
+        },
+        _ => .Err(.Internal { data: "unhandled bans method".clone() }),
+    }
+}
+
+priv fn mgmt_is_valid_ip(raw: str) -> bool {
+    let s = raw.trim()
+    if s.is_empty() { return false }
+    let v4_ok: bool = try {
+        let _ = std.sys.Ipv4Addr.parse(s)?
+        true
+    } catch {
+        _ => false,
+    }
+    if v4_ok { return true }
+    if !s.contains(":") { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 58u8 || b == 46u8 { continue }
+        if mgmt_hex_value(b) < 0 { return false }
+    }
+    true
+}
+
+priv fn mgmt_disconnect_ip(mut srv: ServerState, ip: str, key: str) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let want = ac_ip_key(ip)
+    if want.is_empty() { return }
+    let conns = mgmt_online_conns(srv)
+    for i in 0..conns.len() {
+        let raw = conns[i]
+        if srv.sessions.get_view(raw) is .Some(s) {
+            if ac_ip_key(ac_peer_ip(s.peer.clone())) == want {
+                play_disconnect_key(mut srv, xb_net.ConnId { raw: raw }, key)
+                remove_session(mut srv, raw)
+            }
+        }
+    }
+}
+
+priv fn mgmt_op_ip_bans(
+    mut srv: ServerState,
+    method: str,
+    kind: xb_mgmt.RpcParamsKind,
+    json: str,
+) -> Result<str, MgmtFailure> needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    match method {
+        "ip_bans" => {
+            mgmt_require_no_params(kind, json)?
+            access_ensure_loaded(mut srv)
+            .Ok(mgmt_ip_bans_json(srv))
+        },
+        "ip_bans/add" => {
+            let entries = mgmt_param_incoming_ip_ban_list(srv, kind, json, "add")?
+            access_ensure_loaded(mut srv)
+            for i in 0..entries.len() {
+                let dto = entries[i]
+                let ip = "".clone()
+                match dto.ip {
+                    .Some(cand) => {
+                        if !mgmt_is_valid_ip(cand) { continue }
+                        ip = cand.clone()
+                    },
+                    .None => {
+                        let .Some(p) = dto.player else { continue }
+                        let conn = mgmt_find_online_by_player(srv, p)
+                        if conn == 0u64 { continue }
+                        if srv.sessions.get_view(conn) is .Some(s) {
+                            ip = ac_peer_ip(s.peer.clone())
+                        }
+                        if ip.is_empty() { continue }
+                    },
+                }
+                let reason = dto.reason ?? "".clone()
+                let source = dto.source ?? MGMT_DEFAULT_BAN_SOURCE.clone()
+                if access_ban_ip(mut srv, ip.clone(), source.clone(), reason.clone()) {
+                    let note = mgmt_ip_ban_json_fields(ip.clone(), reason, source, .None)
+                    mgmt_queue_notify_1(mut srv, "ip_bans/added", note)
+                    mgmt_disconnect_ip(mut srv, ip, "multiplayer.disconnect.ip_banned")
+                }
+            }
+            .Ok(mgmt_ip_bans_json(srv))
+        },
+        "ip_bans/remove" => {
+            let raw_arr = mgmt_param_raw(kind, json, "ip")?
+            let elems = match mgmt_array_elems(raw_arr) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(mgmt_bad_params("Param [ip]: $e")),
+            }
+            access_ensure_loaded(mut srv)
+            for i in 0..elems.len() {
+                let .Some(ip) = mgmt_parse_str_raw(elems[i]) else {
+                    return .Err(mgmt_bad_params("Param [ip] elements must be strings"))
+                }
+                if access_pardon_ip(mut srv, ip.clone()) {
+                    mgmt_queue_notify_1(mut srv, "ip_bans/removed", mgmt_json_str(ip))
+                }
+            }
+            .Ok(mgmt_ip_bans_json(srv))
+        },
+        "ip_bans/clear" => {
+            mgmt_require_no_params(kind, json)?
+            access_ensure_loaded(mut srv)
+            if srv.access.ip_bans_protected {
+                return .Err(.Internal { data: "banned-ips file is protected".clone() })
+            }
+            for i in 0..srv.access.banned_ips.len() {
+                let e = srv.access.banned_ips[i]
+                mgmt_queue_notify_1(mut srv, "ip_bans/removed", mgmt_json_str(e.ip.clone()))
+            }
+            srv.access.banned_ips.clear()
+            access_save_banned_ips(mut srv)
+            .Ok(mgmt_ip_bans_json(srv))
+        },
+        "ip_bans/set" => {
+            let desired = mgmt_param_ip_ban_set_list(kind, json, "banlist")?
+            access_ensure_loaded(mut srv)
+            let old_ips: Vec<str> = []
+            for i in 0..srv.access.banned_ips.len() {
+                old_ips.push(srv.access.banned_ips[i].ip.clone())
+            }
+            for i in 0..old_ips.len() {
+                let old_ip = old_ips[i]
+                let still = false
+                for j in 0..desired.len() {
+                    if mgmt_is_valid_ip(desired[j].ip.clone()) && ac_ip_key(desired[j].ip.clone()) == ac_ip_key(old_ip.clone()) {
+                        still = true
+                    }
+                }
+                if !still {
+                    if access_pardon_ip(mut srv, old_ip.clone()) {
+                        mgmt_queue_notify_1(mut srv, "ip_bans/removed", mgmt_json_str(old_ip))
+                    }
+                }
+            }
+            for i in 0..desired.len() {
+                let dto = desired[i]
+                if !mgmt_is_valid_ip(dto.ip) { continue }
+                let had = false
+                for j in 0..old_ips.len() {
+                    if ac_ip_key(old_ips[j].clone()) == ac_ip_key(dto.ip.clone()) { had = true }
+                }
+                if !had {
+                    let reason = dto.reason ?? "".clone()
+                    let source = dto.source ?? MGMT_DEFAULT_BAN_SOURCE.clone()
+                    if access_ban_ip(mut srv, dto.ip.clone(), source.clone(), reason.clone()) {
+                        let note = mgmt_ip_ban_json_fields(dto.ip.clone(), reason, source, .None)
+                        mgmt_queue_notify_1(mut srv, "ip_bans/added", note)
+                        mgmt_disconnect_ip(mut srv, dto.ip.clone(), "multiplayer.disconnect.ip_banned")
+                    }
+                }
+            }
+            .Ok(mgmt_ip_bans_json(srv))
+        },
+        _ => .Err(.Internal { data: "unhandled ip_bans method".clone() }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Operators
+// ---------------------------------------------------------------------------
+
+priv fn mgmt_op_eq(a: MgmtOp, b: MgmtOp) -> bool {
+    mgmt_player_identity_match(a.player, b.player)
+        && a.level == b.level
+        && a.bypasses_limit == b.bypasses_limit
+}
+
+priv fn mgmt_rebuild_ops(mut srv: ServerState, desired: Vec<MgmtOp>) needs { std.sys.Fs } {
+    let next: Vec<AcOpEntry> = []
+    for i in 0..desired.len() {
+        let op = desired[i]
+        next.push(AcOpEntry {
+            raw: "",
+            uuid: ac_lower(op.player.id.trim()),
+            name: op.player.name.clone(),
+            level: op.level,
+            bypasses_player_limit: op.bypasses_limit,
+        })
+    }
+    srv.access.ops = move next
+    access_save_ops(mut srv)
+    ac_sync_ops_mirror(mut srv)
+}
+
+priv fn mgmt_sync_online_ops(mut srv: ServerState) needs { xb_net.NetTransport } {
+    let conns = mgmt_online_conns(srv)
+    for i in 0..conns.len() {
+        let raw = conns[i]
+        let lvl = if srv.sessions.get_view(raw) is .Some(s) {
+            ac_op_level_for(srv, ac_uuid_norm(s.uuid.to_dashed_str()), s.name.clone())
+        } else { 0u8 }
+        if srv.sessions.remove(raw) is .Some(s0) {
+            let s = s0
+            s.op_level = lvl
+            srv.sessions.insert(raw, move s)
+        }
+        if srv.sessions.get_view(raw) is .Some(_) {
+            refresh_permission_level(mut srv, xb_net.ConnId { raw: raw }, lvl)
+        }
+    }
+}
+
+priv fn mgmt_op_operators(
+    mut srv: ServerState,
+    method: str,
+    kind: xb_mgmt.RpcParamsKind,
+    json: str,
+) -> Result<str, MgmtFailure> needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let def_level = srv.config.op_permission_level.to_i32()
+    match method {
+        "operators" => {
+            mgmt_require_no_params(kind, json)?
+            access_ensure_loaded(mut srv)
+            .Ok(mgmt_ops_json(srv))
+        },
+        "operators/set" => {
+            let raw_desired = mgmt_param_op_list(srv, kind, json, "operators", def_level)?
+            access_ensure_loaded(mut srv)
+            if srv.access.ops_protected {
+                return .Err(.Internal { data: "ops file is protected".clone() })
+            }
+            let desired: Vec<MgmtOp> = []
+            for i in 0..raw_desired.len() {
+                let dup = false
+                for k in 0..desired.len() {
+                    if mgmt_player_identity_match(desired[k].player, raw_desired[i].player) {
+                        desired[k] = raw_desired[i].clone()
+                        dup = true
+                        break
+                    }
+                }
+                if !dup { desired.push(raw_desired[i].clone()) }
+            }
+            let old: Vec<MgmtOp> = []
+            for i in 0..srv.access.ops.len() {
+                old.push(mgmt_op_from_entry(srv, srv.access.ops[i]))
+            }
+            for i in 0..old.len() {
+                let still = false
+                for j in 0..desired.len() {
+                    if mgmt_op_eq(old[i], desired[j]) { still = true }
+                }
+                if !still {
+                    mgmt_queue_notify_1(mut srv, "operators/removed", mgmt_op_json(old[i]))
+                }
+            }
+            for i in 0..desired.len() {
+                let had = false
+                for j in 0..old.len() {
+                    if mgmt_op_eq(desired[i], old[j]) { had = true }
+                }
+                if !had {
+                    mgmt_queue_notify_1(mut srv, "operators/added", mgmt_op_json(desired[i]))
+                }
+            }
+            mgmt_rebuild_ops(mut srv, desired)
+            mgmt_sync_online_ops(mut srv)
+            let _ = access_kick_unlisted(mut srv)
+            .Ok(mgmt_ops_json(srv))
+        },
+        "operators/add" => {
+            let desired = mgmt_param_op_list(srv, kind, json, "add", def_level)?
+            access_ensure_loaded(mut srv)
+            if srv.access.ops_protected {
+                return .Err(.Internal { data: "ops file is protected".clone() })
+            }
+            let old: Vec<MgmtOp> = []
+            for i in 0..srv.access.ops.len() {
+                old.push(mgmt_op_from_entry(srv, srv.access.ops[i]))
+            }
+            let merged: Vec<MgmtOp> = []
+            for i in 0..old.len() {
+                let op = old[i].clone()
+                for j in 0..desired.len() {
+                    if mgmt_player_identity_match(op.player, desired[j].player) {
+                        if op.level != desired[j].level || op.bypasses_limit != desired[j].bypasses_limit {
+                            op.level = desired[j].level
+                            op.bypasses_limit = desired[j].bypasses_limit
+                            mgmt_queue_notify_1(mut srv, "operators/added", mgmt_op_json(desired[j]))
+                        }
+                    }
+                }
+                merged.push(op)
+            }
+            for j in 0..desired.len() {
+                let exists = false
+                for k in 0..merged.len() {
+                    if mgmt_player_identity_match(merged[k].player, desired[j].player) { exists = true }
+                }
+                if !exists {
+                    merged.push(desired[j].clone())
+                    mgmt_queue_notify_1(mut srv, "operators/added", mgmt_op_json(desired[j]))
+                }
+            }
+            mgmt_rebuild_ops(mut srv, merged)
+            mgmt_sync_online_ops(mut srv)
+            .Ok(mgmt_ops_json(srv))
+        },
+        "operators/remove" => {
+            let players = mgmt_param_player_list(srv, kind, json, "remove")?
+            access_ensure_loaded(mut srv)
+            if srv.access.ops_protected {
+                return .Err(.Internal { data: "ops file is protected".clone() })
+            }
+            let kept: Vec<AcOpEntry> = []
+            for i in 0..srv.access.ops.len() {
+                let e = srv.access.ops[i]
+                let hit = false
+                for j in 0..players.len() {
+                    if mgmt_profile_identity_match(e.uuid.clone(), e.name.clone(), players[j]) {
+                        hit = true
+                    }
+                }
+                if hit {
+                    mgmt_queue_notify_1(mut srv, "operators/removed", mgmt_op_json(mgmt_op_from_entry(srv, e)))
+                } else {
+                    kept.push(e.clone())
+                }
+            }
+            srv.access.ops = move kept
+            access_save_ops(mut srv)
+            ac_sync_ops_mirror(mut srv)
+            mgmt_sync_online_ops(mut srv)
+            let _ = access_kick_unlisted(mut srv)
+            .Ok(mgmt_ops_json(srv))
+        },
+        "operators/clear" => {
+            mgmt_require_no_params(kind, json)?
+            access_ensure_loaded(mut srv)
+            if srv.access.ops_protected {
+                return .Err(.Internal { data: "ops file is protected".clone() })
+            }
+            for i in 0..srv.access.ops.len() {
+                let e = srv.access.ops[i]
+                mgmt_queue_notify_1(mut srv, "operators/removed", mgmt_op_json(mgmt_op_from_entry(srv, e)))
+            }
+            srv.access.ops.clear()
+            access_save_ops(mut srv)
+            ac_sync_ops_mirror(mut srv)
+            mgmt_sync_online_ops(mut srv)
+            let _ = access_kick_unlisted(mut srv)
+            .Ok(mgmt_ops_json(srv))
+        },
+        _ => .Err(.Internal { data: "unhandled operators method".clone() }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Players / server state
+// ---------------------------------------------------------------------------
+
+priv fn mgmt_op_players(
+    mut srv: ServerState,
+    method: str,
+    kind: xb_mgmt.RpcParamsKind,
+    json: str,
+) -> Result<str, MgmtFailure> needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    match method {
+        "players" => {
+            mgmt_require_no_params(kind, json)?
+            .Ok(mgmt_players_json(srv))
+        },
+        "players/kick" => {
+            let kicks = mgmt_param_kick_list(srv, kind, json, "kick")?
+            let kicked: Vec<str> = []
+            for i in 0..kicks.len() {
+                let dto = kicks[i]
+                let conn = mgmt_find_online_by_player(srv, dto.player)
+                if conn == 0u64 { continue }
+                let text = match dto.message {
+                    .Some(m) => mgmt_message_text(srv, m),
+                    .None => "Kicked by an operator.".clone(),
+                }
+                server_send_play_disconnect(mut srv, xb_net.ConnId { raw: conn }, text)
+                remove_session(mut srv, conn)
+                kicked.push(mgmt_player_json(dto.player))
+            }
+            .Ok(mgmt_json_array(kicked))
+        },
+        _ => .Err(.Internal { data: "unhandled players method".clone() }),
+    }
+}
+
+priv fn mgmt_op_server_state(
+    mut srv: ServerState,
+    method: str,
+    kind: xb_mgmt.RpcParamsKind,
+    json: str,
+) -> Result<str, MgmtFailure> needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    match method {
+        "server/status" => {
+            mgmt_require_no_params(kind, json)?
+            .Ok(mgmt_status_json(srv))
+        },
+        "server/save" => {
+            let flush = mgmt_param_bool(kind, json, "flush")?
+            let _ = flush
+            mgmt_queue_notify_0(mut srv, "server/saving")
+            if srv.anvil.is_some() {
+                match save_all_world(mut srv) {
+                    .Ok(n) => srv.log_line("Saved $n dirty chunks via management server"),
+                    .Err(e) => srv.log_line("management save error: $e"),
+                }
+            }
+            mgmt_queue_notify_0(mut srv, "server/saved")
+            .Ok("true".clone())
+        },
+        "server/stop" => {
+            mgmt_require_no_params(kind, json)?
+            srv.should_stop = true
+            mgmt_queue_notify_0(mut srv, "server/stopping")
+            .Ok("true".clone())
+        },
+        "server/system_message" => {
+            let raw = mgmt_param_raw(kind, json, "message")?
+            match mgmt_cursor_kind(raw) {
+                .Some(.Object) => (),
+                _ => return .Err(mgmt_bad_params("system_message param must be a JSON object")),
+            }
+            let msg_raw = match mgmt_req_field(raw, "message") {
+                .Ok(v) => v,
+                .Err(e) => return .Err(mgmt_bad_params(e)),
+            }
+            let msg = match mgmt_parse_message_dto(msg_raw) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(mgmt_bad_params(e)),
+            }
+            let overlay = match mgmt_req_bool_field(raw, "overlay") {
+                .Ok(v) => v,
+                .Err(e) => return .Err(mgmt_bad_params(e)),
+            }
+            let text = mgmt_message_text(srv, msg)
+            if text.is_empty() {
+                return .Ok("false".clone())
+            }
+            let rp_opt = match mgmt_obj_field(raw, "receivingPlayers") {
+                .Ok(v) => v,
+                .Err(e) => return .Err(mgmt_bad_params(e)),
+            }
+            if rp_opt is .Some(rraw) && !mgmt_is_null_raw(rraw) {
+                let players = match mgmt_parse_player_list(srv, rraw) {
+                    .Ok(v) => v,
+                    .Err(e) => return .Err(mgmt_bad_params(e)),
+                }
+                if players.is_empty() {
+                    return .Ok("false".clone())
+                }
+                for i in 0..players.len() {
+                    let conn = mgmt_find_online_by_player(srv, players[i])
+                    if conn != 0u64 {
+                        let _ = send_system_chat(mut srv, xb_net.ConnId { raw: conn }, text.clone(), .None, overlay)
+                    }
+                }
+                return .Ok("true".clone())
+            }
+            let conns = mgmt_online_conns(srv)
+            for i in 0..conns.len() {
+                let _ = send_system_chat(mut srv, xb_net.ConnId { raw: conns[i] }, text.clone(), .None, overlay)
+            }
+            .Ok("true".clone())
+        },
+        _ => .Err(.Internal { data: "unhandled server state method".clone() }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Server settings
+// ---------------------------------------------------------------------------
+
+priv fn mgmt_difficulty_name(d: u8) -> str {
+    if d == 0u8 { "peaceful" }
+    else if d == 1u8 { "easy" }
+    else if d == 2u8 { "normal" }
+    else { "hard" }
+}
+
+priv fn mgmt_parse_difficulty(raw: str) -> Option<u8> {
+    match raw {
+        "peaceful" => .Some(0u8),
+        "easy" => .Some(1u8),
+        "normal" => .Some(2u8),
+        "hard" => .Some(3u8),
+        _ => .None,
+    }
+}
+
+priv fn mgmt_gamemode_name(m: u8) -> str {
+    if m == 0u8 { "survival" }
+    else if m == 1u8 { "creative" }
+    else if m == 2u8 { "adventure" }
+    else { "spectator" }
+}
+
+priv fn mgmt_parse_gamemode(raw: str) -> Option<u8> {
+    match raw {
+        "survival" => .Some(0u8),
+        "creative" => .Some(1u8),
+        "adventure" => .Some(2u8),
+        "spectator" => .Some(3u8),
+        _ => .None,
+    }
+}
+
+priv fn mgmt_range_check_i32(v: i32, min_v: i32, max_v: i32, what: str) -> Result<i32, MgmtFailure> {
+    if v < min_v || v > max_v {
+        return .Err(mgmt_bad_params("$what out of range [$min_v..=$max_v]: $v"))
+    }
+    .Ok(v)
+}
+
+priv fn mgmt_op_serversettings(
+    mut srv: ServerState,
+    method: str,
+    kind: xb_mgmt.RpcParamsKind,
+    json: str,
+) -> Result<str, MgmtFailure> needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    match method {
+        "serversettings/autosave" => {
+            mgmt_require_no_params(kind, json)?
+            .Ok(mgmt_json_bool(srv.extra.auto_save))
+        },
+        "serversettings/autosave/set" => {
+            let v = mgmt_param_bool(kind, json, "enable")?
+            srv.extra.auto_save = v
+            .Ok(mgmt_json_bool(srv.extra.auto_save))
+        },
+        "serversettings/difficulty" => {
+            mgmt_require_no_params(kind, json)?
+            .Ok(mgmt_json_str(mgmt_difficulty_name(srv.difficulty)))
+        },
+        "serversettings/difficulty/set" => {
+            let raw = mgmt_param_str(kind, json, "difficulty")?
+            let d = match mgmt_parse_difficulty(raw) {
+                .Some(v) => v,
+                .None => return .Err(mgmt_bad_params("Invalid difficulty: $raw")),
+            }
+            apply_difficulty(mut srv, d)
+            srv.config.difficulty = srv.difficulty
+            .Ok(mgmt_json_str(mgmt_difficulty_name(srv.difficulty)))
+        },
+        "serversettings/enforce_allowlist" => {
+            mgmt_require_no_params(kind, json)?
+            access_ensure_loaded(mut srv)
+            .Ok(mgmt_json_bool(srv.access.enforce_whitelist))
+        },
+        "serversettings/enforce_allowlist/set" => {
+            let v = mgmt_param_bool(kind, json, "enforce")?
+            access_ensure_loaded(mut srv)
+            srv.access.enforce_whitelist = v
+            srv.config.enforce_whitelist = .Some(v)
+            let _ = access_kick_unlisted(mut srv)
+            .Ok(mgmt_json_bool(srv.access.enforce_whitelist))
+        },
+        "serversettings/use_allowlist" => {
+            mgmt_require_no_params(kind, json)?
+            access_ensure_loaded(mut srv)
+            .Ok(mgmt_json_bool(access_whitelist_enabled(srv)))
+        },
+        "serversettings/use_allowlist/set" => {
+            let v = mgmt_param_bool(kind, json, "use")?
+            access_ensure_loaded(mut srv)
+            access_set_whitelist(mut srv, v)
+            let _ = access_kick_unlisted(mut srv)
+            .Ok(mgmt_json_bool(access_whitelist_enabled(srv)))
+        },
+        "serversettings/max_players" => {
+            mgmt_require_no_params(kind, json)?
+            .Ok(mgmt_json_i64(srv.config.max_players.to_i64()))
+        },
+        "serversettings/max_players/set" => {
+            let v = mgmt_param_i32(kind, json, "max")?
+            let ok = mgmt_range_check_i32(v, 1, 2_147_483_647, "max_players")?
+            srv.config.max_players = ok.to_u32()
+            .Ok(mgmt_json_i64(srv.config.max_players.to_i64()))
+        },
+        "serversettings/pause_when_empty_seconds" => {
+            mgmt_require_no_params(kind, json)?
+            .Ok(mgmt_json_i64(srv.config.pause_when_empty_seconds.to_i64()))
+        },
+        "serversettings/pause_when_empty_seconds/set" => {
+            let v = mgmt_param_i32(kind, json, "seconds")?
+            srv.config.pause_when_empty_seconds = v
+            .Ok(mgmt_json_i64(srv.config.pause_when_empty_seconds.to_i64()))
+        },
+        "serversettings/player_idle_timeout" => {
+            mgmt_require_no_params(kind, json)?
+            .Ok(mgmt_json_i64(srv.config.player_idle_timeout.to_i64()))
+        },
+        "serversettings/player_idle_timeout/set" => {
+            let v = mgmt_param_i32(kind, json, "seconds")?
+            let ok = mgmt_range_check_i32(v, 0, 2_147_483_647, "player_idle_timeout")?
+            srv.config.player_idle_timeout = ok
+            srv.extra.idle_timeout_minutes = ok
+            .Ok(mgmt_json_i64(srv.config.player_idle_timeout.to_i64()))
+        },
+        "serversettings/allow_flight" => {
+            mgmt_require_no_params(kind, json)?
+            .Ok(mgmt_json_bool(srv.config.allow_flight))
+        },
+        "serversettings/allow_flight/set" => {
+            let v = mgmt_param_bool(kind, json, "allow")?
+            srv.config.allow_flight = v
+            .Ok(mgmt_json_bool(srv.config.allow_flight))
+        },
+        "serversettings/motd" => {
+            mgmt_require_no_params(kind, json)?
+            .Ok(mgmt_json_str(srv.config.motd.clone()))
+        },
+        "serversettings/motd/set" => {
+            let v = mgmt_param_str(kind, json, "message")?
+            srv.config.motd = v
+            .Ok(mgmt_json_str(srv.config.motd.clone()))
+        },
+        "serversettings/spawn_protection_radius" => {
+            mgmt_require_no_params(kind, json)?
+            .Ok(mgmt_json_i64(srv.config.spawn_protection.to_i64()))
+        },
+        "serversettings/spawn_protection_radius/set" => {
+            let v = mgmt_param_i32(kind, json, "radius")?
+            let ok = mgmt_range_check_i32(v, 0, 30_000_000, "spawn_protection_radius")?
+            srv.config.spawn_protection = ok.to_u32()
+            .Ok(mgmt_json_i64(srv.config.spawn_protection.to_i64()))
+        },
+        "serversettings/force_game_mode" => {
+            mgmt_require_no_params(kind, json)?
+            .Ok(mgmt_json_bool(srv.config.force_gamemode))
+        },
+        "serversettings/force_game_mode/set" => {
+            let v = mgmt_param_bool(kind, json, "force")?
+            srv.config.force_gamemode = v
+            .Ok(mgmt_json_bool(srv.config.force_gamemode))
+        },
+        "serversettings/game_mode" => {
+            mgmt_require_no_params(kind, json)?
+            .Ok(mgmt_json_str(mgmt_gamemode_name(srv.config.gamemode)))
+        },
+        "serversettings/game_mode/set" => {
+            let raw = mgmt_param_str(kind, json, "mode")?
+            let gm = match mgmt_parse_gamemode(raw) {
+                .Some(v) => v,
+                .None => return .Err(mgmt_bad_params("Invalid game_mode: $raw")),
+            }
+            srv.config.gamemode = gm
+            srv.extra.default_gamemode = gm
+            srv.level_dat.game_type = gm.to_i32()
+            .Ok(mgmt_json_str(mgmt_gamemode_name(srv.config.gamemode)))
+        },
+        "serversettings/view_distance" => {
+            mgmt_require_no_params(kind, json)?
+            .Ok(mgmt_json_i64(srv.config.view_distance.to_i64()))
+        },
+        "serversettings/view_distance/set" => {
+            let v = mgmt_param_i32(kind, json, "distance")?
+            let ok = mgmt_range_check_i32(v, 1, MAX_VIEW_DISTANCE.to_i32(), "view_distance")?
+            srv.config.view_distance = ok.to_u8()
+            .Ok(mgmt_json_i64(srv.config.view_distance.to_i64()))
+        },
+        "serversettings/simulation_distance" => {
+            mgmt_require_no_params(kind, json)?
+            let sim = srv.config.simulation_distance ?? srv.config.clamped_view_distance()
+            .Ok(mgmt_json_i64(sim.to_i64()))
+        },
+        "serversettings/simulation_distance/set" => {
+            let v = mgmt_param_i32(kind, json, "distance")?
+            let ok = mgmt_range_check_i32(v, 1, 32, "simulation_distance")?
+            srv.config.simulation_distance = .Some(ok.to_u8())
+            .Ok(mgmt_json_i64(ok.to_i64()))
+        },
+        "serversettings/accept_transfers" => {
+            mgmt_require_no_params(kind, json)?
+            .Ok(mgmt_json_bool(srv.config.joining.accepts_transfers))
+        },
+        "serversettings/accept_transfers/set" => {
+            let v = mgmt_param_bool(kind, json, "accept")?
+            srv.config.joining.accepts_transfers = v
+            .Ok(mgmt_json_bool(srv.config.joining.accepts_transfers))
+        },
+        "serversettings/status_heartbeat_interval" => {
+            mgmt_require_no_params(kind, json)?
+            .Ok(mgmt_json_i64(srv.config.status_heartbeat_interval.to_i64()))
+        },
+        "serversettings/status_heartbeat_interval/set" => {
+            let v = mgmt_param_i32(kind, json, "seconds")?
+            let ok = mgmt_range_check_i32(v, 0, 2_147_483_647, "status_heartbeat_interval")?
+            srv.config.status_heartbeat_interval = ok
+            .Ok(mgmt_json_i64(srv.config.status_heartbeat_interval.to_i64()))
+        },
+        "serversettings/operator_user_permission_level" => {
+            mgmt_require_no_params(kind, json)?
+            .Ok(mgmt_json_i64(srv.config.op_permission_level.to_i64()))
+        },
+        "serversettings/operator_user_permission_level/set" => {
+            let v = mgmt_param_i32(kind, json, "level")?
+            let ok = mgmt_range_check_i32(v, 0, 4, "operator_user_permission_level")?
+            srv.config.op_permission_level = ok.to_u8()
+            .Ok(mgmt_json_i64(srv.config.op_permission_level.to_i64()))
+        },
+        "serversettings/hide_online_players" => {
+            mgmt_require_no_params(kind, json)?
+            .Ok(mgmt_json_bool(srv.config.joining.hide_players))
+        },
+        "serversettings/hide_online_players/set" => {
+            let v = mgmt_param_bool(kind, json, "hide")?
+            srv.config.joining.hide_players = v
+            .Ok(mgmt_json_bool(srv.config.joining.hide_players))
+        },
+        "serversettings/status_replies" => {
+            mgmt_require_no_params(kind, json)?
+            .Ok(mgmt_json_bool(srv.config.joining.status_enabled))
+        },
+        "serversettings/status_replies/set" => {
+            let v = mgmt_param_bool(kind, json, "enable")?
+            srv.config.joining.status_enabled = v
+            .Ok(mgmt_json_bool(srv.config.joining.status_enabled))
+        },
+        "serversettings/entity_broadcast_range" => {
+            mgmt_require_no_params(kind, json)?
+            .Ok(mgmt_json_i64(srv.config.entity_broadcast_range_percentage.to_i64()))
+        },
+        "serversettings/entity_broadcast_range/set" => {
+            let v = mgmt_param_i32(kind, json, "percentage_points")?
+            let ok = mgmt_range_check_i32(
+                v,
+                MGMT_MIN_ENTITY_BROADCAST,
+                MGMT_MAX_ENTITY_BROADCAST,
+                "entity_broadcast_range",
+            )?
+            srv.config.entity_broadcast_range_percentage = ok
+            .Ok(mgmt_json_i64(srv.config.entity_broadcast_range_percentage.to_i64()))
+        },
+        _ => .Err(.Internal { data: "unhandled serversettings method".clone() }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Game rules
+// ---------------------------------------------------------------------------
+
+priv fn mgmt_gamerules_json(srv: ServerState) -> str {
+    let items: Vec<str> = []
+    let specs = xb_rules.GAME_RULE_SPECS
+    for i in 0..specs.len() {
+        let sp = specs[i]
+        if !sp.active { continue }
+        let name = sp.name.clone()
+        if sp.is_int {
+            let v = xb_rules.GameRules.get_int(srv.stage7.gamerules, name) ?? 0
+            items.push(mgmt_typed_rule_json(sp.name.clone(), true, mgmt_json_i64(v.to_i64())))
+        } else {
+            let v = xb_rules.GameRules.get_bool(srv.stage7.gamerules, name) ?? false
+            items.push(mgmt_typed_rule_json(sp.name.clone(), false, mgmt_json_bool(v)))
+        }
+    }
+    mgmt_json_array(items)
+}
+
+priv fn mgmt_op_gamerules(
+    mut srv: ServerState,
+    method: str,
+    kind: xb_mgmt.RpcParamsKind,
+    json: str,
+) -> Result<str, MgmtFailure> {
+    match method {
+        "gamerules" => {
+            mgmt_require_no_params(kind, json)?
+            .Ok(mgmt_gamerules_json(srv))
+        },
+        "gamerules/update" => {
+            let raw = mgmt_param_raw(kind, json, "gamerule")?
+            match mgmt_cursor_kind(raw) {
+                .Some(.Object) => (),
+                _ => return .Err(mgmt_bad_params("gamerule param must be a JSON object")),
+            }
+            let key_raw = match mgmt_req_str_field(raw, "key") {
+                .Ok(v) => v,
+                .Err(e) => return .Err(mgmt_bad_params(e)),
+            }
+            let key_norm = xb_rules.normalize_gamerule_name(key_raw)
+            let spec_opt = xb_rules.game_rule_spec(key_norm.clone())
+            let .Some(spec) = spec_opt else {
+                return .Err(mgmt_bad_params("Unknown game rule: $key_raw"))
+            }
+            if !spec.active {
+                return .Err(mgmt_bad_params("Unknown game rule: $key_raw"))
+            }
+            let val_raw = match mgmt_req_field(raw, "value") {
+                .Ok(v) => v,
+                .Err(e) => return .Err(mgmt_bad_params(e)),
+            }
+            if spec.is_int {
+                let .Some(n) = mgmt_parse_i64_raw(val_raw) else {
+                    return .Err(mgmt_bad_params("Game rule [$key_raw] requires an integer value"))
+                }
+                if n < spec.min_int.to_i64() || n > spec.max_int.to_i64() {
+                    return .Err(mgmt_bad_params("Game rule [$key_raw] value out of range [$spec.min_int..=$spec.max_int]"))
+                }
+                let ok = srv.stage7.gamerules.set_int(spec.name.clone(), n.to_i32())
+                if !ok {
+                    return .Err(mgmt_bad_params("Game rule [$key_raw] value out of range"))
+                }
+                let out = mgmt_typed_rule_json(spec.name.clone(), true, mgmt_json_i64(n))
+                mgmt_queue_notify_1(mut srv, "gamerules/updated", out.clone())
+                .Ok(out)
+            } else {
+                let .Some(b) = mgmt_parse_bool_raw(val_raw) else {
+                    return .Err(mgmt_bad_params("Game rule [$key_raw] requires a boolean value"))
+                }
+                let ok = srv.stage7.gamerules.set_bool(spec.name.clone(), b)
+                if !ok {
+                    return .Err(mgmt_bad_params("Unknown game rule: $key_raw"))
+                }
+                let out = mgmt_typed_rule_json(spec.name.clone(), false, mgmt_json_bool(b))
+                mgmt_queue_notify_1(mut srv, "gamerules/updated", out.clone())
+                .Ok(out)
+            }
+        },
+        _ => .Err(.Internal { data: "unhandled gamerules method".clone() }),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Request / message dispatch
+// ---------------------------------------------------------------------------
+
+priv fn mgmt_emit_error(
+    req: xb_mgmt.RpcRequest,
+    kind: xb_mgmt.JsonRpcErrorKind,
+    data: str,
+) -> Option<str> {
+    let err = xb_mgmt.RpcError {
+        code: xb_mgmt.error_code(kind),
+        message: xb_mgmt.error_message(kind),
+        data: data.clone(),
+        id_json: req.id_json.clone(),
+        has_id: req.has_id,
+    }
+    xb_mgmt.maybe_error_response(err)
+}
+
+priv fn mgmt_call(
+    mut srv: ServerState,
+    method: str,
+    kind: xb_mgmt.RpcParamsKind,
+    json: str,
+) -> Result<str, MgmtFailure> needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    if method == "rpc.discover" {
+        mgmt_require_no_params(kind, json)?
+        return .Ok(xb_mgmt.discovery_document())
+    }
+    if method.starts_with("allowlist") {
+        return mgmt_op_allowlist(mut srv, method, kind, json)
+    }
+    if method.starts_with("bans") {
+        return mgmt_op_bans(mut srv, method, kind, json)
+    }
+    if method.starts_with("ip_bans") {
+        return mgmt_op_ip_bans(mut srv, method, kind, json)
+    }
+    if method.starts_with("operators") {
+        return mgmt_op_operators(mut srv, method, kind, json)
+    }
+    if method.starts_with("players") {
+        return mgmt_op_players(mut srv, method, kind, json)
+    }
+    if method.starts_with("server/") {
+        return mgmt_op_server_state(mut srv, method, kind, json)
+    }
+    if method.starts_with("serversettings/") {
+        return mgmt_op_serversettings(mut srv, method, kind, json)
+    }
+    if method == "gamerules" || method == "gamerules/update" {
+        return mgmt_op_gamerules(mut srv, method, kind, json)
+    }
+    .Err(.Internal { data: "Unhandled management method: $method" })
+}
+
+priv fn mgmt_dispatch_request(
+    mut srv: ServerState,
+    req: xb_mgmt.RpcRequest,
+) -> Option<str> needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let .Some(canonical) = xb_mgmt.canonicalize_resource_id(req.method) else {
+        return mgmt_emit_error(req, .InvalidRequest, "Invalid method name: ${req.method}")
+    }
+    let _ = canonical
+    let .Some(spec) = xb_mgmt.incoming_lookup(req.method) else {
+        return mgmt_emit_error(req, .MethodNotFound, "Method not found: ${req.method}")
+    }
+    let method = spec.name.clone()
+    let result = mgmt_call(mut srv, method, req.params_kind, req.params_json.clone())
+    match result {
+        .Ok(result_json) => {
+            if !req.has_id {
+                return .None
+            }
+            .Some(xb_mgmt.success_response(req.id_json, result_json))
+        },
+        .Err(f) => match f {
+            .InvalidParams { data } => mgmt_emit_error(req, .InvalidParams, data),
+            .Internal { data } => mgmt_emit_error(req, .InternalError, data),
+        },
+    }
+}
+
+pub fn mgmt_dispatch_text(
+    mut srv: ServerState,
+    raw_text: str,
+) -> Option<str> needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let bytes = std.bytes.of_str(raw_text)
+    let parsed = xb_mgmt.parse_message(bytes.view_of())
+    let items = match parsed {
+        .Ok(v) => v,
+        .Err(e) => return xb_mgmt.maybe_error_response(e),
+    }
+    let is_batch = raw_text.trim().starts_with("[")
+    let responses: Vec<str> = []
+    for item in items {
+        match item {
+            .Err(e) => {
+                if xb_mgmt.maybe_error_response(e) is .Some(resp) {
+                    responses.push(resp)
+                }
+            },
+            .Ok(req) => {
+                if mgmt_dispatch_request(mut srv, req) is .Some(resp) {
+                    responses.push(resp)
+                }
+            },
+        }
+    }
+    if is_batch {
+        if responses.is_empty() {
+            return .None
+        }
+        return .Some(mgmt_json_array(responses))
+    }
+    if responses.len() == 0u64 {
+        return .None
+    }
+    .Some(responses[0].clone())
+}
