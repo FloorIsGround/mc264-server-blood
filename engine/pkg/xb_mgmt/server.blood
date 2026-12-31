@@ -12,6 +12,8 @@ pub const MGMT_MAX_INBOX_BYTES: u64 = 262144u64 + 16384u64
 pub const MGMT_MAX_OUTBOX_BYTES: u64 = 524288u64
 pub const MGMT_CLOSE_DRAIN_TIMEOUT_MS: u64 = 2000u64
 priv const MGMT_RECV_CHUNK: u64 = 4096u64
+priv const MGMT_TLS_IO_CHUNK: u64 = 16384u64
+priv const MGMT_MAX_TLS_OUTBOX_BYTES: u64 = MGMT_MAX_OUTBOX_BYTES + 131072u64
 priv const LISTENER_TOKEN: u64 = 9223372036854775808u64
 
 @derive(Copy, Eq, Show)
@@ -21,6 +23,7 @@ pub enum MgmtError {
     InvalidSecret
     SecretRandomFailed
     TlsKeystoreMissing
+    TlsKeystoreInvalid
     TlsUnsupported
 }
 
@@ -65,6 +68,11 @@ pub struct MgmtRequest {
 priv struct MgmtClient {
     inbox: std.bytes.Bytes
     outbox: std.bytes.Bytes
+    app_outbox: std.bytes.Bytes
+    tls_rx: std.bytes.Bytes
+    tls_io: std.bytes.Bytes
+    tls_conn: u64
+    tls_shutdown_started: bool
     handshake_done: bool
     closing: bool
     closing_since_ms: u64
@@ -73,10 +81,23 @@ priv struct MgmtClient {
     ws: WsAssembler
 }
 
-priv fn MgmtClient.new(now_ms: u64) -> MgmtClient {
+priv fn MgmtClient.new(now_ms: u64, tls_conn: u64) -> MgmtClient {
     MgmtClient {
         inbox: std.bytes.Bytes.with_capacity(2048u64),
         outbox: std.bytes.Bytes.with_capacity(1024u64),
+        app_outbox: std.bytes.Bytes.with_capacity(1024u64),
+        tls_rx: if tls_conn != 0u64 {
+            std.bytes.Bytes.with_capacity(MGMT_RECV_CHUNK)
+        } else {
+            std.bytes.Bytes.new()
+        },
+        tls_io: if tls_conn != 0u64 {
+            std.bytes.Bytes.zeroed(MGMT_TLS_IO_CHUNK)
+        } else {
+            std.bytes.Bytes.new()
+        },
+        tls_conn: tls_conn,
+        tls_shutdown_started: false,
         handshake_done: false,
         closing: false,
         closing_since_ms: 0u64,
@@ -167,6 +188,92 @@ priv fn write_some(fd: i32, tx: std.bytes.Bytes, from: u64) -> IoStep needs { st
     res
 }
 
+priv fn release_tls_conn(mut c: MgmtClient) needs { xb_http_tls.Native } {
+    if c.tls_conn != 0u64 {
+        xb_http_tls.TlsServerConn.from_handle(c.tls_conn).close()
+        c.tls_conn = 0u64
+    }
+}
+
+priv fn drain_tls_net(mut c: MgmtClient) -> bool needs { xb_http_tls.Native } {
+    if c.tls_conn == 0u64 {
+        return true
+    }
+    let conn = xb_http_tls.TlsServerConn.from_handle(c.tls_conn)
+    loop (iters: u64 = 0u64) {
+        if iters >= 256u64 {
+            return false
+        }
+        let n = conn.drain_net(mut c.tls_io, MGMT_TLS_IO_CHUNK)
+        if n < 0i64 {
+            return false
+        }
+        if n == 0i64 {
+            break
+        }
+        let un = n.to_u64()
+        if c.outbox.len() + un > MGMT_MAX_TLS_OUTBOX_BYTES {
+            return false
+        }
+        c.outbox.push_bytes(c.tls_io.view_range(0u64, un))
+        continue(iters + 1u64)
+    }
+    true
+}
+
+priv fn flush_tls_app(mut c: MgmtClient) -> bool needs { xb_http_tls.Native } {
+    if c.tls_conn == 0u64 {
+        return true
+    }
+    let conn = xb_http_tls.TlsServerConn.from_handle(c.tls_conn)
+    loop (iters: u64 = 0u64) {
+        if iters >= 256u64 {
+            return false
+        }
+        if c.app_outbox.len() == 0u64 {
+            break
+        }
+        let n = conn.write_app(c.app_outbox.view_of())
+        if n < 0i64 {
+            return false
+        }
+        if !drain_tls_net(mut c) {
+            return false
+        }
+        if n == 0i64 {
+            break
+        }
+        let un = n.to_u64()
+        if un > c.app_outbox.len() {
+            return false
+        }
+        c.app_outbox.consume(un)
+        continue(iters + 1u64)
+    }
+    true
+}
+
+priv fn pump_tls_out(mut c: MgmtClient) -> bool needs { xb_http_tls.Native } {
+    if c.tls_conn == 0u64 {
+        return true
+    }
+    if !flush_tls_app(mut c) {
+        return false
+    }
+    if !drain_tls_net(mut c) {
+        return false
+    }
+    if c.closing && c.app_outbox.len() == 0u64 && !c.tls_shutdown_started {
+        let conn = xb_http_tls.TlsServerConn.from_handle(c.tls_conn)
+        let _ = conn.shutdown()
+        c.tls_shutdown_started = true
+        if !drain_tls_net(mut c) {
+            return false
+        }
+    }
+    true
+}
+
 priv fn flush_client(mut poll: std.sys.Poller, fd: i32, mut c: MgmtClient) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
     let sent: IoStep = loop (at: u64 = 0u64) {
         if at == c.outbox.len() {
@@ -211,33 +318,54 @@ pub struct MgmtServer {
     priv clients: Map<i32, MgmtClient>,
     priv ready: Vec<std.sys.PollEvent>,
     priv closed: bool,
+    priv tls_ctx: u64,
+}
+
+priv fn free_tls_ctx(handle: u64) needs { xb_http_tls.Native } {
+    if handle != 0u64 {
+        xb_http_tls.TlsServerCtx.from_handle(handle).close()
+    }
 }
 
 /// Binds the non-blocking management listener. TLS-enabled configs fail closed
 /// with a clear startup error (never silently downgrading to plaintext).
-pub fn MgmtServer.bind(config: MgmtConfig) -> MgmtServer needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random } fails { MgmtError } {
-    if config.tls_enabled {
+pub fn MgmtServer.bind(config: MgmtConfig) -> MgmtServer needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, xb_http_tls.Native } fails { MgmtError } {
+    let tls_ctx = if config.tls_enabled {
         if config.tls_keystore.len() == 0u64 {
             fail .TlsKeystoreMissing
         }
-        // Pure-Blood build has no OpenSSL server-accept shim; refuse to bind
-        // plaintext when TLS was requested, matching MC fail-closed behavior.
-        fail .TlsUnsupported
+        let loaded = xb_http_tls.TlsServerCtx.load(config.tls_keystore, config.tls_keystore_password)
+        match loaded {
+            .Ok(ctx) => ctx.handle(),
+            .Err(_) => { fail .TlsKeystoreInvalid },
+        }
+    } else {
+        0u64
     }
-    let secret = resolve_secret(config.secret)?
+    let secret = match resolve_secret(config.secret) {
+        .Ok(s) => s,
+        .Err(err) => {
+            free_tls_ctx(tls_ctx)
+            fail err
+        },
+    }
     let auth = AuthConfig.new(secret, config.allowed_origins)
     let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(config.bind_ip), config.port)
     let opts = std.sys.ListenOptions { reuse_addr: true, backlog: 64 }
     let listener = try {
         std.sys.Net.listen(addr, opts)?
     } catch {
-        std.sys.IoError { .. } => fail .BindFailed,
+        std.sys.IoError { .. } => {
+            free_tls_ctx(tls_ctx)
+            fail .BindFailed
+        },
     }
     let actual_port = try {
         std.sys.Net.local_port(listener)?
     } catch {
         std.sys.IoError { .. } => {
             std.sys.Net.close_quiet(move listener)
+            free_tls_ctx(tls_ctx)
             fail .BindFailed
         },
     }
@@ -250,6 +378,7 @@ pub fn MgmtServer.bind(config: MgmtConfig) -> MgmtServer needs { std.sys.Poll, s
     let raw_listener = std.os.into_raw(move listener)
     if !nb_ok {
         close_fd(raw_listener)
+        free_tls_ctx(tls_ctx)
         fail .BindFailed
     }
     let poll_opt: Option<std.sys.Poller> = try {
@@ -259,11 +388,13 @@ pub fn MgmtServer.bind(config: MgmtConfig) -> MgmtServer needs { std.sys.Poll, s
     }
     let .Some(poll) = poll_opt else {
         close_fd(raw_listener)
+        free_tls_ctx(tls_ctx)
         fail .PollFailed
     }
     if !watch_token(mut poll, raw_listener, LISTENER_TOKEN, std.sys.Interest.of(.Readable)) {
         std.sys.Poll.close(mut poll) ?? ()
         close_fd(raw_listener)
+        free_tls_ctx(tls_ctx)
         fail .PollFailed
     }
     let max_clients = if config.max_clients == 0u64 { DEFAULT_MAX_CLIENTS } else { config.max_clients }
@@ -282,6 +413,7 @@ pub fn MgmtServer.bind(config: MgmtConfig) -> MgmtServer needs { std.sys.Poll, s
         clients: Map.new(),
         ready: Vec.with_capacity(std.sys.POLL_BATCH),
         closed: false,
+        tls_ctx: tls_ctx,
     }
 }
 
@@ -297,13 +429,17 @@ pub fn auth_secret(s: MgmtServer) -> str {
     s.auth.secret.clone()
 }
 
-pub fn close_client(mut s: MgmtServer, fd: i32) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
-    let _ = s.clients.remove(fd)
+pub fn close_client(mut s: MgmtServer, fd: i32) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, xb_http_tls.Native } {
+    let held = s.clients.remove(fd)
+    match held {
+        .Some(c) => release_tls_conn(mut c),
+        .None => (),
+    }
     std.sys.Poll.deregister(mut s.poll, fd) ?? ()
     close_fd(fd)
 }
 
-priv fn accept_all(mut s: MgmtServer) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+priv fn accept_all(mut s: MgmtServer) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, xb_http_tls.Native } {
     loop {
         let l = std.os.from_raw(s.listener_fd)
         let next: Option<std.os.Fd> = try {
@@ -322,15 +458,31 @@ priv fn accept_all(mut s: MgmtServer) needs { std.sys.Poll, std.sys.Net, std.sys
                     std.sys.IoError { .. } => false,
                 }
                 let fd = std.os.into_raw(move client)
-                if !nb_ok {
+                if !nb_ok || s.clients.len() >= s.max_clients {
                     close_fd(fd)
-                } else if s.clients.len() >= s.max_clients {
-                    close_fd(fd)
-                } else if watch_client(mut s.poll, fd, std.sys.Interest.of(.Readable)) {
-                    let now = now_ms()
-                    s.clients.insert(fd, MgmtClient.new(now))
                 } else {
-                    close_fd(fd)
+                    let tls_conn = if s.tls_ctx != 0u64 {
+                        let ctx = xb_http_tls.TlsServerCtx.from_handle(s.tls_ctx)
+                        let opened = xb_http_tls.TlsServerConn.open(ctx)
+                        match opened {
+                            .Some(conn) => conn.handle(),
+                            .None => 0u64,
+                        }
+                    } else {
+                        0u64
+                    }
+                    let tls_ok = s.tls_ctx == 0u64 || tls_conn != 0u64
+                    if !tls_ok {
+                        close_fd(fd)
+                    } else if watch_client(mut s.poll, fd, std.sys.Interest.of(.Readable)) {
+                        let now = now_ms()
+                        s.clients.insert(fd, MgmtClient.new(now, tls_conn))
+                    } else {
+                        if tls_conn != 0u64 {
+                            xb_http_tls.TlsServerConn.from_handle(tls_conn).close()
+                        }
+                        close_fd(fd)
+                    }
                 }
                 continue
             },
@@ -338,20 +490,27 @@ priv fn accept_all(mut s: MgmtServer) needs { std.sys.Poll, std.sys.Net, std.sys
     }
 }
 
-priv fn append_frame(mut c: MgmtClient, frame: std.bytes.Bytes) -> bool {
-    if c.outbox.len() + frame.len() > MGMT_MAX_OUTBOX_BYTES {
-        return false
+priv fn append_logical_bytes(mut c: MgmtClient, data: [u8]) -> bool {
+    if c.tls_conn != 0u64 {
+        if c.app_outbox.len() + data.len() > MGMT_MAX_OUTBOX_BYTES {
+            return false
+        }
+        c.app_outbox.push_bytes(data)
+        return true
     }
-    c.outbox.push_bytes(frame.view_of())
-    true
-}
-
-priv fn append_bytes(mut c: MgmtClient, data: [u8]) -> bool {
     if c.outbox.len() + data.len() > MGMT_MAX_OUTBOX_BYTES {
         return false
     }
     c.outbox.push_bytes(data)
     true
+}
+
+priv fn append_frame(mut c: MgmtClient, frame: std.bytes.Bytes) -> bool {
+    append_logical_bytes(mut c, frame.view_of())
+}
+
+priv fn append_bytes(mut c: MgmtClient, data: [u8]) -> bool {
+    append_logical_bytes(mut c, data)
 }
 
 priv fn process_http_handshake(mut c: MgmtClient, auth: AuthConfig) -> bool needs { std.sys.Clock } {
@@ -465,6 +624,76 @@ priv fn process_ws_frames(mut c: MgmtClient, fd: i32, mut out: Vec<MgmtRequest>)
     true
 }
 
+priv fn process_tls_in(
+    mut c: MgmtClient,
+    fd: i32,
+    auth: AuthConfig,
+    mut out: Vec<MgmtRequest>,
+) -> bool needs { std.sys.Clock, xb_http_tls.Native } {
+    let conn = xb_http_tls.TlsServerConn.from_handle(c.tls_conn)
+    loop (iters: u64 = 0u64) {
+        if iters >= 256u64 {
+            return false
+        }
+        if c.closing {
+            break
+        }
+        let cap = if c.handshake_done {
+            MGMT_MAX_INBOX_BYTES
+        } else {
+            MAX_HTTP_HEADER_BYTES + 1u64
+        }
+        let spare = if c.inbox.len() < cap { cap - c.inbox.len() } else { 0u64 }
+        if spare == 0u64 {
+            if !c.handshake_done {
+                let handshake_auth = AuthConfig {
+                    secret: auth.secret.clone(),
+                    allowed_origins: auth.allowed_origins.clone(),
+                }
+                if !process_http_handshake(mut c, handshake_auth) {
+                    return false
+                }
+                continue(iters + 1u64)
+            }
+            return false
+        }
+        let want = if spare < MGMT_TLS_IO_CHUNK { spare } else { MGMT_TLS_IO_CHUNK }
+        let n = conn.read_app(mut c.tls_io, want)
+        if n > 0i64 {
+            let un = n.to_u64()
+            if un > spare {
+                return false
+            }
+            c.inbox.push_bytes(c.tls_io.view_range(0u64, un))
+        }
+        if !drain_tls_net(mut c) {
+            return false
+        }
+        if n < 0i64 {
+            return false
+        }
+        if n == 0i64 {
+            break
+        }
+        if !c.handshake_done {
+            let handshake_auth = AuthConfig {
+                secret: auth.secret.clone(),
+                allowed_origins: auth.allowed_origins.clone(),
+            }
+            if !process_http_handshake(mut c, handshake_auth) {
+                return false
+            }
+        }
+        if c.handshake_done && !c.closing {
+            if !process_ws_frames(mut c, fd, mut out) {
+                return false
+            }
+        }
+        continue(iters + 1u64)
+    }
+    true
+}
+
 priv fn on_client(
     mut s: MgmtServer,
     fd: i32,
@@ -472,7 +701,7 @@ priv fn on_client(
     writable: bool,
     dead: bool,
     mut out: Vec<MgmtRequest>,
-) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, xb_http_tls.Native } {
     if !s.clients.contains(fd) {
         return
     }
@@ -483,7 +712,30 @@ priv fn on_client(
     let held = s.clients.remove(fd)
     let .Some(c) = held else { return }
     let open = true
-    if readable && !c.closing {
+    if c.tls_conn != 0u64 {
+        if readable && !c.closing {
+            c.tls_rx.clear()
+            match read_some(fd, mut c.tls_rx, MGMT_RECV_CHUNK) {
+                .Moved { .. } => {
+                    let conn = xb_http_tls.TlsServerConn.from_handle(c.tls_conn)
+                    if !conn.feed_net(c.tls_rx.view_of()) {
+                        open = false
+                    } else if !process_tls_in(mut c, fd, s.auth, mut out) {
+                        open = false
+                    }
+                },
+                .Blocked => (),
+                _ => {
+                    open = false
+                },
+            }
+        }
+        if open {
+            if !pump_tls_out(mut c) {
+                open = false
+            }
+        }
+    } else if readable && !c.closing {
         let cap = if c.handshake_done {
             MGMT_MAX_INBOX_BYTES
         } else {
@@ -522,12 +774,13 @@ priv fn on_client(
     if open && !dead && !(c.closing && c.outbox.len() == 0u64) {
         s.clients.insert(fd, move c)
     } else {
+        release_tls_conn(mut c)
         std.sys.Poll.deregister(mut s.poll, fd) ?? ()
         close_fd(fd)
     }
 }
 
-priv fn expire_handshakes(mut s: MgmtServer) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+priv fn expire_handshakes(mut s: MgmtServer) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, xb_http_tls.Native } {
     let now = now_ms()
     let fds: Vec<i32> = Vec.with_capacity(s.clients.len())
     let kv = s.clients.keys_view()
@@ -546,6 +799,7 @@ priv fn expire_handshakes(mut s: MgmtServer) needs { std.sys.Poll, std.sys.Net, 
         let drop_handshake = !c.handshake_done && elapsed >= s.handshake_timeout_ms
         let drop_closing = c.closing && closing_elapsed >= MGMT_CLOSE_DRAIN_TIMEOUT_MS
         if drop_handshake || drop_closing {
+            release_tls_conn(mut c)
             std.sys.Poll.deregister(mut s.poll, fd) ?? ()
             close_fd(fd)
         } else {
@@ -556,7 +810,7 @@ priv fn expire_handshakes(mut s: MgmtServer) needs { std.sys.Poll, std.sys.Net, 
 
 /// Non-blocking 0 ms poll: accepts connections, completes handshakes/timeouts,
 /// keeps WebSocket alive (ping->pong/close), and emits complete text messages.
-pub fn poll_requests(mut s: MgmtServer, mut out: Vec<MgmtRequest>) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+pub fn poll_requests(mut s: MgmtServer, mut out: Vec<MgmtRequest>) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, xb_http_tls.Native } {
     if s.closed {
         return
     }
@@ -582,7 +836,7 @@ pub fn poll_requests(mut s: MgmtServer, mut out: Vec<MgmtRequest>) needs { std.s
     }
 }
 
-priv fn send_text_to(mut s: MgmtServer, conn_id: i32, json: str) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+priv fn send_text_to(mut s: MgmtServer, conn_id: i32, json: str) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, xb_http_tls.Native } {
     if s.closed {
         return false
     }
@@ -591,7 +845,7 @@ priv fn send_text_to(mut s: MgmtServer, conn_id: i32, json: str) -> bool needs {
     }
     let held = s.clients.remove(conn_id)
     let .Some(c) = held else { return false }
-    if !c.handshake_done {
+    if !c.handshake_done || c.closing {
         s.clients.insert(conn_id, move c)
         return false
     }
@@ -601,18 +855,21 @@ priv fn send_text_to(mut s: MgmtServer, conn_id: i32, json: str) -> bool needs {
         mark_closing(mut c, now_ms())
     }
     let open = true
+    if c.tls_conn != 0u64 {
+        if !pump_tls_out(mut c) {
+            open = false
+        }
+    }
     if open && c.outbox.len() > 0u64 {
         if !flush_client(mut s.poll, conn_id, mut c) {
             open = false
         }
     }
-    if !queued {
-        open = false
-    }
     if open {
         s.clients.insert(conn_id, move c)
-        true
+        queued
     } else {
+        release_tls_conn(mut c)
         std.sys.Poll.deregister(mut s.poll, conn_id) ?? ()
         close_fd(conn_id)
         false
@@ -620,13 +877,13 @@ priv fn send_text_to(mut s: MgmtServer, conn_id: i32, json: str) -> bool needs {
 }
 
 /// Sends a JSON-RPC response/error frame to one connection.
-pub fn send_response(mut s: MgmtServer, conn_id: i32, json: str) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+pub fn send_response(mut s: MgmtServer, conn_id: i32, json: str) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, xb_http_tls.Native } {
     let _ = send_text_to(mut s, conn_id, json)
 }
 
 /// Broadcasts a known MC outgoing notification to all handshaken clients.
 /// Returns the number of clients queued.
-pub fn broadcast_notification(mut s: MgmtServer, method: str, params_json: str) -> u64 needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+pub fn broadcast_notification(mut s: MgmtServer, method: str, params_json: str) -> u64 needs { std.sys.Poll, std.sys.Net, std.sys.Clock, xb_http_tls.Native } {
     if s.closed {
         return 0u64
     }
@@ -677,7 +934,7 @@ pub fn poll_heartbeat(mut s: MgmtServer) -> bool needs { std.sys.Clock } {
 }
 
 /// Closes all clients, the poll descriptor, and the listener socket. Idempotent.
-pub fn close(mut s: MgmtServer) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+pub fn close(mut s: MgmtServer) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, xb_http_tls.Native } {
     if s.closed {
         return
     }
@@ -689,9 +946,16 @@ pub fn close(mut s: MgmtServer) needs { std.sys.Poll, std.sys.Net, std.sys.Clock
     }
     for i in 0u64..fds.len() {
         let fd = fds[i]
-        let _ = s.clients.remove(fd)
+        let held = s.clients.remove(fd)
+        if held is .Some(c) {
+            release_tls_conn(mut c)
+        }
         std.sys.Poll.deregister(mut s.poll, fd) ?? ()
         close_fd(fd)
+    }
+    if s.tls_ctx != 0u64 {
+        free_tls_ctx(s.tls_ctx)
+        s.tls_ctx = 0u64
     }
     std.sys.Poll.close(mut s.poll) ?? ()
     close_fd(s.listener_fd)

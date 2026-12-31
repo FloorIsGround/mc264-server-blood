@@ -405,3 +405,231 @@ test "mojang public keys parser strict bounds and discovery url parsing" {
         assert fetch_mojang_public_keys_from_url("http://api.minecraftservices.com/publickeys", 1024u64).len() == 0u64
     }
 }
+
+priv fn tls_drain_to_wire(
+    conn: TlsServerConn,
+    mut scratch: std.bytes.Bytes,
+    mut wire: std.bytes.Bytes,
+) -> bool needs { Native } {
+    wire.clear()
+    loop (iters: u64 = 0u64) {
+        if iters >= 64u64 {
+            return false
+        }
+        let n = conn.drain_net(mut scratch, TLS_SERVER_IO_CHUNK)
+        if n < 0i64 {
+            return false
+        }
+        if n == 0i64 {
+            break
+        }
+        wire.push_bytes(scratch.view_range(0u64, n.to_u64()))
+        continue(iters + 1u64)
+    }
+    true
+}
+
+priv fn remove_test_file(path: str) needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+priv fn write_self_signed_p12_file(path: str, password: str) -> bool needs { std.sys.Fs, Native } {
+    let buf = std.bytes.Bytes.zeroed(32768u64)
+    let n = generate_self_signed_p12_mem(password, mut buf)
+    if n <= 0i64 {
+        return false
+    }
+    buf.truncate(n.to_u64())
+    try {
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move buf))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn write_self_signed_pem_file(path: str, password: str) -> bool needs { std.sys.Fs, Native } {
+    let buf = std.bytes.Bytes.zeroed(32768u64)
+    let n = generate_self_signed_pem_mem(password, mut buf)
+    if n <= 0i64 {
+        return false
+    }
+    buf.truncate(n.to_u64())
+    try {
+        std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move buf))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+test "tls server loads pkcs12 pem and rejects wrong password or missing file" {
+    provide { std.sys.SystemFs, Native } {
+        let p12_path = "bam_tls_http_unit.p12"
+        let pem_path = "bam_tls_http_unit.pem"
+        let password = "correct-horse-battery-staple"
+        remove_test_file(p12_path)
+        remove_test_file(pem_path)
+        defer {
+            remove_test_file(p12_path)
+            remove_test_file(pem_path)
+        }
+        assert write_self_signed_p12_file(p12_path, password)
+        let ctx = match TlsServerCtx.load(p12_path, password) {
+            .Ok(c) => c,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        defer ctx.close()
+        assert ctx.is_valid()
+        let probe_opt = TlsServerConn.open(ctx)
+        let .Some(probe) = probe_opt else {
+            assert false
+            return
+        }
+        probe.close()
+        assert TlsServerCtx.load(p12_path, "wrong-password").is_err()
+        assert TlsServerCtx.load("bam_tls_missing_keystore_xyz.p12", password).is_err()
+        // Overflow pending ciphertext above 1 MiB is rejected.
+        let overflow_opt = TlsServerConn.open(ctx)
+        let .Some(overflow_conn) = overflow_opt else {
+            assert false
+            return
+        }
+        let huge = std.bytes.Bytes.zeroed(1024u64 * 1024u64 + 1u64)
+        assert !overflow_conn.feed_net(huge.view_of())
+        overflow_conn.close()
+        ctx.close()
+        assert TlsServerConn.open(ctx).is_none()
+        assert TlsServerConn.from_handle(0xDEADu64).is_ready() == false
+
+        assert write_self_signed_pem_file(pem_path, password)
+        let pem_ctx = match TlsServerCtx.load(pem_path, password) {
+            .Ok(c) => c,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        defer pem_ctx.close()
+        assert pem_ctx.is_valid()
+        let pem_probe_opt = TlsServerConn.open(pem_ctx)
+        let .Some(pem_probe) = pem_probe_opt else {
+            assert false
+            return
+        }
+        pem_probe.close()
+        assert TlsServerCtx.load(pem_path, "wrong-password").is_err()
+    }
+}
+
+test "tls memory bio handshake and bidirectional encryption" {
+    provide { std.sys.SystemFs, Native } {
+        let p12_path = "bam_tls_http_membio.p12"
+        let password = "memory-bio-test-password"
+        remove_test_file(p12_path)
+        defer remove_test_file(p12_path)
+        assert write_self_signed_p12_file(p12_path, password)
+        let ctx = match TlsServerCtx.load(p12_path, password) {
+            .Ok(c) => c,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        defer ctx.close()
+        let srv_opt = TlsServerConn.open(ctx)
+        let .Some(srv) = srv_opt else {
+            assert false
+            return
+        }
+        defer srv.close()
+        let cli_opt = TlsTestClient.connect(p12_path, password)
+        let .Some(cli_client) = cli_opt else {
+            assert false
+            return
+        }
+        defer cli_client.close()
+        let cli = cli_client.conn()
+        // Freeing the context handle must not invalidate an already-open SSL.
+        ctx.close()
+        assert TlsServerConn.open(ctx).is_none()
+
+        let scratch = std.bytes.Bytes.zeroed(TLS_SERVER_IO_CHUNK)
+        let wire = std.bytes.Bytes.with_capacity(TLS_SERVER_IO_CHUNK)
+        let ready = false
+        for _ in 0..256u64 {
+            if srv.is_ready() && cli.is_ready() {
+                ready = true
+                break
+            }
+            let _ = cli.read_app(mut scratch, TLS_SERVER_IO_CHUNK)
+            if !tls_drain_to_wire(cli, mut scratch, mut wire) {
+                break
+            }
+            if wire.len() > 0u64 {
+                assert srv.feed_net(wire.view_of())
+            }
+            let _ = srv.read_app(mut scratch, TLS_SERVER_IO_CHUNK)
+            if !tls_drain_to_wire(srv, mut scratch, mut wire) {
+                break
+            }
+            if wire.len() > 0u64 {
+                assert cli.feed_net(wire.view_of())
+            }
+        }
+        assert ready
+        assert srv.is_ready()
+        assert cli.is_ready()
+
+        // Server -> client application plaintext.
+        let server_msg = std.bytes.of_str("server says hello over tls")
+        let wrote_s = srv.write_app(server_msg.view_of())
+        assert wrote_s == server_msg.len().to_i64()
+        assert tls_drain_to_wire(srv, mut scratch, mut wire)
+        assert wire.len() > 0u64
+        let cipher_peek = std.bytes.Bytes.with_capacity(wire.len())
+        cipher_peek.push_bytes(wire.view_of())
+        assert !std.bytes.eq(cipher_peek.view_of(), server_msg.view_of())
+        assert cli.feed_net(wire.view_of())
+        let cli_read = cli.read_app(mut scratch, TLS_SERVER_IO_CHUNK)
+        assert cli_read == server_msg.len().to_i64()
+        let cli_seen = std.bytes.Bytes.with_capacity(cli_read.to_u64())
+        cli_seen.push_bytes(scratch.view_range(0u64, cli_read.to_u64()))
+        assert std.bytes.eq(cli_seen.view_of(), server_msg.view_of())
+
+        // Client -> server application plaintext.
+        let client_msg = std.bytes.of_str("client says hello back over tls")
+        let wrote_c = cli.write_app(client_msg.view_of())
+        assert wrote_c == client_msg.len().to_i64()
+        assert tls_drain_to_wire(cli, mut scratch, mut wire)
+        assert srv.feed_net(wire.view_of())
+        let srv_read = srv.read_app(mut scratch, TLS_SERVER_IO_CHUNK)
+        assert srv_read == client_msg.len().to_i64()
+        let srv_seen = std.bytes.Bytes.with_capacity(srv_read.to_u64())
+        srv_seen.push_bytes(scratch.view_range(0u64, srv_read.to_u64()))
+        assert std.bytes.eq(srv_seen.view_of(), client_msg.view_of())
+
+        // Clean close_notify -> client sees clean EOF (-1).
+        assert srv.shutdown()
+        assert tls_drain_to_wire(srv, mut scratch, mut wire)
+        assert wire.len() > 0u64
+        assert cli.feed_net(wire.view_of())
+        let saw_eof = false
+        for _ in 0..16u64 {
+            let r = cli.read_app(mut scratch, TLS_SERVER_IO_CHUNK)
+            if r == -1i64 {
+                saw_eof = true
+                break
+            }
+            assert r >= 0i64
+        }
+        assert saw_eof
+    }
+}
