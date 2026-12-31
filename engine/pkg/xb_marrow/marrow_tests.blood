@@ -102,7 +102,20 @@ priv fn unwrap_action(mut actions: Vec<PackSyncAction>) -> PackSyncAction {
 
 test "wire_constants_and_host_frame_layout" {
     assert ABI_VERSION == 1i32
-    assert ABI_SCHEMA_HASH == 0x85489C13272F9C82u64
+    assert ABI_SCHEMA_HASH == 0x115DB6A9205AF6A3u64
+    assert ABI_SCHEMA_HASH_0_3_26 == ABI_SCHEMA_HASH
+    assert ABI_SCHEMA_HASH_0_3_29 == ABI_SCHEMA_HASH
+    assert ABI_SCHEMA_HASH_V0_3_19 == 0x85489C13272F9C82u64
+    assert MARROW_VERSION == "0.3.26"
+    assert MARROW_LATEST_VERSION == "0.3.29"
+    assert MARROW_MIN_COMPAT_VERSION == "0.3.26"
+    assert MARROW_MAX_COMPAT_VERSION == "0.3.29"
+    assert is_supported_marrow_runtime("0.3.26")
+    assert is_supported_marrow_runtime("0.3.29")
+    assert !is_supported_marrow_runtime("0.3.19")
+    assert is_compatible_abi_schema_hash(ABI_SCHEMA_HASH)
+    assert is_compatible_abi_schema_hash(ABI_SCHEMA_HASH_V0_3_19)
+    assert !is_compatible_abi_schema_hash(1u64)
     assert FRAME_MAGIC == 0x4D525731u32
     assert HOST_FRAME_BYTES == 4096u64
     assert EVENT_RING_BYTES == 65536u64
@@ -1119,6 +1132,7 @@ test "live_libmarrow_0_3_26_headless_bridge" {
         assert mods.len() >= 2u64
         let abi_hash = h.query(QUERY_ABI_SCHEMA_HASH, 0u64)
         assert abi_hash.len() == 8u64
+        assert get_u64_le(abi_hash.view_of(), 0u64) == ABI_SCHEMA_HASH
 
         let _ = h.poll_control()
 
@@ -1178,5 +1192,1198 @@ test "arena_bounds_overflow_free_and_atomic_ops" {
         assert MarrowDl.write_bytes(base, src) == 0u64
         MarrowDl.free_arena(base)
         assert MarrowDl.atomic_load_u64(base) == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wave 12A: server CmdRing decoders + .clot inspection + MPS1 manifest sync
+// ---------------------------------------------------------------------------
+
+priv fn unwrap_server_cmd(move res: Result<MarrowServerCmd, MarrowProtoError>) -> MarrowServerCmd {
+    match res {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            MarrowServerCmd.Unknown { opcode: 0u16, flags: 0u16, payload_len: 0u32 }
+        },
+    }
+}
+
+priv fn unwrap_player_op(move res: Result<MarrowPlayerOp, MarrowProtoError>) -> MarrowPlayerOp {
+    match res {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            MarrowPlayerOp.Unknown { sub_op: 0u16, flags: 0u16, player_id: 0u32, payload: Vec.new<u8>() }
+        },
+    }
+}
+
+priv fn build_player_op_payload(sub_op: u16, flags: u16, player_id: u32, body: [u8]) -> Vec<u8> {
+    let p: Vec<u8> = Vec.filled<u8>(8u64 + body.len(), 0u8)
+    put_u16_le(mut p.view_of_mut(), 0u64, sub_op)
+    put_u16_le(mut p.view_of_mut(), 2u64, flags)
+    put_u32_le(mut p.view_of_mut(), 4u64, player_id)
+    let i: u64 = 0u64
+    while i < body.len() {
+        p[8u64 + i] = body[i]
+        i += 1u64
+    }
+    p
+}
+
+priv fn clot_append_section(mut img: Vec<u8>, sect_idx: u64, elem_count: u32, data: [u8]) {
+    let aligned: u64 = ((img.len() + 63u64) / 64u64) * 64u64
+    while img.len() < aligned {
+        img.push(0u8)
+    }
+    let start: u64 = img.len()
+    let base: u64 = 64u64 + sect_idx * 16u64
+    put_u32_le(mut img.view_of_mut(), base, (start >> 6u64).to_u32())
+    put_u32_le(mut img.view_of_mut(), base + 4u64, elem_count)
+    put_u64_le(mut img.view_of_mut(), base + 8u64, data.len())
+    let i: u64 = 0u64
+    while i < data.len() {
+        img.push(data[i])
+        i += 1u64
+    }
+    while (img.len() & 63u64) != 0u64 {
+        img.push(0u8)
+    }
+}
+
+priv fn build_test_clot(
+    mod_id: str,
+    mod_ver: str,
+    side: u8,
+    caps: u64,
+    hooks: u64,
+    with_mod: bool,
+    with_bmod: bool,
+    with_meta: bool,
+    req_hash: u64,
+    with_class_patch: bool,
+    with_shader_cache: bool,
+) -> Vec<u8> {
+    let img: Vec<u8> = Vec.filled<u8>(320u64, 0u8)
+    let magic: [u8] = "CLOTIMG1"
+    let mi: u64 = 0u64
+    while mi < 8u64 {
+        img[mi] = magic[mi]
+        mi += 1u64
+    }
+    put_u32_le(mut img.view_of_mut(), 8u64, 1u32)
+    put_u32_le(mut img.view_of_mut(), 12u64, 1u32)
+    put_u32_le(mut img.view_of_mut(), 28u64, 10u32)
+
+    let arena: Vec<u8> = Vec.new<u8>()
+    if with_mod {
+        let id_b: [u8] = mod_id
+        let ver_b: [u8] = mod_ver
+        let i: u64 = 0u64
+        while i < id_b.len() {
+            arena.push(id_b[i])
+            i += 1u64
+        }
+        let ver_off: u32 = arena.len().to_u32()
+        let j: u64 = 0u64
+        while j < ver_b.len() {
+            arena.push(ver_b[j])
+            j += 1u64
+        }
+        let mt: Vec<u8> = Vec.filled<u8>(32u64, 0u8)
+        put_u32_le(mut mt.view_of_mut(), 0u64, 0u32)
+        put_u16_le(mut mt.view_of_mut(), 4u64, id_b.len().to_u16())
+        mt[6u64] = side
+        mt[7u64] = 0u8
+        put_u32_le(mut mt.view_of_mut(), 8u64, ver_off)
+        put_u32_le(mut mt.view_of_mut(), 12u64, ver_b.len().to_u32())
+        put_u64_le(mut mt.view_of_mut(), 16u64, caps)
+        put_u64_le(mut mt.view_of_mut(), 24u64, hooks)
+        clot_append_section(mut img, 0u64, 1u32, mt.view_of())
+    }
+
+    let bin_count: u32 = (if with_bmod { 1u32 } else { 0u32 })
+        + (if with_meta { 1u32 } else { 0u32 })
+    if bin_count > 0u32 {
+        let mmet_ver: [u8] = "0.3.29"
+        let mmet_len: u64 = 48u64 + mmet_ver.len()
+        let mmet: Vec<u8> = Vec.filled<u8>(mmet_len, 0u8)
+        put_u32_le(mut mmet.view_of_mut(), 0u64, FOURCC_MMET)
+        put_u32_le(mut mmet.view_of_mut(), 4u64, 1u32)
+        put_i32_le(mut mmet.view_of_mut(), 8u64, 260401i32)
+        put_i32_le(mut mmet.view_of_mut(), 12u64, 4i32)
+        put_i32_le(mut mmet.view_of_mut(), 16u64, 3i32)
+        put_i32_le(mut mmet.view_of_mut(), 20u64, 1i32)
+        put_u64_le(mut mmet.view_of_mut(), 24u64, ABI_SCHEMA_HASH)
+        put_u64_le(mut mmet.view_of_mut(), 32u64, req_hash)
+        put_i32_le(mut mmet.view_of_mut(), 40u64, 5141i32)
+        put_i32_le(mut mmet.view_of_mut(), 44u64, mmet_ver.len().to_i32())
+        let mv: u64 = 0u64
+        while mv < mmet_ver.len() {
+            mmet[48u64 + mv] = mmet_ver[mv]
+            mv += 1u64
+        }
+        let dir_bytes: u64 = 16u64 + bin_count.to_u64() * 16u64
+        let bin_len: u64 = dir_bytes + (if with_meta { mmet_len } else { 0u64 })
+        let bin: Vec<u8> = Vec.filled<u8>(bin_len, 0u8)
+        put_u32_le(mut bin.view_of_mut(), 0u64, bin_count)
+        let pos: u64 = 16u64
+        if with_bmod {
+            put_u32_le(mut bin.view_of_mut(), pos, FOURCC_BMOD)
+            put_u32_le(mut bin.view_of_mut(), pos + 4u64, 0u32)
+            put_u32_le(mut bin.view_of_mut(), pos + 8u64, 0u32)
+            pos += 16u64
+        }
+        if with_meta {
+            put_u32_le(mut bin.view_of_mut(), pos, FOURCC_MMET)
+            put_u32_le(mut bin.view_of_mut(), pos + 4u64, dir_bytes.to_u32())
+            put_u32_le(mut bin.view_of_mut(), pos + 8u64, mmet_len.to_u32())
+            let bj: u64 = 0u64
+            while bj < mmet_len {
+                bin[dir_bytes + bj] = mmet[bj]
+                bj += 1u64
+            }
+        }
+        clot_append_section(mut img, CLOT_SECT_BIN_TABLES, bin_count, bin.view_of())
+    }
+
+    if with_class_patch {
+        let cp: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+        clot_append_section(mut img, CLOT_SECT_CLASS_PATCHES, 1u32, cp)
+    }
+    if with_shader_cache {
+        let sc: [u8; 3] = [9u8, 8u8, 7u8]
+        clot_append_section(mut img, CLOT_SECT_SHADER_CACHE, 1u32, sc)
+    }
+    if with_mod {
+        clot_append_section(mut img, CLOT_SECT_DATA_ARENA, 1u32, arena.view_of())
+    }
+    let total: u64 = img.len()
+    put_u64_le(mut img.view_of_mut(), 16u64, total)
+    img
+}
+
+test "server_cmd_decode_core_opcodes_roundtrip_and_validation" {
+    // CMD_SET_BLOCK (1): v2 20 B layout dim@0, x@4, y@8, z@12, state_id@16.
+    let sb: Vec<u8> = Vec.filled<u8>(20u64, 0u8)
+    put_i32_le(mut sb.view_of_mut(), 0u64, -1i32)
+    put_i32_le(mut sb.view_of_mut(), 4u64, 100i32)
+    put_i32_le(mut sb.view_of_mut(), 8u64, 64i32)
+    put_i32_le(mut sb.view_of_mut(), 12u64, -200i32)
+    put_u32_le(mut sb.view_of_mut(), 16u64, 0x12345678u32)
+    let sb_ok = unwrap_server_cmd(decode_server_cmd_parts(CMD_SET_BLOCK, 7u16, sb.view_of()))
+    match sb_ok {
+        .SetBlock { dim, x, y, z, state_id, flags } => {
+            assert dim == -1i32 && x == 100i32 && y == 64i32 && z == -200i32
+            assert state_id == 0x12345678u32 && flags == 7u16
+        },
+        _ => assert false,
+    }
+    // Legacy 16 B form (x,y,z,state_id, dim=0).
+    let sb_legacy: Vec<u8> = Vec.filled<u8>(16u64, 0u8)
+    put_i32_le(mut sb_legacy.view_of_mut(), 0u64, 1i32)
+    put_i32_le(mut sb_legacy.view_of_mut(), 4u64, 2i32)
+    put_i32_le(mut sb_legacy.view_of_mut(), 8u64, 3i32)
+    put_u32_le(mut sb_legacy.view_of_mut(), 12u64, 44u32)
+    match unwrap_server_cmd(decode_server_cmd_parts(CMD_SET_BLOCK, 0u16, sb_legacy.view_of())) {
+        .SetBlock { dim, x, y, z, state_id, flags: _ } => {
+            assert dim == 0i32 && x == 1i32 && y == 2i32 && z == 3i32 && state_id == 44u32
+        },
+        _ => assert false,
+    }
+    assert decode_server_cmd_parts(CMD_SET_BLOCK, 0u16, sb.view_of()[0u64..19u64]).is_err()
+    let sb_over: Vec<u8> = Vec.filled<u8>(21u64, 0u8)
+    assert decode_server_cmd_parts(CMD_SET_BLOCK, 0u16, sb_over.view_of()).is_err()
+
+    // CMD_CHAT (2): raw UTF-8 bytes, header flags preserved.
+    let chat_msg = "hello blood"
+    let chat_b: [u8] = chat_msg
+    match unwrap_server_cmd(decode_server_cmd_parts(CMD_CHAT, 1u16, chat_b)) {
+        .Chat { flags, message } => assert flags == 1u16 && message == chat_msg,
+        _ => assert false,
+    }
+    let bad_utf8: [u8; 2] = [0xFFu8, 0xFEu8]
+    assert decode_server_cmd_parts(CMD_CHAT, 0u16, bad_utf8).is_err()
+    let too_long_chat: Vec<u8> = repeat_bytes(97u8, 4097u64)
+    assert decode_server_cmd_parts(CMD_CHAT, 0u16, too_long_chat.view_of()).is_err()
+
+    // CMD_TELEPORT (4): x:f64@0,y@8,z@16,dim@24,yaw@28,pitch@32,player_id@36.
+    let tp: Vec<u8> = Vec.filled<u8>(40u64, 0u8)
+    put_f64_le(mut tp.view_of_mut(), 0u64, 1.5f64)
+    put_f64_le(mut tp.view_of_mut(), 8u64, 64.0f64)
+    put_f64_le(mut tp.view_of_mut(), 16u64, -3.25f64)
+    put_i32_le(mut tp.view_of_mut(), 24u64, -1i32)
+    put_f32_le(mut tp.view_of_mut(), 28u64, 90.0f32)
+    put_f32_le(mut tp.view_of_mut(), 32u64, -15.0f32)
+    put_u32_le(mut tp.view_of_mut(), 36u64, 7u32)
+    match unwrap_server_cmd(decode_server_cmd_parts(CMD_TELEPORT, 0x1234u16, tp.view_of())) {
+        .Teleport { entity_id, dim, x, y, z, yaw, pitch, flags } => {
+            assert entity_id == 7u32 && dim == -1i32
+            assert x == 1.5f64 && y == 64.0f64 && z == -3.25f64
+            assert yaw == 90.0f32 && pitch == -15.0f32 && flags == 0x1234u16
+        },
+        _ => assert false,
+    }
+    assert decode_server_cmd_parts(CMD_TELEPORT, 0u16, tp.view_of()[0u64..39u64]).is_err()
+    let tp_nan = tp.clone()
+    put_f64_le(mut tp_nan.view_of_mut(), 0u64, std.f64.from_bits(0x7FF8_0000_0000_0000u64))
+    assert decode_server_cmd_parts(CMD_TELEPORT, 0u16, tp_nan.view_of()).is_err()
+    let tp_inf = tp.clone()
+    put_f32_le(mut tp_inf.view_of_mut(), 28u64, std.f32.from_bits(0x7F80_0000u32))
+    assert decode_server_cmd_parts(CMD_TELEPORT, 0u16, tp_inf.view_of()).is_err()
+
+    // CMD_EXEC (5): raw command, tracked/agent-wait 8-byte LE id prefix.
+    let exec_cmd: [u8] = "say hi"
+    match unwrap_server_cmd(decode_server_cmd_parts(CMD_EXEC, 0u16, exec_cmd)) {
+        .Exec { flags, command } => assert flags == 0u16 && command == "say hi",
+        _ => assert false,
+    }
+    let tracked: Vec<u8> = Vec.filled<u8>(8u64 + 7u64, 0u8)
+    put_u64_le(mut tracked.view_of_mut(), 0u64, 42u64)
+    let tracked_cmd: [u8] = "/say hi"
+    let ti: u64 = 0u64
+    while ti < tracked_cmd.len() {
+        tracked[8u64 + ti] = tracked_cmd[ti]
+        ti += 1u64
+    }
+    match unwrap_server_cmd(decode_server_cmd_parts(CMD_EXEC, 1u16, tracked.view_of())) {
+        .Exec { flags, command } => assert flags == 1u16 && command == "/say hi",
+        _ => assert false,
+    }
+    assert decode_server_cmd_parts(CMD_EXEC, 3u16, tracked.view_of()).is_err()
+    let tracked_zero = tracked.clone()
+    put_u64_le(mut tracked_zero.view_of_mut(), 0u64, 0u64)
+    assert decode_server_cmd_parts(CMD_EXEC, 1u16, tracked_zero.view_of()).is_err()
+    let no_slash_payload: Vec<u8> = Vec.filled<u8>(8u64 + 6u64, 0u8)
+    put_u64_le(mut no_slash_payload.view_of_mut(), 0u64, 1u64)
+    let say_hi_b: [u8] = "say hi"
+    let ns: u64 = 0u64
+    while ns < say_hi_b.len() {
+        no_slash_payload[8u64 + ns] = say_hi_b[ns]
+        ns += 1u64
+    }
+    assert decode_server_cmd_parts(CMD_EXEC, 1u16, no_slash_payload.view_of()).is_err()
+    assert decode_server_cmd_parts(CMD_EXEC, 0u16, bad_utf8).is_err()
+    let empty_payload: [u8; 0] = []
+    assert decode_server_cmd_parts(CMD_EXEC, 0u16, empty_payload).is_err()
+
+    // CMD_BLOCK_BATCH (8): 16 B v2 header + count * 16 B entries.
+    let batch: Vec<u8> = Vec.filled<u8>(16u64 + 32u64, 0u8)
+    put_i32_le(mut batch.view_of_mut(), 0u64, -1i32)
+    put_u32_le(mut batch.view_of_mut(), 4u64, 2u32)
+    put_u32_le(mut batch.view_of_mut(), 8u64, 0u32)
+    put_u64_le(mut batch.view_of_mut(), 16u64, pack_block_pos64(1i32, 2i32, 3i32))
+    put_u32_le(mut batch.view_of_mut(), 24u64, 99u32)
+    put_u16_le(mut batch.view_of_mut(), 28u64, 5u16)
+    put_u64_le(mut batch.view_of_mut(), 32u64, pack_block_pos64(-10i32, 64i32, 20i32))
+    put_u32_le(mut batch.view_of_mut(), 40u64, 100u32)
+    put_u16_le(mut batch.view_of_mut(), 44u64, 0u16)
+    match unwrap_server_cmd(decode_server_cmd_parts(CMD_BLOCK_BATCH, 3u16, batch.view_of())) {
+        .BlockBatch { dim, entries, flags } => {
+            assert dim == -1i32 && flags == 3u16 && entries.len() == 2u64
+            assert entries[0].x == 1i32 && entries[0].y == 2i32 && entries[0].z == 3i32
+            assert entries[0].state_id == 99u32 && entries[0].state_meta == 5u16
+            assert entries[1].x == -10i32 && entries[1].y == 64i32 && entries[1].z == 20i32
+            assert entries[1].state_id == 100u32 && entries[1].state_meta == 0u16
+        },
+        _ => assert false,
+    }
+    let batch_bad = batch.clone()
+    put_u32_le(mut batch_bad.view_of_mut(), 4u64, 3u32)
+    assert decode_server_cmd_parts(CMD_BLOCK_BATCH, 0u16, batch_bad.view_of()).is_err()
+    assert decode_server_cmd_parts(CMD_BLOCK_BATCH, 0u16, batch.view_of()[0u64..47u64]).is_err()
+    assert decode_server_cmd_parts(CMD_BLOCK_BATCH, 0u16, batch.view_of()[0u64..12u64]).is_err()
+    // Corrupt 24-byte v2 header with dim=1 must NOT fall through to legacy 8 B header.
+    let batch_corrupt_v2: Vec<u8> = Vec.filled<u8>(24u64, 0u8)
+    put_i32_le(mut batch_corrupt_v2.view_of_mut(), 0u64, 1i32)
+    put_u32_le(mut batch_corrupt_v2.view_of_mut(), 4u64, 99u32)
+    assert decode_server_cmd_parts(CMD_BLOCK_BATCH, 0u16, batch_corrupt_v2.view_of()).is_err()
+    // Forbidden URL/registry substrings & plurals rejected in OFFER manifest JSON.
+    assert encode_mps1_offer(7u32, MC_26_4_1, 4u32, 0, 0, 0, 0, "{\"schema\":1,\"entries\":[{\"download_url\":\"x\"}]}").is_err()
+    assert encode_mps1_offer(7u32, MC_26_4_1, 4u32, 0, 0, 0, 0, "{\"schema\":1,\"entries\":[{\"my_registry\":\"x\"}]}").is_err()
+    assert encode_mps1_offer(7u32, MC_26_4_1, 4u32, 0, 0, 0, 0, "{\"schema\":1,\"entries\":[{\"mirrors\":[]}]}").is_err()
+    assert encode_mps1_offer(7u32, MC_26_4_1, 4u32, 0, 0, 0, 0, "{\"schema\":1,\"schema\":1,\"entries\":[]}").is_err()
+    assert encode_mps1_offer(7u32, MC_26_4_1, 4u32, 0, 0, 0, 0, "{\"schema\":1,\"server_name\":\"a\\u0000b\",\"entries\":[]}").is_err()
+
+    // CMD_ENTITY_DESPAWN (17): entity_id:u64@0.
+    let despawn: Vec<u8> = Vec.filled<u8>(8u64, 0u8)
+    put_u64_le(mut despawn.view_of_mut(), 0u64, 0x1122334455667788u64)
+    match unwrap_server_cmd(decode_server_cmd_parts(CMD_ENTITY_DESPAWN, 9u16, despawn.view_of())) {
+        .EntityDespawn { entity_id, flags } => {
+            assert entity_id == 0x1122334455667788u64 && flags == 9u16
+        },
+        _ => assert false,
+    }
+    assert decode_server_cmd_parts(CMD_ENTITY_DESPAWN, 0u16, despawn.view_of()[0u64..7u64]).is_err()
+    let despawn_over: Vec<u8> = Vec.filled<u8>(9u64, 0u8)
+    assert decode_server_cmd_parts(CMD_ENTITY_DESPAWN, 0u16, despawn_over.view_of()).is_err()
+
+    // CMD_APPLY_DAMAGE (19): target_id:u32@0, amount:f32@4, damage_type:u64@8, attacker:u64@16.
+    let dmg: Vec<u8> = Vec.filled<u8>(24u64, 0u8)
+    put_u32_le(mut dmg.view_of_mut(), 0u64, 7u32)
+    put_f32_le(mut dmg.view_of_mut(), 4u64, 3.5f32)
+    put_u64_le(mut dmg.view_of_mut(), 8u64, 0xAABBCCDDEEFF0011u64)
+    put_u64_le(mut dmg.view_of_mut(), 16u64, 0x1234u64)
+    match unwrap_server_cmd(decode_server_cmd_parts(CMD_APPLY_DAMAGE, 2u16, dmg.view_of())) {
+        .ApplyDamage { entity_id, amount, damage_type, attacker_id, flags } => {
+            assert entity_id == 7u64 && amount == 3.5f32
+            assert damage_type == 0xAABBCCDDEEFF0011u64 && attacker_id == 0x1234u64 && flags == 2u16
+        },
+        _ => assert false,
+    }
+    let dmg_nan = dmg.clone()
+    put_f32_le(mut dmg_nan.view_of_mut(), 4u64, std.f32.from_bits(0x7FC0_0000u32))
+    assert decode_server_cmd_parts(CMD_APPLY_DAMAGE, 0u16, dmg_nan.view_of()).is_err()
+    let dmg_neg = dmg.clone()
+    put_f32_le(mut dmg_neg.view_of_mut(), 4u64, -1.0f32)
+    assert decode_server_cmd_parts(CMD_APPLY_DAMAGE, 0u16, dmg_neg.view_of()).is_err()
+    assert decode_server_cmd_parts(CMD_APPLY_DAMAGE, 0u16, dmg.view_of()[0u64..23u64]).is_err()
+
+    // CMD_EFFECT_SYNC (20): entity:u32@0, effect:u16@4, amp:u8@6, eff_flags:u8@7, dur:i32@8, pad2:u32@12.
+    let eff: Vec<u8> = Vec.filled<u8>(16u64, 0u8)
+    put_u32_le(mut eff.view_of_mut(), 0u64, 7u32)
+    put_u16_le(mut eff.view_of_mut(), 4u64, 10u16)
+    eff[6u64] = 2u8
+    eff[7u64] = 5u8
+    put_i32_le(mut eff.view_of_mut(), 8u64, -20i32)
+    match unwrap_server_cmd(decode_server_cmd_parts(CMD_EFFECT_SYNC, 4u16, eff.view_of())) {
+        .EffectSync { entity_id, effect_id, duration, amplifier, effect_flags, flags } => {
+            assert entity_id == 7u64 && effect_id == 10u32 && duration == -20i32
+            assert amplifier == 2u8 && effect_flags == 5u8 && flags == 4u16
+        },
+        _ => assert false,
+    }
+    assert decode_server_cmd_parts(CMD_EFFECT_SYNC, 0u16, eff.view_of()[0u64..15u64]).is_err()
+    let eff_over: Vec<u8> = Vec.filled<u8>(17u64, 0u8)
+    assert decode_server_cmd_parts(CMD_EFFECT_SYNC, 0u16, eff_over.view_of()).is_err()
+
+    // CMD_GRANT_ADVANCEMENT (22): string form and canonical 24 B hash form.
+    let adv_id = "minecraft:story/mine_stone"
+    let crit = "done"
+    let adv_b: [u8] = adv_id
+    let crit_b: [u8] = crit
+    let grant: Vec<u8> = Vec.filled<u8>(8u64 + adv_b.len() + crit_b.len(), 0u8)
+    put_u32_le(mut grant.view_of_mut(), 0u64, 7u32)
+    put_u16_le(mut grant.view_of_mut(), 4u64, adv_b.len().to_u16())
+    put_u16_le(mut grant.view_of_mut(), 6u64, crit_b.len().to_u16())
+    let gi: u64 = 0u64
+    while gi < adv_b.len() {
+        grant[8u64 + gi] = adv_b[gi]
+        gi += 1u64
+    }
+    let gj: u64 = 0u64
+    while gj < crit_b.len() {
+        grant[8u64 + adv_b.len() + gj] = crit_b[gj]
+        gj += 1u64
+    }
+    match unwrap_server_cmd(decode_server_cmd_parts(CMD_GRANT_ADVANCEMENT, 0u16, grant.view_of())) {
+        .GrantAdvancement { player_id, advancement_id, criterion } => {
+            assert player_id == 7u32 && advancement_id == adv_id && criterion == crit
+        },
+        _ => assert false,
+    }
+    let grant_hash: Vec<u8> = Vec.filled<u8>(24u64, 0u8)
+    put_u64_le(mut grant_hash.view_of_mut(), 0u64, 0x0000000A_00000007u64)
+    put_u64_le(mut grant_hash.view_of_mut(), 8u64, 0x1111222233334444u64)
+    put_u64_le(mut grant_hash.view_of_mut(), 16u64, 0x5555666677778888u64)
+    match unwrap_server_cmd(decode_server_cmd_parts(CMD_GRANT_ADVANCEMENT, 0u16, grant_hash.view_of())) {
+        .GrantAdvancement { player_id, advancement_id, criterion } => {
+            assert player_id == 7u32
+            assert advancement_id == "0x1111222233334444"
+            assert criterion == "0x5555666677778888"
+        },
+        _ => assert false,
+    }
+    assert decode_server_cmd_parts(CMD_GRANT_ADVANCEMENT, 0u16, grant.view_of()[0u64..7u64]).is_err()
+
+    // CMD_CHUNK_FORCE (37): dim@0, cx@4, cz@8, force:u8@12, pad@13..16.
+    let cf: Vec<u8> = Vec.filled<u8>(16u64, 0u8)
+    put_i32_le(mut cf.view_of_mut(), 0u64, -1i32)
+    put_i32_le(mut cf.view_of_mut(), 4u64, 12i32)
+    put_i32_le(mut cf.view_of_mut(), 8u64, -34i32)
+    cf[12u64] = 1u8
+    match unwrap_server_cmd(decode_server_cmd_parts(CMD_CHUNK_FORCE, 0u16, cf.view_of())) {
+        .ChunkForce { dim, cx, cz, force } => {
+            assert dim == -1i32 && cx == 12i32 && cz == -34i32 && force
+        },
+        _ => assert false,
+    }
+    cf[12u64] = 0u8
+    match unwrap_server_cmd(decode_server_cmd_parts(CMD_CHUNK_FORCE, 0u16, cf.view_of())) {
+        .ChunkForce { force, .. } => assert !force,
+        _ => assert false,
+    }
+    assert decode_server_cmd_parts(CMD_CHUNK_FORCE, 0u16, cf.view_of()[0u64..15u64]).is_err()
+    let cf_over: Vec<u8> = Vec.filled<u8>(17u64, 0u8)
+    assert decode_server_cmd_parts(CMD_CHUNK_FORCE, 0u16, cf_over.view_of()).is_err()
+
+    // CMD_PLAYER_XP (43): player_id:u32@0, delta:i32@4, mode:u32@8.
+    let xp: Vec<u8> = Vec.filled<u8>(12u64, 0u8)
+    put_u32_le(mut xp.view_of_mut(), 0u64, 5u32)
+    put_i32_le(mut xp.view_of_mut(), 4u64, -30i32)
+    put_u32_le(mut xp.view_of_mut(), 8u64, 1u32)
+    match unwrap_server_cmd(decode_server_cmd_parts(CMD_PLAYER_XP, 0u16, xp.view_of())) {
+        .PlayerXp { player_id, delta, mode } => assert player_id == 5u32 && delta == -30i32 && mode == 1u32,
+        _ => assert false,
+    }
+    let xp_bad_mode = xp.clone()
+    put_u32_le(mut xp_bad_mode.view_of_mut(), 8u64, 2u32)
+    assert decode_server_cmd_parts(CMD_PLAYER_XP, 0u16, xp_bad_mode.view_of()).is_err()
+    assert decode_server_cmd_parts(CMD_PLAYER_XP, 0u16, xp.view_of()[0u64..11u64]).is_err()
+
+    // CMD_SERVER_SOUND (44): hash:u64@0, dim:i32@8, reserved:u32@12, pos f32@16/20/24, vol/pitch q8@28/30.
+    let snd: Vec<u8> = Vec.filled<u8>(32u64, 0u8)
+    put_u64_le(mut snd.view_of_mut(), 0u64, 0xCAFEBABE12345678u64)
+    put_i32_le(mut snd.view_of_mut(), 8u64, 0i32)
+    put_u32_le(mut snd.view_of_mut(), 12u64, 0u32)
+    put_f32_le(mut snd.view_of_mut(), 16u64, 10.0f32)
+    put_f32_le(mut snd.view_of_mut(), 20u64, 64.0f32)
+    put_f32_le(mut snd.view_of_mut(), 24u64, -5.0f32)
+    put_u16_le(mut snd.view_of_mut(), 28u64, 256u16)
+    put_u16_le(mut snd.view_of_mut(), 30u64, 384u16)
+    match unwrap_server_cmd(decode_server_cmd_parts(CMD_SERVER_SOUND, 0x10u16, snd.view_of())) {
+        .ServerSound { sound_hash, dim, x, y, z, vol_q8, pitch_q8, flags } => {
+            assert sound_hash == 0xCAFEBABE12345678u64 && dim == 0i32
+            assert x == 10.0f32 && y == 64.0f32 && z == -5.0f32
+            assert vol_q8 == 256u16 && pitch_q8 == 384u16 && flags == 0x10u16
+        },
+        _ => assert false,
+    }
+    let snd_res = snd.clone()
+    put_u32_le(mut snd_res.view_of_mut(), 12u64, 1u32)
+    assert decode_server_cmd_parts(CMD_SERVER_SOUND, 0u16, snd_res.view_of()).is_err()
+    let snd_nan = snd.clone()
+    put_f32_le(mut snd_nan.view_of_mut(), 24u64, std.f32.from_bits(0x7FC0_0000u32))
+    assert decode_server_cmd_parts(CMD_SERVER_SOUND, 0u16, snd_nan.view_of()).is_err()
+    assert decode_server_cmd_parts(CMD_SERVER_SOUND, 0u16, snd.view_of()[0u64..31u64]).is_err()
+    let snd_over: Vec<u8> = Vec.filled<u8>(33u64, 0u8)
+    assert decode_server_cmd_parts(CMD_SERVER_SOUND, 0u16, snd_over.view_of()).is_err()
+
+    // Unknown/future opcode never traps and preserves header metadata.
+    let unk_p: [u8; 3] = [1u8, 2u8, 3u8]
+    match unwrap_server_cmd(decode_server_cmd_parts(249u16, 0xABCDu16, unk_p)) {
+        .Unknown { opcode, flags, payload_len } => {
+            assert opcode == 249u16 && flags == 0xABCDu16 && payload_len == 3u32
+        },
+        _ => assert false,
+    }
+    // MarrowCmd.new copies payload bytes and decodes identically.
+    match unwrap_server_cmd(decode_server_cmd(MarrowCmd.new(CMD_CHAT, 0u16, exec_cmd))) {
+        .Chat { flags, message } => assert flags == 0u16 && message == "say hi",
+        _ => assert false,
+    }
+    let host_cmd: MarrowHostCmd = MarrowHostCmd {
+        source: MARROW_CMD_SOURCE_CMD_RING,
+        opcode: CMD_CHAT,
+        flags: 0u16,
+        channel_hash: 0u64,
+        sender: 0u32,
+        payload: MarrowCmd.new(CMD_CHAT, 0u16, exec_cmd).payload,
+    }
+    match unwrap_server_cmd(decode_host_cmd(host_cmd)) {
+        .Chat { flags: _, message } => assert message == "say hi",
+        _ => assert false,
+    }
+}
+
+test "server_cmd_decode_player_ops_and_unknown_subops" {
+    // Sub-op 1: ADD_EXHAUSTION (12 B: header + delta:f32@8).
+    let body_exh: Vec<u8> = Vec.filled<u8>(4u64, 0u8)
+    put_f32_le(mut body_exh.view_of_mut(), 0u64, 0.5f32)
+    let p_exh = build_player_op_payload(PLAYER_OP_ADD_EXHAUSTION, 0u16, 7u32, body_exh.view_of())
+    match unwrap_server_cmd(decode_server_cmd_parts(CMD_PLAYER_OP, 0u16, p_exh.view_of())) {
+        .PlayerOp { sub_op, flags, player_id, payload } => {
+            assert sub_op == 1u16 && flags == 0u16 && player_id == 7u32 && payload.len() == 4u64
+        },
+        _ => assert false,
+    }
+    match unwrap_player_op(decode_player_op_payload(p_exh.view_of())) {
+        .AddExhaustion { player_id, flags: _, delta } => {
+            assert player_id == 7u32 && delta == 0.5f32
+        },
+        _ => assert false,
+    }
+    let body_exh_nan: Vec<u8> = Vec.filled<u8>(4u64, 0u8)
+    put_f32_le(mut body_exh_nan.view_of_mut(), 0u64, std.f32.from_bits(0x7FC0_0000u32))
+    let p_exh_nan = build_player_op_payload(PLAYER_OP_ADD_EXHAUSTION, 0u16, 7u32, body_exh_nan.view_of())
+    assert decode_server_cmd_parts(CMD_PLAYER_OP, 0u16, p_exh_nan.view_of()).is_err()
+    let p_exh_short = build_player_op_payload(PLAYER_OP_ADD_EXHAUSTION, 0u16, 7u32, body_exh.view_of()[0u64..3u64])
+    assert decode_server_cmd_parts(CMD_PLAYER_OP, 0u16, p_exh_short.view_of()).is_err()
+
+    // Sub-op 2: SET_FOOD (20 B: header + food:i32@8, sat:f32@12, exh:f32@16; flags mask).
+    let body_food: Vec<u8> = Vec.filled<u8>(12u64, 0u8)
+    put_i32_le(mut body_food.view_of_mut(), 0u64, 18i32)
+    put_f32_le(mut body_food.view_of_mut(), 4u64, 5.5f32)
+    put_f32_le(mut body_food.view_of_mut(), 8u64, 1.25f32)
+    let p_food = build_player_op_payload(PLAYER_OP_SET_FOOD, 7u16, 3u32, body_food.view_of())
+    match unwrap_player_op(decode_player_op_payload(p_food.view_of())) {
+        .SetFood { player_id, flags, food, saturation, exhaustion } => {
+            assert player_id == 3u32 && flags == 7u16 && food == 18i32
+            assert saturation == 5.5f32 && exhaustion == 1.25f32
+        },
+        _ => assert false,
+    }
+    let p_food_badflags = build_player_op_payload(PLAYER_OP_SET_FOOD, 0u16, 3u32, body_food.view_of())
+    assert decode_server_cmd_parts(CMD_PLAYER_OP, 0u16, p_food_badflags.view_of()).is_err()
+    let body_food_nan = body_food.clone()
+    put_f32_le(mut body_food_nan.view_of_mut(), 4u64, std.f32.from_bits(0x7F80_0000u32))
+    let p_food_nan = build_player_op_payload(PLAYER_OP_SET_FOOD, 1u16, 3u32, body_food_nan.view_of())
+    assert decode_server_cmd_parts(CMD_PLAYER_OP, 0u16, p_food_nan.view_of()).is_err()
+
+    // Sub-op 3: HEAL (12 B: header + amount:f32@8).
+    let body_heal: Vec<u8> = Vec.filled<u8>(4u64, 0u8)
+    put_f32_le(mut body_heal.view_of_mut(), 0u64, 4.0f32)
+    let p_heal = build_player_op_payload(PLAYER_OP_HEAL, 0u16, 4u32, body_heal.view_of())
+    match unwrap_player_op(decode_player_op_payload(p_heal.view_of())) {
+        .Heal { player_id, amount, .. } => assert player_id == 4u32 && amount == 4.0f32,
+        _ => assert false,
+    }
+    let body_heal_nan = body_heal.clone()
+    put_f32_le(mut body_heal_nan.view_of_mut(), 0u64, std.f32.from_bits(0x7FC0_0000u32))
+    assert decode_player_op_payload(build_player_op_payload(PLAYER_OP_HEAL, 0u16, 4u32, body_heal_nan.view_of()).view_of()).is_err()
+
+    // Sub-op 4: SET_HEALTH (12 B: header + health:f32@8).
+    let body_hp: Vec<u8> = Vec.filled<u8>(4u64, 0u8)
+    put_f32_le(mut body_hp.view_of_mut(), 0u64, 12.5f32)
+    let p_hp = build_player_op_payload(PLAYER_OP_SET_HEALTH, 0u16, 4u32, body_hp.view_of())
+    match unwrap_player_op(decode_player_op_payload(p_hp.view_of())) {
+        .SetHealth { player_id, health, .. } => assert player_id == 4u32 && health == 12.5f32,
+        _ => assert false,
+    }
+    let body_hp_short = body_hp.view_of()[0u64..2u64]
+    assert decode_player_op_payload(build_player_op_payload(PLAYER_OP_SET_HEALTH, 0u16, 4u32, body_hp_short).view_of()).is_err()
+
+    // Sub-op 14: SPAWN_XP_ORB (40 B total: dim:i32@8, amount:i32@12, x/y/z f64@16/24/32).
+    let body_orb: Vec<u8> = Vec.filled<u8>(32u64, 0u8)
+    put_i32_le(mut body_orb.view_of_mut(), 0u64, -1i32)
+    put_i32_le(mut body_orb.view_of_mut(), 4u64, 25i32)
+    put_f64_le(mut body_orb.view_of_mut(), 8u64, 1.0f64)
+    put_f64_le(mut body_orb.view_of_mut(), 16u64, 64.0f64)
+    put_f64_le(mut body_orb.view_of_mut(), 24u64, -2.0f64)
+    let p_orb = build_player_op_payload(PLAYER_OP_SPAWN_XP_ORB, 0u16, 0u32, body_orb.view_of())
+    match unwrap_player_op(decode_player_op_payload(p_orb.view_of())) {
+        .SpawnXpOrb { dim, amount, x, y, z, .. } => {
+            assert dim == -1i32 && amount == 25i32 && x == 1.0f64 && y == 64.0f64 && z == -2.0f64
+        },
+        _ => assert false,
+    }
+    let body_orb_zero = body_orb.clone()
+    put_i32_le(mut body_orb_zero.view_of_mut(), 4u64, 0i32)
+    assert decode_server_cmd_parts(CMD_PLAYER_OP, 0u16, build_player_op_payload(PLAYER_OP_SPAWN_XP_ORB, 0u16, 0u32, body_orb_zero.view_of()).view_of()).is_err()
+    let body_orb_nan = body_orb.clone()
+    put_f64_le(mut body_orb_nan.view_of_mut(), 16u64, std.f64.from_bits(0x7FF0_0000_0000_0000u64))
+    assert decode_server_cmd_parts(CMD_PLAYER_OP, 0u16, build_player_op_payload(PLAYER_OP_SPAWN_XP_ORB, 0u16, 0u32, body_orb_nan.view_of()).view_of()).is_err()
+    assert decode_player_op_payload(build_player_op_payload(PLAYER_OP_SPAWN_XP_ORB, 0u16, 0u32, body_orb.view_of()[0u64..31u64]).view_of()).is_err()
+
+    // Sub-op 17: ENTITY_HEAL (20 B: entity_id:u64@8, amount:f32@16).
+    let body_eheal: Vec<u8> = Vec.filled<u8>(12u64, 0u8)
+    put_u64_le(mut body_eheal.view_of_mut(), 0u64, 0x1122334455667788u64)
+    put_f32_le(mut body_eheal.view_of_mut(), 8u64, 2.5f32)
+    let p_eheal = build_player_op_payload(PLAYER_OP_ENTITY_HEAL, 0u16, 0u32, body_eheal.view_of())
+    match unwrap_player_op(decode_player_op_payload(p_eheal.view_of())) {
+        .EntityHeal { entity_id, amount, .. } => {
+            assert entity_id == 0x1122334455667788u64 && amount == 2.5f32
+        },
+        _ => assert false,
+    }
+    let body_eheal_neg = body_eheal.clone()
+    put_f32_le(mut body_eheal_neg.view_of_mut(), 8u64, -0.5f32)
+    assert decode_server_cmd_parts(CMD_PLAYER_OP, 0u16, build_player_op_payload(PLAYER_OP_ENTITY_HEAL, 0u16, 0u32, body_eheal_neg.view_of()).view_of()).is_err()
+
+    // Sub-op 18: ENTITY_SET_FIRE (20 B: entity_id:u64@8, ticks:i32@16).
+    let body_fire: Vec<u8> = Vec.filled<u8>(12u64, 0u8)
+    put_u64_le(mut body_fire.view_of_mut(), 0u64, 77u64)
+    put_i32_le(mut body_fire.view_of_mut(), 8u64, 100i32)
+    let p_fire = build_player_op_payload(PLAYER_OP_ENTITY_SET_FIRE, 0u16, 0u32, body_fire.view_of())
+    match unwrap_player_op(decode_player_op_payload(p_fire.view_of())) {
+        .EntitySetFire { entity_id, ticks, .. } => assert entity_id == 77u64 && ticks == 100i32,
+        _ => assert false,
+    }
+    assert decode_player_op_payload(build_player_op_payload(PLAYER_OP_ENTITY_SET_FIRE, 0u16, 0u32, body_fire.view_of()[0u64..11u64]).view_of()).is_err()
+
+    // Sub-op 19: ENTITY_KNOCKBACK (36 B: entity_id:u64@8, strength:f32@16, x:f64@20, z:f64@28).
+    let body_kb: Vec<u8> = Vec.filled<u8>(28u64, 0u8)
+    put_u64_le(mut body_kb.view_of_mut(), 0u64, 88u64)
+    put_f32_le(mut body_kb.view_of_mut(), 8u64, 0.7f32)
+    put_f64_le(mut body_kb.view_of_mut(), 12u64, 1.5f64)
+    put_f64_le(mut body_kb.view_of_mut(), 20u64, -2.5f64)
+    let p_kb = build_player_op_payload(PLAYER_OP_ENTITY_KNOCKBACK, 0u16, 0u32, body_kb.view_of())
+    match unwrap_player_op(decode_player_op_payload(p_kb.view_of())) {
+        .EntityKnockback { entity_id, strength, x, z, .. } => {
+            assert entity_id == 88u64 && strength == 0.7f32 && x == 1.5f64 && z == -2.5f64
+        },
+        _ => assert false,
+    }
+    let body_kb_neg = body_kb.clone()
+    put_f32_le(mut body_kb_neg.view_of_mut(), 8u64, -0.1f32)
+    assert decode_server_cmd_parts(CMD_PLAYER_OP, 0u16, build_player_op_payload(PLAYER_OP_ENTITY_KNOCKBACK, 0u16, 0u32, body_kb_neg.view_of()).view_of()).is_err()
+    let body_kb_nan = body_kb.clone()
+    put_f64_le(mut body_kb_nan.view_of_mut(), 12u64, std.f64.from_bits(0x7FF8_0000_0000_0000u64))
+    assert decode_server_cmd_parts(CMD_PLAYER_OP, 0u16, build_player_op_payload(PLAYER_OP_ENTITY_KNOCKBACK, 0u16, 0u32, body_kb_nan.view_of()).view_of()).is_err()
+
+    // Sub-op 10: GRANT_ADVANCEMENT (12 + adv_len + crit_len B).
+    let adv: [u8] = "demo:main/root"
+    let crit: [u8] = "done"
+    let body_adv: Vec<u8> = Vec.filled<u8>(4u64 + adv.len() + crit.len(), 0u8)
+    put_u16_le(mut body_adv.view_of_mut(), 0u64, adv.len().to_u16())
+    put_u16_le(mut body_adv.view_of_mut(), 2u64, crit.len().to_u16())
+    let ai: u64 = 0u64
+    while ai < adv.len() {
+        body_adv[4u64 + ai] = adv[ai]
+        ai += 1u64
+    }
+    let aj: u64 = 0u64
+    while aj < crit.len() {
+        body_adv[4u64 + adv.len() + aj] = crit[aj]
+        aj += 1u64
+    }
+    let p_adv = build_player_op_payload(PLAYER_OP_GRANT_ADVANCEMENT, 0u16, 7u32, body_adv.view_of())
+    match unwrap_player_op(decode_player_op_payload(p_adv.view_of())) {
+        .GrantAdvancement { player_id, advancement_id, criterion, .. } => {
+            assert player_id == 7u32 && advancement_id == "demo:main/root" && criterion == "done"
+        },
+        _ => assert false,
+    }
+
+    // Unknown PlayerOp sub-op stays raw and never traps.
+    let body_unk: [u8; 5] = [9u8, 8u8, 7u8, 6u8, 5u8]
+    let p_unk = build_player_op_payload(99u16, 0x55u16, 12u32, body_unk)
+    match unwrap_server_cmd(decode_server_cmd_parts(CMD_PLAYER_OP, 0u16, p_unk.view_of())) {
+        .PlayerOp { sub_op, flags, player_id, payload } => {
+            assert sub_op == 99u16 && flags == 0x55u16 && player_id == 12u32
+            assert payload.len() == 5u64 && payload[0] == 9u8
+        },
+        _ => assert false,
+    }
+    match unwrap_player_op(decode_player_op_payload(p_unk.view_of())) {
+        .Unknown { sub_op, payload, .. } => assert sub_op == 99u16 && payload.len() == 5u64,
+        _ => assert false,
+    }
+    assert decode_server_cmd_parts(CMD_PLAYER_OP, 0u16, p_unk.view_of()[0u64..7u64]).is_err()
+}
+
+test "clot_inspect_header_mod_table_and_data_only" {
+    let clot = build_test_clot(
+        "blood-pack",
+        "1.0.0",
+        SIDE_CLIENT,
+        0u64,
+        0u64,
+        true,
+        false,
+        true,
+        0x1122334455667788u64,
+        false,
+        false,
+    )
+    let info = match inspect_clot_bytes(clot.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            ClotInspection {
+                file_size: 0u64,
+                total_bytes: 0u64,
+                section_count: 0u32,
+                mod_count: 0u32,
+                mods: Vec.new<ClotModInfo>(),
+                has_any_bmod: false,
+                has_class_patches: false,
+                has_shader_cache: false,
+                has_content_defs: false,
+                has_metadata: false,
+                mc_code: 0i32,
+                bmod_abi: 0i32,
+                sdk_version: 0i32,
+                net_abi: 0i32,
+                sdk_schema_hash: 0u64,
+                required_pack_hash: 0u64,
+                world_data_version: 0i32,
+                marrow_version: "",
+                union_caps_mask: 0u64,
+                union_hooks_mask: 0u64,
+                is_all_client_side: false,
+                is_all_server_side: false,
+                is_eligible_data_only: false,
+            }
+        },
+    }
+    assert info.file_size == clot.len()
+    assert info.total_bytes == clot.len()
+    assert info.section_count == 10u32
+    assert info.mod_count == 1u32 && info.mods.len() == 1u64
+    assert info.mods[0].id == "blood-pack" && info.mods[0].version == "1.0.0"
+    assert info.mods[0].side == SIDE_CLIENT && info.mods[0].caps_mask == 0u64 && info.mods[0].hooks_mask == 0u64
+    assert !info.has_any_bmod && !info.has_class_patches && !info.has_shader_cache
+    assert info.has_content_defs == false
+    assert info.has_metadata
+    assert info.mc_code == 260401i32 && info.bmod_abi == 4i32 && info.sdk_version == 3i32 && info.net_abi == 1i32
+    assert info.sdk_schema_hash == ABI_SCHEMA_HASH
+    assert info.required_pack_hash == 0x1122334455667788u64
+    assert info.world_data_version == 5141i32
+    assert info.marrow_version == "0.3.29"
+    assert info.union_caps_mask == 0u64 && info.union_hooks_mask == 0u64
+    assert info.is_all_client_side && !info.is_all_server_side
+    assert info.is_eligible_data_only
+
+    // SIDE_SERVER and SIDE_BOTH identification.
+    let server_clot = build_test_clot(
+        "srv-mod", "2.0.0", SIDE_SERVER, 0u64, 0u64, true, false, false, 0u64, false, false,
+    )
+    match inspect_clot_bytes(server_clot.view_of()) {
+        .Ok(v) => {
+            assert v.is_all_server_side && !v.is_all_client_side
+            assert !v.has_metadata && v.required_pack_hash == 0u64
+            assert v.is_eligible_data_only
+        },
+        .Err(_) => assert false,
+    }
+    let both_clot = build_test_clot(
+        "both-mod", "2.0.0", SIDE_BOTH, 0u64, 0u64, true, false, false, 0u64, false, false,
+    )
+    match inspect_clot_bytes(both_clot.view_of()) {
+        .Ok(v) => {
+            assert !v.is_all_client_side && !v.is_all_server_side
+            assert v.mods[0].side == SIDE_BOTH
+        },
+        .Err(_) => assert false,
+    }
+
+    // Eligibility flips false on .bmod, class patches, shader cache, caps, or hooks.
+    let bmod_clot = build_test_clot(
+        "bmod-mod", "1.0.0", SIDE_BOTH, 0u64, 0u64, true, true, true, 0u64, false, false,
+    )
+    match inspect_clot_bytes(bmod_clot.view_of()) {
+        .Ok(v) => {
+            assert v.has_any_bmod && v.has_metadata
+            assert !v.is_eligible_data_only
+        },
+        .Err(_) => assert false,
+    }
+    let cp_clot = build_test_clot(
+        "cp-mod", "1.0.0", SIDE_CLIENT, 0u64, 0u64, true, false, false, 0u64, true, false,
+    )
+    match inspect_clot_bytes(cp_clot.view_of()) {
+        .Ok(v) => assert v.has_class_patches && !v.is_eligible_data_only,
+        .Err(_) => assert false,
+    }
+    let sc_clot = build_test_clot(
+        "sc-mod", "1.0.0", SIDE_CLIENT, 0u64, 0u64, true, false, false, 0u64, false, true,
+    )
+    match inspect_clot_bytes(sc_clot.view_of()) {
+        .Ok(v) => assert v.has_shader_cache && !v.is_eligible_data_only,
+        .Err(_) => assert false,
+    }
+    let cap_clot = build_test_clot(
+        "cap-mod", "1.0.0", SIDE_SERVER, 4u64, 0u64, true, false, false, 0u64, false, false,
+    )
+    match inspect_clot_bytes(cap_clot.view_of()) {
+        .Ok(v) => {
+            assert v.union_caps_mask == 4u64
+            assert !v.is_eligible_data_only
+        },
+        .Err(_) => assert false,
+    }
+    let hook_clot = build_test_clot(
+        "hook-mod", "1.0.0", SIDE_SERVER, 0u64, 8u64, true, false, false, 0u64, false, false,
+    )
+    match inspect_clot_bytes(hook_clot.view_of()) {
+        .Ok(v) => {
+            assert v.union_hooks_mask == 8u64
+            assert !v.is_eligible_data_only
+        },
+        .Err(_) => assert false,
+    }
+}
+
+test "clot_inspect_rejects_malformed_images" {
+    let good = build_test_clot(
+        "good-mod", "1.0.0", SIDE_CLIENT, 0u64, 0u64, true, false, true, 1u64, false, false,
+    )
+    // Truncated header.
+    assert inspect_clot_bytes(good.view_of()[0u64..319u64]).is_err()
+    // Bad magic.
+    let bad_magic = good.clone()
+    bad_magic[0u64] = 65u8
+    assert inspect_clot_bytes(bad_magic.view_of()).is_err()
+    // Bad version.
+    let bad_ver = good.clone()
+    put_u32_le(mut bad_ver.view_of_mut(), 8u64, 2u32)
+    assert inspect_clot_bytes(bad_ver.view_of()).is_err()
+    // Bad total length (unaligned, too small, and past buffer).
+    let bad_total = good.clone()
+    put_u64_le(mut bad_total.view_of_mut(), 16u64, good.len() - 1u64)
+    assert inspect_clot_bytes(bad_total.view_of()).is_err()
+    let bad_total2 = good.clone()
+    put_u64_le(mut bad_total2.view_of_mut(), 16u64, good.len() + 64u64)
+    assert inspect_clot_bytes(bad_total2.view_of()).is_err()
+    // Bad section count.
+    let bad_sect = good.clone()
+    put_u32_le(mut bad_sect.view_of_mut(), 28u64, 9u32)
+    assert inspect_clot_bytes(bad_sect.view_of()).is_err()
+    // Out-of-bounds mod table section.
+    let bad_oob = good.clone()
+    put_u64_le(mut bad_oob.view_of_mut(), 64u64 + 8u64, 999999u64)
+    assert inspect_clot_bytes(bad_oob.view_of()).is_err()
+    // Corrupt empty SECT_MOD_TABLE elemCount with byte_len 0.
+    let empty_mod = build_test_clot("", "", SIDE_CLIENT, 0u64, 0u64, false, false, false, 0u64, false, false)
+    assert inspect_clot_bytes(empty_mod.view_of()).is_ok()
+    let corrupt_empty = empty_mod.clone()
+    put_u32_le(mut corrupt_empty.view_of_mut(), 64u64 + 4u64, 1u32)
+    assert inspect_clot_bytes(corrupt_empty.view_of()).is_err()
+    // Invalid UTF-8 in SECT_MOD_TABLE id (arena starts at directory entry 9 offset).
+    let bad_utf8 = good.clone()
+    let arena_off: u64 = get_u32_le(good.view_of(), 64u64 + 9u64 * 16u64).to_u64() << 6u64
+    bad_utf8[arena_off] = 0xFFu8
+    assert inspect_clot_bytes(bad_utf8.view_of()).is_err()
+    // Malformed bin tables count.
+    let bin_clot = build_test_clot(
+        "bin-mod", "1.0.0", SIDE_BOTH, 0u64, 0u64, true, false, true, 1u64, false, false,
+    )
+    let bad_bin_count = bin_clot.clone()
+    let bin_off: u64 = get_u32_le(bin_clot.view_of(), 64u64 + 5u64 * 16u64).to_u64() << 6u64
+    put_u32_le(mut bad_bin_count.view_of_mut(), bin_off, 4097u32)
+    assert inspect_clot_bytes(bad_bin_count.view_of()).is_err()
+}
+
+test "mps1_manifest_json_builder_and_validation" {
+    let hex_a = ascii_str(97u8, 64u64)
+    let hex_b = ascii_str(98u8, 64u64)
+    let hex_c = ascii_str(99u8, 64u64)
+    let hex_d = ascii_str(100u8, 64u64)
+    let hex_d_upper = ascii_str(68u8, 64u64)
+    let targets: [Mps1TargetDigest; 1] = [Mps1TargetDigest { mod_id: "client-core", blake3: hex_d_upper }]
+    let registry_entry = Mps1ManifestEntry.registry_with_targets("core-pack", "1.2.3", targets)
+    let data_entry = Mps1ManifestEntry.data_only("data-mod", "1.0.0", hex_a, 1234u32)
+    let unlisted_entry = Mps1ManifestEntry.unlisted_binary("server-bin", "2.0.0", "0123456789ABCDEF")
+    let src_caps: [str; 2] = ["Render", "WorldRead"]
+    let source_entry = Mps1ManifestEntry.source_ex(
+        "src-mod",
+        "0.1.0",
+        hex_b,
+        2048u32,
+        hex_c,
+        512u32,
+        src_caps,
+    )
+    let entries: [Mps1ManifestEntry; 4] = [registry_entry, data_entry, unlisted_entry, source_entry]
+    let json = match build_mps1_manifest_json("BAM Test", entries) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            ""
+        },
+    }
+    let jb: [u8] = json
+    assert jb.len() <= MPS1_MAX_MANIFEST_JSON_BYTES
+    assert json.starts_with("{\"schema\":1,\"server_name\":\"BAM Test\",\"entries\":[")
+    assert json.contains("\"kind\":\"registry\"")
+    assert json.contains("\"target_blake3\":{\"client-core\":\"${hex_d}\"}")
+    assert json.contains("\"kind\":\"data_only\"")
+    assert json.contains("\"blake3\":\"${hex_a}\"")
+    assert json.contains("\"size\":1234")
+    assert json.contains("\"kind\":\"unlisted_binary\"")
+    assert json.contains("\"required_pack_hash\":\"0123456789abcdef\"")
+    assert json.contains("\"kind\":\"source\"")
+    assert json.contains("\"assets_blake3\":\"${hex_c}\"")
+    assert json.contains("\"assets_size\":512")
+    assert json.contains("\"caps\":[\"Render\",\"WorldRead\"]")
+    // Generated JSON passes the strict MPS1 OFFER encoder validator.
+    assert encode_mps1_offer(
+        1u32,
+        MC_26_4_1,
+        BMOD_ABI_VERSION,
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        json,
+    ).is_ok()
+
+    let empty_entries: [Mps1ManifestEntry; 0] = []
+    let empty_json = match build_mps1_manifest_json("", empty_entries) {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+    assert empty_json == "{\"schema\":1,\"entries\":[]}"
+
+    // source_ex with empty caps emits explicit `"caps":[]`.
+    let empty_caps: [str; 0] = []
+    let src_no_caps: [Mps1ManifestEntry; 1] = [
+        Mps1ManifestEntry.source_ex("src-mod", "0.1.0", hex_b, 10u32, "", 0u32, empty_caps),
+    ]
+    match build_mps1_manifest_json("", src_no_caps) {
+        .Ok(v) => {
+            assert v.contains("\"caps\":[]")
+            assert !v.contains("assets_blake3")
+        },
+        .Err(_) => assert false,
+    }
+
+    // Validation failures mirror PackSyncCodec.parseManifestJson.
+    let dup_entries: [Mps1ManifestEntry; 2] = [
+        Mps1ManifestEntry.data_only("dup-mod", "1.0.0", hex_a, 1u32),
+        Mps1ManifestEntry.unlisted_binary("dup-mod", "1.0.0", "0000000000000001"),
+    ]
+    assert build_mps1_manifest_json("", dup_entries).is_err()
+    let bad_id: [Mps1ManifestEntry; 1] = [
+        Mps1ManifestEntry.unlisted_binary("Bad_ID", "1.0.0", "0000000000000001"),
+    ]
+    assert build_mps1_manifest_json("", bad_id).is_err()
+    let short_id: [Mps1ManifestEntry; 1] = [
+        Mps1ManifestEntry.unlisted_binary("x", "1.0.0", "0000000000000001"),
+    ]
+    assert build_mps1_manifest_json("", short_id).is_err()
+    let bad_ver: [Mps1ManifestEntry; 1] = [
+        Mps1ManifestEntry.unlisted_binary("valid-id", "1.0", "0000000000000001"),
+    ]
+    assert build_mps1_manifest_json("", bad_ver).is_err()
+    let bad_ver2: [Mps1ManifestEntry; 1] = [
+        Mps1ManifestEntry.unlisted_binary("valid-id", "01.0.0", "0000000000000001"),
+    ]
+    assert build_mps1_manifest_json("", bad_ver2).is_err()
+    let bad_ver3: [Mps1ManifestEntry; 1] = [
+        Mps1ManifestEntry.unlisted_binary("valid-id", "1.0.0-alpha.", "0000000000000001"),
+    ]
+    assert build_mps1_manifest_json("", bad_ver3).is_err()
+    let good_ver: [Mps1ManifestEntry; 1] = [
+        Mps1ManifestEntry.unlisted_binary("valid-id", "1.0.0-alpha.1+build.5", "0000000000000001"),
+    ]
+    assert build_mps1_manifest_json("", good_ver).is_ok()
+    let bad_data_hash: [Mps1ManifestEntry; 1] = [
+        Mps1ManifestEntry.data_only("data-mod", "1.0.0", "abc", 10u32),
+    ]
+    assert build_mps1_manifest_json("", bad_data_hash).is_err()
+    let zero_data: [Mps1ManifestEntry; 1] = [
+        Mps1ManifestEntry.data_only("data-mod", "1.0.0", hex_a, 0u32),
+    ]
+    assert build_mps1_manifest_json("", zero_data).is_err()
+    let too_big_data: [Mps1ManifestEntry; 1] = [
+        Mps1ManifestEntry.data_only("data-mod", "1.0.0", hex_a, 33_554_433u32),
+    ]
+    assert build_mps1_manifest_json("", too_big_data).is_err()
+    let too_much_total: [Mps1ManifestEntry; 3] = [
+        Mps1ManifestEntry.data_only("data-one", "1.0.0", hex_a, 33_554_432u32),
+        Mps1ManifestEntry.data_only("data-two", "1.0.0", hex_a, 33_554_432u32),
+        Mps1ManifestEntry.data_only("data-three", "1.0.0", hex_a, 1u32),
+    ]
+    assert build_mps1_manifest_json("", too_much_total).is_err()
+    let bad_req_hash: [Mps1ManifestEntry; 1] = [
+        Mps1ManifestEntry.unlisted_binary("server-bin", "1.0.0", "0123456789abcde"),
+    ]
+    assert build_mps1_manifest_json("", bad_req_hash).is_err()
+    let reserved_src: [Mps1ManifestEntry; 1] = [
+        Mps1ManifestEntry.source("marrow", "1.0.0", hex_a, 10u32),
+    ]
+    assert build_mps1_manifest_json("", reserved_src).is_err()
+    let mismatch_assets: [Mps1ManifestEntry; 1] = [
+        Mps1ManifestEntry.source_ex("src-mod", "1.0.0", hex_a, 10u32, hex_c, 0u32, empty_caps),
+    ]
+    assert build_mps1_manifest_json("", mismatch_assets).is_err()
+    let bad_cap: [str; 1] = ["Mic"]
+    let bad_src_cap: [Mps1ManifestEntry; 1] = [
+        Mps1ManifestEntry.source_ex("src-mod", "1.0.0", hex_a, 10u32, "", 0u32, bad_cap),
+    ]
+    assert build_mps1_manifest_json("", bad_src_cap).is_err()
+    let dup_cap: [str; 2] = ["Render", "Render"]
+    let dup_src_cap: [Mps1ManifestEntry; 1] = [
+        Mps1ManifestEntry.source_ex("src-mod", "1.0.0", hex_a, 10u32, "", 0u32, dup_cap),
+    ]
+    assert build_mps1_manifest_json("", dup_src_cap).is_err()
+    let bad_kind: [Mps1ManifestEntry; 1] = [
+        Mps1ManifestEntry.unlisted_binary("valid-id", "1.0.0", "0000000000000001"),
+    ]
+    bad_kind[0].kind = "unknown_kind"
+    assert build_mps1_manifest_json("", bad_kind).is_err()
+}
+
+test "pack_sync_attach_data_clot_full_transfer" {
+    let clot = build_test_clot(
+        "data-mod",
+        "1.0.0",
+        SIDE_SERVER,
+        0u64,
+        0u64,
+        true,
+        false,
+        false,
+        0u64,
+        false,
+        false,
+    )
+    let data_blake = ascii_str(97u8, 64u64)
+    let manifest_entries: [Mps1ManifestEntry; 1] = [
+        Mps1ManifestEntry.data_only("data-mod", "1.0.0", data_blake, clot.len().to_u32()),
+    ]
+    let manifest = match build_mps1_manifest_json("BAM", manifest_entries) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            ""
+        },
+    }
+    let req_hash: u64 = 0x1111_2222_3333_4444u64
+    let canon_hash: u64 = 0x5555_6666_7777_8888u64
+    let reg_digest: u64 = 0x9999_AAAA_BBBB_CCCCu64
+    let sdk_hash: u64 = 0xDDDD_EEEE_FFFF_0001u64
+    let s = MarrowPackSyncSession.new(
+        99u32,
+        MC_26_4_1,
+        BMOD_ABI_VERSION,
+        req_hash,
+        canon_hash,
+        reg_digest,
+        sdk_hash,
+        manifest,
+        true,
+        true,
+        false,
+    )
+    // Out-of-range slot and ineligible (with .bmod) clot fail closed.
+    assert s.attach_data_blob(512u16, clot.view_of()).is_err()
+    assert s.data_blobs.len() == 0u64
+    let bad_clot = build_test_clot(
+        "data-mod",
+        "1.0.0",
+        SIDE_BOTH,
+        0u64,
+        0u64,
+        true,
+        true,
+        false,
+        0u64,
+        false,
+        false,
+    )
+    assert s.attach_data_blob(0u16, bad_clot.view_of()).is_err()
+    assert s.data_blobs.len() == 0u64
+
+    match s.attach_data_blob(0u16, clot.view_of()) {
+        .Ok(info) => {
+            assert info.is_eligible_data_only && info.file_size == clot.len()
+            assert info.mods[0].id == "data-mod"
+        },
+        .Err(_) => assert false,
+    }
+    assert s.data_blobs.len() == 1u64
+    assert s.data_blobs[0].entry_idx == 0u16 && !s.data_blobs[0].is_source
+    assert s.data_blobs[0].bytes.len() == clot.len()
+
+    let start_actions = s.start()
+    assert start_actions.len() == 3u64
+    let saw_offer: bool = false
+    let saw_handshake: bool = false
+    let saw_ping: bool = false
+    for i in 0..start_actions.len() {
+        match start_actions[i] {
+            .SendPackSync(frame) => match unwrap_mps1(decode_mps1_dir(frame.view_of(), false)) {
+                .Offer(o) => {
+                    assert o.nonce == 99u32 && o.manifest_json == manifest
+                    assert o.required_pack_hash == req_hash && o.canonical_content_hash == canon_hash
+                    assert o.registry_id_digest == reg_digest && o.sdk_schema_hash == sdk_hash
+                    saw_offer = true
+                },
+                _ => assert false,
+            },
+            .SendHandshake(frame) => {
+                let hs = unwrap_hs(decode_mhs1(frame.view_of()))
+                assert hs.mc_code == MC_26_4_1 && hs.required_pack_hash == req_hash
+                saw_handshake = true
+            },
+            .SendPing(id) => {
+                assert id == 99u32
+                saw_ping = true
+            },
+            _ => assert false,
+        }
+    }
+    assert saw_offer && saw_handshake && saw_ping
+    assert s.state == .AwaitingHello
+
+    // Client HELLO with DATA_ONLY capability (flags bit 0).
+    let hello = unwrap_vec(encode_mps1_hello(
+        99u32,
+        MC_26_4_1,
+        BMOD_ABI_VERSION,
+        MPS1_CLIENT_FLAG_DATA_ONLY,
+        "marrow-client",
+    ))
+    assert s.handle_mps1(hello.view_of()).len() == 0u64
+    assert s.state == .AwaitingSync
+
+    // DATA_REQ slot 0 offset 0 returns the complete .clot in one DATA_CHUNK.
+    let req0 = unwrap_vec(encode_mps1_data_req(99u32, 0u16, 0u32))
+    let acts0 = s.handle_mps1(req0.view_of())
+    assert acts0.len() == 1u64
+    let total_size: u32 = clot.len().to_u32()
+    match acts0[0] {
+        .SendPackSync(chunk_frame) => match unwrap_mps1(decode_mps1_dir(chunk_frame.view_of(), false)) {
+            .DataChunk(c) => {
+                assert c.nonce == 99u32 && c.entry_idx == 0u16 && c.offset == 0u32
+                assert c.total_size == total_size
+                assert c.bytes.len() == clot.len()
+                assert std.bytes.eq(c.bytes.view_of(), clot.view_of())
+            },
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+
+    // DATA_REQ from a non-zero offset returns the exact tail slice.
+    let req_tail = unwrap_vec(encode_mps1_data_req(99u32, 0u16, 100u32))
+    let acts_tail = s.handle_mps1(req_tail.view_of())
+    assert acts_tail.len() == 1u64
+    match acts_tail[0] {
+        .SendPackSync(chunk_frame) => match unwrap_mps1(decode_mps1_dir(chunk_frame.view_of(), false)) {
+            .DataChunk(c) => {
+                assert c.offset == 100u32 && c.total_size == total_size
+                assert c.bytes.len() == clot.len() - 100u64
+                assert std.bytes.eq(c.bytes.view_of(), clot.view_of()[100u64..clot.len()])
+            },
+            _ => assert false,
+        },
+        _ => assert false,
+    }
+
+    // READY completes the 1-RTT session with matching hashes.
+    let ready = encode_mps1_ready(99u32, req_hash, canon_hash, reg_digest)
+    assert s.handle_mps1(ready.view_of()).len() == 0u64
+    assert s.state == .Done && s.is_terminal()
+}
+
+test "live_libmarrow_0_3_29_headless_bridge" {
+    let lib_path = "/home/floor/.local/share/marrow/runtimes/0.3.29/lib/libmarrow.so"
+    provide { std.sys.SystemFs, MarrowDl } {
+        let present = try {
+            std.sys.Fs.exists(lib_path)?
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if !present {
+            return
+        }
+        let h: MarrowHost = match MarrowHost.load(lib_path, "", "", []) {
+            .Ok(v) => v,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        defer h.shutdown()
+        assert h.handle != 0u64
+        assert h.initialized
+        assert get_u32_le(h.frame.view_of(), HF_MAGIC) == FRAME_MAGIC
+        assert get_u32_le(h.frame.view_of(), HF_ABI_VERSION) == 1u32
+        let cmds = h.tick(9u64, 23456i64, 3u32)
+        assert cmds.len() == 0u64
+        assert get_u64_le(h.frame.view_of(), HF_SERVER_TICK) == 9u64
+        assert get_i64_le(h.frame.view_of(), HF_WORLD_TIME_TICKS) == 23456i64
+        let abi_hash = h.query(QUERY_ABI_SCHEMA_HASH, 0u64)
+        assert abi_hash.len() == 8u64
+        assert get_u64_le(abi_hash.view_of(), 0u64) == ABI_SCHEMA_HASH
+        let mods = h.query(QUERY_MOD_LIST_JSON, 0u64)
+        assert mods.len() >= 2u64
+        h.shutdown()
+        assert h.handle == 0u64
     }
 }

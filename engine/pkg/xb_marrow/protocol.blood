@@ -514,14 +514,39 @@ priv fn manifest_key_lower(raw: [u8], start: u64, end: u64) -> Vec<u8> {
     out
 }
 
+priv fn bytes_contains_subslice(hay: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0u64 || needle.len() > hay.len() {
+        return false
+    }
+    let limit: u64 = hay.len() - needle.len()
+    let i: u64 = 0u64
+    while i <= limit {
+        if std.bytes.eq(hay[i..(i + needle.len())], needle) {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8)
+}
+
 priv fn manifest_key_forbidden(key: [u8]) -> bool {
-    let names: [str; 9] = [
-        "url",
-        "registry",
+    let url_sub: [u8] = "url"
+    let reg_sub: [u8] = "registry"
+    if bytes_contains_subslice(key, url_sub) || bytes_contains_subslice(key, reg_sub) {
+        return true
+    }
+    let names: [str; 10] = [
         "uri",
+        "uris",
         "href",
         "endpoint",
+        "endpoints",
         "mirror",
+        "mirrors",
         "download",
         "origin",
         "host",
@@ -575,30 +600,53 @@ priv fn manifest_json_ok(s: str) -> bool {
     }
     let schema_kb: [u8] = "schema"
     let entries_kb: [u8] = "entries"
+    let sname_kb: [u8] = "server_name"
+    let pid_kb: [u8] = "pack_id"
+    let pver_kb: [u8] = "pack_version"
     let depth: i64 = 0i64
     let closed_at: u64 = 0u64
     let saw_schema: bool = false
     let saw_entries: bool = false
+    let saw_root_mask: u8 = 0u8
     while i < raw.len() {
         let b: u8 = raw[i]
         if b == 34u8 {
             let start: u64 = i + 1u64
             let j: u64 = start
-            let escaped: bool = false
             while j < raw.len() {
                 let c: u8 = raw[j]
                 if c < 0x20u8 || c == 0x7Fu8 {
                     return false
                 }
-                if escaped {
-                    escaped = false
-                    j += 1u64
-                    continue
-                }
                 if c == 92u8 {
-                    escaped = true
-                    j += 1u64
-                    continue
+                    if j + 1u64 >= raw.len() {
+                        return false
+                    }
+                    let esc: u8 = raw[j + 1u64]
+                    if esc == 34u8 || esc == 92u8 || esc == 47u8 || esc == 98u8
+                        || esc == 102u8 || esc == 110u8 || esc == 114u8 || esc == 116u8
+                    {
+                        j += 2u64
+                        continue
+                    }
+                    if esc == 117u8 {
+                        if j + 5u64 >= raw.len() {
+                            return false
+                        }
+                        let h0: u8 = raw[j + 2u64]
+                        let h1: u8 = raw[j + 3u64]
+                        let h2: u8 = raw[j + 4u64]
+                        let h3: u8 = raw[j + 5u64]
+                        if !is_ascii_hex(h0) || !is_ascii_hex(h1) || !is_ascii_hex(h2) || !is_ascii_hex(h3) {
+                            return false
+                        }
+                        if h0 == 48u8 && h1 == 48u8 && h2 == 48u8 && h3 == 48u8 {
+                            return false
+                        }
+                        j += 6u64
+                        continue
+                    }
+                    return false
                 }
                 if c == 34u8 {
                     break
@@ -621,6 +669,25 @@ priv fn manifest_json_ok(s: str) -> bool {
                 if depth == 1i64 {
                     if !manifest_root_key_allowed(raw[start..j]) {
                         return false
+                    }
+                    let bit: u8 = if std.bytes.eq(raw[start..j], schema_kb) {
+                        1u8
+                    } else if std.bytes.eq(raw[start..j], entries_kb) {
+                        2u8
+                    } else if std.bytes.eq(raw[start..j], sname_kb) {
+                        4u8
+                    } else if std.bytes.eq(raw[start..j], pid_kb) {
+                        8u8
+                    } else if std.bytes.eq(raw[start..j], pver_kb) {
+                        16u8
+                    } else {
+                        0u8
+                    }
+                    if bit != 0u8 {
+                        if (saw_root_mask & bit) != 0u8 {
+                            return false
+                        }
+                        saw_root_mask = saw_root_mask | bit
                     }
                     if std.bytes.eq(raw[start..j], schema_kb) {
                         let v: u64 = k + 1u64
@@ -1564,6 +1631,7 @@ pub struct MarrowPackSyncSession {
     pub idle_ticks: u32
     pub data_req_count: u32
     pub data_req_tick_count: u32
+    pub data_bytes_sent: u64
 }
 
 pub fn MarrowPackSyncSession.new(
@@ -1606,11 +1674,22 @@ pub fn MarrowPackSyncSession.new(
         idle_ticks: 0u32,
         data_req_count: 0u32,
         data_req_tick_count: 0u32,
+        data_bytes_sent: 0u64,
     }
 }
 
 pub fn MarrowPackSyncSession.set_cfg_snapshot(mut s: MarrowPackSyncSession, bytes: [u8]) {
     s.cfg_snapshot = copy_slice(bytes, 0u64, bytes.len())
+}
+
+pub fn MarrowPackSyncSession.total_data_blob_bytes(s: MarrowPackSyncSession) -> u64 {
+    let total: u64 = 0u64
+    let bi: u64 = 0u64
+    while bi < s.data_blobs.len() {
+        total += s.data_blobs[bi].bytes.len()
+        bi += 1u64
+    }
+    total
 }
 
 pub fn MarrowPackSyncSession.add_data_blob(
@@ -1619,11 +1698,16 @@ pub fn MarrowPackSyncSession.add_data_blob(
     bytes: [u8],
     is_source: bool,
 ) {
-    if entry_idx.to_u64() >= MPS1_MAX_DATA_SLOTS {
+    let max_slot: u64 = if is_source { MPS1_MAX_DATA_SLOTS } else { MPS1_MAX_ENTRIES }
+    if entry_idx.to_u64() >= max_slot {
         return
     }
     let n: u64 = bytes.len()
     if n == 0u64 || n > MPS1_MAX_DATA_ENTRY_BYTES {
+        return
+    }
+    let total: u64 = s.total_data_blob_bytes()
+    if n > MPS1_MAX_DATA_TOTAL_BYTES - total {
         return
     }
     let bi: u64 = 0u64
@@ -1878,6 +1962,13 @@ pub fn MarrowPackSyncSession.on_data_req(
             "Client did not opt in to remote source-mod sync.",
         )
     }
+    if !s.data_blobs[idx].is_source && (s.client_flags & MPS1_CLIENT_FLAG_DATA_ONLY) == 0u32 {
+        return fail_session(
+            mut s,
+            "PACK_SYNC_NO_DATA_ONLY",
+            "Client does not support data-only Marrow pack sync.",
+        )
+    }
     let total: u64 = s.data_blobs[idx].bytes.len()
     if total < 1u64 || total > MPS1_MAX_DATA_ENTRY_BYTES || r.offset.to_u64() >= total {
         return fail_session(
@@ -1889,6 +1980,16 @@ pub fn MarrowPackSyncSession.on_data_req(
     let off: u64 = r.offset.to_u64()
     let remaining: u64 = total - off
     let chunk_len: u64 = if remaining > MPS1_MAX_DATA_CHUNK_BYTES { MPS1_MAX_DATA_CHUNK_BYTES } else { remaining }
+    // Match Marrow Mc264DataClotTransfer.MAX_TOTAL_BYTES_SENT_PER_CONN (128 MiB).
+    let max_conn_bytes: u64 = 134_217_728u64
+    if chunk_len > max_conn_bytes - s.data_bytes_sent {
+        return fail_session(
+            mut s,
+            "PACK_SYNC_DATA_ABUSE",
+            "Pack transfer per-connection byte budget exceeded.",
+        )
+    }
+    s.data_bytes_sent += chunk_len
     let blob_slice: [u8] = s.data_blobs[idx].bytes[off..(off + chunk_len)]
     let chunk = match encode_mps1_data_chunk(
         r.nonce,
@@ -1991,4 +2092,1090 @@ pub fn MarrowPackSyncSession.tick(mut s: MarrowPackSyncSession) -> Vec<PackSyncA
         }
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// `.clot` v1 header / SECT_MOD_TABLE / MMET inspection helpers
+// ---------------------------------------------------------------------------
+
+pub const CLOT_MAGIC_BYTES: str = "CLOTIMG1"
+pub const CLOT_FORMAT_VERSION: u32 = 1u32
+pub const CLOT_HEADER_BYTES: u64 = 64u64
+pub const CLOT_DIR_ENTRY_BYTES: u64 = 16u64
+pub const CLOT_HEADER_AND_DIR_BYTES: u64 = 320u64
+pub const CLOT_MIN_SECTIONS: u64 = 10u64
+pub const CLOT_MAX_SECTIONS: u64 = 16u64
+pub const CLOT_MAX_BIN_ENTRIES: u64 = 4096u64
+pub const CLOT_MAX_MOD_SLOTS: u64 = 1024u64
+pub const CLOT_MOD_ENTRY_BYTES: u64 = 32u64
+pub const CLOT_MAX_MOD_STR_BYTES: u64 = 128u64
+
+pub const CLOT_SECT_MOD_TABLE: u64 = 0u64
+pub const CLOT_SECT_TOPO_ORDER: u64 = 1u64
+pub const CLOT_SECT_HOOK_TABLES: u64 = 2u64
+pub const CLOT_SECT_CAP_BITMAP: u64 = 3u64
+pub const CLOT_SECT_ASSET_VFS: u64 = 4u64
+pub const CLOT_SECT_BIN_TABLES: u64 = 5u64
+pub const CLOT_SECT_CLASS_PATCHES: u64 = 6u64
+pub const CLOT_SECT_TEX_ATLAS: u64 = 7u64
+pub const CLOT_SECT_SHADER_CACHE: u64 = 8u64
+pub const CLOT_SECT_DATA_ARENA: u64 = 9u64
+pub const CLOT_SECT_CONTENT_DEFS: u64 = 10u64
+
+pub const MARROW_SIDE_CLIENT: u8 = 0u8
+pub const MARROW_SIDE_SERVER: u8 = 1u8
+pub const MARROW_SIDE_BOTH: u8 = 2u8
+pub const SIDE_CLIENT: u8 = MARROW_SIDE_CLIENT
+pub const SIDE_SERVER: u8 = MARROW_SIDE_SERVER
+pub const SIDE_BOTH: u8 = MARROW_SIDE_BOTH
+
+pub const FOURCC_MMET: u32 = 0x5445_4D4Du32
+pub const MMET_FORMAT_VERSION: u32 = 1u32
+pub const MMET_HEADER_BYTES: u64 = 48u64
+pub const MMET_MAX_VER_BYTES: u64 = 64u64
+pub const FOURCC_BMOD: u32 = 0x444F_4D42u32
+pub const FOURCC_BWIN: u32 = 0x4E49_5742u32
+pub const FOURCC_BMAC: u32 = 0x4341_4D42u32
+pub const FOURCC_BLNX: u32 = 0x584E_4C42u32
+
+@derive(Eq, Show)
+pub struct ClotModInfo {
+    pub id: str
+    pub version: str
+    pub side: u8
+    pub flags: u8
+    pub caps_mask: u64
+    pub hooks_mask: u64
+}
+
+@derive(Eq, Show)
+pub struct ClotInspection {
+    pub file_size: u64
+    pub total_bytes: u64
+    pub section_count: u32
+    pub mod_count: u32
+    pub mods: Vec<ClotModInfo>
+    pub has_any_bmod: bool
+    pub has_class_patches: bool
+    pub has_shader_cache: bool
+    pub has_content_defs: bool
+    pub has_metadata: bool
+    pub mc_code: i32
+    pub bmod_abi: i32
+    pub sdk_version: i32
+    pub net_abi: i32
+    pub sdk_schema_hash: u64
+    pub required_pack_hash: u64
+    pub world_data_version: i32
+    pub marrow_version: str
+    pub union_caps_mask: u64
+    pub union_hooks_mask: u64
+    pub is_all_client_side: bool
+    pub is_all_server_side: bool
+    pub is_eligible_data_only: bool
+}
+
+priv fn clot_section_bound(
+    raw: [u8],
+    total: u64,
+    sect_count: u32,
+    sect_idx: u64,
+) -> Result<Option<(u64, u32, u64)>, MarrowProtoError> {
+    if sect_idx >= sect_count.to_u64() {
+        return .Ok(.None)
+    }
+    let base: u64 = CLOT_HEADER_BYTES + sect_idx * CLOT_DIR_ENTRY_BYTES
+    let off_granules: u64 = get_u32_le(raw, base).to_u64()
+    let elem_count: u32 = get_u32_le(raw, base + 4u64)
+    let byte_len: u64 = get_u64_le(raw, base + 8u64)
+    if byte_len == 0u64 {
+        return .Ok(.None)
+    }
+    let off: u64 = off_granules << 6u64
+    if off < CLOT_HEADER_AND_DIR_BYTES || off > total || byte_len > total - off {
+        return .Err(.OutOfBounds)
+    }
+    .Ok(.Some((off, elem_count, byte_len)))
+}
+
+priv fn clot_has_non_empty_section(raw: [u8], sect_count: u32, sect_idx: u64) -> bool {
+    if sect_idx >= sect_count.to_u64() {
+        return false
+    }
+    let base: u64 = CLOT_HEADER_BYTES + sect_idx * CLOT_DIR_ENTRY_BYTES
+    get_u32_le(raw, base + 4u64) != 0u32 || get_u64_le(raw, base + 8u64) != 0u64
+}
+
+priv fn clot_is_bmod_fourcc(fourcc: u32) -> bool {
+    fourcc == FOURCC_BMOD
+        || fourcc == FOURCC_BWIN
+        || fourcc == FOURCC_BMAC
+        || fourcc == FOURCC_BLNX
+}
+
+priv fn clot_decode_utf8(raw: [u8], from: u64, len: u64) -> Result<str, MarrowProtoError> {
+    if from > raw.len() || len > raw.len() - from {
+        return .Err(.Truncated)
+    }
+    if len == 0u64 {
+        return .Ok("")
+    }
+    let slice = raw[from..from + len]
+    if !std.bytes.is_valid_utf8(slice) {
+        return .Err(.InvalidUtf8)
+    }
+    let s = std.bytes.to_str(slice) catch {
+        std.Malformed { .. } => return .Err(.InvalidUtf8),
+    }
+    .Ok(s)
+}
+
+@derive(Eq, Show)
+priv struct ClotMetaInfo {
+    mc_code: i32
+    bmod_abi: i32
+    sdk_version: i32
+    net_abi: i32
+    sdk_schema_hash: u64
+    required_pack_hash: u64
+    world_data_version: i32
+    marrow_version: str
+}
+
+priv fn clot_decode_mmet(raw: [u8], off: u64, len: u64) -> Option<ClotMetaInfo> {
+    if len < MMET_HEADER_BYTES || off > raw.len() || len > raw.len() - off {
+        return .None
+    }
+    if get_u32_le(raw, off) != FOURCC_MMET || get_u32_le(raw, off + 4u64) != MMET_FORMAT_VERSION {
+        return .None
+    }
+    let ver_len_raw = get_i32_le(raw, off + 44u64)
+    if ver_len_raw < 0i32 || ver_len_raw.to_u64() > MMET_MAX_VER_BYTES {
+        return .None
+    }
+    let ver_len: u64 = ver_len_raw.to_u64()
+    if MMET_HEADER_BYTES + ver_len > len {
+        return .None
+    }
+    let ver = match clot_decode_utf8(raw, off + MMET_HEADER_BYTES, ver_len) {
+        .Ok(s) => s,
+        .Err(_) => return .None,
+    }
+    .Some(ClotMetaInfo {
+        mc_code: get_i32_le(raw, off + 8u64),
+        bmod_abi: get_i32_le(raw, off + 12u64),
+        sdk_version: get_i32_le(raw, off + 16u64),
+        net_abi: get_i32_le(raw, off + 20u64),
+        sdk_schema_hash: get_u64_le(raw, off + 24u64),
+        required_pack_hash: get_u64_le(raw, off + 32u64),
+        world_data_version: get_i32_le(raw, off + 40u64),
+        marrow_version: ver,
+    })
+}
+
+/// Safely inspects a `.clot` v1 binary image header, `SECT_BIN_TABLES`
+/// (`MMET` + `.bmod` presence), `SECT_MOD_TABLE`, class patches, and shader cache.
+/// Mirrors `Mc264PackSync.inspectClot` with strict bounds and UTF-8 validation.
+pub fn inspect_clot_bytes(raw: [u8]) -> Result<ClotInspection, MarrowProtoError> {
+    if raw.len() < CLOT_HEADER_AND_DIR_BYTES {
+        return .Err(.Truncated)
+    }
+    let magic: [u8] = CLOT_MAGIC_BYTES
+    if !std.bytes.eq(raw[0u64..8u64], magic) {
+        return .Err(.BadMagic)
+    }
+    if get_u32_le(raw, 8u64) != CLOT_FORMAT_VERSION {
+        return .Err(.BadVersion)
+    }
+    let total: u64 = get_u64_le(raw, 16u64)
+    if total < CLOT_HEADER_AND_DIR_BYTES || (total & 63u64) != 0u64 {
+        return .Err(.OutOfBounds)
+    }
+    if total > raw.len() {
+        return .Err(.Truncated)
+    }
+    let sect_count: u32 = get_u32_le(raw, 28u64)
+    if sect_count.to_u64() < CLOT_MIN_SECTIONS || sect_count.to_u64() > CLOT_MAX_SECTIONS {
+        return .Err(.OutOfBounds)
+    }
+    // Validate the bounds of every present section directory entry first.
+    let vi: u64 = 0u64
+    while vi < sect_count.to_u64() {
+        match clot_section_bound(raw, total, sect_count, vi) {
+            .Ok(_) => {},
+            .Err(e) => return .Err(e),
+        }
+        vi += 1u64
+    }
+
+    let has_class_patches: bool = clot_has_non_empty_section(raw, sect_count, CLOT_SECT_CLASS_PATCHES)
+    let has_shader_cache: bool = clot_has_non_empty_section(raw, sect_count, CLOT_SECT_SHADER_CACHE)
+    let has_content_defs: bool = clot_has_non_empty_section(raw, sect_count, CLOT_SECT_CONTENT_DEFS)
+    let has_any_bmod: bool = false
+    let has_metadata: bool = false
+    let mc_code: i32 = 0i32
+    let bmod_abi: i32 = 0i32
+    let sdk_version: i32 = 0i32
+    let net_abi: i32 = 0i32
+    let sdk_schema_hash: u64 = 0u64
+    let required_pack_hash: u64 = 0u64
+    let world_data_version: i32 = 0i32
+    let marrow_version: str = ""
+
+    match clot_section_bound(raw, total, sect_count, CLOT_SECT_BIN_TABLES) {
+        .Ok(.Some(bin)) => {
+            let bin_off: u64 = bin.0
+            let bin_len: u64 = bin.2
+            if bin_len < 16u64 {
+                return .Err(.Truncated)
+            }
+            let count: u64 = get_u32_le(raw, bin_off).to_u64()
+            if count > CLOT_MAX_BIN_ENTRIES || count * 16u64 > bin_len - 16u64 {
+                return .Err(.OutOfBounds)
+            }
+            let dir_bytes: u64 = 16u64 + count * 16u64
+            let bi: u64 = 0u64
+            while bi < count {
+                let e: u64 = bin_off + 16u64 + bi * 16u64
+                let fourcc: u32 = get_u32_le(raw, e)
+                if clot_is_bmod_fourcc(fourcc) {
+                    has_any_bmod = true
+                } else if fourcc == FOURCC_MMET && !has_metadata {
+                    let moff: u64 = get_u32_le(raw, e + 4u64).to_u64()
+                    let mlen: u64 = get_u32_le(raw, e + 8u64).to_u64()
+                    if moff < dir_bytes || moff > bin_len || mlen > bin_len - moff || mlen > 4096u64 {
+                        return .Err(.OutOfBounds)
+                    }
+                    match clot_decode_mmet(raw, bin_off + moff, mlen) {
+                        .Some(meta) => {
+                            has_metadata = true
+                            mc_code = meta.mc_code
+                            bmod_abi = meta.bmod_abi
+                            sdk_version = meta.sdk_version
+                            net_abi = meta.net_abi
+                            sdk_schema_hash = meta.sdk_schema_hash
+                            required_pack_hash = meta.required_pack_hash
+                            world_data_version = meta.world_data_version
+                            marrow_version = meta.marrow_version
+                        },
+                        .None => {},
+                    }
+                }
+                bi += 1u64
+            }
+        },
+        .Ok(.None) => {},
+        .Err(e) => return .Err(e),
+    }
+
+    let mods: Vec<ClotModInfo> = Vec.new<ClotModInfo>()
+    let union_caps: u64 = 0u64
+    let union_hooks: u64 = 0u64
+    match clot_section_bound(raw, total, sect_count, CLOT_SECT_MOD_TABLE) {
+        .Ok(.Some(mt)) => {
+            let mt_off: u64 = mt.0
+            let n: u64 = mt.1.to_u64()
+            let mt_len: u64 = mt.2
+            if n > CLOT_MAX_MOD_SLOTS || n * CLOT_MOD_ENTRY_BYTES != mt_len {
+                return .Err(.LengthMismatch)
+            }
+            let arena_opt = match clot_section_bound(raw, total, sect_count, CLOT_SECT_DATA_ARENA) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            let arena_off: u64 = if arena_opt is .Some(a) { a.0 } else { 0u64 }
+            let arena_len: u64 = if arena_opt is .Some(a) { a.2 } else { 0u64 }
+            if n > 0u64 && arena_opt is .None {
+                return .Err(.OutOfBounds)
+            }
+            let mi: u64 = 0u64
+            while mi < n {
+                let base: u64 = mt_off + mi * CLOT_MOD_ENTRY_BYTES
+                let id_off: u64 = get_u32_le(raw, base).to_u64()
+                let id_len: u64 = get_u16_le(raw, base + 4u64).to_u64()
+                let side: u8 = raw[base + 6u64]
+                let mod_flags: u8 = raw[base + 7u64]
+                let ver_off: u64 = get_u32_le(raw, base + 8u64).to_u64()
+                let ver_len: u64 = get_u32_le(raw, base + 12u64).to_u64()
+                let caps: u64 = get_u64_le(raw, base + 16u64)
+                let hooks: u64 = get_u64_le(raw, base + 24u64)
+                if id_len == 0u64 || id_len > CLOT_MAX_MOD_STR_BYTES
+                    || id_off > arena_len || id_len > arena_len - id_off
+                {
+                    return .Err(.OutOfBounds)
+                }
+                if ver_len > CLOT_MAX_MOD_STR_BYTES
+                    || ver_off > arena_len || ver_len > arena_len - ver_off
+                {
+                    return .Err(.OutOfBounds)
+                }
+                let id = match clot_decode_utf8(raw, arena_off + id_off, id_len) {
+                    .Ok(s) => s,
+                    .Err(e) => return .Err(e),
+                }
+                let ver: str = if ver_len == 0u64 {
+                    ""
+                } else {
+                    match clot_decode_utf8(raw, arena_off + ver_off, ver_len) {
+                        .Ok(s) => s,
+                        .Err(e) => return .Err(e),
+                    }
+                }
+                mods.push(ClotModInfo {
+                    id: id,
+                    version: ver,
+                    side: side,
+                    flags: mod_flags,
+                    caps_mask: caps,
+                    hooks_mask: hooks,
+                })
+                union_caps = union_caps | caps
+                union_hooks = union_hooks | hooks
+                mi += 1u64
+            }
+        },
+        .Ok(.None) => {
+            let dir_off: u64 = CLOT_HEADER_BYTES
+            if get_u32_le(raw, dir_off + 4u64) != 0u32 {
+                return .Err(.LengthMismatch)
+            }
+        },
+        .Err(e) => return .Err(e),
+    }
+
+    let is_all_client: bool = mods.len() > 0u64
+    let is_all_server: bool = mods.len() > 0u64
+    let si: u64 = 0u64
+    while si < mods.len() {
+        if mods[si].side != SIDE_CLIENT {
+            is_all_client = false
+        }
+        if mods[si].side != SIDE_SERVER {
+            is_all_server = false
+        }
+        si += 1u64
+    }
+    let file_size: u64 = raw.len()
+    let eligible: bool = !has_any_bmod
+        && !has_class_patches
+        && !has_shader_cache
+        && union_caps == 0u64
+        && union_hooks == 0u64
+        && file_size > 0u64
+        && file_size <= MPS1_MAX_DATA_ENTRY_BYTES
+    .Ok(ClotInspection {
+        file_size: file_size,
+        total_bytes: total,
+        section_count: sect_count,
+        mod_count: mods.len().to_u32(),
+        mods: mods,
+        has_any_bmod: has_any_bmod,
+        has_class_patches: has_class_patches,
+        has_shader_cache: has_shader_cache,
+        has_content_defs: has_content_defs,
+        has_metadata: has_metadata,
+        mc_code: mc_code,
+        bmod_abi: bmod_abi,
+        sdk_version: sdk_version,
+        net_abi: net_abi,
+        sdk_schema_hash: sdk_schema_hash,
+        required_pack_hash: required_pack_hash,
+        world_data_version: world_data_version,
+        marrow_version: marrow_version,
+        union_caps_mask: union_caps,
+        union_hooks_mask: union_hooks,
+        is_all_client_side: is_all_client,
+        is_all_server_side: is_all_server,
+        is_eligible_data_only: eligible,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// MPS1 manifest JSON builder (matches PackSyncCodec.parseManifestJson)
+// ---------------------------------------------------------------------------
+
+@derive(Eq, Show)
+pub struct Mps1TargetDigest {
+    pub mod_id: str
+    pub blake3: str
+}
+
+@derive(Eq, Show)
+pub struct Mps1ManifestEntry {
+    pub kind: str
+    pub id: str
+    pub version: str
+    pub blake3: str
+    pub size: u32
+    pub required_pack_hash: str
+    pub target_blake3: Vec<Mps1TargetDigest>
+    pub assets_blake3: str
+    pub assets_size: u32
+    pub has_caps: bool
+    pub caps: Vec<str>
+}
+
+pub fn Mps1ManifestEntry.registry(id: str, version: str) -> Mps1ManifestEntry {
+    Mps1ManifestEntry {
+        kind: "registry",
+        id: id.clone(),
+        version: version.clone(),
+        blake3: "",
+        size: 0u32,
+        required_pack_hash: "",
+        target_blake3: Vec.new<Mps1TargetDigest>(),
+        assets_blake3: "",
+        assets_size: 0u32,
+        has_caps: false,
+        caps: Vec.new<str>(),
+    }
+}
+
+pub fn Mps1ManifestEntry.registry_with_targets(
+    id: str,
+    version: str,
+    targets: [Mps1TargetDigest],
+) -> Mps1ManifestEntry {
+    let out = Mps1ManifestEntry.registry(id, version)
+    let i: u64 = 0u64
+    while i < targets.len() {
+        out.target_blake3.push(Mps1TargetDigest {
+            mod_id: targets[i].mod_id.clone(),
+            blake3: targets[i].blake3.clone(),
+        })
+        i += 1u64
+    }
+    out
+}
+
+pub fn Mps1ManifestEntry.data_only(
+    id: str,
+    version: str,
+    blake3: str,
+    size: u32,
+) -> Mps1ManifestEntry {
+    Mps1ManifestEntry {
+        kind: "data_only",
+        id: id.clone(),
+        version: version.clone(),
+        blake3: blake3.clone(),
+        size: size,
+        required_pack_hash: "",
+        target_blake3: Vec.new<Mps1TargetDigest>(),
+        assets_blake3: "",
+        assets_size: 0u32,
+        has_caps: false,
+        caps: Vec.new<str>(),
+    }
+}
+
+pub fn Mps1ManifestEntry.unlisted_binary(
+    id: str,
+    version: str,
+    required_pack_hash: str,
+) -> Mps1ManifestEntry {
+    Mps1ManifestEntry {
+        kind: "unlisted_binary",
+        id: id.clone(),
+        version: version.clone(),
+        blake3: "",
+        size: 0u32,
+        required_pack_hash: required_pack_hash.clone(),
+        target_blake3: Vec.new<Mps1TargetDigest>(),
+        assets_blake3: "",
+        assets_size: 0u32,
+        has_caps: false,
+        caps: Vec.new<str>(),
+    }
+}
+
+pub fn Mps1ManifestEntry.source(
+    id: str,
+    version: str,
+    blake3: str,
+    size: u32,
+) -> Mps1ManifestEntry {
+    Mps1ManifestEntry {
+        kind: "source",
+        id: id.clone(),
+        version: version.clone(),
+        blake3: blake3.clone(),
+        size: size,
+        required_pack_hash: "",
+        target_blake3: Vec.new<Mps1TargetDigest>(),
+        assets_blake3: "",
+        assets_size: 0u32,
+        has_caps: false,
+        caps: Vec.new<str>(),
+    }
+}
+
+pub fn Mps1ManifestEntry.source_ex(
+    id: str,
+    version: str,
+    blake3: str,
+    size: u32,
+    assets_blake3: str,
+    assets_size: u32,
+    caps: [str],
+) -> Mps1ManifestEntry {
+    let out = Mps1ManifestEntry.source(id, version, blake3, size)
+    out.assets_blake3 = assets_blake3.clone()
+    out.assets_size = assets_size
+    out.has_caps = true
+    let i: u64 = 0u64
+    while i < caps.len() {
+        out.caps.push(caps[i].clone())
+        i += 1u64
+    }
+    out
+}
+
+pub fn hex64_plain(v: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let shift: u64 = (15u64 - i) * 4u64
+        let d: u8 = ((v >> shift) & 0xFu64).to_u8()
+        if d < 10u8 {
+            out.push_byte(48u8 + d)
+        } else {
+            out.push_byte(97u8 + (d - 10u8))
+        }
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn manifest_hex_nibble(b: u8) -> i32 {
+    if b >= 48u8 && b <= 57u8 {
+        return (b - 48u8).to_i32()
+    }
+    if b >= 65u8 && b <= 70u8 {
+        return (b - 55u8).to_i32()
+    }
+    if b >= 97u8 && b <= 102u8 {
+        return (b - 87u8).to_i32()
+    }
+    -1i32
+}
+
+priv fn manifest_is_hex_len(s: str, exact_len: u64) -> bool {
+    let raw: [u8] = s
+    if raw.len() != exact_len {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if manifest_hex_nibble(raw[i]) < 0i32 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn manifest_lower_hex(s: str) -> str {
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b >= 65u8 && b <= 70u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+priv fn manifest_valid_mod_id(s: str) -> bool {
+    let raw: [u8] = s
+    if raw.len() < 2u64 || raw.len() > 63u64 {
+        return false
+    }
+    let first: u8 = raw[0u64]
+    if first < 97u8 || first > 122u8 {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < raw.len() {
+        let c: u8 = raw[i]
+        let ok: bool = (c >= 97u8 && c <= 122u8)
+            || (c >= 48u8 && c <= 57u8)
+            || c == 95u8
+            || c == 45u8
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn manifest_semver_numeric(s: str, start: u64, end: u64) -> bool {
+    if end <= start {
+        return false
+    }
+    let raw: [u8] = s
+    if end - start > 1u64 && raw[start] == 48u8 {
+        return false
+    }
+    let i: u64 = start
+    while i < end {
+        let c: u8 = raw[i]
+        if c < 48u8 || c > 57u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn manifest_semver_ident_list(s: str, start: u64, end: u64, forbid_numeric_leading_zero: bool) -> bool {
+    if end <= start {
+        return false
+    }
+    let raw: [u8] = s
+    let mut_pos: u64 = start
+    while true {
+        let seg_start: u64 = mut_pos
+        let seg_end: u64 = end
+        let k: u64 = seg_start
+        while k < end {
+            if raw[k] == 46u8 {
+                seg_end = k
+                break
+            }
+            k += 1u64
+        }
+        if seg_end <= seg_start {
+            return false
+        }
+        let all_digits: bool = true
+        let j: u64 = seg_start
+        while j < seg_end {
+            let c: u8 = raw[j]
+            let digit: bool = c >= 48u8 && c <= 57u8
+            let alpha: bool = (c >= 97u8 && c <= 122u8) || (c >= 65u8 && c <= 90u8)
+            if !digit && !alpha && c != 45u8 {
+                return false
+            }
+            if !digit {
+                all_digits = false
+            }
+            j += 1u64
+        }
+        if forbid_numeric_leading_zero && all_digits && seg_end - seg_start > 1u64 && raw[seg_start] == 48u8 {
+            return false
+        }
+        if seg_end == end {
+            return true
+        }
+        mut_pos = seg_end + 1u64
+        if mut_pos >= end {
+            return false
+        }
+    }
+    false
+}
+
+priv fn manifest_valid_semver(s: str) -> bool {
+    let raw: [u8] = s
+    if raw.len() == 0u64 || raw.len() > MPS1_MAX_SEMVER_CHARS {
+        return false
+    }
+    // Split off build metadata at the first '+'.
+    let before_build_end: u64 = raw.len()
+    let has_build: bool = false
+    let build_start: u64 = 0u64
+    let bi: u64 = 0u64
+    while bi < raw.len() {
+        if raw[bi] == 43u8 {
+            has_build = true
+            before_build_end = bi
+            build_start = bi + 1u64
+            break
+        }
+        bi += 1u64
+    }
+    if has_build {
+        if !manifest_semver_ident_list(s, build_start, raw.len(), false) {
+            return false
+        }
+    }
+    // Split off pre-release at the first '-'.
+    let core_end: u64 = before_build_end
+    let has_pre: bool = false
+    let pre_start: u64 = 0u64
+    let di: u64 = 0u64
+    while di < before_build_end {
+        if raw[di] == 45u8 {
+            has_pre = true
+            core_end = di
+            pre_start = di + 1u64
+            break
+        }
+        di += 1u64
+    }
+    if has_pre {
+        if !manifest_semver_ident_list(s, pre_start, before_build_end, true) {
+            return false
+        }
+    }
+    // Split core into exactly three dot-separated numeric parts.
+    let d1: u64 = core_end
+    let d2: u64 = core_end
+    let found1: bool = false
+    let found2: bool = false
+    let ci: u64 = 0u64
+    while ci < core_end {
+        if raw[ci] == 46u8 {
+            if !found1 {
+                d1 = ci
+                found1 = true
+            } else if !found2 {
+                d2 = ci
+                found2 = true
+            } else {
+                return false
+            }
+        }
+        ci += 1u64
+    }
+    if !found1 || !found2 || d1 == 0u64 || d2 <= d1 || d2 + 1u64 >= core_end {
+        return false
+    }
+    manifest_semver_numeric(s, 0u64, d1)
+        && manifest_semver_numeric(s, d1 + 1u64, d2)
+        && manifest_semver_numeric(s, d2 + 1u64, core_end)
+}
+
+priv fn manifest_valid_source_cap(name: str) -> bool {
+    let names: [str; 14] = [
+        "Render", "WorldRead", "WorldWrite", "Input", "Hud", "Assets",
+        "Net", "Gen", "Machine", "Save", "Audio", "Cache", "InputWrite",
+        "MenuWrite",
+    ]
+    let i: u64 = 0u64
+    while i < names.len() {
+        if name == names[i] {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn manifest_reserved_source_id(id: str) -> bool {
+    let reserved: [str; 15] = [
+        "marrow", "marrow-server-sync", "ui", "shader", "hud", "agent",
+        "bloodstream", "vessel", "dev", "fuzz", "runtime", "host",
+        "game_dir", "world_dir", "clot_path",
+    ]
+    let i: u64 = 0u64
+    while i < reserved.len() {
+        if id == reserved[i] {
+            return true
+        }
+        i += 1u64
+    }
+    if id.starts_with("clot_path") {
+        return true
+    }
+    let win: [str; 22] = [
+        "con", "prn", "aux", "nul",
+        "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+        "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+    ]
+    let w: u64 = 0u64
+    while w < win.len() {
+        if id == win[w] {
+            return true
+        }
+        w += 1u64
+    }
+    false
+}
+
+priv fn manifest_json_escape(s: str) -> Result<str, MarrowProtoError> {
+    let raw: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 2u64)
+    out.push_byte(34u8)
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b < 0x20u8 || b == 0x7Fu8 {
+            return .Err(.ControlChar)
+        }
+        if b == 34u8 || b == 92u8 {
+            out.push_byte(92u8)
+        }
+        out.push_byte(b)
+        i += 1u64
+    }
+    out.push_byte(34u8)
+    .Ok(out.into_str_lossy())
+}
+
+/// Builds a compact canonical `MPS1` `OFFER.manifest_json` matching
+/// `PackSyncCodec.encodeManifestJson` + `parseManifestJson` validation.
+pub fn build_mps1_manifest_json(
+    server_name: str,
+    entries: [Mps1ManifestEntry],
+) -> Result<str, MarrowProtoError> {
+    if server_name.len() > MPS1_MAX_SERVER_NAME_CHARS {
+        return .Err(.OutOfBounds)
+    }
+    if entries.len() > MPS1_MAX_ENTRIES {
+        return .Err(.OutOfBounds)
+    }
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"schema\":1")
+    if server_name.len() > 0u64 {
+        let escaped_name = match manifest_json_escape(server_name) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        out.push_str(",\"server_name\":")
+        out.push_str(escaped_name)
+    }
+    out.push_str(",\"entries\":[")
+    let total_data_bytes: u64 = 0u64
+    let ei: u64 = 0u64
+    while ei < entries.len() {
+        let e = entries[ei]
+        if !manifest_valid_mod_id(e.id) {
+            return .Err(.InvalidJson)
+        }
+        // Reject duplicate entry IDs (matches PackSyncCodec).
+        let di: u64 = 0u64
+        while di < ei {
+            if entries[di].id == e.id {
+                return .Err(.InvalidJson)
+            }
+            di += 1u64
+        }
+        if !manifest_valid_semver(e.version) {
+            return .Err(.InvalidJson)
+        }
+        if ei > 0u64 {
+            out.push_byte(44u8)
+        }
+        let kind_escaped = match manifest_json_escape(e.kind) {
+            .Ok(v) => v,
+            .Err(err) => return .Err(err),
+        }
+        let id_escaped = match manifest_json_escape(e.id) {
+            .Ok(v) => v,
+            .Err(err) => return .Err(err),
+        }
+        let ver_escaped = match manifest_json_escape(e.version) {
+            .Ok(v) => v,
+            .Err(err) => return .Err(err),
+        }
+        out.push_str("{\"kind\":")
+        out.push_str(kind_escaped)
+        out.push_str(",\"id\":")
+        out.push_str(id_escaped)
+        out.push_str(",\"version\":")
+        out.push_str(ver_escaped)
+        if e.kind == "registry" {
+            if e.target_blake3.len() > MPS1_MAX_TARGETS_PER_ENTRY {
+                return .Err(.OutOfBounds)
+            }
+            if e.target_blake3.len() > 0u64 {
+                out.push_str(",\"target_blake3\":{")
+                let ti: u64 = 0u64
+                while ti < e.target_blake3.len() {
+                    let t = e.target_blake3[ti]
+                    if !manifest_valid_mod_id(t.mod_id) || !manifest_is_hex_len(t.blake3, 64u64) {
+                        return .Err(.InvalidJson)
+                    }
+                    let dt: u64 = 0u64
+                    while dt < ti {
+                        if e.target_blake3[dt].mod_id == t.mod_id {
+                            return .Err(.InvalidJson)
+                        }
+                        dt += 1u64
+                    }
+                    if ti > 0u64 {
+                        out.push_byte(44u8)
+                    }
+                    let tk = match manifest_json_escape(t.mod_id) {
+                        .Ok(v) => v,
+                        .Err(err) => return .Err(err),
+                    }
+                    let tv = match manifest_json_escape(manifest_lower_hex(t.blake3)) {
+                        .Ok(v) => v,
+                        .Err(err) => return .Err(err),
+                    }
+                    out.push_str(tk)
+                    out.push_byte(58u8)
+                    out.push_str(tv)
+                    ti += 1u64
+                }
+                out.push_byte(125u8)
+            }
+        } else if e.kind == "data_only" {
+            if !manifest_is_hex_len(e.blake3, 64u64) {
+                return .Err(.InvalidJson)
+            }
+            let sz: u64 = e.size.to_u64()
+            if sz < 1u64 || sz > MPS1_MAX_DATA_ENTRY_BYTES {
+                return .Err(.OutOfBounds)
+            }
+            if sz > MPS1_MAX_DATA_TOTAL_BYTES - total_data_bytes {
+                return .Err(.OutOfBounds)
+            }
+            total_data_bytes += sz
+            let b3 = match manifest_json_escape(manifest_lower_hex(e.blake3)) {
+                .Ok(v) => v,
+                .Err(err) => return .Err(err),
+            }
+            out.push_str(",\"blake3\":")
+            out.push_str(b3)
+            out.push_str(",\"size\":")
+            out.push_str("${sz}")
+        } else if e.kind == "unlisted_binary" {
+            if !manifest_is_hex_len(e.required_pack_hash, 16u64) {
+                return .Err(.InvalidJson)
+            }
+            let rh = match manifest_json_escape(manifest_lower_hex(e.required_pack_hash)) {
+                .Ok(v) => v,
+                .Err(err) => return .Err(err),
+            }
+            out.push_str(",\"required_pack_hash\":")
+            out.push_str(rh)
+        } else if e.kind == "source" {
+            if manifest_reserved_source_id(e.id) {
+                return .Err(.InvalidJson)
+            }
+            if !manifest_is_hex_len(e.blake3, 64u64) {
+                return .Err(.InvalidJson)
+            }
+            let sz: u64 = e.size.to_u64()
+            if sz < 1u64 || sz > MPS1_MAX_DATA_ENTRY_BYTES {
+                return .Err(.OutOfBounds)
+            }
+            if sz > MPS1_MAX_DATA_TOTAL_BYTES - total_data_bytes {
+                return .Err(.OutOfBounds)
+            }
+            total_data_bytes += sz
+            let b3 = match manifest_json_escape(manifest_lower_hex(e.blake3)) {
+                .Ok(v) => v,
+                .Err(err) => return .Err(err),
+            }
+            out.push_str(",\"blake3\":")
+            out.push_str(b3)
+            out.push_str(",\"size\":")
+            out.push_str("${sz}")
+            let has_assets: bool = e.assets_blake3.len() > 0u64 || e.assets_size != 0u32
+            if has_assets {
+                if e.assets_blake3.len() == 0u64 || e.assets_size == 0u32
+                    || !manifest_is_hex_len(e.assets_blake3, 64u64)
+                {
+                    return .Err(.InvalidJson)
+                }
+                let asz: u64 = e.assets_size.to_u64()
+                if asz > MPS1_MAX_DATA_ENTRY_BYTES {
+                    return .Err(.OutOfBounds)
+                }
+                if asz > MPS1_MAX_DATA_TOTAL_BYTES - total_data_bytes {
+                    return .Err(.OutOfBounds)
+                }
+                total_data_bytes += asz
+                let ab3 = match manifest_json_escape(manifest_lower_hex(e.assets_blake3)) {
+                    .Ok(v) => v,
+                    .Err(err) => return .Err(err),
+                }
+                out.push_str(",\"assets_blake3\":")
+                out.push_str(ab3)
+                out.push_str(",\"assets_size\":")
+                out.push_str("${asz}")
+            }
+            let emit_caps: bool = e.has_caps || e.caps.len() > 0u64
+            if emit_caps {
+                if e.caps.len() > MPS1_MAX_SOURCE_CAPS {
+                    return .Err(.OutOfBounds)
+                }
+                out.push_str(",\"caps\":[")
+                let ci2: u64 = 0u64
+                while ci2 < e.caps.len() {
+                    let cap = e.caps[ci2]
+                    if !manifest_valid_source_cap(cap) {
+                        return .Err(.InvalidJson)
+                    }
+                    let dup_i: u64 = 0u64
+                    while dup_i < ci2 {
+                        if e.caps[dup_i] == cap {
+                            return .Err(.InvalidJson)
+                        }
+                        dup_i += 1u64
+                    }
+                    if ci2 > 0u64 {
+                        out.push_byte(44u8)
+                    }
+                    let cap_escaped = match manifest_json_escape(cap) {
+                        .Ok(v) => v,
+                        .Err(err) => return .Err(err),
+                    }
+                    out.push_str(cap_escaped)
+                    ci2 += 1u64
+                }
+                out.push_byte(93u8)
+            }
+        } else {
+            return .Err(.InvalidJson)
+        }
+        out.push_byte(125u8)
+        ei += 1u64
+    }
+    out.push_str("]}")
+    let json: str = out.into_str_lossy()
+    let json_bytes: [u8] = json
+    if json_bytes.len() > MPS1_MAX_MANIFEST_JSON_BYTES {
+        return .Err(.OutOfBounds)
+    }
+    if !manifest_json_ok(json) {
+        return .Err(.InvalidJson)
+    }
+    .Ok(json)
+}
+
+/// Inspects and attaches an eligible `data_only` `.clot` blob to the session's
+/// `DATA_REQ`/`DATA_CHUNK` table at `entry_idx`.
+pub fn MarrowPackSyncSession.attach_data_blob(
+    mut s: MarrowPackSyncSession,
+    entry_idx: u16,
+    raw: [u8],
+) -> Result<ClotInspection, MarrowProtoError> {
+    if entry_idx.to_u64() >= MPS1_MAX_ENTRIES {
+        return .Err(.OutOfBounds)
+    }
+    let bi: u64 = 0u64
+    while bi < s.data_blobs.len() {
+        if s.data_blobs[bi].entry_idx == entry_idx {
+            return .Err(.BadFlags)
+        }
+        bi += 1u64
+    }
+    let info = match inspect_clot_bytes(raw) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if !info.is_eligible_data_only {
+        return .Err(.BadFlags)
+    }
+    if raw.len() == 0u64 || raw.len() > MPS1_MAX_DATA_ENTRY_BYTES {
+        return .Err(.OutOfBounds)
+    }
+    let total: u64 = s.total_data_blob_bytes()
+    if raw.len() > MPS1_MAX_DATA_TOTAL_BYTES - total {
+        return .Err(.OutOfBounds)
+    }
+    s.add_data_blob(entry_idx, raw, false)
+    .Ok(info)
 }
