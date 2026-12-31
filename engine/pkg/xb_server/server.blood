@@ -41,6 +41,11 @@ priv struct ChunkBatchPacing {
     last_dim: u8,
     /// Never let requests from other viewers indefinitely bypass our nearest column.
     shared_bypasses: u8 = 0u8,
+    /// A ChunkBatchStart was acknowledged on the wire, but its closing
+    /// ChunkBatchFinished hit OutboxFull and must be flushed first next time.
+    pub pending_chunk_batch_finish: Option<i32> = .None,
+    /// Whether the deferred ChunkBatchFinished should charge chunk_batch_on_sent.
+    pub pending_chunk_batch_count_pacing: bool = true,
 }
 
 @derive(Copy, Eq, Show)
@@ -91,6 +96,8 @@ pub struct Session {
     pub pending_keepalive_id: Option<i64>,
     pub pending_keepalive_tick: u64,
     pub last_keepalive_sent_tick: u64,
+    /// Tick when outbound keepalive first hit `OutboxFull` (cleared on send/reply).
+    pub keepalive_backpressure_since_tick: Option<u64> = .None,
     pub entity_handle: Option<xb_entity.EntityHandle>,
     pub vitals: xb_player.PlayerVitals,
     pub inventory: xb_menu.PlayerInventory,
@@ -1240,22 +1247,38 @@ priv fn session_cached_block_flags(
     (in_water, in_water_eyes, feet_cauldron)
 }
 
+@derive(Copy, Eq, Show)
+pub enum SendOutcome {
+    Sent
+    Backpressured
+    Failed
+}
+
+priv fn send_raw_packet_outcome(
+    mut tx_packets_total: u64,
+    mut tx_window: u64,
+    conn_id: xb_net.ConnId,
+    payload: [u8],
+) -> SendOutcome needs { xb_net.NetTransport } {
+    try {
+        xb_net.NetTransport.send_frame(conn_id, payload)?
+        tx_packets_total += 1
+        tx_window += 1
+        .Sent
+    } catch {
+        xb_net.NetError.OutboxFull => .Backpressured,
+        xb_net.NetError.Io(_) | xb_net.NetError.InvalidConn | xb_net.NetError.FrameTooLarge
+            | xb_net.NetError.DecompressFailed | xb_net.NetError.BindFailed(_) => .Failed,
+    }
+}
+
 priv fn send_raw_packet_counted(
     mut tx_packets_total: u64,
     mut tx_window: u64,
     conn_id: xb_net.ConnId,
     payload: [u8],
 ) -> bool needs { xb_net.NetTransport } {
-    tx_packets_total += 1
-    tx_window += 1
-    try {
-        xb_net.NetTransport.send_frame(conn_id, payload)?
-        true
-    } catch {
-        xb_net.NetError.Io(_) | xb_net.NetError.InvalidConn | xb_net.NetError.FrameTooLarge
-            | xb_net.NetError.DecompressFailed | xb_net.NetError.OutboxFull
-            | xb_net.NetError.BindFailed(_) => false,
-    }
+    send_raw_packet_outcome(mut tx_packets_total, mut tx_window, conn_id, payload) == .Sent
 }
 
 priv fn send_raw_packet(
@@ -1263,7 +1286,21 @@ priv fn send_raw_packet(
     conn_id: xb_net.ConnId,
     payload: [u8],
 ) -> bool needs { xb_net.NetTransport } {
-    send_raw_packet_counted(mut srv.tx_packets_total, mut srv.tx_window, conn_id, payload)
+    send_raw_packet_outcome(mut srv.tx_packets_total, mut srv.tx_window, conn_id, payload) == .Sent
+}
+
+priv fn send_packet_from_writer_outcome(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    packet_id: i32,
+) -> SendOutcome needs { xb_net.NetTransport } {
+    let buf = std.mem.replace(mut srv.tx_buf, std.bytes.Bytes.new())
+    buf.clear()
+    xb_compat.encode_varint(packet_id.cast_unsigned(), mut buf)
+    buf.push_bytes(srv.writer.view_of())
+    let outcome = send_raw_packet_outcome(mut srv.tx_packets_total, mut srv.tx_window, conn_id, buf.view_of())
+    srv.tx_buf = move buf
+    outcome
 }
 
 priv fn send_packet_from_writer(
@@ -1271,13 +1308,7 @@ priv fn send_packet_from_writer(
     conn_id: xb_net.ConnId,
     packet_id: i32,
 ) -> bool needs { xb_net.NetTransport } {
-    let buf = std.mem.replace(mut srv.tx_buf, std.bytes.Bytes.new())
-    buf.clear()
-    xb_compat.encode_varint(packet_id.cast_unsigned(), mut buf)
-    buf.push_bytes(srv.writer.view_of())
-    let ok = send_raw_packet(mut srv, conn_id, buf.view_of())
-    srv.tx_buf = move buf
-    ok
+    send_packet_from_writer_outcome(mut srv, conn_id, packet_id) == .Sent
 }
 
 priv fn send_login_disconnect(

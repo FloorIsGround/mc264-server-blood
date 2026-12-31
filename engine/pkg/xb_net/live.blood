@@ -5,6 +5,8 @@ namespace xb_net
 priv const LISTENER_TOKEN: u64 = 9223372036854775808
 priv const READ_CHUNK_BYTES: u64 = 16384
 priv const READ_LOOPS_PER_POLL: u64 = 4
+pub const MAX_FRAMES_PER_CONN_POLL: u64 = 128u64
+pub const MAX_DECODED_BYTES_PER_CONN_POLL: u64 = 2_097_152u64
 priv const INITIAL_BUF_CAP: u64 = 4096
 priv const FRAME_JOB_QUEUE_CAP: u64 = 4096
 priv const FRAME_MAX_PENDING_JOBS: u64 = 4096
@@ -63,6 +65,9 @@ priv struct LiveConn {
     cipher: u64 = 0,
     sealed: u64 = 0,
     raw_epoch: u64 = 0,
+    drain_epoch: u64 = 0,
+    frames_this_poll: u64 = 0,
+    decoded_bytes_this_poll: u64 = 0,
     fd: i32,
     peer: str,
     threshold: i32,
@@ -509,17 +514,52 @@ priv fn accept_all(mut r: LiveReactor, mut out: Vec<NetEvent>) needs { std.sys.P
     }
 }
 
+priv enum DrainOutcome {
+    Ok { budget_hit: bool }
+    Err(str)
+}
+
+priv fn enqueue_pending_inbox(mut r: LiveReactor, id_raw: u64) {
+    for i in 0..r.pending_inbox_ids.len() {
+        if r.pending_inbox_ids[i] == id_raw {
+            return
+        }
+    }
+    r.pending_inbox_ids.push(id_raw)
+}
+
+priv fn conn_drain_budget_hit(c: LiveConn) -> bool {
+    c.frames_this_poll >= MAX_FRAMES_PER_CONN_POLL
+        || (c.frames_this_poll > 0u64 && c.decoded_bytes_this_poll >= MAX_DECODED_BYTES_PER_CONN_POLL)
+}
+
 priv fn drain_conn_frames(
     mut r: LiveReactor,
     id_raw: u64,
     mut c: LiveConn,
     mut out: Vec<NetEvent>,
-) -> Option<str> {
+) -> DrainOutcome {
     if c.inbox.len() > r.config.max_inbox_bytes {
-        return .Some("inbox limit exceeded")
+        return .Err("inbox limit exceeded")
+    }
+    if c.drain_epoch != r.poll_epoch {
+        c.drain_epoch = r.poll_epoch
+        c.frames_this_poll = 0u64
+        c.decoded_bytes_this_poll = 0u64
+    }
+    // A previous drain in this same poll epoch already hit the per-connection
+    // frame or decoded-byte budget. Leave the unconsumed bytes at their frame
+    // boundary and let the next poll epoch continue from here.
+    if conn_drain_budget_hit(c) {
+        if c.inbox.len() > 0u64 {
+            c.raw_epoch = r.poll_epoch
+            enqueue_pending_inbox(mut r, id_raw)
+        }
+        return .Ok { budget_hit: true }
     }
     let total_len = c.inbox.len()
     let consumed: u64 = 0
+    let budget_hit: bool = false
     let err_reason: Option<str> = loop (at: u64 = 0) {
         if at >= total_len {
             consumed = at
@@ -560,14 +600,26 @@ priv fn drain_conn_frames(
                 break .None
             },
             .Decoded { next } => {
+                let payload_len = payload.len()
                 out.push(.Frame { id: ConnId { raw: id_raw }, payload: move payload })
+                c.frames_this_poll += 1u64
+                c.decoded_bytes_this_poll += payload_len
                 // While uncompressed (threshold < 0), yield after 1 frame if trailing bytes
                 // remain so protocol-level transitions (e.g. MC 26.4 LoginAcknowledged ->
                 // set_compression) can switch framing before decoding pipelined bytes.
                 if c.threshold < 0 {
                     c.raw_epoch = r.poll_epoch
                     if next < total_len {
-                        r.pending_inbox_ids.push(id_raw)
+                        enqueue_pending_inbox(mut r, id_raw)
+                    }
+                    consumed = next
+                    break .None
+                }
+                if conn_drain_budget_hit(c) {
+                    budget_hit = true
+                    c.raw_epoch = r.poll_epoch
+                    if next < total_len {
+                        enqueue_pending_inbox(mut r, id_raw)
                     }
                     consumed = next
                     break .None
@@ -579,7 +631,10 @@ priv fn drain_conn_frames(
     if err_reason is .None && consumed > 0 {
         c.inbox.consume(consumed)
     }
-    err_reason
+    match err_reason {
+        .None => .Ok { budget_hit: budget_hit },
+        .Some(reason) => .Err(reason),
+    }
 }
 
 priv fn handle_client_event(
@@ -603,8 +658,10 @@ priv fn handle_client_event(
     }
     let close_reason: Option<str> = .None
     // An inbox carried from an earlier poll may already have yielded the
-    // option acknowledgement. Let the owner switch codecs before another read.
-    if readable && !c.closing && (c.threshold >= 0 || c.raw_epoch != r.poll_epoch) {
+    // option acknowledgement or exhausted this connection's poll-epoch budget.
+    if readable && !c.closing
+        && (c.threshold >= 0 || c.raw_epoch != r.poll_epoch)
+        && !(c.drain_epoch == r.poll_epoch && conn_drain_budget_hit(c)) {
         close_reason = loop (i: u64 = 0) {
             if i >= READ_LOOPS_PER_POLL {
                 break .None
@@ -620,8 +677,13 @@ priv fn handle_client_event(
                     if !receive_stream(mut c, start) { break .Some("stream read failed") }
                     let decoded_before = out.len()
                     match drain_conn_frames(mut r, id_raw, mut c, mut out) {
-                        .Some(reason) => break .Some(reason),
-                        .None => {
+                        .Err(reason) => break .Some(reason),
+                        .Ok { budget_hit } => {
+                            // Stop read+drain loops immediately when this connection's
+                            // inbound frame/byte budget is exhausted for this poll.
+                            if budget_hit {
+                                break .None
+                            }
                             // While uncompressed (threshold < 0), yield after decoding one frame so
                             // the server can call set_compression before reading any follow-up packet.
                             if c.threshold < 0 && out.len() > decoded_before {
@@ -764,12 +826,12 @@ pub fn LiveReactor.poll_events(
                 r.conns.insert(cid, move c)
                 continue
             }
-            let err_opt = drain_conn_frames(mut r, cid, mut c, mut out)
-            match err_opt {
-                .None => {
+            let outcome = drain_conn_frames(mut r, cid, mut c, mut out)
+            match outcome {
+                .Ok { budget_hit: _ } => {
                     r.conns.insert(cid, move c)
                 },
-                .Some(reason) => {
+                .Err(reason) => {
                     release_stream(mut r, cid)
                     let _ = r.fd_to_conn.remove(c.fd)
                     std.sys.Poll.deregister(mut r.poll, c.fd) ?? ()
@@ -786,7 +848,11 @@ pub fn LiveReactor.poll_events(
             r.pending_inbox_ids.append_move(move extra)
         }
     }
-    let wait_timeout: Option<u64> = if out.len() > start_len { .Some(0u64) } else { timeout_ns }
+    let wait_timeout: Option<u64> = if out.len() > start_len || !r.pending_inbox_ids.is_empty() {
+        .Some(0u64)
+    } else {
+        timeout_ns
+    }
     r.ready_buf.clear()
     let wait_err: Option<std.sys.IoError> = try {
         let _ = std.sys.Poll.wait(mut r.poll, mut r.ready_buf, wait_timeout)?

@@ -1070,3 +1070,192 @@ test "live transport releases reservations when oversized batch frames fail" {
         assert ok
     }
 }
+
+priv fn live_budget_accept(
+    mut reactor: LiveReactor,
+    client_fd: std.os.Fd,
+) -> Option<ConnId> needs { std.sys.Poll, std.sys.Net, SessionWire } {
+    let events: Vec<NetEvent> = Vec.with_capacity(8)
+    loop (spins: u64 = 0) {
+        if spins > 200u64 {
+            break .None
+        }
+        events.clear()
+        let _ = reactor.poll_events(.Some(0u64), mut events) ?? 0u64
+        for i in 0..events.len() {
+            if events[i] is .Connected { id, peer: _ } {
+                return .Some(id)
+            }
+        }
+        continue(spins + 1u64)
+    }
+}
+
+priv fn live_budget_collect(
+    mut reactor: LiveReactor,
+    mut out_frames: Vec<Vec<u8>>,
+    want: u64,
+    max_frames_per_poll: u64,
+) -> bool needs { std.sys.Poll, std.sys.Net, SessionWire } {
+    loop (spins: u64 = 0) {
+        if out_frames.len() >= want {
+            return true
+        }
+        if spins > 200u64 {
+            return false
+        }
+        let events: Vec<NetEvent> = Vec.with_capacity(32)
+        let _ = reactor.poll_events(.Some(0u64), mut events) ?? 0u64
+        let poll_frames: u64 = 0u64
+        for ev in move events {
+            if ev is .Frame { id: _, payload } {
+                out_frames.push(move payload)
+                poll_frames += 1u64
+            }
+        }
+        if max_frames_per_poll > 0u64 && poll_frames > max_frames_per_poll {
+            return false
+        }
+        continue(spins + 1u64)
+    }
+}
+
+test "live reactor splits inbound frame bursts across polls at MAX_FRAMES_PER_CONN_POLL" {
+    provide { std.sys.Poll.Live, std.sys.Net.Live, TestWire } {
+        let reactor_res: Result<LiveReactor, NetError> = try {
+            .Ok(LiveReactor.bind(NetConfig.default(0))?)
+        } catch {
+            e => .Err(e),
+        }
+        let .Ok(reactor) = reactor_res else {
+            assert false
+            return
+        }
+        let port = reactor.local_port()
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(DEFAULT_BIND_IP), port)
+        let client_res: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Net.connect(addr, .None)?)
+        } catch {
+            e => .Err(e),
+        }
+        let .Ok(client_fd) = client_res else {
+            reactor.close()
+            assert false
+            return
+        }
+        let conn_opt = live_budget_accept(mut reactor, client_fd)
+        let .Some(conn_id) = conn_opt else {
+            std.sys.Net.close_quiet(move client_fd)
+            reactor.close()
+            assert false
+            return
+        }
+        let comp_ok = (try reactor.set_compression(conn_id, 0)) is .Ok(_)
+        assert comp_ok
+
+        let total: u64 = 200u64
+        let cs = std.compress.deflate.CompressScratch.new()
+        let comp_buf: Vec<u8> = Vec.with_capacity(64)
+        let wire = std.bytes.Bytes.with_capacity(1024)
+        for i in 0..total {
+            let payload: Vec<u8> = [(i & 255u64).to_u8(), ((i >> 8u64) & 255u64).to_u8(), 170u8, 85u8]
+            encode_mc_frame(payload.view_of(), 0, DEFAULT_MAX_FRAME_BYTES, mut cs, mut comp_buf, mut wire) ?? fail_here()
+        }
+        write_all_fd(client_fd, wire.view_of()) ?? fail_here()
+
+        let frames: Vec<Vec<u8>> = Vec.with_capacity(total)
+        let first_events: Vec<NetEvent> = Vec.with_capacity(256)
+        let _ = reactor.poll_events(.Some(0u64), mut first_events) ?? 0u64
+        let first_count: u64 = 0u64
+        for ev in move first_events {
+            if ev is .Frame { id: _, payload } {
+                frames.push(move payload)
+                first_count += 1u64
+            }
+        }
+        assert first_count > 0u64
+        assert first_count <= MAX_FRAMES_PER_CONN_POLL
+        assert first_count < total
+        let rest_ok = live_budget_collect(mut reactor, mut frames, total, MAX_FRAMES_PER_CONN_POLL)
+        assert rest_ok
+        assert frames.len() == total
+        for i in 0..total {
+            assert frames[i].len() == 4u64
+            assert frames[i][0] == (i & 255u64).to_u8()
+            assert frames[i][1] == ((i >> 8u64) & 255u64).to_u8()
+            assert frames[i][2] == 170u8 && frames[i][3] == 85u8
+        }
+        std.sys.Net.close_quiet(move client_fd)
+        reactor.close()
+    }
+}
+
+test "live reactor lets oversized frames progress and splits decoded-byte budget across polls" {
+    provide { std.sys.Poll.Live, std.sys.Net.Live, TestWire } {
+        let reactor_res: Result<LiveReactor, NetError> = try {
+            .Ok(LiveReactor.bind(NetConfig.default(0))?)
+        } catch {
+            e => .Err(e),
+        }
+        let .Ok(reactor) = reactor_res else {
+            assert false
+            return
+        }
+        let port = reactor.local_port()
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(DEFAULT_BIND_IP), port)
+        let client_res: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Net.connect(addr, .None)?)
+        } catch {
+            e => .Err(e),
+        }
+        let .Ok(client_fd) = client_res else {
+            reactor.close()
+            assert false
+            return
+        }
+        let conn_opt = live_budget_accept(mut reactor, client_fd)
+        let .Some(conn_id) = conn_opt else {
+            std.sys.Net.close_quiet(move client_fd)
+            reactor.close()
+            assert false
+            return
+        }
+        let comp_ok = (try reactor.set_compression(conn_id, 256)) is .Ok(_)
+        assert comp_ok
+
+        let big_len = MAX_DECODED_BYTES_PER_CONN_POLL + 262_144u64
+        assert big_len > MAX_DECODED_BYTES_PER_CONN_POLL && big_len <= MAX_UNCOMPRESSED_BYTES
+        let cs = std.compress.deflate.CompressScratch.new()
+        let comp_buf: Vec<u8> = Vec.with_capacity(4096)
+        let wire = std.bytes.Bytes.with_capacity(65536)
+        let total: u64 = 3u64
+        for k in 0..total {
+            let payload = make_pattern(big_len, k.to_u8())
+            encode_mc_frame(payload.view_of(), 256, DEFAULT_MAX_FRAME_BYTES, mut cs, mut comp_buf, mut wire) ?? fail_here()
+        }
+        write_all_fd(client_fd, wire.view_of()) ?? fail_here()
+
+        let frames: Vec<Vec<u8>> = Vec.with_capacity(total)
+        // The first frame is larger than the decoded-byte budget but must still
+        // make progress and be delivered as the sole frame of this poll.
+        let first_events: Vec<NetEvent> = Vec.with_capacity(8)
+        let _ = reactor.poll_events(.Some(0u64), mut first_events) ?? 0u64
+        for ev in move first_events {
+            if ev is .Frame { id: _, payload } {
+                frames.push(move payload)
+            }
+        }
+        assert frames.len() == 1u64
+        assert frames[0].len() == big_len
+        let rest_ok = live_budget_collect(mut reactor, mut frames, total, 1u64)
+        assert rest_ok
+        assert frames.len() == total
+        for k in 0..total {
+            assert frames[k].len() == big_len
+            assert frames[k][0] == k.to_u8()
+            assert frames[k][big_len - 1u64] == (((big_len - 1u64) % 13u64).to_u8() + k.to_u8()) & 255u8
+        }
+        std.sys.Net.close_quiet(move client_fd)
+        reactor.close()
+    }
+}

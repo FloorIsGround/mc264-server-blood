@@ -389,7 +389,7 @@ priv fn dim_begin_view(
     }
 
     dim_stop_streams(mut srv, conn_id.raw)
-    chunk_batch_reset_window(mut srv, conn_id.raw)
+    chunk_batch_clear_for_dim_change(mut srv, conn_id.raw)
     let entered = std.mem.replace(mut srv.stream_entered_buf, [])
     entered.clear()
     let vd = match srv.sessions.get_view(conn_id.raw) {
@@ -410,7 +410,11 @@ priv fn dim_begin_view(
             for i in 0..batch.len() {
                 ensure_chunk_loaded(mut srv, batch[i])
             }
-            let _ = send_chunk_batch_to_player(mut srv, conn_id, batch.view_of())
+            let res = send_chunk_batch_to_player_result(mut srv, conn_id, batch.view_of())
+            let sent_n = res.sent_chunks
+            if sent_n < batch.len() {
+                srv.streamer.requeue_unsent(conn_id.raw, batch.view_of()[sent_n..batch.len()])
+            }
             batch.clear()
             srv.stream_send_buf = move batch
         }
@@ -609,6 +613,12 @@ priv fn dim_stream_player(
             .None => 0u64,
         }
     }
+    if !try_flush_pending_chunk_batch_finish(mut srv, conn_id) {
+        batch.clear()
+        srv.stream_send_buf = move batch
+        dim_resume(mut srv, resume)
+        return loaded
+    }
     let generates = viewer_requests_terrain(srv, conn_raw)
     if !generates { spectator_columns(mut srv, conn_raw, code, limit, mut batch) }
     while generates && batch.len() < limit {
@@ -626,28 +636,53 @@ priv fn dim_stream_player(
         srv.stage10.dim_streamer.pop_send_batch(conn_raw, 1u64, mut batch)
     }
     if !batch.is_empty() && dim_enter(mut srv, dim_of_code(code)) {
-        srv.writer.clear()
-        xb_proto.ChunkBatchStart {}.encode(mut srv.writer)
-        let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_CHUNK_BATCH_START)
-        for i in 0..batch.len() {
-            dim_ensure_light(mut srv, batch[i])
-            let pkt = std.bytes.Bytes.with_capacity(8192)
-            xb_compat.encode_varint(xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT.cast_unsigned(), mut pkt)
-            let bes = s6_chunk_block_entity_wires(srv, batch[i])
-            if srv.world.get_chunk_view(batch[i]) is .Some(col) {
-                match srv.light.get_chunk_light(batch[i]) {
-                    .Some(ld) => xb_world_core.encode_level_chunk_with_light_body_with_light_bes(col, ld, bes.view_of(), mut pkt),
-                    .None => xb_world_core.encode_level_chunk_with_light_body_bes(col, bes.view_of(), mut pkt),
+        let sent_chunks: u64 = 0u64
+        if try_flush_pending_chunk_batch_finish(mut srv, conn_id) {
+            srv.writer.clear()
+            xb_proto.ChunkBatchStart {}.encode(mut srv.writer)
+            let start_outcome = send_packet_from_writer_outcome(mut srv, conn_id, xb_proto.PLAY_CB_CHUNK_BATCH_START)
+            if start_outcome is .Sent {
+                let stopped = false
+                for i in 0..batch.len() {
+                    if stopped {
+                        break
+                    }
+                    dim_ensure_light(mut srv, batch[i])
+                    let pkt = std.bytes.Bytes.with_capacity(8192)
+                    xb_compat.encode_varint(xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT.cast_unsigned(), mut pkt)
+                    let bes = s6_chunk_block_entity_wires(srv, batch[i])
+                    if srv.world.get_chunk_view(batch[i]) is .Some(col) {
+                        match srv.light.get_chunk_light(batch[i]) {
+                            .Some(ld) => xb_world_core.encode_level_chunk_with_light_body_with_light_bes(col, ld, bes.view_of(), mut pkt),
+                            .None => xb_world_core.encode_level_chunk_with_light_body_bes(col, bes.view_of(), mut pkt),
+                        }
+                    } else {
+                        stopped = true
+                        continue
+                    }
+                    let outcome = send_raw_packet_outcome(mut srv.tx_packets_total, mut srv.tx_window, conn_id, pkt.view_of())
+                    if outcome is .Sent {
+                        sent_chunks += 1u64
+                    } else {
+                        stopped = true
+                    }
+                }
+                srv.writer.clear()
+                xb_proto.ChunkBatchFinished { batch_size: sent_chunks.to_i32() }.encode(mut srv.writer)
+                let finish_outcome = send_packet_from_writer_outcome(mut srv, conn_id, xb_proto.PLAY_CB_CHUNK_BATCH_FINISHED)
+                if finish_outcome is .Sent {
+                    if sent_chunks > 0u64 {
+                        if srv.stage9.async_gen_active { chunk_batch_on_sent(mut srv, conn_raw, sent_chunks) }
+                        s9_wake_visible_timers(mut srv, conn_raw)
+                        tr_mark_scan_now(mut srv, conn_raw)
+                    }
+                } else if finish_outcome is .Backpressured {
+                    set_pending_chunk_batch_finish_with_pacing(mut srv, conn_raw, .Some(sent_chunks.to_i32()), srv.stage9.async_gen_active)
                 }
             }
-            let _ = send_raw_packet(mut srv, conn_id, pkt.view_of())
         }
-        srv.writer.clear()
-        xb_proto.ChunkBatchFinished { batch_size: batch.len().to_i32() }.encode(mut srv.writer)
-        if send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_CHUNK_BATCH_FINISHED) {
-            if srv.stage9.async_gen_active { chunk_batch_on_sent(mut srv, conn_raw, batch.len()) }
-            s9_wake_visible_timers(mut srv, conn_raw)
-            tr_mark_scan_now(mut srv, conn_raw)
+        if sent_chunks < batch.len() {
+            srv.stage10.dim_streamer.requeue_unsent(conn_raw, batch.view_of()[sent_chunks..batch.len()])
         }
         dim_leave(mut srv)
     }

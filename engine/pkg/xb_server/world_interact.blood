@@ -455,6 +455,7 @@ priv fn wi_send_content(
     }
     if can_diff {
         if srv.menu_remote.remove(conn_id.raw) is .Some(rstate) {
+            let sent_ok = true
             for i in 0..wires.len() {
                 if rstate.slots[i] != wires[i] {
                     srv.writer.clear()
@@ -464,13 +465,23 @@ priv fn wi_send_content(
                         slot: i.to_i16(),
                         stack: wire_stack_clone(wires[i]),
                     }.encode(mut srv.writer)
-                    let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_CONTAINER_SET_SLOT)
+                    if !send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_CONTAINER_SET_SLOT) {
+                        sent_ok = false
+                        break
+                    }
                 }
             }
-            if rstate.cursor != carried_wire {
+            if sent_ok && rstate.cursor != carried_wire {
                 srv.writer.clear()
                 xb_proto.SetCursorItem { contents: wire_stack_clone(carried_wire) }.encode(mut srv.writer)
-                let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_SET_CURSOR_ITEM)
+                if !send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_SET_CURSOR_ITEM) {
+                    sent_ok = false
+                }
+            }
+            if !sent_ok {
+                rstate.valid = false
+                srv.menu_remote.insert(conn_id.raw, move rstate)
+                return false
             }
             for i in 0..wires.len() {
                 if rstate.slots[i] != wires[i] {
@@ -480,6 +491,7 @@ priv fn wi_send_content(
             rstate.cursor = wire_stack_clone(carried_wire)
             rstate.container_id = container_id
             rstate.state_id = state_id
+            rstate.valid = true
             srv.menu_remote.insert(conn_id.raw, move rstate)
             return true
         }
@@ -492,8 +504,16 @@ priv fn wi_send_content(
     }
     srv.writer.clear()
     pkt.encode(mut srv.writer)
+    let sent = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_CONTAINER_SET_CONTENT)
+    if !sent {
+        if srv.menu_remote.remove(conn_id.raw) is .Some(stale) {
+            stale.valid = false
+            srv.menu_remote.insert(conn_id.raw, move stale)
+        }
+        return false
+    }
     menu_remote_store(mut srv, conn_id.raw, container_id, state_id, pkt.items.view_of(), pkt.carried)
-    send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_CONTAINER_SET_CONTENT)
+    true
 }
 
 priv fn wi_send_content_cached(
@@ -508,15 +528,21 @@ priv fn wi_send_content_cached(
     slot_name: str,
     carried_name: str,
 ) -> bool needs { xb_net.NetTransport } {
+    let remote_ok = menu_remote_valid_for(srv, conn_id.raw, container_id, items.len())
     let h = menu_content_hash(container_id, items, carried, name_slot, slot_name, carried_name)
-    let same = h == s.open_container_content_hash
-    s.open_container_content_hash = h
-    s.open_container_content_state_id = state_id
-    s.open_container_content_revision = srv.stage6.block_entities.content_revision
+    let same = remote_ok && h == s.open_container_content_hash
     if same {
-        return false
+        return true
     }
-    wi_send_content(mut srv, conn_id, container_id, state_id, items, carried, name_slot, slot_name, carried_name)
+    let sent = wi_send_content(mut srv, conn_id, container_id, state_id, items, carried, name_slot, slot_name, carried_name)
+    if sent {
+        s.open_container_content_hash = h
+        s.open_container_content_state_id = state_id
+        s.open_container_content_revision = srv.stage6.block_entities.content_revision
+    } else {
+        s.open_container_content_hash = 0u64
+    }
+    sent
 }
 
 priv fn wi_send_cursor(
@@ -533,8 +559,14 @@ priv fn wi_send_cursor(
     }
     srv.writer.clear()
     xb_proto.SetCursorItem { contents: wire_stack_clone(wire) }.encode(mut srv.writer)
-    menu_remote_set_cursor(mut srv, conn_id.raw, wire)
-    send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_SET_CURSOR_ITEM)
+    let sent = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_SET_CURSOR_ITEM)
+    if sent {
+        menu_remote_set_cursor(mut srv, conn_id.raw, wire)
+    } else if srv.menu_remote.remove(conn_id.raw) is .Some(r) {
+        r.valid = false
+        srv.menu_remote.insert(conn_id.raw, move r)
+    }
+    sent
 }
 
 priv fn wi_table_preview(
@@ -4828,9 +4860,13 @@ pub fn tick_open_containers(mut srv: ServerState) needs { xb_net.NetTransport } 
             let content_changed = s.inventory.state_id != s.open_container_content_state_id
                 || rev_now != s.open_container_content_revision
             if content_changed {
-                let _ = wi_send_open_content(mut srv, mut s)
-                s.open_container_content_state_id = s.inventory.state_id
-                s.open_container_content_revision = srv.stage6.block_entities.content_revision
+                let content_ok = wi_send_open_content(mut srv, mut s)
+                if content_ok {
+                    s.open_container_content_state_id = s.inventory.state_id
+                    s.open_container_content_revision = srv.stage6.block_entities.content_revision
+                } else {
+                    s.open_container_content_hash = 0u64
+                }
             }
             if s.open_container_kind == OPEN_CONT_FURNACE {
                 wi_send_furnace_data_at(mut srv, s.conn_id, s.open_container_id, xb_math.BlockPos.unpack_long(s.open_container_pos))

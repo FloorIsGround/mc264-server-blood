@@ -1,0 +1,614 @@
+/// Wave 2C P0 backpressure regression tests: inbound budgets are covered in
+/// `xb_net`, while these tests exercise keepalive, chunk batch, and container
+/// sync behavior through a fault-injecting pure-Blood transport layer.
+namespace xb_server
+
+priv struct BpFault {
+    target_packet: i32,
+    allow_matches: u64,
+    fail_matches: u64,
+    fail_io: bool,
+}
+
+priv fn BpFault.new() -> BpFault {
+    BpFault {
+        target_packet: -1,
+        allow_matches: 0u64,
+        fail_matches: 0u64,
+        fail_io: false,
+    }
+}
+
+priv fn BpFault.arm(
+    mut f: BpFault,
+    target_packet: i32,
+    allow_matches: u64,
+    fail_matches: u64,
+    fail_io: bool,
+) {
+    f.target_packet = target_packet
+    f.allow_matches = allow_matches
+    f.fail_matches = fail_matches
+    f.fail_io = fail_io
+}
+
+priv fn bp_payload_packet_id(payload: [u8]) -> i32 {
+    if payload.len() == 0u64 {
+        return -1
+    }
+    let value: u32 = 0u32
+    let shift: u32 = 0u32
+    let i: u64 = 0u64
+    while i < payload.len() && i < 5u64 {
+        let b = payload[i]
+        value = value | ((b & 127u8).to_u32() << shift)
+        if (b & 128u8) == 0u8 {
+            return value.to_i32()
+        }
+        shift += 7u32
+        i += 1u64
+    }
+    -1
+}
+
+priv fn BpFault.should_fail(mut f: BpFault, payload: [u8]) -> bool {
+    if f.fail_matches == 0u64 {
+        return false
+    }
+    let pid = bp_payload_packet_id(payload)
+    if f.target_packet >= 0 && pid != f.target_packet {
+        return false
+    }
+    if f.allow_matches > 0u64 {
+        f.allow_matches -= 1u64
+        return false
+    }
+    f.fail_matches -= 1u64
+    true
+}
+
+priv fn bp_arm(
+    fault: std.sync.Shared<std.sync.Mutex<BpFault>>,
+    target_packet: i32,
+    allow_matches: u64,
+    fail_matches: u64,
+    fail_io: bool,
+) {
+    std.sync.Shared.with_mutex(fault) { mut f => f.arm(target_packet, allow_matches, fail_matches, fail_io) }
+}
+
+/// Loopback transport wrapper that injects `OutboxFull` or fatal `Io` errors
+/// for selected outbound packet ids while keeping every other path unchanged.
+priv layer BackpressureTransport(
+    hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>,
+    fault: std.sync.Shared<std.sync.Mutex<BpFault>>,
+): xb_net.NetTransport {
+    fn local_port() -> u16 {
+        provide { xb_net.NetTransport.Loopback(hub) } {
+            xb_net.NetTransport.local_port()
+        }
+    }
+    fn conn_count() -> u64 {
+        provide { xb_net.NetTransport.Loopback(hub) } {
+            xb_net.NetTransport.conn_count()
+        }
+    }
+    fn poll_events(timeout_ns: Option<u64>, mut out: Vec<xb_net.NetEvent>) -> u64 fails { xb_net.NetError } {
+        provide { xb_net.NetTransport.Loopback(hub) } {
+            xb_net.NetTransport.poll_events(timeout_ns, mut out)?
+        }
+    }
+    fn send_frame(id: xb_net.ConnId, payload: [u8]) fails { xb_net.NetError } {
+        let inject_failure = std.sync.Shared.with_mutex(fault) { mut f => f.should_fail(payload) }
+        if inject_failure {
+            let fatal_io = std.sync.Shared.with_mutex(fault) { f => f.fail_io }
+            if fatal_io {
+                fail xb_net.NetError.Io(std.sys.IoError { kind: .BrokenPipe, path: "" })
+            }
+            fail xb_net.NetError.OutboxFull
+        }
+        provide { xb_net.NetTransport.Loopback(hub) } {
+            xb_net.NetTransport.send_frame(id, payload)?
+        }
+    }
+    fn set_compression(id: xb_net.ConnId, threshold: i32) fails { xb_net.NetError } {
+        provide { xb_net.NetTransport.Loopback(hub) } {
+            xb_net.NetTransport.set_compression(id, threshold)?
+        }
+    }
+    fn disconnect(id: xb_net.ConnId, reason: str) {
+        provide { xb_net.NetTransport.Loopback(hub) } {
+            xb_net.NetTransport.disconnect(id, reason)
+        }
+    }
+    fn shutdown() {
+        provide { xb_net.NetTransport.Loopback(hub) } {
+            xb_net.NetTransport.shutdown()
+        }
+    }
+}
+
+priv fn bp_count_pkt(frames: [Vec<u8>], want: i32) -> u64 {
+    let count: u64 = 0u64
+    for i in 0..frames.len() {
+        if bp_payload_packet_id(frames[i].view_of()) == want {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn bp_finish_sizes(frames: [Vec<u8>], mut out_sizes: Vec<i32>) {
+    for i in 0..frames.len() {
+        let r = xb_proto.PacketReader.new(frames[i].view_of())
+        let pid = (try r.read_varint()).ok() ?? -1i32
+        if pid == xb_proto.PLAY_CB_CHUNK_BATCH_FINISHED {
+            let finished_opt: Option<xb_proto.ChunkBatchFinished> = try {
+                .Some(xb_proto.ChunkBatchFinished.decode(mut r)?)
+            } catch {
+                err => { let _ = err; .None },
+            }
+            if finished_opt is .Some(fin) {
+                out_sizes.push(fin.batch_size)
+            }
+        }
+    }
+}
+
+priv fn bp_prepare_overworld_streamer(
+    mut srv: ServerState,
+    id: xb_net.ConnId,
+    desired: f32,
+    quota: f32,
+    mut out_entered: Vec<xb_math.ChunkPos>,
+) {
+    srv.streamer.add_player(id.raw, xb_math.ChunkPos.new(0, 0), 2u8, mut out_entered)
+    srv.streamer.on_chunk_batch_received(id.raw, desired)
+    let cur_dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, id.raw))
+    let p = match srv.chunk_batch_pacing.remove(id.raw) {
+        .Some(existing) => existing,
+        .None => new_chunk_batch_pacing(cur_dim, false, chunk_batch_clock(srv)),
+    }
+    p.unacked_batches = 0u32
+    p.unacked_stall_ticks = 0u32
+    p.max_unacked_batches = CHUNK_BATCH_MAX_UNACKED_PIPELINE
+    p.has_acked = true
+    p.batch_quota = quota
+    p.last_accrued_tick = chunk_batch_clock(srv)
+    p.has_accrued = true
+    p.last_stall_tick = 0u64
+    p.has_stall_tick = false
+    p.last_dim = cur_dim
+    p.pending_chunk_batch_finish = .None
+    srv.chunk_batch_pacing.insert(id.raw, p)
+}
+
+priv fn bp_remote_is_invalid(srv: ServerState, conn_raw: u64) -> bool {
+    match srv.menu_remote.get_view(conn_raw) {
+        .Some(r) => !r.valid,
+        .None => true,
+    }
+}
+
+test "P0 backpressure keepalive OutboxFull is tolerated while fatal Io and wedged peers disconnect" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_layer = hub.share()
+    let fault = std.sync.Shared.new_mutex(BpFault.new())
+    let fault_layer = fault.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, BackpressureTransport(hub_layer, fault_layer) } {
+        let id = join_offline_player(mut srv, hub, "SlowKeep")
+        let _ = drain_s2c(hub, id)
+        let .Some(sess0) = srv.sessions.get_view(id.raw) else { assert false; return }
+        let last_sent0 = sess0.last_keepalive_sent_tick
+
+        // Transient OutboxFull: keep the session, do not set pending id or advance sent clock.
+        bp_arm(fault, xb_proto.PLAY_CB_KEEP_ALIVE, 0u64, 1u64, false)
+        srv.tick = last_sent0 + KEEPALIVE_INTERVAL_TICKS
+        step_tick(mut srv, .Some(0u64))
+        assert srv.sessions.get_view(id.raw) is .Some(_)
+        if srv.sessions.get_view(id.raw) is .Some(after_bp) {
+            assert after_bp.pending_keepalive_id.is_none()
+            assert after_bp.last_keepalive_sent_tick == last_sent0
+        } else {
+            assert false
+        }
+        assert bp_count_pkt(drain_s2c(hub, id).view_of(), xb_proto.PLAY_CB_KEEP_ALIVE) == 0u64
+
+        // Next tick retries and recovers with normal pending/sent clocks.
+        step_tick(mut srv, .Some(0u64))
+        if srv.sessions.get_view(id.raw) is .Some(after_ok) {
+            assert after_ok.pending_keepalive_id.is_some()
+            assert after_ok.last_keepalive_sent_tick > last_sent0
+        } else {
+            assert false
+        }
+        assert bp_count_pkt(drain_s2c(hub, id).view_of(), xb_proto.PLAY_CB_KEEP_ALIVE) == 1u64
+
+        // Fatal transport error still disconnects and removes the session.
+        if srv.sessions.remove(id.raw) is .Some(s) {
+            s.pending_keepalive_id = .None
+            s.last_keepalive_sent_tick = chunk_batch_clock(srv)
+            srv.sessions.insert(id.raw, move s)
+        }
+        let .Some(sess1) = srv.sessions.get_view(id.raw) else { assert false; return }
+        let last_sent1 = sess1.last_keepalive_sent_tick
+        bp_arm(fault, xb_proto.PLAY_CB_KEEP_ALIVE, 0u64, 1u64, true)
+        srv.tick = last_sent1 + KEEPALIVE_INTERVAL_TICKS
+        step_tick(mut srv, .Some(0u64))
+        assert !srv.sessions.contains(id.raw)
+        assert xb_net.is_client_disconnected(hub, id)
+
+        // Server stall (> interval + timeout) with empty outbox must send keepalive, not kick.
+        let stalled = join_offline_player(mut srv, hub, "StalledKeep")
+        let _ = drain_s2c(hub, stalled)
+        let .Some(st0) = srv.sessions.get_view(stalled.raw) else { assert false; return }
+        let st_last = st0.last_keepalive_sent_tick
+        srv.tick = st_last + KEEPALIVE_INTERVAL_TICKS + KEEPALIVE_TIMEOUT_TICKS + 100u64
+        step_tick(mut srv, .Some(0u64))
+        assert srv.sessions.contains(stalled.raw) && !xb_net.is_client_disconnected(hub, stalled)
+        assert srv.sessions.get_view(stalled.raw) is .Some(st1) && st1.pending_keepalive_id.is_some()
+        xb_net.client_close(hub, stalled)
+        step_tick(mut srv, .Some(0u64))
+
+        // Sustained OutboxFull survives transient ticks but times out once wedged past the window.
+        let wedged = join_offline_player(mut srv, hub, "WedgedKeep")
+        let _ = drain_s2c(hub, wedged)
+        let .Some(ws0) = srv.sessions.get_view(wedged.raw) else { assert false; return }
+        let wlast0 = ws0.last_keepalive_sent_tick
+        bp_arm(fault, xb_proto.PLAY_CB_KEEP_ALIVE, 0u64, 1000u64, false)
+        srv.tick = wlast0 + KEEPALIVE_INTERVAL_TICKS + 4u64
+        step_tick(mut srv, .Some(0u64))
+        assert srv.sessions.get_view(wedged.raw) is .Some(w1) && w1.pending_keepalive_id.is_none() && w1.last_keepalive_sent_tick == wlast0
+        let first_bp_tick = srv.network_clock
+        srv.tick = first_bp_tick + KEEPALIVE_TIMEOUT_TICKS
+        step_tick(mut srv, .Some(0u64))
+        assert !srv.sessions.contains(wedged.raw)
+        assert xb_net.is_client_disconnected(hub, wedged)
+    }
+    std.sync.Shared.release_mutex(move fault_layer)
+    std.sync.Shared.release_mutex(move fault)
+    std.sync.Shared.release_mutex(move hub_layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 backpressure chunk batch Start OutboxFull requeues all chunks and emits no Finished" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_layer = hub.share()
+    let fault = std.sync.Shared.new_mutex(BpFault.new())
+    let fault_layer = fault.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, BackpressureTransport(hub_layer, fault_layer) } {
+        let id = chunk_pacing_join(mut srv, hub, "StartFail")
+        let _ = drain_s2c(hub, id)
+        let entered: Vec<xb_math.ChunkPos> = Vec.new()
+        bp_prepare_overworld_streamer(mut srv, id, 5.0f32, 5.0f32, mut entered)
+        assert entered.len() > 5u64
+
+        bp_arm(fault, xb_proto.PLAY_CB_CHUNK_BATCH_START, 0u64, 1u64, false)
+        flush_pending_chunk_streams(mut srv)
+        let frames = drain_s2c(hub, id)
+        assert bp_count_pkt(frames.view_of(), xb_proto.PLAY_CB_CHUNK_BATCH_START) == 0u64
+        assert bp_count_pkt(frames.view_of(), xb_proto.PLAY_CB_CHUNK_BATCH_FINISHED) == 0u64
+        assert bp_count_pkt(frames.view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT) == 0u64
+        assert srv.streamer.pending_send_len(id.raw) == entered.len()
+        assert srv.streamer.pending_send_at(id.raw, 0u64) == .Some(entered[0])
+        assert !srv.streamer.has_chunk_loaded(id.raw, entered[0])
+    }
+    std.sync.Shared.release_mutex(move fault_layer)
+    std.sync.Shared.release_mutex(move fault)
+    std.sync.Shared.release_mutex(move hub_layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 backpressure chunk batch mid-batch OutboxFull closes sent count and requeues suffix in order" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_layer = hub.share()
+    let fault = std.sync.Shared.new_mutex(BpFault.new())
+    let fault_layer = fault.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, BackpressureTransport(hub_layer, fault_layer) } {
+        let id = chunk_pacing_join(mut srv, hub, "MidFail")
+        let _ = drain_s2c(hub, id)
+        let entered: Vec<xb_math.ChunkPos> = Vec.new()
+        bp_prepare_overworld_streamer(mut srv, id, 5.0f32, 5.0f32, mut entered)
+        assert entered.len() > 5u64
+
+        // Let Start and two chunk packets through, then fail the third chunk.
+        bp_arm(fault, xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT, 2u64, 1u64, false)
+        flush_pending_chunk_streams(mut srv)
+        let frames = drain_s2c(hub, id)
+        assert bp_count_pkt(frames.view_of(), xb_proto.PLAY_CB_CHUNK_BATCH_START) == 1u64
+        assert bp_count_pkt(frames.view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT) == 2u64
+        assert bp_count_pkt(frames.view_of(), xb_proto.PLAY_CB_CHUNK_BATCH_FINISHED) == 1u64
+        let finishes: Vec<i32> = Vec.new()
+        bp_finish_sizes(frames.view_of(), mut finishes)
+        assert finishes.len() == 1u64 && finishes[0] == 2i32
+
+        assert srv.streamer.has_chunk_loaded(id.raw, entered[0])
+        assert srv.streamer.has_chunk_loaded(id.raw, entered[1])
+        assert !srv.streamer.has_chunk_loaded(id.raw, entered[2])
+        assert srv.streamer.pending_send_len(id.raw) == entered.len() - 2u64
+        assert srv.streamer.pending_send_at(id.raw, 0u64) == .Some(entered[2])
+        assert srv.streamer.pending_send_at(id.raw, 1u64) == .Some(entered[3])
+        assert srv.streamer.pending_send_at(id.raw, 2u64) == .Some(entered[4])
+        assert srv.streamer.pending_send_at(id.raw, 3u64) == .Some(entered[5])
+
+        // Backpressure cleared: the requeued three chunks go out in their original order.
+        flush_pending_chunk_streams(mut srv)
+        let frames2 = drain_s2c(hub, id)
+        assert bp_count_pkt(frames2.view_of(), xb_proto.PLAY_CB_CHUNK_BATCH_START) == 1u64
+        assert bp_count_pkt(frames2.view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT) == 3u64
+        assert bp_count_pkt(frames2.view_of(), xb_proto.PLAY_CB_CHUNK_BATCH_FINISHED) == 1u64
+        let finishes2: Vec<i32> = Vec.new()
+        bp_finish_sizes(frames2.view_of(), mut finishes2)
+        assert finishes2.len() == 1u64 && finishes2[0] == 3i32
+        assert srv.streamer.has_chunk_loaded(id.raw, entered[2])
+        assert srv.streamer.has_chunk_loaded(id.raw, entered[3])
+        assert srv.streamer.has_chunk_loaded(id.raw, entered[4])
+        assert !srv.streamer.has_chunk_loaded(id.raw, entered[5])
+    }
+    std.sync.Shared.release_mutex(move fault_layer)
+    std.sync.Shared.release_mutex(move fault)
+    std.sync.Shared.release_mutex(move hub_layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 backpressure chunk batch Finished OutboxFull flushes marker before next batch" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_layer = hub.share()
+    let fault = std.sync.Shared.new_mutex(BpFault.new())
+    let fault_layer = fault.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, BackpressureTransport(hub_layer, fault_layer) } {
+        let id = chunk_pacing_join(mut srv, hub, "FinishFail")
+        let _ = drain_s2c(hub, id)
+        let entered: Vec<xb_math.ChunkPos> = Vec.new()
+        bp_prepare_overworld_streamer(mut srv, id, 5.0f32, 5.0f32, mut entered)
+        assert entered.len() > 10u64
+
+        bp_arm(fault, xb_proto.PLAY_CB_CHUNK_BATCH_FINISHED, 0u64, 1u64, false)
+        flush_pending_chunk_streams(mut srv)
+        let frames = drain_s2c(hub, id)
+        assert bp_count_pkt(frames.view_of(), xb_proto.PLAY_CB_CHUNK_BATCH_START) == 1u64
+        assert bp_count_pkt(frames.view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT) == 5u64
+        assert bp_count_pkt(frames.view_of(), xb_proto.PLAY_CB_CHUNK_BATCH_FINISHED) == 0u64
+        if srv.chunk_batch_pacing.get_view(id.raw) is .Some(p) {
+            assert p.pending_chunk_batch_finish == .Some(5i32)
+        } else {
+            assert false
+        }
+        assert srv.streamer.pending_send_len(id.raw) == entered.len() - 5u64
+
+        // Next tick: close marker is first on the wire, then a new batch delivers the rest.
+        srv.tick += 1u64
+        flush_pending_chunk_streams(mut srv)
+        let frames2 = drain_s2c(hub, id)
+        assert frames2.len() > 0u64
+        assert bp_payload_packet_id(frames2[0].view_of()) == xb_proto.PLAY_CB_CHUNK_BATCH_FINISHED
+        let finishes: Vec<i32> = Vec.new()
+        bp_finish_sizes(frames2.view_of(), mut finishes)
+        assert finishes.len() == 2u64 && finishes[0] == 5i32 && finishes[1] == 5i32
+        assert bp_count_pkt(frames2.view_of(), xb_proto.PLAY_CB_CHUNK_BATCH_START) == 1u64
+        assert bp_count_pkt(frames2.view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT) == 5u64
+        assert bp_count_pkt(frames2.view_of(), xb_proto.PLAY_CB_CHUNK_BATCH_FINISHED) == 2u64
+        assert srv.streamer.has_chunk_loaded(id.raw, entered[5])
+        assert srv.streamer.has_chunk_loaded(id.raw, entered[9])
+        if srv.chunk_batch_pacing.get_view(id.raw) is .Some(p2) {
+            assert p2.pending_chunk_batch_finish.is_none()
+        } else {
+            assert false
+        }
+    }
+    std.sync.Shared.release_mutex(move fault_layer)
+    std.sync.Shared.release_mutex(move fault)
+    std.sync.Shared.release_mutex(move hub_layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 backpressure secondary dimension chunk batch OutboxFull requeues cleanly" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_layer = hub.share()
+    let fault = std.sync.Shared.new_mutex(BpFault.new())
+    let fault_layer = fault.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, BackpressureTransport(hub_layer, fault_layer) } {
+        let id = chunk_pacing_join(mut srv, hub, "DimFail")
+        let _ = drain_s2c(hub, id)
+        srv.stage9.async_gen_active = false
+        srv.stage10.player_dims.insert(id.raw, .Nether)
+        srv.stage9.secondary.viewer_world.insert(id.raw, 1u8)
+        let entered: Vec<xb_math.ChunkPos> = Vec.new()
+        srv.stage10.dim_streamer.add_player(id.raw, xb_math.ChunkPos.new(0, 0), 2u8, mut entered)
+        srv.stage10.dim_streamer.on_chunk_batch_received(id.raw, 5.0f32)
+        assert entered.len() > 5u64
+        for i in 0..5u64 {
+            s10_ensure_nether_chunk(mut srv.stage10, entered[i])
+        }
+
+        bp_arm(fault, xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT, 2u64, 1u64, false)
+        let _ = dim_stream_player(mut srv, id.raw, 1u8, 0u64)
+        let frames = drain_s2c(hub, id)
+        assert bp_count_pkt(frames.view_of(), xb_proto.PLAY_CB_CHUNK_BATCH_START) == 1u64
+        assert bp_count_pkt(frames.view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT) == 2u64
+        assert bp_count_pkt(frames.view_of(), xb_proto.PLAY_CB_CHUNK_BATCH_FINISHED) == 1u64
+        let finishes: Vec<i32> = Vec.new()
+        bp_finish_sizes(frames.view_of(), mut finishes)
+        assert finishes.len() == 1u64 && finishes[0] == 2i32
+        assert srv.stage10.dim_streamer.has_chunk_loaded(id.raw, entered[0])
+        assert srv.stage10.dim_streamer.has_chunk_loaded(id.raw, entered[1])
+        assert !srv.stage10.dim_streamer.has_chunk_loaded(id.raw, entered[2])
+        assert srv.stage10.dim_streamer.pending_send_at(id.raw, 0u64) == .Some(entered[2])
+        assert srv.stage10.dim_streamer.pending_send_at(id.raw, 1u64) == .Some(entered[3])
+        assert srv.stage10.dim_streamer.pending_send_at(id.raw, 2u64) == .Some(entered[4])
+
+        // Fault cleared: the three requeued secondary chunks are delivered next.
+        let _ = dim_stream_player(mut srv, id.raw, 1u8, 0u64)
+        let frames2 = drain_s2c(hub, id)
+        assert bp_count_pkt(frames2.view_of(), xb_proto.PLAY_CB_CHUNK_BATCH_START) == 1u64
+        assert bp_count_pkt(frames2.view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT) == 3u64
+        assert bp_count_pkt(frames2.view_of(), xb_proto.PLAY_CB_CHUNK_BATCH_FINISHED) == 1u64
+        let finishes2: Vec<i32> = Vec.new()
+        bp_finish_sizes(frames2.view_of(), mut finishes2)
+        assert finishes2.len() == 1u64 && finishes2[0] == 3i32
+        assert srv.stage10.dim_streamer.has_chunk_loaded(id.raw, entered[2])
+        assert srv.stage10.dim_streamer.has_chunk_loaded(id.raw, entered[3])
+        assert srv.stage10.dim_streamer.has_chunk_loaded(id.raw, entered[4])
+        assert !srv.stage10.dim_streamer.has_chunk_loaded(id.raw, entered[5])
+    }
+    std.sync.Shared.release_mutex(move fault_layer)
+    std.sync.Shared.release_mutex(move fault)
+    std.sync.Shared.release_mutex(move hub_layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 backpressure container sync OutboxFull does not commit and resyncs next tick" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    let srv = ServerState.minimal(move cfg)
+    let reg_json = """
+    {"state_fields":["props","destroy_speed","explosion_resistance","light","light_damp","occludes","solid","blocks_motion","random_tick","air","replaceable","liquid","extra"],"shapes":[],"blocks":[{"name":"minecraft:air","id":0,"friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":0.0,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":0,"state_max":0,"default_state":0,"has_block_entity":false},{"name":"minecraft:chest","id":1,"item":"minecraft:chest","friction":0.6,"speed_factor":1.0,"jump_factor":1.0,"explosion_resistance":2.5,"bounce_restitution":0.0,"property_keys":[],"property_values":[],"state_min":1,"state_max":1,"default_state":1,"has_block_entity":true}],"states":[[[],0.0,0.0,0,0,false,false,false,false,true,true,false,0],[[],2.5,2.5,0,0,false,true,true,false,false,false,false,0]]}
+    """
+    let reg_opt: Option<xb_data.BlockRegistry> = try {
+        .Some(xb_data.BlockRegistry.parse(std.bytes.of_str(reg_json).view_of(), "mem:blocks.json")?)
+    } catch {
+        err => { let _ = err; .None },
+    }
+    assert reg_opt.is_some()
+    srv.block_registry = move reg_opt
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_layer = hub.share()
+    let fault = std.sync.Shared.new_mutex(BpFault.new())
+    let fault_layer = fault.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, BackpressureTransport(hub_layer, fault_layer) } {
+        let id = join_offline_player(mut srv, hub, "ChestSync")
+        let _ = drain_s2c(hub, id)
+        let cpos = xb_math.BlockPos.new(2, -60, 0)
+        ensure_chunk_loaded(mut srv, cpos.chunk_pos())
+        let _ = srv.world.set_block(cpos, 1u32)
+        let chest = xb_block_entities.ContainerBe.new()
+        chest.slots[0] = xb_menu.ItemStack.new(xb_menu.FALLBACK_DIAMOND, 4u8, 64u8)
+        srv.stage6.block_entities.insert(cpos, xb_block_entities.BlockEntity.Chest(move chest))
+
+        let cid: i32 = 0
+        if srv.sessions.remove(id.raw) is .Some(s) {
+            s.x = 2.5
+            s.y = -60.0
+            s.z = 2.5
+            let st = srv.world.get_block(cpos)
+            assert menu_open_chest_block(mut srv, mut s, "minecraft:chest", cpos, st)
+            cid = s.open_container_id
+            srv.sessions.insert(id.raw, move s)
+        }
+        assert cid > 0
+        let _ = drain_s2c(hub, id)
+        // Force a full-content resync path and change the backing chest.
+        menu_remote_clear(mut srv, id.raw)
+        if srv.stage6.block_entities.remove(cpos) is .Some(.Chest(c)) {
+            c.slots[0] = xb_menu.ItemStack.new(xb_menu.FALLBACK_DIAMOND, 9u8, 64u8)
+            srv.stage6.block_entities.insert(cpos, xb_block_entities.BlockEntity.Chest(move c))
+        }
+        xb_block_entities.BlockEntityStore.touch(mut srv.stage6.block_entities)
+
+        let .Some(s0) = srv.sessions.get_view(id.raw) else { assert false; return }
+        let old_state = s0.open_container_content_state_id
+        let old_rev = s0.open_container_content_revision
+        assert old_rev != srv.stage6.block_entities.content_revision
+
+        bp_arm(fault, xb_proto.PLAY_CB_CONTAINER_SET_CONTENT, 0u64, 1u64, false)
+        tick_open_containers(mut srv)
+        let blocked_frames = drain_s2c(hub, id)
+        assert bp_count_pkt(blocked_frames.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_CONTENT) == 0u64
+        if srv.sessions.get_view(id.raw) is .Some(s1) {
+            assert s1.open_container_content_hash == 0u64
+            assert s1.open_container_content_state_id == old_state
+            assert s1.open_container_content_revision == old_rev
+        } else {
+            assert false
+        }
+        assert bp_remote_is_invalid(srv, id.raw)
+
+        // Backpressure cleared: the next tick automatically resends contents and commits.
+        tick_open_containers(mut srv)
+        let resynced = drain_s2c(hub, id)
+        assert bp_count_pkt(resynced.view_of(), xb_proto.PLAY_CB_CONTAINER_SET_CONTENT) == 1u64
+        if srv.sessions.get_view(id.raw) is .Some(s2) {
+            assert s2.open_container_content_state_id == s2.inventory.state_id
+            assert s2.open_container_content_revision == srv.stage6.block_entities.content_revision
+        } else {
+            assert false
+        }
+        assert !bp_remote_is_invalid(srv, id.raw)
+    }
+    std.sync.Shared.release_mutex(move fault_layer)
+    std.sync.Shared.release_mutex(move fault)
+    std.sync.Shared.release_mutex(move hub_layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 backpressure deferred ChunkBatchFinished completes landing and dim change clears pending finish" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let hub_layer = hub.share()
+    let fault = std.sync.Shared.new_mutex(BpFault.new())
+    let fault_layer = fault.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, BackpressureTransport(hub_layer, fault_layer) } {
+        let id = chunk_pacing_join(mut srv, hub, "LandingBp")
+        let _ = drain_s2c(hub, id)
+        // Pop a real pending chunk from the player's window and queue a landing on it.
+        let popped: Vec<xb_math.ChunkPos> = []
+        srv.streamer.pop_send_batch(id.raw, 1u64, mut popped)
+        assert popped.len() == 1u64
+        let target = popped[0]
+        srv.landings.insert(id.raw, Landing {
+            target,
+            token: 77i32,
+            packet: [xb_proto.PLAY_CB_PLAYER_POSITION.to_u8(), 0u8],
+            sent: false,
+            expire: 0u64,
+        })
+        ensure_chunk_loaded(mut srv, target)
+        // Fail ChunkBatchFinished once -> deferred finish.
+        bp_arm(fault, xb_proto.PLAY_CB_CHUNK_BATCH_FINISHED, 0u64, 1u64, false)
+        let res = send_chunk_batch_to_player_result(mut srv, id, [target])
+        assert res.started && res.sent_chunks == 1u64 && !res.finished_sent
+        assert pending_chunk_batch_finish_of(srv, id.raw) == .Some(1i32)
+        assert srv.landings.get_view(id.raw) is .Some(l0) && !l0.sent
+
+        // Next flush clears pending finish AND completes the landing so movement unblocks.
+        assert try_flush_pending_chunk_batch_finish(mut srv, id)
+        assert pending_chunk_batch_finish_of(srv, id.raw).is_none()
+        assert srv.landings.get_view(id.raw) is .Some(l1) && l1.sent
+
+        // Dimension-change reset must clear pending_chunk_batch_finish (while view resize keeps it).
+        set_pending_chunk_batch_finish(mut srv, id.raw, .Some(3i32))
+        chunk_batch_reset_window(mut srv, id.raw)
+        assert pending_chunk_batch_finish_of(srv, id.raw) == .Some(3i32)
+        chunk_batch_clear_for_dim_change(mut srv, id.raw)
+        assert pending_chunk_batch_finish_of(srv, id.raw).is_none()
+    }
+    std.sync.Shared.release_mutex(move fault_layer)
+    std.sync.Shared.release_mutex(move fault)
+    std.sync.Shared.release_mutex(move hub_layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+

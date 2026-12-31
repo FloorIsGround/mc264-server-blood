@@ -878,3 +878,54 @@ test "ChunkStreamer VD=6 delivers full 213-chunk ring past 121 and across tp/bor
     assert st.has_chunk_loaded(1u64, xb_math.ChunkPos.new(107, -44))
     assert !st.has_chunk_loaded(1u64, xb_math.ChunkPos.new(93, -50))
 }
+
+test "ChunkStreamer requeue_unsent restores order clears loaded dedupes and drops out-of-window" {
+    let st = ChunkStreamer.new()
+    let entered: Vec<xb_math.ChunkPos> = Vec.new()
+    st.add_player(1u64, xb_math.ChunkPos.new(0, 0), 2u8, mut entered)
+    assert st.pending_send_len(1u64) == 49u64
+
+    let popped: Vec<xb_math.ChunkPos> = Vec.new()
+    st.pop_send_batch(1u64, 5u64, mut popped)
+    assert popped.len() == 5u64
+    for i in 0..5u64 {
+        assert st.has_chunk_loaded(1u64, popped[i])
+    }
+    let unsent: Vec<xb_math.ChunkPos> = [popped[2], popped[3], popped[4]]
+    st.requeue_unsent(1u64, unsent.view_of())
+    assert st.has_chunk_loaded(1u64, popped[0])
+    assert st.has_chunk_loaded(1u64, popped[1])
+    assert !st.has_chunk_loaded(1u64, popped[2])
+    assert !st.has_chunk_loaded(1u64, popped[3])
+    assert !st.has_chunk_loaded(1u64, popped[4])
+    assert st.pending_send_at(1u64, 0u64) == .Some(popped[2])
+    assert st.pending_send_at(1u64, 1u64) == .Some(popped[3])
+    assert st.pending_send_at(1u64, 2u64) == .Some(popped[4])
+    assert st.pending_send_at(1u64, 3u64) == .Some(entered[5])
+    let len_before = st.pending_send_len(1u64)
+
+    // Requeueing an already pending position must not create duplicates.
+    let dup: Vec<xb_math.ChunkPos> = [popped[2]]
+    st.requeue_unsent(1u64, dup.view_of())
+    assert st.pending_send_len(1u64) == len_before
+    assert st.pending_send_at(1u64, 0u64) == .Some(popped[2])
+
+    // An in-window loaded position returns to loaded=false and becomes next again.
+    let reloaded: Vec<xb_math.ChunkPos> = [popped[0]]
+    st.requeue_unsent(1u64, reloaded.view_of())
+    assert !st.has_chunk_loaded(1u64, popped[0])
+    assert st.pending_send_at(1u64, 0u64) == .Some(popped[0])
+    assert st.pending_send_len(1u64) == len_before + 1u64
+
+    // After moving the center, chunks outside the new window are dropped.
+    entered.clear()
+    let left: Vec<xb_math.ChunkPos> = Vec.new()
+    assert st.update_player_center(1u64, xb_math.ChunkPos.new(10, 0), mut entered, mut left)
+    let old_pos = xb_math.ChunkPos.new(-2, 0)
+    assert !stream_contains(xb_math.ChunkPos.new(10, 0), 2u8, old_pos)
+    let before_move = st.pending_send_len(1u64)
+    let out_of_window: Vec<xb_math.ChunkPos> = [old_pos]
+    st.requeue_unsent(1u64, out_of_window.view_of())
+    assert st.pending_send_len(1u64) == before_move
+    assert !st.has_chunk_loaded(1u64, old_pos)
+}

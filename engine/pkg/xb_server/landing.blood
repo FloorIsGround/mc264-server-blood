@@ -60,10 +60,53 @@ priv fn complete_landing(
     }
     if !found { return }
     let .Some(landing) = srv.landings.remove(key) else { return }
-    if !send_raw_packet(mut srv, conn, landing.packet.view_of()) { return }
+    if !send_raw_packet(mut srv, conn, landing.packet.view_of()) {
+        // Keep the pending landing queued so the next tick retries once outbox drains.
+        srv.landings.insert(key, move landing)
+        return
+    }
     landing.sent = true
     landing.expire = chunk_batch_clock(srv) + 100
     srv.landings.insert(key, move landing)
+}
+
+/// Completes a deferred landing whose target chunk was already delivered to the
+/// client (for example after a backpressured `ChunkBatchFinished` or `PlayerPosition`).
+priv fn complete_landing_if_loaded(
+    mut srv: ServerState, conn: xb_net.ConnId,
+) needs { xb_net.NetTransport } {
+    let key = conn.raw
+    let ready = match srv.landings.get_view(key) {
+        .Some(job) => !job.sent && srv.streamer.has_chunk_loaded(key, job.target),
+        .None => false,
+    }
+    if !ready { return }
+    let .Some(landing) = srv.landings.remove(key) else { return }
+    if !send_raw_packet(mut srv, conn, landing.packet.view_of()) {
+        srv.landings.insert(key, move landing)
+        return
+    }
+    landing.sent = true
+    landing.expire = chunk_batch_clock(srv) + 100
+    srv.landings.insert(key, move landing)
+}
+
+priv fn flush_ready_landings(mut srv: ServerState) needs { xb_net.NetTransport } {
+    if srv.landings.is_empty() { return }
+    let keys = srv.landings.keys_view()
+    let ready_cids: Vec<u64> = []
+    for i in 0..keys.len() {
+        let cid = keys[i]
+        if srv.landings.get_view(cid) is .Some(job) {
+            if !job.sent && srv.streamer.has_chunk_loaded(cid, job.target)
+                && pending_chunk_batch_finish_of(srv, cid).is_none() {
+                ready_cids.push(cid)
+            }
+        }
+    }
+    for i in 0..ready_cids.len() {
+        complete_landing_if_loaded(mut srv, xb_net.ConnId { raw: ready_cids[i] })
+    }
 }
 
 priv fn acknowledge_landing(mut srv: ServerState, cid: u64, token: i32) {

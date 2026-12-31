@@ -292,6 +292,7 @@ priv fn reset_chunk_batch_pacing_window(
     dim: u8,
     mark_accrued: bool,
     tick: u64,
+    preserve_pending_finish: bool,
 ) -> ChunkBatchPacing {
     ChunkBatchPacing {
         unacked_batches: 0u32,
@@ -304,6 +305,8 @@ priv fn reset_chunk_batch_pacing_window(
         has_stall_tick: false,
         has_acked: p.has_acked,
         last_dim: dim,
+        pending_chunk_batch_finish: if preserve_pending_finish { p.pending_chunk_batch_finish } else { .None },
+        pending_chunk_batch_count_pacing: if preserve_pending_finish { p.pending_chunk_batch_count_pacing } else { true },
     }
 }
 
@@ -322,7 +325,7 @@ priv fn chunk_batch_advance_for_tick(mut srv: ServerState, cid: u64, has_pending
     }
     let cur_dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, cid))
     let p = if existing.last_dim != cur_dim {
-        reset_chunk_batch_pacing_window(existing, cur_dim, false, chunk_batch_clock(srv))
+        reset_chunk_batch_pacing_window(existing, cur_dim, false, chunk_batch_clock(srv), false)
     } else {
         existing
     }
@@ -404,7 +407,7 @@ priv fn chunk_batch_take_pre_ack_move_budget(mut srv: ServerState, cid: u64) -> 
     }
     let cur_dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, cid))
     let p = if existing.last_dim != cur_dim {
-        reset_chunk_batch_pacing_window(existing, cur_dim, false, chunk_batch_clock(srv))
+        reset_chunk_batch_pacing_window(existing, cur_dim, false, chunk_batch_clock(srv), false)
     } else {
         existing
     }
@@ -494,7 +497,7 @@ priv fn chunk_batch_on_sent(mut srv: ServerState, cid: u64, sent_chunks: u64) {
     let p = match srv.chunk_batch_pacing.remove(cid) {
         .Some(existing) => {
             if existing.last_dim != cur_dim {
-                reset_chunk_batch_pacing_window(existing, cur_dim, false, chunk_batch_clock(srv))
+                reset_chunk_batch_pacing_window(existing, cur_dim, false, chunk_batch_clock(srv), false)
             } else {
                 existing
             }
@@ -520,6 +523,8 @@ priv fn chunk_batch_on_sent(mut srv: ServerState, cid: u64, sent_chunks: u64) {
         has_acked: p.has_acked,
         last_dim: cur_dim,
         shared_bypasses: p.shared_bypasses,
+        pending_chunk_batch_finish: p.pending_chunk_batch_finish,
+        pending_chunk_batch_count_pacing: p.pending_chunk_batch_count_pacing,
     })
 }
 
@@ -529,7 +534,7 @@ priv fn chunk_batch_on_received(mut srv: ServerState, cid: u64) {
     let next = match srv.chunk_batch_pacing.remove(cid) {
         .Some(existing) => {
             let p = if existing.last_dim != cur_dim {
-                reset_chunk_batch_pacing_window(existing, cur_dim, false, chunk_batch_clock(srv))
+                reset_chunk_batch_pacing_window(existing, cur_dim, false, chunk_batch_clock(srv), false)
             } else {
                 existing
             }
@@ -555,6 +560,8 @@ priv fn chunk_batch_on_received(mut srv: ServerState, cid: u64) {
                 has_acked: true,
                 last_dim: cur_dim,
                 shared_bypasses: p.shared_bypasses,
+                pending_chunk_batch_finish: p.pending_chunk_batch_finish,
+                pending_chunk_batch_count_pacing: p.pending_chunk_batch_count_pacing,
             }
         },
         .None => ChunkBatchPacing {
@@ -577,7 +584,15 @@ priv fn chunk_batch_reset_window(mut srv: ServerState, cid: u64) {
     if srv.chunk_batch_pacing.remove(cid) is .Some(existing) {
         let cur_dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, cid))
         let clock = chunk_batch_clock(srv)
-        srv.chunk_batch_pacing.insert(cid, reset_chunk_batch_pacing_window(existing, cur_dim, true, clock))
+        srv.chunk_batch_pacing.insert(cid, reset_chunk_batch_pacing_window(existing, cur_dim, true, clock, true))
+    }
+}
+
+priv fn chunk_batch_clear_for_dim_change(mut srv: ServerState, cid: u64) {
+    if srv.chunk_batch_pacing.remove(cid) is .Some(existing) {
+        let cur_dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, cid))
+        let clock = chunk_batch_clock(srv)
+        srv.chunk_batch_pacing.insert(cid, reset_chunk_batch_pacing_window(existing, cur_dim, true, clock, false))
     }
 }
 
@@ -599,6 +614,157 @@ priv fn encode_chunk_packet_into(
     true
 }
 
+priv struct ChunkBatchSendResult {
+    sent_chunks: u64,
+    started: bool,
+    finished_sent: bool,
+}
+
+priv fn pending_chunk_batch_finish_of(srv: ServerState, cid: u64) -> Option<i32> {
+    match srv.chunk_batch_pacing.get_view(cid) {
+        .Some(p) => p.pending_chunk_batch_finish,
+        .None => .None,
+    }
+}
+
+priv fn set_pending_chunk_batch_finish(mut srv: ServerState, cid: u64, value: Option<i32>) {
+    set_pending_chunk_batch_finish_with_pacing(mut srv, cid, value, true)
+}
+
+priv fn set_pending_chunk_batch_finish_with_pacing(
+    mut srv: ServerState,
+    cid: u64,
+    value: Option<i32>,
+    count_pacing: bool,
+) {
+    let cur_dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, cid))
+    let p = match srv.chunk_batch_pacing.remove(cid) {
+        .Some(existing) => existing,
+        .None => new_chunk_batch_pacing(cur_dim, false, chunk_batch_clock(srv)),
+    }
+    p.pending_chunk_batch_finish = value
+    p.pending_chunk_batch_count_pacing = count_pacing
+    srv.chunk_batch_pacing.insert(cid, p)
+}
+
+/// Flushes a previously backpressured `ChunkBatchFinished` before any new batch.
+/// Returns false only when a pending finish exists and could not be sent.
+priv fn try_flush_pending_chunk_batch_finish(mut srv: ServerState, conn_id: xb_net.ConnId) -> bool
+    needs { xb_net.NetTransport } {
+    let pending_opt: Option<(i32, bool)> = match srv.chunk_batch_pacing.get_view(conn_id.raw) {
+        .Some(p) => match p.pending_chunk_batch_finish {
+            .Some(n) => .Some((n, p.pending_chunk_batch_count_pacing)),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let .Some((pending_n, count_pacing)) = pending_opt else {
+        return true
+    }
+    srv.writer.clear()
+    xb_proto.ChunkBatchFinished { batch_size: pending_n }.encode(mut srv.writer)
+    let outcome = send_packet_from_writer_outcome(mut srv, conn_id, xb_proto.PLAY_CB_CHUNK_BATCH_FINISHED)
+    if outcome is .Sent {
+        set_pending_chunk_batch_finish_with_pacing(mut srv, conn_id.raw, .None, true)
+        if pending_n > 0 {
+            if count_pacing {
+                chunk_batch_on_sent(mut srv, conn_id.raw, pending_n.cast_unsigned().to_u64())
+            }
+            complete_landing_if_loaded(mut srv, conn_id)
+        }
+        s9_wake_visible_timers(mut srv, conn_id.raw)
+        tr_mark_scan_now(mut srv, conn_id.raw)
+        return true
+    }
+    false
+}
+
+priv fn flush_pending_chunk_batch_finishes(mut srv: ServerState) needs { xb_net.NetTransport } {
+    if srv.play_conns.is_empty() || srv.chunk_batch_pacing.is_empty() {
+        return
+    }
+    let n = srv.play_conns.len()
+    for i in 0..n {
+        let cid = srv.play_conns.items_view()[i]
+        if pending_chunk_batch_finish_of(srv, cid) is .Some(_) {
+            let _ = try_flush_pending_chunk_batch_finish(mut srv, xb_net.ConnId { raw: cid })
+        }
+    }
+}
+
+priv fn send_chunk_batch_to_player_result(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    chunks: [xb_math.ChunkPos],
+) -> ChunkBatchSendResult needs { xb_net.NetTransport } {
+    if chunks.is_empty() {
+        return ChunkBatchSendResult { sent_chunks: 0u64, started: false, finished_sent: true }
+    }
+    if !try_flush_pending_chunk_batch_finish(mut srv, conn_id) {
+        return ChunkBatchSendResult { sent_chunks: 0u64, started: false, finished_sent: false }
+    }
+    srv.writer.clear()
+    xb_proto.ChunkBatchStart {}.encode(mut srv.writer)
+    let start_outcome = send_packet_from_writer_outcome(mut srv, conn_id, xb_proto.PLAY_CB_CHUNK_BATCH_START)
+    if start_outcome != .Sent {
+        return ChunkBatchSendResult { sent_chunks: 0u64, started: false, finished_sent: false }
+    }
+    let buf = std.mem.replace(mut srv.tx_buf, std.bytes.Bytes.new())
+    let sent_chunks: u64 = 0u64
+    let stopped = false
+    for i in 0..chunks.len() {
+        if stopped {
+            break
+        }
+        let pos = chunks[i]
+        let ckey = pos.pack_long()
+        if !srv.chunk_cache.is_empty() {
+            if srv.chunk_cache.get_view(ckey) is .Some(cp) {
+                let outcome = send_raw_packet_outcome(mut srv.tx_packets_total, mut srv.tx_window, conn_id, cp.view_of())
+                if outcome is .Sent {
+                    sent_chunks += 1u64
+                } else {
+                    stopped = true
+                }
+                continue
+            }
+        }
+        if !encode_chunk_packet_into(srv, pos, mut buf) {
+            // Missing column: stop so the caller requeues this position and all later ones.
+            stopped = true
+            continue
+        }
+        let outcome = send_raw_packet_outcome(mut srv.tx_packets_total, mut srv.tx_window, conn_id, buf.view_of())
+        if outcome is .Sent {
+            if srv.tickets.ticket_count(pos) > 1u64 && srv.chunk_cache.len() < CHUNK_CACHE_MAX_ENTRIES {
+                srv.chunk_cache.insert(ckey, clone_byte_vec(buf.view_of()))
+            }
+            sent_chunks += 1u64
+        } else {
+            stopped = true
+        }
+    }
+    srv.tx_buf = move buf
+    // ChunkBatchStart is on the wire, so the batch must always be closed with
+    // the count of chunks actually sent, even when the loop stopped early.
+    srv.writer.clear()
+    xb_proto.ChunkBatchFinished { batch_size: sent_chunks.to_i32() }.encode(mut srv.writer)
+    let finish_outcome = send_packet_from_writer_outcome(mut srv, conn_id, xb_proto.PLAY_CB_CHUNK_BATCH_FINISHED)
+    if finish_outcome is .Sent {
+        if sent_chunks > 0u64 {
+            chunk_batch_on_sent(mut srv, conn_id.raw, sent_chunks)
+            complete_landing(mut srv, conn_id, chunks[0..sent_chunks])
+            s9_wake_visible_timers(mut srv, conn_id.raw)
+        }
+        tr_mark_scan_now(mut srv, conn_id.raw)
+        return ChunkBatchSendResult { sent_chunks: sent_chunks, started: true, finished_sent: true }
+    }
+    if finish_outcome is .Backpressured {
+        set_pending_chunk_batch_finish(mut srv, conn_id.raw, .Some(sent_chunks.to_i32()))
+    }
+    ChunkBatchSendResult { sent_chunks: sent_chunks, started: true, finished_sent: false }
+}
+
 priv fn send_chunk_batch_to_player(
     mut srv: ServerState,
     conn_id: xb_net.ConnId,
@@ -607,58 +773,8 @@ priv fn send_chunk_batch_to_player(
     if chunks.is_empty() {
         return true
     }
-    srv.writer.clear()
-    xb_proto.ChunkBatchStart {}.encode(mut srv.writer)
-    if !send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_CHUNK_BATCH_START) {
-        return false
-    }
-    let buf = std.mem.replace(mut srv.tx_buf, std.bytes.Bytes.new())
-    let sent_chunks: i32 = 0
-    let send_ok = true
-    for i in 0..chunks.len() {
-        let pos = chunks[i]
-        let ckey = pos.pack_long()
-        if !srv.chunk_cache.is_empty() {
-            if srv.chunk_cache.get_view(ckey) is .Some(cp) {
-                if !send_raw_packet_counted(mut srv.tx_packets_total, mut srv.tx_window, conn_id, cp.view_of()) {
-                    send_ok = false
-                    break
-                }
-                sent_chunks += 1
-                continue
-            }
-        }
-        let encoded = encode_chunk_packet_into(srv, pos, mut buf)
-        if encoded {
-            let ok = send_raw_packet_counted(mut srv.tx_packets_total, mut srv.tx_window, conn_id, buf.view_of())
-            if ok && srv.tickets.ticket_count(pos) > 1u64 && srv.chunk_cache.len() < CHUNK_CACHE_MAX_ENTRIES {
-                srv.chunk_cache.insert(ckey, clone_byte_vec(buf.view_of()))
-            }
-            if !ok {
-                send_ok = false
-                break
-            }
-            sent_chunks += 1
-        }
-    }
-    srv.tx_buf = move buf
-    if !send_ok {
-        return false
-    }
-    srv.writer.clear()
-    xb_proto.ChunkBatchFinished { batch_size: sent_chunks }.encode(mut srv.writer)
-    let ok = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_CHUNK_BATCH_FINISHED)
-    if ok {
-        if sent_chunks > 0 {
-            chunk_batch_on_sent(mut srv, conn_id.raw, sent_chunks.cast_unsigned().to_u64())
-            if sent_chunks.to_u64() == chunks.len() {
-                complete_landing(mut srv, conn_id, chunks)
-                s9_wake_visible_timers(mut srv, conn_id.raw)
-            }
-        }
-        tr_mark_scan_now(mut srv, conn_id.raw)
-    }
-    ok
+    let res = send_chunk_batch_to_player_result(mut srv, conn_id, chunks)
+    res.started && res.sent_chunks == chunks.len() && res.finished_sent
 }
 
 /// Loads everything that comes from the vanilla data folder and never changes while running.
@@ -1079,7 +1195,7 @@ priv fn update_stream_window(
             if budget == 0u64 {
                 budget = chunk_batch_take_pre_ack_move_budget(mut srv, conn_id.raw)
             }
-            if budget > 0u64 {
+            if budget > 0u64 && try_flush_pending_chunk_batch_finish(mut srv, conn_id) {
                 let to_send = std.mem.replace(mut srv.stream_send_buf, [])
                 to_send.clear()
                 srv.streamer.pop_send_batch(conn_id.raw, budget, mut to_send)
@@ -1087,7 +1203,11 @@ priv fn update_stream_window(
                     for j in 0..to_send.len() {
                         ensure_chunk_loaded(mut srv, to_send[j])
                     }
-                    let _ = send_chunk_batch_to_player(mut srv, conn_id, to_send.view_of())
+                    let res = send_chunk_batch_to_player_result(mut srv, conn_id, to_send.view_of())
+                    let sent_n = res.sent_chunks
+                    if sent_n < to_send.len() {
+                        srv.streamer.requeue_unsent(conn_id.raw, to_send.view_of()[sent_n..to_send.len()])
+                    }
                 }
                 to_send.clear()
                 srv.stream_send_buf = move to_send
@@ -1131,6 +1251,8 @@ priv fn apply_view_changes(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetT
 
 priv fn flush_pending_chunk_streams(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTransport } {
     apply_view_changes(mut srv)
+    flush_pending_chunk_batch_finishes(mut srv)
+    flush_ready_landings(mut srv)
     dim_flush_streams(mut srv)
     if srv.stage9.enabled {
         chunk_batch_advance_overworld_players(mut srv)
@@ -1165,7 +1287,7 @@ priv fn flush_pending_chunk_streams(mut srv: ServerState) needs { std.sys.Fs, xb
         }
         chunk_batch_advance_for_tick(mut srv, cid, true)
         let budget = chunk_send_budget(srv, cid)
-        if budget == 0u64 {
+        if budget == 0u64 || !try_flush_pending_chunk_batch_finish(mut srv, xb_net.ConnId { raw: cid }) {
             continue
         }
         to_send.clear()
@@ -1178,7 +1300,12 @@ priv fn flush_pending_chunk_streams(mut srv: ServerState) needs { std.sys.Fs, xb
             for j in 0..to_send.len() {
                 ensure_chunk_loaded(mut srv, to_send[j])
             }
-            let _ = send_chunk_batch_to_player(mut srv, xb_net.ConnId { raw: cid }, to_send.view_of())
+            let batch_cid = xb_net.ConnId { raw: cid }
+            let res = send_chunk_batch_to_player_result(mut srv, batch_cid, to_send.view_of())
+            let sent_n = res.sent_chunks
+            if sent_n < to_send.len() {
+                srv.streamer.requeue_unsent(cid, to_send.view_of()[sent_n..to_send.len()])
+            }
         }
     }
     ids.clear()
@@ -1379,24 +1506,42 @@ priv fn run_keepalives(mut srv: ServerState) needs { xb_net.NetTransport, xb_plu
             }
             continue
         }
-        let sent = false
+        let keep_session = false
         if s.pending_keepalive_id.is_some() {
+            let _ = join_refuse(mut srv, s.conn_id, s.phase, "disconnect.timeout")
+        } else if s.keepalive_backpressure_since_tick is .Some(since) && now >= since + KEEPALIVE_TIMEOUT_TICKS {
+            // A receiver whose outbox stayed saturated across the full timeout
+            // window is wedged; disconnect it like a missing keepalive reply.
             let _ = join_refuse(mut srv, s.conn_id, s.phase, "disconnect.timeout")
         } else {
             let challenge = srv.next_keepalive_id
-            srv.next_keepalive_id += 1
-            s.pending_keepalive_id = .Some(challenge)
-            s.pending_keepalive_tick = now
-            s.last_keepalive_sent_tick = now
             srv.writer.clear()
             let kind = if s.phase == .Configuration { xb_proto.CONFIG_CB_KEEP_ALIVE } else { xb_proto.PLAY_CB_KEEP_ALIVE }
             srv.writer.write_i64_be(challenge)
-            sent = send_packet_from_writer(mut srv, s.conn_id, kind)
-            if !sent { xb_net.NetTransport.disconnect(s.conn_id, "keepalive send failed") }
+            let outcome = send_packet_from_writer_outcome(mut srv, s.conn_id, kind)
+            if outcome is .Sent {
+                srv.next_keepalive_id += 1
+                s.pending_keepalive_id = .Some(challenge)
+                s.pending_keepalive_tick = now
+                s.last_keepalive_sent_tick = now
+                s.keepalive_backpressure_since_tick = .None
+                keep_session = true
+            } else if outcome is .Backpressured {
+                // Transient OutboxFull must not kick a live slow receiver.
+                // Stamp the start of backpressure once and retry next tick.
+                if s.keepalive_backpressure_since_tick.is_none() {
+                    s.keepalive_backpressure_since_tick = .Some(now)
+                }
+                keep_session = true
+            } else {
+                xb_net.NetTransport.disconnect(s.conn_id, "keepalive send failed")
+            }
         }
-        if sent || s.phase == .Play {
+        if keep_session {
             srv.sessions.insert(cid, move s)
-            if !sent { remove_session(mut srv, cid) }
+        } else if s.phase == .Play {
+            srv.sessions.insert(cid, move s)
+            remove_session(mut srv, cid)
         }
     }
     due.clear()
