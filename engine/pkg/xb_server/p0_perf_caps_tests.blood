@@ -1,0 +1,131 @@
+namespace xb_server
+
+test "P0 perf_caps daylight inputs preserve inversion rain and night" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    srv.stage7.world_time.day_time = 6000
+    srv.stage7.weather.rain_level = 0.0f32
+    let clear = s6_daylight_inputs(srv)
+    assert s6_daylight_power(15, clear.0, clear.1, false) == 15
+    assert s6_daylight_power(15, clear.0, clear.1, true) == 0
+    srv.stage7.weather.rain_level = 1.0f32
+    srv.stage7.weather.thunder_level = 0.0f32
+    let rain = s6_daylight_inputs(srv)
+    assert s6_daylight_power(15, rain.0, rain.1, false) == 12
+    assert s6_daylight_power(15, rain.0, rain.1, true) == 3
+    srv.stage7.world_time.day_time = 18000
+    let night = s6_daylight_inputs(srv)
+    assert s6_daylight_power(15, night.0, night.1, false) == 0
+    assert s6_daylight_power(15, night.0, night.1, true) == 11
+}
+
+priv fn perf_disc(mut srv: ServerState, p: xb_math.BlockPos, name: str) needs { xb_net.NetTransport } {
+    let .Some(item) = new_item_stack_by_name(srv, name, 1) else { assert false; return }
+    let .Some(expected) = s6_disc_info(srv, item) else { assert false; return }
+    let .Some(.Jukebox(j)) = srv.stage6.block_entities.remove(p) else { assert false; return }
+    xb_block_entities.jukebox_insert_record(mut j, move item, 1)
+    srv.stage6.block_entities.insert(p, .Jukebox(move j))
+    assert srv.stage6.block_entities.get_view(p) is .Some(.Jukebox(fresh)) && !fresh.song_resolved
+    s6_disc_update(mut srv, p)
+    s6_disc_update(mut srv, p)
+    let .Some(.Jukebox(record)) = srv.stage6.block_entities.get_view(p) else { assert false; return }
+    assert record.song_resolved && record.song_item_id == record.record_item.item_id
+    assert record.song_comparator == expected.0 && record.song_duration_ticks == expected.1
+    assert record.comparator_signal == expected.0
+}
+
+test "P0 perf_caps live disc swap ejection and block tag reload" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let .Ok(regs) = try xb_synced_reg.SyncedRegistries.load(root) else { assert false; return }
+        let cfg = ServerConfig.default()
+        cfg.world_dir = .Some("/world")
+        let srv = ServerState.new_live(cfg, move regs, .Some(move data))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let shared = hub.share()
+        provide { std.sys.MemFs, xb_net.NetTransport.Loopback(shared), xb_plugins.HotLoader.Noop } {
+            perf_live(mut srv) catch { _ => { assert false } }
+        }
+        std.sync.Shared.release_mutex(move shared)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+priv fn perf_live(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } fails { std.sys.IoError } {
+    let p = xb_math.BlockPos.new(5, 64, 5)
+    let _ = srv.world.get_or_generate_void(p.chunk_pos(), -64, 24, 0)
+    srv.stage6.block_entities.insert(p, .Jukebox(xb_block_entities.JukeboxBe.new()))
+    perf_disc(mut srv, p, "minecraft:music_disc_11")
+    perf_disc(mut srv, p, "minecraft:music_disc_cat")
+    let .Some(.Jukebox(j)) = srv.stage6.block_entities.remove(p) else { assert false; return }
+    let _ = xb_block_entities.jukebox_eject_record(mut j)
+    srv.stage6.block_entities.insert(p, .Jukebox(move j))
+    assert srv.stage6.block_entities.get_view(p) is .Some(.Jukebox(empty))
+        && !empty.song_resolved && empty.song_duration_ticks == 0 && empty.song_comparator == 0
+    let stone = channel_state(srv, "stone")
+    let wool = channel_state(srv, "white_wool")
+    assert srv.stage6.blocks.occludes_vibrations(wool)
+    assert !srv.stage6.blocks.occludes_vibrations(stone)
+    assert !srv.stage6.blocks.does_not_block_hoppers(stone)
+    assert srv.stage6.blocks.copper_stage(channel_state(srv, "weathered_copper")) == 2
+    assert s6_live_ensure(mut srv)
+    let flame = p.offset(2, 2, 0)
+    let fire = channel_state(srv, "fire[age=15]")
+    let _ = srv.world.set_block(flame.offset(0, -1, 0), stone)
+    let _ = srv.world.set_block(flame, fire)
+    let .Some(level) = std.mem.replace(mut srv.stage6.obu_level, .None) else { assert false; return }
+    level.schedule_block_tick_at(flame, "minecraft:fire", 2, 0)
+    srv.stage6.obu_level = .Some(move level)
+    srv.stage7.gamerules.fire_spread_radius_around_player = -1
+    srv.stage7.gamerules.do_fire_tick = true
+    s6_step_with_fire(mut srv, 1, true)
+    assert srv.world.get_block(flame) == fire
+    s6_step_with_fire(mut srv, 2, true)
+    assert srv.world.get_block(flame) == 0
+    assert srv.stage6.obu_level is .Some(done) && done.changes.is_empty() && done.fire_events.is_empty()
+    for i in 0..2u64 {
+        let pack = "/world/datapacks/layer$i"
+        x01_write_text_file("$pack/pack.mcmeta", r#"{"pack":{"min_format":1,"max_format":200,"description":"tags"}}"#)?
+        for n in 0..128u64 {
+            x01_write_text_file("$pack/data/demo/tags/block/base${i}_$n.json", r##"{"values":["#minecraft:mineable/pickaxe"]}"##)?
+        }
+    }
+    let dir = "/world/datapacks/layer0/data/minecraft/tags/block"
+    for i in 0..2u64 {
+        let value = if i == 0 { "stone" } else { "white_wool" }
+        let tag = "{\"replace\":true,\"values\":[\"minecraft:$value\"]}"
+        x01_write_text_file("$dir/occludes_vibration_signals.json", tag)?
+        x01_write_text_file("$dir/does_not_block_hoppers.json", tag)?
+        let (reply, _) = handle_rcon_command(mut srv, "reload")
+        assert reply == "Reloading!"
+        assert srv.tags is .Some(t) && t.tag_contains("minecraft:block", "demo:base1_127", srv.stage6.blocks.block_id_of_state(stone))
+        assert srv.stage6.blocks.occludes_vibrations(stone) == (i == 0)
+        assert srv.stage6.blocks.occludes_vibrations(wool) == (i == 1)
+        assert srv.stage6.blocks.does_not_block_hoppers(stone) == (i == 0)
+        assert srv.stage6.blocks.does_not_block_hoppers(wool) == (i == 1)
+    }
+}
+
+test "P0 perf_caps tag limits charge missing direct entries and shared members separately" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let ov = xb_datapack.DatapackOverlay.empty()
+    ov.tags_item.insert("demo:raw", [
+        xb_datapack.TagEntryRef { id: "demo:missing", required: false },
+        xb_datapack.TagEntryRef { id: "demo:missing", required: false },
+    ])
+    ov.tags_item.insert("demo:parent", [xb_datapack.TagEntryRef { id: "#demo:base", required: true }])
+    let base = xb_data.TagRegistry { by_registry: Map.new(), total_tags: 0, total_members: 0 }
+    let memo: Map<str, Vec<u32>> = Map.new()
+    memo.insert("demo:base", [1u32, 2u32])
+    let heights: Map<str, u64> = Map.new()
+    for id in ["demo:raw", "demo:parent"] {
+        let visiting: Set<str> = Set.new()
+        let remaining = 1u64
+        let copied = 1u64
+        let result = ops_tag_members(srv, ov, base, .Item, "minecraft:item", id,
+            mut visiting, mut memo, mut heights, mut remaining, mut copied)
+        let expected = if id == "demo:raw" { "expansion limit" } else { "member copy limit" }
+        assert result is .Err(msg) && msg.contains(expected)
+        assert remaining == 0 && !memo.contains_str(id)
+    }
+}

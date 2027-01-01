@@ -531,43 +531,50 @@ priv struct TagPass {
     visiting: Set<str> = Set.new(),
     memo: Map<str, Vec<str>> = Map.new(),
     heights: Map<str, u64> = Map.new(),
-    remaining: u64 = 65536,
+    remaining: u64 = 262144,
+    copied_remaining: u64 = 4000000,
 }
 
 priv fn resolve_tag_rec(
     tag_map: Map<str, Vec<TagEntryRef>>, tag_id: str, mut pass: TagPass,
-) -> Vec<str> fails { DatapackError } {
+) fails { DatapackError } {
     let height = pass.heights.get_cloned_str(tag_id) ?? 1u64
     if pass.visiting.contains(tag_id) || pass.visiting.len() + height > 128u64 {
         fail .TagCycle("circular or deep tag #$tag_id")
     }
-    if pass.memo.get_cloned_str(tag_id) is .Some(cached) { return cached }
-    let .Some(entries) = tag_map.get_cloned_str(tag_id) else {
+    if pass.memo.contains_str(tag_id) { return }
+    let .Some(entries) = tag_map.get_view(tag_id) else {
         fail .NotFound("tag #$tag_id not found")
     }
     let _ = pass.visiting.insert(tag_id.clone())
     let seen: Set<str> = Set.new()
+    let nested: Set<str> = Set.new()
     let out: Vec<str> = []
     for entry in entries.view_of() {
+        let key = canonical_id(entry.id)
+        let reference = entry.id.starts_with("#")
+        if reference {
+            if !entry.required && !tag_map.contains_str(key) { continue }
+            if !nested.insert(key.clone()) { continue }
+        } else if seen.contains(key) { continue }
         if pass.remaining == 0 { fail .TagCycle("tag expansion limit at #$tag_id") }
         pass.remaining -= 1
-        let key = canonical_id(entry.id)
-        if entry.id.starts_with("#") {
-            if !entry.required && !tag_map.contains_str(key) { continue }
-            let members = resolve_tag_rec(tag_map, key, mut pass)?
+        if reference {
+            resolve_tag_rec(tag_map, key, mut pass)?
+            let .Some(members) = pass.memo.get_view(key) else { fail .NotFound("tag #$key not found") }
             let h = 1u64 + (pass.heights.get_cloned_str(key) ?? 0u64)
             if h > height { height = h }
-            if members.len() > pass.remaining { fail .TagCycle("tag expansion limit at #$tag_id") }
-            pass.remaining -= members.len()
-            for member in members.view_of() { push_dedup(mut out, mut seen, member.clone()) }
+            // Charge the full scan even when sibling tags overlap.
+            if members.len() > pass.copied_remaining { fail .TagCycle("tag member copy limit at #$tag_id") }
+            pass.copied_remaining -= members.len()
+            for member in members.view_of() { push_dedup(mut out, mut seen, member) }
         } else {
             push_dedup(mut out, mut seen, key)
         }
     }
     let _ = pass.visiting.remove(tag_id)
     pass.heights.insert(tag_id.clone(), height)
-    pass.memo.insert(tag_id.clone(), out.clone())
-    out
+    pass.memo.insert(tag_id.clone(), move out)
 }
 
 priv fn map_sorted_keys<V>(m: Map<str, V>) -> Vec<str> {
@@ -926,7 +933,7 @@ pub fn DatapackOverlay.build_from_packs(
             }
         }
         try {
-            let _ = resolve_tag_rec(tags_function, id, mut pass)?
+            resolve_tag_rec(tags_function, id, mut pass)?
         } catch {
             err => {
                 let (code, msg) = error_code_and_msg(err)
@@ -1222,6 +1229,7 @@ pub fn DatapackOverlay.resolve_tag(
         .EntityType => resolve_tag_rec(o.tags_entity_type, cid, mut pass)?,
         .Function => resolve_tag_rec(o.tags_function, cid, mut pass)?,
     }
+    pass.memo.remove(cid) ?? []
 }
 
 /// Convenience helper resolving a `#<ns>:<tag>` function tag with cycle protection.

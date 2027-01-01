@@ -613,40 +613,45 @@ pub fn handle_ops_rcon_command(
 priv fn ops_tag_members(
     srv: ServerState, ov: xb_datapack.DatapackOverlay, base: xb_data.TagRegistry,
     kind: xb_datapack.TagKind, registry: str, id: str, mut visiting: Set<str>,
-    mut memo: Map<str, Vec<u32>>, mut heights: Map<str, u64>, mut remaining: u64,
-) -> Result<Vec<u32>, str> {
+    mut memo: Map<str, Vec<u32>>, mut heights: Map<str, u64>, mut remaining: u64, mut copied_remaining: u64,
+) -> Result<(), str> {
     let height = heights.get_cloned_str(id) ?? 1u64
     if visiting.contains(id) || visiting.len() + height > 128u64 { return .Err("Circular or deep tag #$id") }
-    if memo.get_cloned_str(id) is .Some(cached) { return .Ok(cached) }
+    if memo.contains_str(id) { return .Ok(()) }
     let seen: Set<u32> = Set.new()
     let _ = visiting.insert(id.clone())
     let ids: Vec<u32> = []
     let layer = ov.tag_layer(kind, id)
     let replace = match layer { .Some(l) => l.replace, .None => false }
     if !replace && base.tag_ids(registry, id) is .Some(old) {
-        if old.len() > remaining { return .Err("Tag expansion limit at #$id") }
-        remaining -= old.len()
+        if old.len() > copied_remaining { return .Err("Tag member copy limit at #$id") }
+        copied_remaining -= old.len()
         for n in old.view_of() { if seen.insert(n) { ids.push(n) } }
     }
     if layer is .Some(l) {
+        let refs: Set<str> = Set.new()
         for entry in l.values.view_of() {
-            if remaining == 0 { return .Err("Tag expansion limit at #$id") }
-            remaining -= 1
             let key = xb_datapack.canonical_id(entry.id)
             if entry.id.starts_with("#") {
                 if !memo.contains_str(key) && ov.tag_layer(kind, key).is_none() && base.tag_ids(registry, key).is_none() {
                     if entry.required { return .Err("Unknown tag #$key in #$id") }
                     continue
                 }
-                let nested = match ops_tag_members(srv, ov, base, kind, registry, key, mut visiting, mut memo, mut heights, mut remaining) {
-                    .Ok(v) => v, .Err(e) => return .Err(e),
+                if !refs.insert(key.clone()) { continue }
+                if remaining == 0 { return .Err("Tag expansion limit at #$id") }
+                remaining -= 1
+                match ops_tag_members(srv, ov, base, kind, registry, key, mut visiting, mut memo, mut heights, mut remaining, mut copied_remaining) {
+                    .Ok(_) => {}, .Err(e) => return .Err(e),
                 }
+                let .Some(nested) = memo.get_view(key) else { return .Err("Unknown tag #$key in #$id") }
                 let h = 1u64 + (heights.get_cloned_str(key) ?? 0u64)
                 if h > height { height = h }
-                if nested.len() > remaining { return .Err("Tag expansion limit at #$id") }
-                remaining -= nested.len()
+                if nested.len() > copied_remaining { return .Err("Tag member copy limit at #$id") }
+                copied_remaining -= nested.len()
                 for n in nested.view_of() { if seen.insert(n) { ids.push(n) } }
             } else {
+                if remaining == 0 { return .Err("Tag expansion limit at #$id") }
+                remaining -= 1
                 let value: Option<u32> = .None
                 if kind == .Item && srv.item_registry is .Some(items) {
                     value = items.id_by_name(key)
@@ -656,15 +661,17 @@ priv fn ops_tag_members(
                     value = regs.id(registry, key)
                 }
                 if value is .Some(n) {
-                    if seen.insert(n) { ids.push(n) }
+                    if seen.insert(n) {
+                        ids.push(n)
+                    }
                 } else if entry.required { return .Err("Unknown $registry $key in #$id") }
             }
         }
     }
     let _ = visiting.remove(id)
-    memo.insert(id.clone(), ids.clone())
+    memo.insert(id.clone(), move ids)
     heights.insert(id.clone(), height)
-    .Ok(move ids)
+    .Ok(())
 }
 
 priv fn ops_build_tags(srv: ServerState, ov: xb_datapack.DatapackOverlay) -> Result<xb_data.TagRegistry, str> {
@@ -678,8 +685,10 @@ priv fn ops_build_tags(srv: ServerState, ov: xb_datapack.DatapackOverlay) -> Res
     let tags = xb_menu.me_clone_tag_registry(base)
     let kinds: [xb_datapack.TagKind; 3] = [.Item, .Block, .EntityType]
     let names: [str; 3] = ["minecraft:item", "minecraft:block", "minecraft:entity_type"]
-    let remaining = 65536u64
     for i in 0..3u64 {
+        // Charge each declared edge once, independent of inherited membership.
+        let remaining = 262144u64
+        let copied_remaining = 4000000u64
         let memo: Map<str, Vec<u32>> = Map.new()
         let heights: Map<str, u64> = Map.new()
         let registry = names[i]
@@ -688,9 +697,10 @@ priv fn ops_build_tags(srv: ServerState, ov: xb_datapack.DatapackOverlay) -> Res
         let entries = tags.by_registry.remove(registry) ?? Map.new()
         for id in keys.view_of() {
             let visiting: Set<str> = Set.new()
-            let members = match ops_tag_members(srv, ov, base, kinds[i], registry, id, mut visiting, mut memo, mut heights, mut remaining) {
-                .Ok(v) => v, .Err(e) => return .Err(e),
+            match ops_tag_members(srv, ov, base, kinds[i], registry, id, mut visiting, mut memo, mut heights, mut remaining, mut copied_remaining) {
+                .Ok(_) => {}, .Err(e) => return .Err(e),
             }
+            let .Some(members) = memo.get_view(id) else { return .Err("Unknown tag #$id") }
             if entries.remove(id) is .Some(old) {
                 tags.total_members -= old.ids.len()
             } else { tags.total_tags += 1u64 }
@@ -922,7 +932,11 @@ priv fn ops_apply_resources(mut srv: ServerState, ov: xb_datapack.DatapackOverla
         srv.stage6.blocks.set_tag_flags(flags)
         srv.stage6.blocks.set_support_flags(support)
         srv.tags = .Some(move tags)
-    } else { srv.tags = .None }
+    } else {
+        srv.stage6.blocks.set_tag_flags([])
+        srv.stage6.blocks.set_support_flags([])
+        srv.tags = .None
+    }
     srv.update_tags_cache = build_update_tags_packet_cache(srv.tags)
     .None
 }

@@ -98,8 +98,15 @@ fn menu_next_map_id(srv: ServerState) -> u32 {
     if max_id < 0 {
         0u32
     } else if max_id >= 2147483647i64 {
-        // Extremely unlikely wraparound; find a free id defensively.
-        let k = max_id.to_u32() + 1u32
+        let used: Map<u32, bool> = Map.new()
+        for i in 0..keys.len() {
+            used.insert(keys[i], true)
+            if srv.stage10.maps.get_view(keys[i]) is .Some(m) {
+                used.insert(m.map_id, true)
+            }
+        }
+        let k = 0u32
+        while k < 2147483647u32 && used.contains(k) { k += 1u32 }
         k
     } else {
         (max_id + 1i64).to_u32()
@@ -109,60 +116,19 @@ fn menu_next_map_id(srv: ServerState) -> u32 {
 fn menu_map_copy_state(srv: ServerState, old_id: u32, new_id: u32, mode: i32) -> Option<xb_survival.MapState> {
     let st_opt = srv.stage10.maps.get_view(old_id)
     let .Some(old) = st_opt else { return .None }
-    let scale = if mode == MAP_POST_SCALE {
-        if old.scale >= xb_survival.MAP_MAX_SCALE {
-            old.scale
-        } else {
-            old.scale + 1u8
-        }
-    } else {
-        old.scale
+    if old.locked { return .None }
+    if mode == MAP_POST_SCALE {
+        if old.scale >= xb_survival.MAP_MAX_SCALE { return .None }
+        let scale = old.scale + 1u8
+        let x = xb_survival.map_grid_center(old.center_x, scale)
+        let z = xb_survival.map_grid_center(old.center_z, scale)
+        return .Some(xb_survival.MapState.new(new_id, x, z, scale, old.dimension))
     }
-    let n = xb_survival.MapState.new(new_id, old.center_x, old.center_z, scale, old.dimension)
-    if mode == MAP_POST_LOCK {
-        for i in 0..old.colors.len() {
-            n.colors[i] = old.colors[i]
-        }
-        for i in 0..old.decorations.len() {
-            if old.decorations.get_view(i) is .Some(d) {
-                let deco = xb_survival.MapDecoration {
-                    icon_type: d.icon_type,
-                    x: d.x,
-                    z: d.z,
-                    rotation: d.rotation,
-                    label_id: d.label_id,
-                }
-                n.decorations.push(deco)
-            }
-        }
-        n.locked = true
-        return .Some(move n)
-    }
-    // Zoom out: old pixels occupy the central 64x64 new pixels.
-    for oz in 0..128u64 {
-        for ox in 0..128u64 {
-            let nx: i64 = 64i64 + (ox.to_i64() - 64i64) / 2i64
-            let nz: i64 = 64i64 + (oz.to_i64() - 64i64) / 2i64
-            if nx >= 0i64 && nx < 128i64 && nz >= 0i64 && nz < 128i64 {
-                let old_idx = oz * 128u64 + ox
-                let new_idx = nz.to_u64() * 128u64 + nx.to_u64()
-                n.colors[new_idx] = old.colors[old_idx]
-            }
-        }
-    }
-    for i in 0..old.decorations.len() {
-        if old.decorations.get_view(i) is .Some(d) {
-            let deco = xb_survival.MapDecoration {
-                icon_type: d.icon_type,
-                x: d.x / 2i8,
-                z: d.z / 2i8,
-                rotation: d.rotation,
-                label_id: d.label_id,
-            }
-            n.decorations.push(deco)
-        }
-    }
-    n.locked = false
+    if mode != MAP_POST_LOCK { return .None }
+    let n = xb_survival.MapState.new(new_id, old.center_x, old.center_z, old.scale, old.dimension)
+    for i in 0..old.colors.len() { n.colors[i] = old.colors[i] }
+    for i in 0..old.decorations.len() { n.decorations.push(old.decorations[i]) }
+    n.locked = true
     .Some(move n)
 }
 
@@ -253,12 +219,13 @@ pub fn menu_cartography_click(
     }
     let drops: Vec<xb_menu.GroundDrop> = []
     if cc.slot_num == 2i16 {
+        menu_cartography_recompute(srv, mut sess)
         let preview = xb_menu.clone_stack(sess.result)
         if !xb_menu.is_empty(preview) {
             match mode {
                 .Pickup => {
                     let can_fit = xb_menu.is_empty(s.inventory.cursor)
-                        || (xb_menu.can_stack_with(s.inventory.cursor, preview)
+                        || (menu_map_post_of(preview).is_none() && xb_menu.can_stack_with(s.inventory.cursor, preview)
                             && s.inventory.cursor.count.to_u32() + preview.count.to_u32()
                                 <= xb_menu.max_stack_size(s.inventory.cursor).to_u32())
                     if can_fit {
@@ -272,7 +239,17 @@ pub fn menu_cartography_click(
                     }
                 },
                 .QuickMove => {
-                    if xb_menu.take_cartography_result(mut sess) is .Some(taken) {
+                    let room = 0u32
+                    for i in 9u64..45u64 {
+                        let dst = s.inventory.slots[i]
+                        if xb_menu.is_empty(dst) { room = preview.count.to_u32(); break }
+                        if menu_map_post_of(preview).is_none() && xb_menu.can_stack_with(dst, preview)
+                            && dst.count < xb_menu.max_stack_size(dst) {
+                            room += (xb_menu.max_stack_size(dst) - dst.count).to_u32()
+                            if room >= preview.count.to_u32() { break }
+                        }
+                    }
+                    if room >= preview.count.to_u32() && xb_menu.take_cartography_result(mut sess) is .Some(taken) {
                         let out = menu_cartography_post_process(mut srv, move taken)
                         let rem = xb_menu.insert_stack_backwards(mut s.inventory, move out)
                         if !xb_menu.is_empty(rem) {
@@ -323,4 +300,36 @@ pub fn menu_cartography_click(
     }
     menu_cartography_finish(mut srv, mut s, move sess, move click_drops)
     true
+}
+
+/// ClientboundMapItemDataPacket, protocol 779. A zero-width patch changes
+/// only decorations, preserving the client's existing color buffer.
+priv fn menu_map_toggle_banner(mut srv: ServerState, conn: xb_net.ConnId, id: u32, pos: xb_math.BlockPos) -> bool needs { xb_net.NetTransport } {
+    let name = s6_block_name_for_state(srv, srv.world.get_block(pos))
+    if !name.ends_with("_banner") { return false }
+    let suffix = if name.ends_with("_wall_banner") { 12u64 } else { 7u64 }
+    let dye = dye_id_from_name(name[0..name.len() - suffix])
+    if dye < 0 { return false }
+    let .Some(m) = srv.stage10.maps.remove(id) else { return false }
+    let changed = m.toggle_banner(stage10_player_dim(srv.stage10, conn.raw), pos, dye.to_u8(), srv.tick)
+    if changed {
+        srv.writer.clear()
+        srv.writer.write_varint(id.cast_signed())
+        srv.writer.write_u8(m.scale)
+        srv.writer.write_bool(m.locked)
+        srv.writer.write_bool(true)
+        srv.writer.write_varint(m.decorations.len().to_i32())
+        for i in 0..m.decorations.len() {
+            let d = m.decorations[i]
+            srv.writer.write_varint(d.icon_type.to_i32())
+            srv.writer.write_i8(d.x)
+            srv.writer.write_i8(d.z)
+            srv.writer.write_u8(d.rotation)
+            srv.writer.write_bool(false)
+        }
+        srv.writer.write_u8(0)
+        let _ = send_packet_from_writer(mut srv, conn, 53)
+    }
+    srv.stage10.maps.insert(id, move m)
+    changed
 }

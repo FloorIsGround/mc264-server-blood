@@ -242,7 +242,7 @@ priv fn decor_painting_from_name(name: str) -> i32 {
 }
 
 priv fn decor_get_nbt(srv: ServerState, eid: i32) -> xb_nbt.NbtCompound {
-    match srv.stage7.extra_summon_nbt.get_cloned(eid.cast_unsigned()) {
+    match srv.stage7.extra_summon_nbt.get_view(eid.cast_unsigned()) {
         .Some(c) => xb_nbt.clone_compound(c),
         .None => xb_nbt.NbtCompound.new(),
     }
@@ -422,6 +422,10 @@ pub fn decor_try_use_on(
     slot_idx: u64,
     item_name: str,
 ) -> bool needs { xb_net.NetTransport } {
+    if item_name == "minecraft:filled_map" && slot_idx < s.inventory.slots.len() {
+        let .Some(id) = menu_map_id_of(s.inventory.slots[slot_idx]) else { return false }
+        return menu_map_toggle_banner(mut srv, s.conn_id, id, uio.block_hit.pos)
+    }
     if item_name == "minecraft:armor_stand" {
         let face_i = uio.block_hit.direction
         let face = if face_i < 0i32 || face_i > 5i32 { 3u8 } else { face_i.to_u8() }
@@ -642,11 +646,11 @@ pub fn decor_build_metadata(srv: ServerState, e: S8ExtraEntity) -> xb_proto.SetE
         if decor_nbt_item(srv, nbt, "Item") is .Some(item) {
             let wire = to_wire_item_stack(srv, item)
             b.push_item_stack(9u8, wire)
+        } else {
+            b.push_item_stack(9u8, xb_proto.WireItemStack.empty())
         }
-        let rot = (nbt.get_byte("ItemRotation") ?? 0i8).to_i32()
-        if rot != 0 {
-            b.push_varint(10u8, rot)
-        }
+        let rot = decor_frame_rotation(nbt)
+        b.push_varint(10u8, rot)
     } else if e.kind == S8_EXTRA_PAINTING {
         let face = if nbt.get_byte("facing") is .Some(fb) {
             match fb.to_u8() % 4u8 {
@@ -737,12 +741,11 @@ priv fn decor_send_equipment(mut srv: ServerState, eid: i32) needs { xb_net.NetT
         let names = ["mainhand", "offhand", "feet", "legs", "chest", "head", "body"]
         for i in 0..7u64 {
             let sname = names[i]
-            if eq.get_compound(sname) is .Some(ic) {
-                let c = xb_nbt.clone_compound(ic)
-                if s8_stack_from_template(srv, c) is .Some(st) {
-                    entries.push(xb_proto.EquipmentEntry { slot: i.to_u8(), stack: to_wire_item_stack(srv, st) })
-                }
+            let wire = match decor_nbt_item(srv, eq, sname) {
+                .Some(st) => to_wire_item_stack(srv, st),
+                .None => xb_proto.WireItemStack.empty(),
             }
+            entries.push(xb_proto.EquipmentEntry { slot: i.to_u8(), stack: move wire })
         }
     }
     if entries.is_empty() {
@@ -759,6 +762,25 @@ priv fn decor_send_equipment(mut srv: ServerState, eid: i32) needs { xb_net.NetT
     if encoded {
         tr_broadcast_to_trackers(mut srv, eid, xb_proto.PLAY_CB_SET_EQUIPMENT)
     }
+}
+
+priv fn decor_stand_can_swap(nbt: xb_nbt.NbtCompound, part: str, occupied: bool, count: u8) -> bool {
+    if nbt.get_bool("Marker") ?? false { return false }
+    if occupied && count > 1u8 { return false }
+    if (part == "mainhand" || part == "offhand") && !(nbt.get_bool("ShowArms") ?? false) {
+        return false
+    }
+    let bit: i32 = match part {
+        "mainhand" => 0, "feet" => 1, "legs" => 2, "chest" => 3, "head" => 4, "offhand" => 5,
+        _ => return false,
+    }
+    let disabled = nbt.get_int("DisabledSlots") ?? 0i32
+    let offset = if occupied { 8i32 } else { 16i32 }
+    (disabled & ((1i32 << bit) | (1i32 << (bit + offset)))) == 0
+}
+
+priv fn decor_frame_rotation(nbt: xb_nbt.NbtCompound) -> i32 {
+    (nbt.get_byte("ItemRotation") ?? 0i8).to_i32() & 7i32
 }
 
 pub fn decor_interact_entity(
@@ -793,6 +815,10 @@ pub fn decor_interact_entity(
             decor_equip_slot_for(held_name)
         }
         let had = eq.get_compound(part).is_some()
+        if !decor_stand_can_swap(nbt, part, had, held.count) {
+            srv.sessions.insert(conn_raw, move s)
+            return true
+        }
         if xb_menu.is_empty(held) {
             if had {
                 let old_opt = decor_nbt_item(srv, eq, part)
@@ -815,11 +841,9 @@ pub fn decor_interact_entity(
             nbt.put_compound("equipment", move eq)
             decor_put_nbt(mut srv, target_eid, nbt)
             if old_opt is .Some(old) {
-                if s.vitals.gamemode != .Creative {
-                    s.inventory.slots[slot] = old
-                    let _ = xb_menu.bump_state(mut s.inventory)
-                }
-            } else {
+                s.inventory.slots[slot] = old
+                let _ = xb_menu.bump_state(mut s.inventory)
+            } else if s.vitals.gamemode != .Creative {
                 let _ = xb_menu.consume_from_slot(mut s.inventory, slot, 1u8)
             }
             sync_inventory_slot(mut srv, s, slot)
@@ -860,13 +884,13 @@ pub fn decor_interact_entity(
                     broadcast_sound(mut srv, snd, xb_proto.SOUND_SRC_NEUTRAL, e.x, e.y, e.z, 1.0f32, 1.0f32, .None)
                 }
                 decor_send_metadata(mut srv, target_eid)
-                if slot < s.inventory.slots.len() {
+                if s.vitals.gamemode != .Creative && slot < s.inventory.slots.len() {
                     let _ = xb_menu.consume_from_slot(mut s.inventory, slot, 1u8)
                     sync_inventory_slot(mut srv, s, slot)
                 }
             }
         } else {
-            let rot = (nbt.get_byte("ItemRotation") ?? 0i8).to_i32()
+            let rot = decor_frame_rotation(nbt)
             let next = (rot + 1i32) % 8i32
             nbt.put_byte("ItemRotation", next.to_i8())
             decor_put_nbt(mut srv, target_eid, nbt)
@@ -917,6 +941,7 @@ pub fn decor_attack_entity(
     let e = srv.stage8.extras[idx]
     let kind = e.kind
     if kind == S8_EXTRA_ARMOR_STAND {
+        if decor_get_nbt(srv, target_eid).get_bool("Marker") ?? false { return true }
         let creative = match srv.sessions.get_view(attacker_conn_raw) {
             .Some(atk) => atk.vitals.gamemode == .Creative,
             .None => false,
@@ -949,15 +974,23 @@ pub fn decor_attack_entity(
     }
     if kind == S8_EXTRA_ITEM_FRAME || kind == S8_EXTRA_GLOW_ITEM_FRAME {
         let nbt = decor_get_nbt(srv, target_eid)
+        let creative = match srv.sessions.get_view(attacker_conn_raw) {
+            .Some(atk) => atk.vitals.gamemode == .Creative,
+            .None => false,
+        }
+        if nbt.get_bool("Fixed") ?? false {
+            if creative { decor_remove_extra(mut srv, target_eid) }
+            return true
+        }
         if decor_nbt_item(srv, nbt, "Item") is .Some(st) {
-            decor_drop_stack(mut srv, e.x, e.y, e.z, st)
+            if !creative { decor_drop_stack(mut srv, e.x, e.y, e.z, st) }
             let _ = nbt.remove("Item")
             decor_put_nbt(mut srv, target_eid, nbt)
             decor_send_metadata(mut srv, target_eid)
             return true
         }
         let item = if kind == S8_EXTRA_GLOW_ITEM_FRAME { "minecraft:glow_item_frame" } else { "minecraft:item_frame" }
-        decor_drop_stack(mut srv, e.x, e.y, e.z, decor_stack_from_name(mut srv, item))
+        if !creative { decor_drop_stack(mut srv, e.x, e.y, e.z, decor_stack_from_name(mut srv, item)) }
         decor_remove_extra(mut srv, target_eid)
         return true
     }
@@ -1029,7 +1062,7 @@ pub fn decor_append_nbt_fields(srv: ServerState, eid: i32, kind: u8, mut comp: x
         if decor_nbt_item(srv, nbt, "Item") is .Some(st) {
             comp.put_compound("Item", stack_to_template_nbt_pub(srv, st))
         }
-        comp.put_byte("ItemRotation", nbt.get_byte("ItemRotation") ?? 0i8)
+        comp.put_byte("ItemRotation", decor_frame_rotation(nbt).to_i8())
         comp.put_float("ItemDropChance", nbt.get_float("ItemDropChance") ?? 1.0f32)
         comp.put_byte("Facing", nbt.get_byte("Facing") ?? 3i8)
         comp.put_int_array("block_pos", move body_block_pos)
@@ -1095,7 +1128,7 @@ pub fn decor_frame_cell_signal(srv: ServerState, eid: i32) -> Option<(i32, i32, 
     if bp.len() < 3u64 { return .None }
     let (cx, cy, cz) = (bp[0], bp[1], bp[2])
     let sig = if decor_nbt_item(srv, nbt, "Item").is_some() {
-        let rot = (nbt.get_byte("ItemRotation") ?? 0i8).to_i32()
+        let rot = decor_frame_rotation(nbt)
         rot + 1i32
     } else { 0i32 }
     .Some((cx, cy, cz, sig))
@@ -1113,7 +1146,7 @@ pub fn decor_item_frame_signal(srv: ServerState, cell_x: i32, cell_y: i32, cell_
         if nbt.get_int_array("block_pos") is .Some(bp) {
             if bp.len() >= 3u64 && bp[0] == cell_x && bp[1] == cell_y && bp[2] == cell_z {
                 if decor_nbt_item(srv, nbt, "Item") is .Some(_) {
-                    let rot = (nbt.get_byte("ItemRotation") ?? 0i8).to_i32()
+                    let rot = decor_frame_rotation(nbt)
                     let sig = rot + 1i32
                     if sig > best {
                         best = sig

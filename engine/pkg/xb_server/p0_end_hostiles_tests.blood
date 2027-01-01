@@ -78,7 +78,10 @@ test "P0 end_hostiles linked crystal damage and dragon death are each applied on
         assert !late.applied && srv.stage8.mob_last_player_hurt.lookup(id) == .Some((7u64,srv.tick))
         let _ = srv.entity_to_conn.remove(999)
         let _ = srv.stage8.mob_last_player_hurt.remove(id)
-        for _ in 0..199 { end_tick_dragon(mut srv) }
+        for _ in 0..100 { end_tick_dragon(mut srv) }
+        srv.stage10.end_dragon_phase = .None
+        srv.stage10.end_dragon_phase_ticks = 0
+        for _ in 0..99 { end_tick_dragon(mut srv) }
         assert srv.stage8.mobs.contains(id) && !srv.stage10.end_dragon_killed
         end_tick_dragon(mut srv)
         assert !srv.stage8.mobs.contains(id) && srv.stage10.end_dragon_killed
@@ -221,6 +224,148 @@ test "P0 end_hostiles thrown water hurts while other projectiles miss" {
         assert !arrow.applied
         let water = hurt_mob(mut srv,id,MobHit { amount:1.0f32,kind:.Thrown,direct:999,from_x:0.0,from_z:0.0 })
         assert water.applied
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 end_hostiles dragon progress needs an End viewer and changed health" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay) } {
+        let conn = xb_net.client_connect(hub,"127.0.0.1:45000")
+        let _ = srv.play_conns.insert(conn.raw)
+        s10_spawn_end_dragon(mut srv)
+        let id = srv.stage10.end_dragon_eid.cast_unsigned()
+        srv.stage10.end_origin_y = 61
+        end_change_phase(mut srv,id,3)
+        let _ = drain_s2c(hub,conn)
+        srv.tick = 10
+        end_tick_dragon(mut srv)
+        assert srv.stage10.end_last_bossbar_ratio == -1.0f32
+        assert drain_s2c(hub,conn).is_empty()
+        srv.stage10.player_dims.insert(conn.raw,.TheEnd)
+        srv.tick = 20
+        end_tick_dragon(mut srv)
+        assert drain_s2c(hub,conn).len() == 1
+        let second = xb_net.client_connect(hub,"127.0.0.1:45001")
+        let _ = srv.play_conns.insert(second.raw)
+        srv.stage10.player_dims.insert(second.raw,.TheEnd)
+        srv.tick = 30
+        end_tick_dragon(mut srv)
+        assert drain_s2c(hub,conn).is_empty()
+        assert drain_s2c(hub,second).len() == 1
+        assert srv.stage10.end_last_bossbar_ratio == 1.0f32
+        assert srv.stage10.end_dragon_phase_ticks == 3
+        assert end_save_progress(srv,"/fight").is_ok()
+        let fresh = ServerState.minimal(ServerConfig.default())
+        end_restore_progress(mut fresh,"/fight")
+        assert fresh.stage10.end_dragon_phase_ticks == 3 && fresh.stage10.end_dragon_phase == .Some(3u8)
+        let .Some(row) = srv.stage8.mobs.row_of(id) else { assert false; return }
+        { let v = srv.stage8.mobs.hot.view_of_mut(); v.hp[row] = 100.0f32 }
+        srv.tick = 40
+        end_tick_dragon(mut srv)
+        assert drain_s2c(hub,conn).len() == 1 && srv.stage10.end_last_bossbar_ratio == 0.5f32
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 end_hostiles raid centroid counts each nearby claim once" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let origin = xb_math.BlockPos.new(0,64,0)
+    assert raid_center(srv,origin) == origin
+    for id in 1u32..4u32 {
+        let v = xb_mobs.VillagerData.new(.Farmer)
+        v.bed_pos = .Some(xb_math.BlockPos.new(-5,65,2))
+        v.job_site = .Some(xb_math.BlockPos.new(if id == 1 { 2 } else { 90 },64,4))
+        srv.stage8.mobs.villagers.insert(id,move v)
+    }
+    assert raid_center(srv,origin) == xb_math.BlockPos.new(-2,64,3)
+}
+
+test "P0 end_hostiles idle podium detects the complete rim on its next pulse" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay) } {
+        let conn = xb_net.client_connect(hub,"127.0.0.1:45000")
+        let _ = srv.play_conns.insert(conn.raw)
+        srv.stage10.player_dims.insert(conn.raw,.TheEnd)
+        srv.stage10.end_dragon_killed = true
+        srv.stage10.end_origin_y = 61
+        for (x,z) in [(3.5f64,0.5f64),(-2.5,0.5),(0.5,3.5),(0.5,-2.5)] {
+            let _ = s8_spawn_end_crystal(mut srv,2,x,62.0,z)
+        }
+        srv.tick = 19
+        s10_tick_end_fight(mut srv)
+        assert !srv.stage10.end_respawning
+        srv.tick = 20
+        s10_tick_end_fight(mut srv)
+        assert srv.stage10.end_respawning
+        srv.tick = 21
+        s10_tick_end_fight(mut srv)
+        assert srv.stage10.end_respawn_timer == 1
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 end_hostiles cube splits and summons bypass the natural population limit" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(lay) } {
+        s8_sync_next_id_in(mut srv)
+        let parent = srv.stage8.mobs.spawn_mob(.Slime,0.5,64.0,0.5)
+        for _ in 1u64..MAX_S8_MOBS { let _ = srv.stage8.mobs.spawn_mob(.Pig,0.5,64.0,0.5) }
+        s8_sync_next_id_out(mut srv)
+        assert srv.stage8.mobs.len() == MAX_S8_MOBS
+        split_dead_cube(mut srv,parent,.Slime,4,0.5,64.0,0.5)
+        assert srv.stage8.mobs.len() >= MAX_S8_MOBS + 2
+        assert summon_mob_raw(mut srv,"slime",0.5,64.0,0.5).is_ok()
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 end_hostiles hot restart resumes dragon breath with its live cloud" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(lay) } {
+        s10_spawn_end_dragon(mut srv)
+        let id = srv.stage10.end_dragon_eid.cast_unsigned()
+        srv.stage10.end_origin_y = 61
+        end_change_phase(mut srv,id,5)
+        for _ in 0..10 { end_tick_dragon(mut srv) }
+        let .Some(cloud) = smp_extra_get_i32(srv,id,"DragonCloud") else { assert false; return }
+        srv.stage10.end_dragon_phase = .None
+        srv.stage10.end_dragon_phase_ticks = 0
+        end_tick_dragon(mut srv)
+        assert srv.stage10.end_dragon_phase == .Some(5u8)
+        assert srv.stage10.end_dragon_phase_ticks == 11
+        assert smp_extra_get_i32(srv,id,"DragonCloud") == .Some(cloud)
+        assert s8_extra_pos(srv,cloud).is_some()
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 end_hostiles kill command breaks healing crystal link immediately" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        s10_spawn_end_dragon(mut srv)
+        let id = srv.stage10.end_dragon_eid.cast_unsigned()
+        let crystal = s8_spawn_end_crystal(mut srv,2,3.5,62.0,0.5)
+        srv.stage10.healing_crystal = crystal
+        let _ = s7_exec_command_with_ctx(mut srv,"kill @e[type=end_crystal]",.TheEnd,-1,"Server",0.0,62.0,0.0,0.0f32,0.0f32)
+        assert s8_extra_pos(srv,crystal).is_none()
+        assert srv.stage10.healing_crystal == -1
+        assert srv.stage8.mobs.hp_of(id) == .Some(190.0f32)
     }
     std.sync.Shared.release_mutex(move lay)
     std.sync.Shared.release_mutex(move hub)

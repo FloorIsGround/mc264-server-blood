@@ -277,6 +277,8 @@ priv fn olp_bytes_contains(hay: [u8], needle: str) -> bool {
 
 priv fn olp_round_java_f32(v: f32) -> i32 {
     if v.is_nan() { return 0i32 }
+    if v >= 2147483647.0f32 { return 2147483647 }
+    if v <= -2147483648.0f32 { return -2147483648 }
     xb_math.floor_f64(v.to_f64() + 0.5)
 }
 
@@ -992,10 +994,10 @@ priv fn olp_num_int(p: OlpNum, mut rng: xb_rng.RandomSource) -> i32 {
             let lo = round_i32(min)
             let hi = round_i32(max)
             if hi <= lo { return lo }
-            lo + rng.next_int_bounded(hi - lo + 1i32)
+            lo + rng.next_int_bounded(loot_saturate(hi.to_i64() - lo.to_i64() + 1i64))
         },
         .Binomial { n, p: prob } => {
-            let capped = if n > MAX_BINOMIAL_N { MAX_BINOMIAL_N } else if n < 0i32 { 0i32 } else { n }
+            let capped = loot_steps(n.to_i64(), MAX_BINOMIAL_N)
             let acc = 0i32
             for _ in 0..capped { if rng.next_float() < prob { acc += 1 } }
             acc
@@ -1008,7 +1010,7 @@ priv fn olp_num_float(p: OlpNum, mut rng: xb_rng.RandomSource) -> f32 {
         .Const(v) => v,
         .Uniform { min, max } => if max <= min { min } else { rng.next_float() * (max - min) + min },
         .Binomial { n, p: prob } => {
-            let capped = if n > MAX_BINOMIAL_N { MAX_BINOMIAL_N } else if n < 0i32 { 0i32 } else { n }
+            let capped = loot_steps(n.to_i64(), MAX_BINOMIAL_N)
             let acc = 0i32
             for _ in 0..capped { if rng.next_float() < prob { acc += 1 } }
             acc.to_f32()
@@ -1498,7 +1500,7 @@ priv fn olp_apply_func(
     match f {
         .SetCount { np, add } => {
             let delta = olp_num_int(np, mut rng)
-            d.count = if add { d.count + delta } else { delta }
+            d.count = if add { loot_saturate(d.count.to_i64() + delta.to_i64()) } else { delta }
         },
         .SetPotion { id } => { d.potion = id.clone() },
         .SetDamage { np, add } => {
@@ -1515,17 +1517,19 @@ priv fn olp_apply_func(
             let level = olp_tool_ench_level(ctx, enchantment)
             if formula == "minecraft:ore_drops" {
                 if level > 0i32 {
-                    let b = rng.next_int_bounded(level + 2i32) - 1i32
+                    let b = rng.next_int_bounded(loot_saturate(level.to_i64() + 2i64)) - 1i32
                     let bonus = if b < 0i32 { 0i32 } else { b }
-                    d.count = d.count * (bonus + 1i32)
+                    d.count = loot_saturate(d.count.to_i64() * (bonus.to_i64() + 1i64))
                 }
             } else if formula == "minecraft:uniform_bonus_count" {
-                d.count = d.count + rng.next_int_bounded(bonus_mult * level + 1i32)
+                if bonus_mult >= 0 && level >= 0 {
+                    let bound = loot_saturate(bonus_mult.to_i64() * level.to_i64() + 1i64)
+                    d.count = loot_saturate(d.count.to_i64() + rng.next_int_bounded(bound).to_i64())
+                }
             } else if formula == "minecraft:binomial_with_bonus_count" {
-                let n = level + extra_rounds
-                let capped = if n > MAX_BINOMIAL_N { MAX_BINOMIAL_N } else { n }
+                let capped = loot_steps(level.to_i64() + extra_rounds.to_i64(), MAX_BINOMIAL_N)
                 if capped > 0i32 {
-                    for _ in 0..capped { if rng.next_float() < prob { d.count += 1i32 } }
+                    for _ in 0..capped { if rng.next_float() < prob { d.count = loot_saturate(d.count.to_i64() + 1i64) } }
                 }
             }
         },
@@ -1654,7 +1658,7 @@ priv fn olp_apply_func(
         .EnchantedCountIncrease { np, limit } => {
             if ctx.attacker_is_living && ctx.looting > 0i32 {
                 let add = ctx.looting.to_f32() * olp_num_float(np, mut rng)
-                d.count += olp_round_java_f32(add)
+                d.count = loot_saturate(d.count.to_i64() + olp_round_java_f32(add).to_i64())
                 if limit > 0i32 && d.count > limit { d.count = limit }
             }
         },
@@ -1670,7 +1674,7 @@ priv fn olp_apply_func(
             if ctx.explosion_radius > 0.0f32 && d.count > 0i32 {
                 let prob = 1.0f32 / ctx.explosion_radius
                 let kept = 0i32
-                for _ in 0..d.count { if rng.next_float() <= prob { kept += 1i32 } }
+                for _ in 0..std.num.min(d.count, MAX_FUNCTION_COUNT) { if rng.next_float() <= prob { kept += 1i32 } }
                 d.count = kept
             }
         },
@@ -1770,24 +1774,31 @@ priv fn olp_eval_pools(
     reg: OlpLootReg, data: OlpData, meta: OlpLootMeta,
     pools: Vec<OlpPool>, table_funcs: Vec<OlpFunc>,
     ctx: OlpLCtx, mut rng: xb_rng.RandomSource,
-    mut out: Vec<OlpDrop>, depth: u32, keep_empty: bool,
+    mut out: Vec<OlpDrop>, depth: u32, mut visited: Map<str, bool>, keep_empty: bool,
 ) {
-    if depth > 8u32 { return }
+    if depth >= MAX_LOOT_DEPTH { return }
     for pi in 0..pools.len() {
         let pool = pools[pi]
         if !olp_cond_all(pool.conds, ctx, mut rng) { continue }
         let base = olp_num_int(pool.rolls, mut rng)
         let bonus = floor_i32(olp_num_float(pool.bonus, mut rng) * ctx.luck)
-        let total = base + bonus
-        let n = if total < 0 { 0 } else if total > 128 { 128 } else { total }
+        let n = loot_steps(base.to_i64() + bonus.to_i64(), MAX_POOL_ROLLS)
         for _ in 0..n {
             let leaves: Vec<OlpLeaf> = []
             for ei in 0..pool.entries.len() { let _ = olp_expand(pool.entries[ei], ctx, mut rng, mut leaves) }
             let totalw = 0i32
-            for li in 0..leaves.len() { totalw += olp_leaf_weight(leaves[li], ctx.luck) }
-            if leaves.len() == 0u64 || totalw <= 0 { continue }
+            let eligible = 0u64
             let chosen = 0u64
-            if leaves.len() > 1u64 {
+            for li in 0..leaves.len() {
+                let weight = olp_leaf_weight(leaves[li], ctx.luck)
+                if weight > 0 {
+                    totalw = totalw.wrapping_add(weight)
+                    eligible += 1u64
+                    chosen = li
+                }
+            }
+            if totalw <= 0 { continue }
+            if eligible > 1u64 {
                 let rem = rng.next_int_bounded(totalw)
                 for li in 0..leaves.len() {
                     rem -= olp_leaf_weight(leaves[li], ctx.luck)
@@ -1806,7 +1817,7 @@ priv fn olp_eval_pools(
                 },
                 .Table { id, funcs, .. } => {
                     let sub: Vec<OlpDrop> = []
-                    olp_eval_table(reg, data, meta, id, ctx, mut rng, mut sub, depth + 1u32, keep_empty)
+                    olp_eval_table(reg, data, meta, id, ctx, mut rng, mut sub, depth + 1u32, mut visited, keep_empty)
                     for si in 0..sub.len() {
                         let d = olp_clone_drop(sub[si])
                         olp_apply_funcs(funcs, mut d, ctx, data, meta, mut rng)
@@ -1817,7 +1828,7 @@ priv fn olp_eval_pools(
                 },
                 .InlineTable { pools: ipools, funcs_inner, funcs, .. } => {
                     let sub: Vec<OlpDrop> = []
-                    olp_eval_pools(reg, data, meta, ipools, funcs_inner, ctx, mut rng, mut sub, depth + 1u32, keep_empty)
+                    olp_eval_pools(reg, data, meta, ipools, funcs_inner, ctx, mut rng, mut sub, depth + 1u32, mut visited, keep_empty)
                     for si in 0..sub.len() {
                         let d = olp_clone_drop(sub[si])
                         olp_apply_funcs(funcs, mut d, ctx, data, meta, mut rng)
@@ -1834,11 +1845,15 @@ priv fn olp_eval_pools(
 priv fn olp_eval_table(
     reg: OlpLootReg, data: OlpData, meta: OlpLootMeta,
     table_id: str, ctx: OlpLCtx, mut rng: xb_rng.RandomSource,
-    mut out: Vec<OlpDrop>, depth: u32, keep_empty: bool,
+    mut out: Vec<OlpDrop>, depth: u32, mut visited: Map<str, bool>, keep_empty: bool,
 ) {
-    if depth > 8u32 { return }
+    if depth >= MAX_LOOT_DEPTH { return }
+    let key = normalize_id(table_id)
+    if visited.contains(key) { return }
     let .Some(table) = olp_reg_get(reg, table_id) else { return }
-    olp_eval_pools(reg, data, meta, table.pools, table.funcs, ctx, mut rng, mut out, depth, keep_empty)
+    visited.insert(key.clone(), true)
+    olp_eval_pools(reg, data, meta, table.pools, table.funcs, ctx, mut rng, mut out, depth, mut visited, keep_empty)
+    let _ = visited.remove(key)
 }
 
 priv fn olp_fmt_ench_map(list: Vec<(str, i32)>) -> str {
@@ -2170,7 +2185,8 @@ priv fn olp_loot_case2(
     }
     let stacks: Vec<OlpDrop> = []
     if group == "chest" {
-        olp_eval_table(reg, data, meta, table_name, ctx, mut rng, mut stacks, 0u32, false)
+        let visited: Map<str, bool> = Map.new()
+        olp_eval_table(reg, data, meta, table_name, ctx, mut rng, mut stacks, 0u32, mut visited, false)
         let avail: Vec<i64> = []
         for i in 0..27u64 { avail.push(i.to_i64()) }
         let n = avail.len().to_i32()
@@ -2229,7 +2245,8 @@ priv fn olp_loot_case2(
         }
         return .Ok(())
     }
-    olp_eval_table(reg, data, meta, table_name, ctx, mut rng, mut stacks, 0u32, true)
+    let visited: Map<str, bool> = Map.new()
+    olp_eval_table(reg, data, meta, table_name, ctx, mut rng, mut stacks, 0u32, mut visited, true)
     if display {
         for k in 0..stacks.len() {
             out.push_str("drop ${olp_canon_drop(stacks[k])}")

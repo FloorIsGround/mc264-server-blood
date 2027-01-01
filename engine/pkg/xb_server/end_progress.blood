@@ -20,13 +20,26 @@ priv fn end_gateway_order(seed: i64) -> Vec<i32> {
 // Retain the original UUID while the loaded row still owns its NBT.
 priv fn end_attach_dragon(mut srv: ServerState, eid: u32) {
     srv.stage10.end_dragon_eid = eid.cast_signed()
-    srv.stage10.end_dragon_uuid = .Some(entity_uuid(srv, eid))
+    let uuid = entity_uuid(srv, eid)
+    // Older fight records keep the clock only in the dragon entity's NBT.
+    if srv.stage10.end_dragon_uuid != .Some(uuid) || srv.stage10.end_dragon_phase.is_none() {
+        let phase = smp_extra_get_i32(srv,eid,"DragonPhase") ?? 0
+        srv.stage10.end_dragon_phase = .Some(if phase >= 0 && phase <= 10 { phase.to_u8() } else { 0u8 })
+        srv.stage10.end_dragon_phase_ticks = smp_extra_get_i32(srv,eid,"DragonPhaseTicks") ?? 0
+    }
+    srv.stage8.mobs.dragon_phase.insert(eid,srv.stage10.end_dragon_phase ?? 0u8)
+    srv.stage10.end_dragon_uuid = .Some(uuid)
+    end_reset_viewers(mut srv)
 }
 
 priv fn end_restore_progress(mut srv: ServerState, directory: str) needs { std.sys.Fs } {
     let path = std.path.join(directory, "ender_dragon_fight.dat")
     let .Some(state) = xb_anvil.read_saved_data_file(path) else { return }
     srv.stage10.end_dragon_uuid = pb_uuid_from_ints(state.get_int_array("dragon_uuid"))
+    if state.get_int("DragonPhase") is .Some(phase) && phase >= 0 && phase <= 10 {
+        srv.stage10.end_dragon_phase = .Some(phase.to_u8())
+    }
+    srv.stage10.end_dragon_phase_ticks = state.get_int("DragonPhaseTicks") ?? 0
     srv.stage10.end_dragon_killed = state.get_bool("dragon_killed") ?? false
     srv.stage10.end_egg_spawned = state.get_bool("previously_killed") ?? srv.stage10.end_dragon_killed
     let timer = state.get_int("respawn_time") ?? 0
@@ -67,7 +80,13 @@ priv fn end_save_progress(srv: ServerState, directory: str) -> Result<(), str> n
     let _ = data.remove("respawn_crystals")
     if srv.stage10.end_dragon_killed {
         let _ = data.remove("dragon_uuid")
+        let _ = data.remove("DragonPhase")
+        let _ = data.remove("DragonPhaseTicks")
     } else {
+        if srv.stage10.end_dragon_phase is .Some(phase) {
+            data.put_int("DragonPhase",phase.to_i32())
+            data.put_int("DragonPhaseTicks",srv.stage10.end_dragon_phase_ticks)
+        }
         let eid = srv.stage10.end_dragon_eid.cast_unsigned()
         if srv.stage10.end_dragon_uuid is .Some(uuid) {
             pb_put_uuid_named(mut data, "dragon_uuid", uuid)
@@ -133,7 +152,7 @@ priv fn end_crystal_healing(mut srv: ServerState) needs { xb_net.NetTransport } 
     let .Some(row) = srv.stage8.mobs.row_of(eid) else { return }
     let pulse = srv.tick % 10u64 == 0
     let scan = srv.stage8.rng.next_int_bounded(10) == 0
-    if !pulse && !scan { return }
+    if !scan && (!pulse || srv.stage10.healing_crystal < 0) { return }
     let .Some((x,y,z)) = srv.stage8.mobs.pos_of(eid) else { return }
     let linked = false
     let best = std.f64.INFINITY
@@ -170,6 +189,8 @@ priv fn end_change_phase(mut srv: ServerState, id: u32, phase: u8) needs { xb_ne
     }
     srv.stage8.mobs.dragon_phase.insert(id,phase)
     smp_extra_set_i32(mut srv,id,"DragonPhase",phase.to_i32())
+    srv.stage10.end_dragon_phase = .Some(phase)
+    srv.stage10.end_dragon_phase_ticks = 0
     smp_extra_set_i32(mut srv,id,"DragonPhaseTicks",0)
     let b = xb_proto.EntityDataBuilder.new()
     b.push_varint(16u8,phase.to_i32())
@@ -202,6 +223,46 @@ priv fn end_breath(mut srv: ServerState, id: u32, y: f64, dx: f64, dz: f64) need
         meta.cloud_has_effects = true
         s8_extra_meta_put(mut srv,cloud,meta)
         smp_extra_set_i32(mut srv,id,"DragonCloud",cloud)
+        smp_extra_set_i32(mut srv,id,"DragonPhaseTicks",srv.stage10.end_dragon_phase_ticks)
+    }
+}
+
+priv fn end_reset_viewers(mut srv: ServerState) {
+    if !srv.stage10.end_bossbar_viewers.is_empty() { srv.stage10.end_bossbar_viewers.clear() }
+    srv.stage10.end_last_bossbar_ratio = -1.0f32
+}
+
+priv fn end_update_progress(mut srv: ServerState, id: u32) needs { xb_net.NetTransport } {
+    if !s10_has_player_in_dim(srv.stage10,.TheEnd) {
+        end_reset_viewers(mut srv)
+        return
+    }
+    let ratio = end_health_ratio(srv,id)
+    if ratio != srv.stage10.end_last_bossbar_ratio {
+        srv.stage10.end_bossbar_viewers.clear()
+        srv.stage10.end_last_bossbar_ratio = ratio
+    }
+    let pending: Vec<u64> = []
+    let present = 0u64
+    for cid in srv.stage10.player_dims.keys_view() {
+        if stage10_player_dim(srv.stage10,cid) != .TheEnd || !srv.play_conns.contains(cid) { continue }
+        if srv.stage10.end_bossbar_viewers.contains(cid) { present += 1u64 }
+        else { pending.push(cid) }
+    }
+    if present != srv.stage10.end_bossbar_viewers.len() {
+        let departed: Vec<u64> = []
+        for cid in srv.stage10.end_bossbar_viewers.items_view() {
+            if stage10_player_dim(srv.stage10,cid) != .TheEnd || !srv.play_conns.contains(cid) { departed.push(cid) }
+        }
+        for cid in departed { let _ = srv.stage10.end_bossbar_viewers.remove(cid) }
+    }
+    for conn in pending {
+        let _ = srv.stage10.end_bossbar_viewers.insert(conn)
+        srv.writer.clear()
+        srv.writer.write_uuid(bossbar_wire_uuid(conn,"end_dragon_fight"))
+        srv.writer.write_varint(2)
+        srv.writer.write_f32_be(ratio)
+        send_boss_event_to_target(mut srv,conn)
     }
 }
 
@@ -209,26 +270,19 @@ priv fn end_tick_dragon(mut srv: ServerState) needs { xb_net.NetTransport } {
     let id = srv.stage10.end_dragon_eid.cast_unsigned()
     let .Some(row) = srv.stage8.mobs.row_of(id) else { return }
     let phase = srv.stage8.mobs.dragon_phase.lookup(id) ?? 0u8
-    if phase.to_i32() != (smp_extra_get_i32(srv,id,"DragonPhase") ?? 0) {
+    if srv.stage10.end_dragon_phase.is_none() {
+        srv.stage10.end_dragon_phase = .Some(phase)
+        srv.stage10.end_dragon_phase_ticks = smp_extra_get_i32(srv,id,"DragonPhaseTicks") ?? 0
+    } else if srv.stage10.end_dragon_phase != .Some(phase) {
         end_change_phase(mut srv,id,phase)
     }
-    if srv.tick % 10 == 0 {
-        let ratio = end_health_ratio(srv,id)
-        let conns = snapshot_play_conns(srv)
-        for conn in conns {
-            if stage10_player_dim(srv.stage10,conn) != .TheEnd { continue }
-            srv.writer.clear()
-            srv.writer.write_uuid(bossbar_wire_uuid(conn,"end_dragon_fight"))
-            srv.writer.write_varint(2)
-            srv.writer.write_f32_be(ratio)
-            send_boss_event_to_target(mut srv,conn)
-        }
-    }
+    if srv.tick % 10 == 0 { end_update_progress(mut srv,id) }
     if phase < 2 { return }
-    let age = (smp_extra_get_i32(srv,id,"DragonPhaseTicks") ?? 0) + 1
-    smp_extra_set_i32(mut srv,id,"DragonPhaseTicks",age)
+    srv.stage10.end_dragon_phase_ticks += 1
+    let age = srv.stage10.end_dragon_phase_ticks
     let oy = s10_end_origin_y(mut srv).to_f64()
     if phase == 9 {
+        if age % 20 == 0 { smp_extra_set_i32(mut srv,id,"DragonPhaseTicks",age) }
         // Keep the entity present until the final death tick.
         if age >= 200 {
             if srv.stage8.mob_last_player_hurt.lookup(id) is .Some((conn,at)) && srv.tick >= at && srv.tick-at <= 300 {
@@ -322,18 +376,21 @@ priv fn end_crystal_destroyed(mut srv: ServerState, source: i32) needs { xb_net.
 
 // tryRespawn intersects each of the four unit boxes with 2x2 crystal bounds.
 priv fn end_rim_crystals(srv: ServerState, oy: i32) -> Vec<i32> {
+    if srv.stage8.extras.is_empty() { return [] }
     let ids: Vec<i32> = []
-    for (x,z) in [(3.5f64,0.5f64),(-2.5,0.5),(0.5,3.5),(0.5,-2.5)] {
-        let before = ids.len()
-        for e in srv.stage8.extras {
-            if e.alive && e.dim == 2 && e.kind == S8_EXTRA_END_CRYSTAL
-                && (e.x-x).abs() < 1.5 && (e.z-z).abs() < 1.5
-                && e.y < (oy+2).to_f64() && e.y+2.0 > (oy+1).to_f64() {
-                ids.push(e.entity_id)
-            }
-        }
-        if before == ids.len() { return [] }
+    let found = 0u8
+    for e in srv.stage8.extras {
+        if !e.alive || e.dim != 2 || e.kind != S8_EXTRA_END_CRYSTAL
+            || e.y >= (oy+2).to_f64() || e.y+2.0 <= (oy+1).to_f64() { continue }
+        let side = if (e.z-0.5).abs() < 1.5 && (e.x-3.5).abs() < 1.5 { 1u8 }
+            else if (e.z-0.5).abs() < 1.5 && (e.x+2.5).abs() < 1.5 { 2u8 }
+            else if (e.x-0.5).abs() < 1.5 && (e.z-3.5).abs() < 1.5 { 4u8 }
+            else if (e.x-0.5).abs() < 1.5 && (e.z+2.5).abs() < 1.5 { 8u8 }
+            else { continue }
+        found = found | side
+        ids.push(e.entity_id)
     }
+    if found != 15u8 { return [] }
     ids
 }
 
@@ -408,11 +465,15 @@ priv fn end_health_ratio(srv: ServerState, id: u32) -> f32 {
 
 priv fn end_fight_bar(mut srv: ServerState, visible: bool) needs { xb_net.NetTransport } {
     let id = srv.stage10.end_dragon_eid.cast_unsigned()
+    end_reset_viewers(mut srv)
+    if !s10_has_player_in_dim(srv.stage10,.TheEnd) { return }
     let ratio = end_health_ratio(srv,id)
+    if visible { srv.stage10.end_last_bossbar_ratio = ratio }
     let conns = snapshot_play_conns(srv)
     for conn in conns {
         if stage10_player_dim(srv.stage10,conn) != .TheEnd { continue }
         if visible {
+            let _ = srv.stage10.end_bossbar_viewers.insert(conn)
             send_bossbar_add_pkt(mut srv,conn,.Some(conn),"end_dragon_fight","Ender Dragon",ratio,5,0)
         } else {
             send_bossbar_remove_pkt(mut srv,conn,"end_dragon_fight")

@@ -17,6 +17,7 @@ pub struct MapDecoration {
     pub z: i8,
     pub rotation: u8,
     pub label_id: u32,
+    pub banner_pos: Option<i64> = .None,
 }
 
 /// Minimal dirty rectangular pixel patch for diff-before-send `map_item_data` updates.
@@ -164,12 +165,28 @@ pub fn MapState.consume_dirty_patch(mut m: MapState) -> Option<MapDirtyPatch> {
     .Some(MapDirtyPatch { min_x, min_z, width, height, pixels })
 }
 
+/// MapItemSavedData.createFresh uses a scale-dependent grid offset by 64 blocks.
+pub fn map_grid_center(coord: i32, scale: u8) -> i32 {
+    let span = 128i32 << std.num.min(scale, MAP_MAX_SCALE).to_i32()
+    let cell = ((coord.to_f64() + 64.0) / span.to_f64()).floor().to_i32()
+    cell.wrapping_mul(span).wrapping_add(span / 2 - 64)
+}
+
 /// Increments map zoom scale up to `4` (16 blocks/pixel). Returns `false` if locked or maxed.
 pub fn MapState.zoom_out_map(mut m: MapState) -> bool {
     if m.locked || m.scale >= MAP_MAX_SCALE {
         return false
     }
     m.scale += 1u8
+    m.center_x = map_grid_center(m.center_x, m.scale)
+    m.center_z = map_grid_center(m.center_z, m.scale)
+    m.decorations.clear()
+    for i in 0..m.colors.len() { m.colors[i] = 0u8 }
+    m.has_dirty = true
+    m.dirty_min_x = 0u8
+    m.dirty_min_z = 0u8
+    m.dirty_max_x = 127u8
+    m.dirty_max_z = 127u8
     true
 }
 
@@ -184,4 +201,43 @@ pub fn MapState.add_decoration(mut m: MapState, deco: MapDecoration) {
         return
     }
     m.decorations.push(deco)
+}
+
+priv fn map_marker_coordinate(offset: f64) -> i8 {
+    if offset <= -63.0 { return -128i8 }
+    if offset >= 63.0 { return 127i8 }
+    (offset * 2.0 + 0.5).to_i32().to_i8()
+}
+
+/// Banner identity is the block position, even when two banners share a pixel.
+pub fn MapState.toggle_banner(mut m: MapState, dim: SurvivalDim, pos: xb_math.BlockPos, dye: u8, tick: u64) -> bool {
+    if dim != m.dimension || dye > 15u8 { return false }
+    let span = m.blocks_per_pixel().to_f64()
+    let x = (pos.x.to_f64() + 0.5 - m.center_x.to_f64()) / span
+    let z = (pos.z.to_f64() + 0.5 - m.center_z.to_f64()) / span
+    if x < -63.0 || x > 63.0 || z < -63.0 || z > 63.0 { return false }
+    let key = pos.pack_long()
+    let icon = 10u8 + dye
+    let rotation = if dim == .Nether {
+        let t = ((tick / 10u64) & 0xffffffffu64).to_u32()
+        let spin = t.wrapping_mul(t).wrapping_mul(34187121u32).wrapping_add(t.wrapping_mul(121u32))
+        ((spin >> 15) & 15u32).to_u8()
+    } else { 8u8 }
+    let marker = MapDecoration {
+        icon_type: icon, x: map_marker_coordinate(x), z: map_marker_coordinate(z),
+        rotation, label_id: 0, banner_pos: .Some(key),
+    }
+    let tracked = 0u64
+    for i in 0..m.decorations.len() {
+        let d = m.decorations[i]
+        if d.banner_pos == .Some(key) {
+            if d.icon_type == icon { let _ = try m.decorations.remove(i) }
+            else { m.decorations[i] = marker }
+            return true
+        }
+        if d.icon_type == 1u8 || (d.icon_type >= 10u8 && d.icon_type <= 25u8) { tracked += 1u64 }
+    }
+    if tracked > MAP_MAX_DECORATIONS { return false }
+    m.decorations.push(marker)
+    true
 }

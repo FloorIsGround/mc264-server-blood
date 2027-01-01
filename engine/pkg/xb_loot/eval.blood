@@ -174,6 +174,32 @@ pub fn default_item_max_damage(name: str) -> u16 {
     }
 }
 
+priv fn loot_tool_fortune(ctx: LootContext) -> i32 {
+    if ctx.tool_enchantments.is_empty() && ctx.enchantment_levels.is_empty() {
+        return ctx.fortune_level.to_i32()
+    }
+    enchant_level(ctx, "minecraft:fortune")
+}
+
+priv fn LootContext.attacker_is_living(ctx: LootContext) -> bool {
+    // Legacy contexts supply a precomputed looting level without an entity type.
+    if ctx.attacker_type.is_empty() { return ctx.looting_level > 0u8 }
+    olp_is_living_entity(ctx.attacker_type)
+}
+
+priv fn loot_attacker_looting(ctx: LootContext) -> i32 {
+    if !ctx.attacker_is_living() { return 0 }
+    for i in 0..ctx.attacker_enchantments.len() {
+        let (name, level) = ctx.attacker_enchantments[i]
+        if name == "minecraft:looting" || name == "looting" { return level }
+    }
+    for i in 0..ctx.enchantment_levels.len() {
+        let (name, level) = ctx.enchantment_levels[i]
+        if name == "minecraft:looting" || name == "looting" { return level }
+    }
+    ctx.looting_level.to_i32()
+}
+
 priv fn eval_condition_tri(
     cond: view LootCondition,
     ctx: LootContext,
@@ -197,7 +223,7 @@ priv fn eval_condition_tri(
         .KilledByPlayer => if ctx.killed_by_player { .True } else { .False },
         .RandomChance(chance) => if rng.next_float() < chance { .True } else { .False },
         .RandomChanceWithEnchantedBonus { unenchanted, per_level, base } => {
-            let lvl = ctx.looting_level.to_i32()
+            let lvl = loot_attacker_looting(ctx)
             let eff_base = if base < 0.0f32 { unenchanted + per_level } else { base }
             let chance = if lvl == 0 {
                 unenchanted
@@ -271,7 +297,7 @@ priv fn eval_condition_tri(
             if chances.is_empty() {
                 return .False
             }
-            let fl = enchant_level(ctx, "minecraft:fortune")
+            let fl = loot_tool_fortune(ctx)
             let idx = if fl < 0i32 { 0u64 } else { fl.to_u64() }
             let max_idx = chances.len() - 1
             let pick = if idx > max_idx { max_idx } else { idx }
@@ -476,47 +502,44 @@ priv fn apply_function(
     match func {
         .SetCount { count, add } => {
             let delta = count.get_int(mut rng)
-            let next = if add { drop.count + delta } else { delta }
+            let next = if add { loot_saturate(drop.count.to_i64() + delta.to_i64()) } else { delta }
             drop.count = clamp_count(next)
         },
         .ApplyBonusOreDrops => {
-            let lvl = ctx.fortune_level.to_i32()
+            let lvl = loot_tool_fortune(ctx)
             if lvl > 0 && drop.count > 0 {
-                let raw = rng.next_int_bounded(lvl + 2) - 1
+                let raw = rng.next_int_bounded(loot_saturate(lvl.to_i64() + 2i64)) - 1
                 let bonus = if raw < 0 { 0 } else { raw }
-                let mult = bonus.to_i64() + 1
-                let next = drop.count.to_i64() * mult
-                drop.count = if next > MAX_FUNCTION_COUNT.to_i64() { MAX_FUNCTION_COUNT } else { next.to_i32() }
+                drop.count = clamp_count(loot_saturate(drop.count.to_i64() * (bonus.to_i64() + 1i64)))
             }
         },
         .ApplyBonusUniform { bonus_multiplier } => {
-            let lvl = ctx.fortune_level.to_i32()
-            if lvl > 0 && bonus_multiplier > 0 && drop.count > 0 {
+            let lvl = loot_tool_fortune(ctx)
+            if lvl >= 0 && bonus_multiplier >= 0 && drop.count > 0 {
                 let bound = bonus_multiplier.to_i64() * lvl.to_i64() + 1
                 let safe_bound = if bound > 2147483647 { 2147483647 } else { bound.to_i32() }
                 let bonus = rng.next_int_bounded(safe_bound)
-                drop.count = clamp_count(drop.count + bonus)
+                drop.count = clamp_count(loot_saturate(drop.count.to_i64() + bonus.to_i64()))
             }
         },
         .ApplyBonusBinomial { extra, p } => {
-            let lvl = ctx.fortune_level.to_i32()
-            let total = lvl + extra
+            let lvl = loot_tool_fortune(ctx)
+            let total = loot_steps(lvl.to_i64() + extra.to_i64(), MAX_BINOMIAL_N)
             if total > 0 && drop.count > 0 {
-                let steps = if total > MAX_BINOMIAL_N { MAX_BINOMIAL_N } else { total }
                 let add: i32 = 0
-                for _ in 0..steps {
+                for _ in 0..total {
                     if rng.next_float() < p {
                         add += 1
                     }
                 }
-                drop.count = clamp_count(drop.count + add)
+                drop.count = clamp_count(loot_saturate(drop.count.to_i64() + add.to_i64()))
             }
         },
         .EnchantedCountIncrease { count, limit } => {
-            let lvl = ctx.looting_level.to_i32()
+            let lvl = loot_attacker_looting(ctx)
             if lvl > 0 && drop.count > 0 {
                 let add_f = count.get_float(mut rng) * lvl.to_f32()
-                let next = drop.count + round_i32(add_f)
+                let next = loot_saturate(drop.count.to_i64() + olp_round_java_f32(add_f).to_i64())
                 let capped = if limit > 0 && next > limit { limit } else { next }
                 drop.count = clamp_count(capped)
             }
@@ -532,7 +555,7 @@ priv fn apply_function(
             if ctx.explosion_radius > 0.0f32 && drop.count > 0 {
                 let prob = 1.0f32 / ctx.explosion_radius
                 let kept: i32 = 0
-                let n = if drop.count > MAX_FUNCTION_COUNT { MAX_FUNCTION_COUNT } else { drop.count }
+                let n = std.num.min(drop.count, MAX_FUNCTION_COUNT)
                 for _ in 0..n {
                     if rng.next_float() <= prob {
                         kept += 1
@@ -662,12 +685,17 @@ priv fn apply_functions(
     apply_functions_inner(funcs, mut drop, reg, ctx, mut rng, false, reg_preds)
 }
 
+priv fn loot_saturate(v: i64) -> i32 {
+    xb_math.clamp_i64(v, -2147483648i64, 2147483647i64).to_i32()
+}
+
+priv fn loot_steps(v: i64, cap: i32) -> i32 {
+    xb_math.clamp_i64(v, 0i64, cap.to_i64()).to_i32()
+}
+
 priv fn clamp_count(v: i32) -> i32 {
     if v <= 0 {
         return 0
-    }
-    if v > MAX_FUNCTION_COUNT {
-        return MAX_FUNCTION_COUNT
     }
     v
 }
@@ -685,7 +713,7 @@ priv fn emit_draft(
         return
     }
     let cap = if max_stack == 0u8 { 1u8 } else { max_stack }
-    let remaining = drop.count
+    let remaining = std.num.min(drop.count, MAX_FUNCTION_COUNT)
     while remaining > 0 {
         let take = if remaining > cap.to_i32() { cap.to_i32() } else { remaining }
         let stack = xb_menu.ItemStack.new(item_id, take.to_u8(), cap)
@@ -826,23 +854,29 @@ priv fn execute_pool_roll(
     items: Option<view xb_data.ItemRegistry>,
     mut rng: xb_rng.RandomSource,
     mut out: Vec<xb_menu.ItemStack>,
-    depth: u32,
+    depth: u32, mut visited: Map<str, bool>,
     reg_preds: Option<view Map<str, str>>,
 ) {
     let expanded: Vec<ExpandedLeaf> = []
     let total_weight: i64 = 0
+    let eligible = 0u64
+    let chosen_idx = 0u64
     for i in 0..pool.entries.len() {
         let before = expanded.len()
         let _ = expand_entry(pool.entries[i], ctx, mut rng, mut expanded, reg_preds)
         for j in before..expanded.len() {
-            total_weight += leaf_weight(expanded[j], ctx.luck).to_i64()
+            let weight = leaf_weight(expanded[j], ctx.luck)
+            if weight > 0 {
+                total_weight += weight.to_i64()
+                eligible += 1u64
+                chosen_idx = j
+            }
         }
     }
     if expanded.is_empty() || total_weight <= 0 {
         return
     }
-    let chosen_idx: u64 = 0
-    if expanded.len() > 1 {
+    if eligible > 1u64 {
         let bound = if total_weight > 2147483647 { 2147483647 } else { total_weight.to_i32() }
         let pick = rng.next_int_bounded(bound)
         let rem = pick
@@ -883,7 +917,7 @@ priv fn execute_pool_roll(
             match e {
                 .LootTableRef { table_id, .. } => {
                     if depth < MAX_LOOT_DEPTH {
-                        roll_loot_table_depth(reg, table_id, ctx, items, mut rng, mut out, depth + 1u32, reg_preds)
+                        roll_active_table(reg, table_id, ctx, items, mut rng, mut out, depth + 1u32, mut visited, reg_preds)
                     }
                 },
                 _ => {},
@@ -902,10 +936,26 @@ priv fn roll_loot_table_depth(
     depth: u32,
     reg_preds: Option<view Map<str, str>>,
 ) {
-    if depth > MAX_LOOT_DEPTH {
+    let visited: Map<str, bool> = Map.new()
+    roll_active_table(reg, table_id, ctx, items, mut rng, mut out, depth, mut visited, reg_preds)
+}
+
+priv fn roll_active_table(
+    reg: LootTableRegistry,
+    table_id: str,
+    ctx: LootContext,
+    items: Option<view xb_data.ItemRegistry>,
+    mut rng: xb_rng.RandomSource,
+    mut out: Vec<xb_menu.ItemStack>,
+    depth: u32, mut visited: Map<str, bool>,
+    reg_preds: Option<view Map<str, str>>,
+) {
+    if depth >= MAX_LOOT_DEPTH {
         return
     }
     let .Some(table) = reg.get_view(table_id) else { return }
+    if visited.contains(table.id) { return }
+    visited.insert(table.id.clone(), true)
     for p in 0..table.pools.len() {
         let pool = table.pools[p]
         if !eval_all_conditions_env(pool.conditions.view_of(), ctx, mut rng, reg_preds) {
@@ -913,12 +963,12 @@ priv fn roll_loot_table_depth(
         }
         let base_rolls = pool.rolls.get_int(mut rng)
         let bonus = floor_i32(pool.bonus_rolls.get_float(mut rng) * ctx.luck)
-        let total_rolls = base_rolls + bonus
-        let safe_rolls = if total_rolls < 0 { 0 } else if total_rolls > MAX_POOL_ROLLS { MAX_POOL_ROLLS } else { total_rolls }
+        let safe_rolls = loot_steps(base_rolls.to_i64() + bonus.to_i64(), MAX_POOL_ROLLS)
         for _ in 0..safe_rolls {
-            execute_pool_roll(pool, table.functions.view_of(), reg, ctx, items, mut rng, mut out, depth, reg_preds)
+            execute_pool_roll(pool, table.functions.view_of(), reg, ctx, items, mut rng, mut out, depth, mut visited, reg_preds)
         }
     }
+    let _ = visited.remove(table.id)
 }
 
 /// Random numbers for loot: the level's own stream, and one lasting stream per named sequence.

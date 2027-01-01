@@ -729,7 +729,7 @@ priv fn s6_fire_spread_around(srv: ServerState, pos: xb_math.BlockPos) -> bool {
     }
     let r = radius.to_f64()
     let r2 = r * r
-    let conns = snapshot_play_conns(srv)
+    let conns = srv.play_conns.items_view()
     for i in 0..conns.len() {
         let cid = conns[i]
         if srv.sessions.get_view(cid) is .Some(p) {
@@ -1017,42 +1017,76 @@ priv fn s6_fire_burn(mut srv: ServerState, pos: xb_math.BlockPos, state: u32) ne
 }
 
 priv fn s6_live_local_fire(mut srv: ServerState, now: i64) needs { xb_net.NetTransport } {
+    s6_step_with_fire(mut srv, now, false)
+}
+
+priv fn s6_step_with_fire(mut srv: ServerState, now: i64, step: bool) needs { xb_net.NetTransport } {
     let .Some(level) = std.mem.replace(mut srv.stage6.obu_level, .None) else { return }
-    let due = xb_blocks.live_due_fires(level, now)
-    // The live engine has a single biome flag. In rain keep its timer, but
-    // resolve each burn and spread target against its own biome and roof.
+    if step {
+        mark_timer_clocks(mut srv.world, mut srv.tickets, srv.active_dim, level, srv.stage6.arrow_buttons,
+            srv.stage6.target_reset, srv.stage6.composter_ready, srv.stage8.shriekers, false)
+    }
+    let clock = std.mem.replace(mut srv.stage6.live_clock, xb_blocks.LiveTickClock {})
+    let ready = xb_blocks.live_ticks_ready(level, mut clock, now)
+    if step && !ready {
+        // Future relative schedules still use the current simulation time.
+        xb_blocks.obu_live_sync_env(mut level, s6_live_dim_name(srv.active_dim), now,
+            srv.stage7.weather.raining, srv.stage7.weather.thundering)
+        srv.stage6.live_clock = move clock
+        srv.stage6.obu_level = .Some(move level)
+        return
+    }
     let local_rain = srv.stage7.weather.raining && srv.active_dim == 0u8
-    if !due.is_empty() {
-        let settings: Vec<xb_blocks.ObuFireEnv> = []
+    let events_out: Vec<xb_blocks.ObuLiveBlockEvent> = []
+    let pushes: Vec<xb_blocks.ObuLiveMovingPush> = []
+    if (step || !clock.fires.is_empty()) && srv.stage6.obu_facts is .Some(facts) {
+        let settings = std.mem.replace(mut srv.stage6.fire_settings, [])
+        settings.clear()
         let base = s6_live_env(srv)
-        for (_, pos) in due {
+        for (_, pos) in clock.fires {
             let env = xb_blocks.obu_live_fire_env(base, s6_fire_increased_burnout(srv, pos), false)
             env.can_spread_fire_around = !local_rain && base.do_fire_tick && s6_fire_spread_around(srv, pos)
             settings.push(env)
         }
         xb_blocks.obu_live_sync_env(mut level, s6_live_dim_name(srv.active_dim), now,
             srv.stage7.weather.raining, srv.stage7.weather.thundering)
-        let world = std.mem.replace(mut srv.world, xb_world_core.WorldMap.new())
-        xb_blocks.obu_live_swap_in_world(mut level, move world)
-        if srv.stage6.obu_facts is .Some(facts) {
-            for i in 0..due.len() {
-                xb_blocks.live_fire_at(mut level, facts, due[i].0, due[i].1, settings[i])
+        level.changes.clear()
+        std.mem.swap(mut level.world, mut srv.world)
+        level.live = true
+        for i in 0..clock.fires.len() {
+            let fire = clock.fires[i]
+            xb_blocks.live_fire_at(mut level, facts, fire.0, fire.1, settings[i])
+            xb_blocks.live_clock_after_fire(level, mut clock, fire.0)
+        }
+        srv.stage6.fire_settings = move settings
+        if step {
+            xb_blocks.obu_live_set_fire_env(mut level, base, false, true)
+            let result = xb_blocks.obu_live_step_tick(mut level, facts, now)
+            events_out = move result.0
+            pushes = move result.1
+            if !level.changes.is_empty() || !level.live_events.is_empty() || !level.fire_events.is_empty()
+                || !level.drop_events.is_empty() || !events_out.is_empty() || !pushes.is_empty() {
+                s6_live_reapply_overrides(mut level, facts, srv.stage6.redstone.comparator_overrides)
+                xb_blocks.obu_live_sync_comparator_outputs(level, mut srv.stage6.redstone.comparator_outputs)
             }
         }
-        srv.world = xb_blocks.obu_live_swap_out_world(mut level)
+        level.live = false
+        std.mem.swap(mut level.world, mut srv.world)
     }
     let changes = xb_blocks.obu_live_take_changes(mut level)
     let events = xb_blocks.obu_live_take_events(mut level)
     let fires = xb_blocks.obu_live_take_fire_events(mut level)
     let drops = xb_blocks.obu_live_take_drop_events(mut level)
     srv.stage6.obu_level = .Some(move level)
-    s6_live_flush_deltas_full(mut srv, move changes, move events, move fires, move drops, [], [])
+    s6_live_flush_deltas_full(mut srv, move changes, move events, move fires, move drops, move events_out, move pushes)
     if local_rain {
-        for (_, pos) in due {
+        for (_, pos) in clock.fires {
             let st = srv.world.get_block(pos)
             if srv.stage6.blocks.state_name_is(st, "minecraft:fire") { s6_fire_burn(mut srv, pos, st) }
         }
     }
+    // A standalone fire-only pass leaves other due timers in the queue.
+    if step || !ready { srv.stage6.live_clock = move clock }
 }
 
 priv fn s6_tick_fire_due(mut srv: ServerState, cur_tick: u64) needs { xb_net.NetTransport } {
@@ -1134,8 +1168,7 @@ priv fn step_stage6_timed(mut srv: ServerState, clock: () -> u64) needs { xb_net
     // Scheduled gravity blocks become entities before the entity phase,
     // so their very first movement belongs to this same simulation step.
     if live_on {
-        s6_live_local_fire(mut srv, cur_tick.to_i64())
-        s6_live_step_tick(mut srv, cur_tick)
+        s6_step_with_fire(mut srv, cur_tick.to_i64(), true)
     }
     tick_mark(mut srv, 2, clock())
 

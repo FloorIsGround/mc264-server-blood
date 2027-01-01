@@ -1046,7 +1046,9 @@ priv fn s6_build_state_track_flags(
     for bi in 0..n_blocks {
         let bname = reg.blocks[bi].name
         let bf: u8 = 0u8
-        if s6_name_is_analog(bname) || bname == "minecraft:daylight_detector" {
+        if bi.to_u32() == blocks_tbl.daylight_detector_block_id {
+            bf = bf | S6_TF_ANALOG | S6_TF_DAYLIGHT
+        } else if s6_name_is_analog(bname) {
             bf = bf | S6_TF_ANALOG
         }
         let rk = s6_name_rail_kind(bname)
@@ -1091,7 +1093,9 @@ priv fn s6_track_flags_of(srv: ServerState, state_id: u32) -> u8 {
         f = f | S6_TF_RT_FALLBACK
         f = f | S6_TF_RT_LIVE
     }
-    if s6_state_is_analog(srv, state_id) || s6_state_name_is(srv, state_id, "minecraft:daylight_detector") {
+    if srv.stage6.blocks.block_id_of_state(state_id) == srv.stage6.blocks.daylight_detector_block_id {
+        f = f | S6_TF_ANALOG | S6_TF_DAYLIGHT
+    } else if s6_state_is_analog(srv, state_id) {
         f = f | S6_TF_ANALOG
     }
     let rk = s6_rail_kind(srv, state_id)
@@ -1192,11 +1196,15 @@ priv fn s6_daylight_power(sky: i32, darken: i32, angle: f64, inverted: bool) -> 
     if signal <= 0.0f32 { 0u8 } else if signal >= 15.0f32 { 15u8 } else { (signal + 0.5f32).floor().to_u8() }
 }
 
-priv fn s6_update_daylight(mut srv: ServerState, pos: xb_math.BlockPos, st: u32) needs { xb_net.NetTransport } {
+priv fn s6_daylight_inputs(srv: ServerState) -> (i32, f64) {
+    if srv.active_dim == 2u8 { return (0, 0.0f64) }
+    (s6_daylight_darken(srv), s6_sun_angle(srv.stage7.world_time.day_time))
+}
+
+priv fn s6_update_daylight(mut srv: ServerState, pos: xb_math.BlockPos, st: u32, inputs: (i32, f64)) needs { xb_net.NetTransport } {
     if srv.active_dim == 1u8 { return }
     let sky = ns_sky_light(srv, srv.active_dim, pos)
-    let darken = if srv.active_dim == 2u8 { 0 } else { s6_daylight_darken(srv) }
-    let angle = if srv.active_dim == 2u8 { 0.0f64 } else { s6_sun_angle(srv.stage7.world_time.day_time) }
+    let (darken, angle) = inputs
     let power = s6_daylight_power(sky, darken, angle, s6_prop_bool(srv, st, "inverted"))
     let next = srv.stage6.redstone.table.with_power(st, power)
     if next != st {
@@ -1210,8 +1218,9 @@ priv fn s6_track_analog_position(mut srv: ServerState, pos: xb_math.BlockPos) ne
     if (s6_track_flags_of(srv, srv.world.get_block(pos)) & S6_TF_ANALOG) != 0u8 {
         let _ = srv.stage6.analog_blocks.insert(pkey)
         let st = srv.world.get_block(pos)
-        if s6_state_name_is(srv, st, "minecraft:daylight_detector") {
-            s6_update_daylight(mut srv, pos, st)
+        if srv.stage6.blocks.block_id_of_state(st) == srv.stage6.blocks.daylight_detector_block_id {
+            let inputs = s6_daylight_inputs(srv)
+            s6_update_daylight(mut srv, pos, st, inputs)
         }
     } else {
         if !srv.stage6.analog_blocks.is_empty() {
@@ -1516,15 +1525,20 @@ priv fn s6_sync_comparator_overrides(mut srv: ServerState) needs { xb_net.NetTra
                 }
             }
         }
+        let update_sky = srv.tick % 20u64 == 0 && srv.active_dim != 1
+        let daylight: Option<(i32, f64)> = .None
         for i in 0..keys.len() {
             let pkey = keys[i]
             let pos = xb_math.BlockPos.unpack_long(pkey)
             let st = srv.world.get_block(pos)
-            if s6_state_name_is(srv, st, "minecraft:daylight_detector") {
-                if srv.tick % 20u64 == 0u64 { s6_update_daylight(mut srv, pos, st) }
+            let flags = s6_track_flags_of(srv, st)
+            if (flags & S6_TF_DAYLIGHT) != 0 {
+                if !update_sky { continue }
+                if daylight.is_none() { daylight = .Some(s6_daylight_inputs(srv)) }
+                if daylight is .Some(inputs) { s6_update_daylight(mut srv, pos, st, inputs) }
                 continue
             }
-            if !s6_state_is_analog(srv, st) {
+            if (flags & S6_TF_ANALOG) == 0 {
                 let _ = srv.stage6.analog_blocks.remove(pkey)
                 let prev = srv.stage6.last_comp_signals.lookup(pkey) ?? 0u8
                 if prev != 0u8 {
@@ -1537,7 +1551,7 @@ priv fn s6_sync_comparator_overrides(mut srv: ServerState) needs { xb_net.NetTra
                 }
                 continue
             }
-            let is_det = s6_state_is_detector_rail(srv, st)
+            let is_det = (flags & S6_TF_DETECTOR) != 0
             if is_det && s6_prop_bool(srv, st, "powered")
                 && !srv.stage6.detector_checked.contains(pkey) {
                 // A pressed rail reports its cart's fill level only when it checks its carts.

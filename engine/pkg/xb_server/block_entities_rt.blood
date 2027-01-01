@@ -1478,9 +1478,7 @@ priv fn s6_hopper_pull_ground(
         for box in boxes {
             if box.min_x <= 0.0 && box.min_y <= 0.0 && box.min_z <= 0.0
                 && box.max_x >= 1.0 && box.max_y >= 1.0 && box.max_z >= 1.0 {
-                if reg.state_by_id(state) is .Some(rec) {
-                    if !uo_tag_has(srv, "minecraft:does_not_block_hoppers", rec.block_id) { return }
-                }
+                if !srv.stage6.blocks.does_not_block_hoppers(state) { return }
                 break
             }
         }
@@ -1496,6 +1494,19 @@ priv fn s6_hopper_pull_ground(
     let mut_idx: u64 = 0u64
     let found = false
     {
+        let .Some(.Hopper(h)) = srv.stage6.block_entities.get_view(pos) else { return }
+        let empty = false
+        let available = 0u64
+        let slots: [u64; 5] = [0u64; 5]
+        for j in 0..h.slots.len() {
+            let cur = h.slots[j]
+            if xb_menu.is_empty(cur) { empty = true; break }
+            if cur.count < cur.max_stack {
+                slots[available] = j
+                available += 1
+            }
+        }
+        if !empty && available == 0 { return }
         let v = srv.entities.rows.view_of()
         let n = srv.entities.rows.len()
         for i in 0..n {
@@ -1510,12 +1521,12 @@ priv fn s6_hopper_pull_ground(
                 && ey + 0.25 > min_y && ey < max_y
             {
                 let .Some(st) = srv.ground_stacks.get_view(v.entity_id[i]) else { continue }
-                let .Some(.Hopper(h)) = srv.stage6.block_entities.get_view(pos) else { return }
-                let fits = for j in 0..h.slots.len() {
-                    let cur = h.slots[j]
-                    if xb_menu.is_empty(cur) || (cur.count < cur.max_stack && xb_menu.can_stack_with(cur, st)) { break true }
-                } else { false }
-                if !fits { continue }
+                if !empty {
+                    let fits = for j in 0..available {
+                        if xb_menu.can_stack_with(h.slots[slots[j]], st) { break true }
+                    } else { false }
+                    if !fits { continue }
+                }
                 mut_eid = v.entity_id[i]
                 mut_idx = i
                 found = true
@@ -2051,12 +2062,25 @@ priv fn s6_disc_info(srv: ServerState, item: xb_menu.ItemStack) -> Option<(u8, u
 
 priv fn s6_disc_update(mut srv: ServerState, pos: xb_math.BlockPos) needs { xb_net.NetTransport } {
     let .Some(.Jukebox(record)) = srv.stage6.block_entities.get_view(pos) else { return }
-    let .Some((signal, duration)) = s6_disc_info(srv, record.record_item) else { return }
+    let cached = record.song_resolved && record.song_item_id == record.record_item.item_id
+    let (signal, duration) = if cached {
+        (record.song_comparator, record.song_duration_ticks)
+    } else {
+        s6_disc_info(srv, record.record_item) ?? (0u8, 0u64)
+    }
     // tick_all already advanced the clock. The player checks the old time.
-    let stop = record.playing && record.ticks_since_song_started > duration
-    let changed = signal != record.comparator_signal
-    if !stop && !changed { return }
+    let stop = duration != 0 && record.playing && record.ticks_since_song_started > duration
+    let changed = signal != 0 && signal != record.comparator_signal
+    if cached && !stop && !changed { return }
     let .Some(.Jukebox(j)) = srv.stage6.block_entities.remove(pos) else { return }
+    j.song_resolved = true
+    j.song_item_id = j.record_item.item_id
+    j.song_comparator = signal
+    j.song_duration_ticks = duration
+    if !stop && !changed {
+        srv.stage6.block_entities.insert(pos, .Jukebox(move j))
+        return
+    }
     j.comparator_signal = signal
     if stop {
         j.playing = false
