@@ -274,6 +274,11 @@ test "redstone torch inverts with 2-tick delay and burns out after 8 toggles in 
     assert saw_burnout
     // Torch remains unlit right after burnout even though support is unpowered
     assert !eng.table.info(world.get_block(torch)).lit
+    // The first off was at 2, the eighth at 32. History expiry alone does not wake it.
+    let _ = run_ticks(mut eng, mut world, t + 1u64, 191u64 - t, mut events)
+    assert !eng.table.info(world.get_block(torch)).lit
+    let _ = step_redstone_tick(mut eng, mut world, 192u64, mut events)
+    assert eng.table.info(world.get_block(torch)).lit
 }
 
 // ---------------------------------------------------------------------------
@@ -1021,4 +1026,156 @@ test "RedstoneEngine.purge_chunk clears chunk state without affecting other chun
     assert eng.comparator_outputs.lookup(p0.pack_long()).is_none()
     assert eng.piston_extended_tick.lookup(p0.pack_long()).is_none()
     assert !eng.pending_dispenser_fire.contains(p0.pack_long())
+}
+
+test "B13 transparent steps carry dust only uphill across mirrored chunk seams" {
+    for hi in 0u8..4u8 {
+        let d = horiz_from_index(hi)
+        let world = new_test_world()
+        let eng = RedstoneEngine.symbolic()
+        let low = xb_math.BlockPos.new(0, 64, 0).offset_dir(d, if d == .East || d == .South { 15 } else { 0 })
+        let step = low.offset_dir(d, 1)
+        let high = step.offset(0, 1, 0)
+        let a = low.offset_dir(d.opposite(), 1)
+        let b = high.offset_dir(d, 1)
+        let _ = world.set_block(low, sym_wire_id(0))
+        let _ = world.set_block(step, SYM_GLASS)
+        let _ = world.set_block(high, sym_wire_id(0))
+        let _ = world.set_block(a, SYM_REDSTONE_BLOCK)
+        eng.notify_block_changed(mut world, a, 0)
+        assert wire_power_at(eng, world, high) == 14
+        assert calculate_wire_strength(mut eng, world, high) == 14
+        let _ = world.set_block(a, SYM_AIR)
+        eng.notify_block_changed(mut world, a, 1)
+        assert wire_power_at(eng, world, high) == 0
+        let _ = world.set_block(b, SYM_REDSTONE_BLOCK)
+        eng.notify_block_changed(mut world, b, 2)
+        assert wire_power_at(eng, world, high) == 15
+        assert wire_power_at(eng, world, low) == 0
+        assert calculate_wire_strength(mut eng, world, low) == 0
+        let _ = world.set_block(step, SYM_STONE)
+        eng.notify_block_changed(mut world, step, 3)
+        assert wire_power_at(eng, world, low) == 14
+    }
+}
+
+test "B13 dropper and dispenser sample quasi power on neighbor updates" {
+    for state in [sym_dispenser_id(.East, false), sym_dropper_id(.West, false)] {
+        let world = new_test_world()
+        let eng = RedstoneEngine.symbolic()
+        let p = xb_math.BlockPos.new(15, 64, 2)
+        let source = p.offset(1, 1, 0)
+        let _ = world.set_block(p, state)
+        let _ = world.set_block(source, SYM_REDSTONE_BLOCK)
+        assert !has_neighbor_signal(eng, world, p)
+        eng.notify_block_changed(mut world, p, 0)
+        assert eng.table.info(world.get_block(p)).lit
+        let _ = world.set_block(source, SYM_AIR)
+        eng.notify_block_changed(mut world, p, 1)
+        assert !eng.table.info(world.get_block(p)).lit
+    }
+}
+
+test "B14 side comparators hold powered repeaters on either side only when aimed inward" {
+    for hi in 0u8..4u8 {
+        let facing = horiz_from_index(hi)
+        for side in [dir_clock_wise(facing), dir_counter_clock_wise(facing)] {
+            let world = new_test_world()
+            let eng = RedstoneEngine.symbolic()
+            let events: Vec<RedstoneEvent> = []
+            let p = xb_math.BlockPos.new(7, 64, 7)
+            let lock = p.offset_dir(side, 1)
+            let _ = world.set_block(p, sym_repeater_id(facing, 1, true, .Unlocked))
+            let _ = world.set_block(lock, sym_comparator_id(side, .Compare, true))
+            eng.comparator_outputs.insert(lock.pack_long(), 1u8)
+            eng.notify_block_changed(mut world, p.offset_dir(facing, 1), 0)
+            let _ = run_ticks(mut eng, mut world, 1, 4, mut events)
+            let held = eng.table.info(world.get_block(p))
+            assert held.locked && held.lit
+            let _ = world.set_block(lock, sym_comparator_id(side.opposite(), .Compare, true))
+            eng.notify_block_changed(mut world, lock, 4)
+            let _ = run_ticks(mut eng, mut world, 5, 2, mut events)
+            let released = eng.table.info(world.get_block(p))
+            assert !released.locked && !released.lit
+        }
+    }
+}
+
+test "B14 observers ignore inventory changes and analog changes without a powered transition" {
+    let world = new_test_world()
+    let eng = RedstoneEngine.symbolic()
+    let events: Vec<RedstoneEvent> = []
+    let chest = xb_math.BlockPos.new(2, 64, 2)
+    let comparator = chest.offset(2, 0, 0)
+    let observer = comparator.offset(0, 0, 1)
+    let inventory_observer = chest.offset(0, 0, 1)
+    let _ = world.set_block(chest, SYM_CHEST)
+    let _ = world.set_block(chest.offset(1, 0, 0), SYM_STONE)
+    let _ = world.set_block(comparator, sym_comparator_id(.West, .Compare, false))
+    let _ = world.set_block(observer, sym_observer_id(.North, false))
+    let _ = world.set_block(inventory_observer, sym_observer_id(.North, false))
+    eng.set_comparator_override(mut world, chest, 7, 0)
+    let _ = run_ticks(mut eng, mut world, 1, 2, mut events)
+    assert !eng.table.info(world.get_block(inventory_observer)).lit
+    assert !eng.table.info(world.get_block(observer)).lit
+    let _ = run_ticks(mut eng, mut world, 3, 2, mut events)
+    assert eng.table.info(world.get_block(observer)).lit
+    let _ = run_ticks(mut eng, mut world, 5, 2, mut events)
+    assert !eng.table.info(world.get_block(observer)).lit
+    eng.set_comparator_override(mut world, chest, 11, 6)
+    let _ = run_ticks(mut eng, mut world, 7, 4, mut events)
+    assert eng.comparator_output_at(comparator) == 11
+    assert !eng.table.info(world.get_block(observer)).lit
+}
+
+test "B14 comparator reads through a conductor below full power and compares both sides" {
+    let world = new_test_world()
+    let eng = RedstoneEngine.symbolic()
+    let p = xb_math.BlockPos.new(3, 64, 3)
+    let wall = p.offset(1, 0, 0)
+    let far = p.offset(2, 0, 0)
+    let _ = world.set_block(wall, SYM_STONE)
+    let _ = world.set_block(far, SYM_CHEST)
+    eng.comparator_overrides.insert(far.pack_long(), 9)
+    let _ = world.set_block(wall.offset(0, 1, 0), sym_wire_id(14))
+    let _ = world.set_block(p.offset(0, 0, 1), sym_wire_id(9))
+    let _ = world.set_block(p.offset(0, 0, -1), sym_wire_id(5))
+    assert comparator_target_output(eng, world, p, .East, false) == 9
+    assert comparator_target_output(eng, world, p, .East, true) == 0
+    let _ = world.set_block(p.offset(0, 0, -1), sym_wire_id(12))
+    assert comparator_target_output(eng, world, p, .East, false) == 0
+    let _ = world.set_block(wall.offset(0, 1, 0), sym_wire_id(15))
+    assert comparator_target_output(eng, world, p, .East, true) == 3
+    let _ = eng.comparator_overrides.remove(far.pack_long())
+    let _ = world.set_block(wall.offset(0, 1, 0), sym_wire_id(14))
+    assert comparator_target_output(eng, world, p, .East, false) == 0
+}
+
+test "B14 comparator side accepts only powered observers facing away from the comparator" {
+    let world = new_test_world()
+    let eng = RedstoneEngine.symbolic()
+    let pos = xb_math.BlockPos.new(3, 64, 3)
+    let side = pos.offset(0, 0, 1)
+    let _ = world.set_block(pos, sym_comparator_id(.West, .Subtract, false))
+    let _ = world.set_block(pos.offset(-1, 0, 0), SYM_REDSTONE_BLOCK)
+    let _ = world.set_block(side, sym_observer_id(.South, true))
+    assert comparator_target_output(eng, world, pos, .West, true) == 0
+    let _ = world.set_block(side, sym_observer_id(.North, true))
+    assert comparator_target_output(eng, world, pos, .West, true) == 15
+    let _ = world.set_block(side, sym_observer_id(.South, false))
+    assert comparator_target_output(eng, world, pos, .West, true) == 15
+}
+
+test "B14 unpowered comparator and nonanalog rear ignore cached signals" {
+    let world = new_test_world()
+    let eng = RedstoneEngine.symbolic()
+    let pos = xb_math.BlockPos.new(3, 64, 3)
+    let rear = pos.offset(-1, 0, 0)
+    let _ = world.set_block(rear, sym_comparator_id(.West, .Compare, false))
+    eng.comparator_outputs.insert(rear.pack_long(), 12u8)
+    eng.comparator_overrides.insert(rear.pack_long(), 7u8)
+    assert direct_signal_toward(eng, world, rear, .East) == 0
+    assert signal_toward(eng, world, rear, .East) == 0
+    assert side_alternate_signal(eng, world, pos, .West, false) == 0
+    assert diode_input_signal(eng, world, pos, .West, true) == 0
 }

@@ -496,60 +496,12 @@ priv fn s6_rail_find_powered_rail_signal(
     forward: bool,
     depth: i32,
 ) -> bool {
-    if depth >= 8 {
-        return false
-    }
-    let nx: i32 = x
-    let ny: i32 = y
-    let nz: i32 = z
-    let check_below = true
-    let shape = s6_rail_shape(srv, state_id)
-    let dir_shape = shape.clone()
-    if shape == "north_south" {
-        if forward { nz = z + 1 } else { nz = z - 1 }
-    } else if shape == "east_west" {
-        if forward { nx = x - 1 } else { nx = x + 1 }
-    } else if shape == "ascending_east" {
-        if forward {
-            nx = x - 1
-        } else {
-            nx = x + 1
-            ny = y + 1
-            check_below = false
-        }
-        dir_shape = "east_west"
-    } else if shape == "ascending_west" {
-        if forward {
-            nx = x - 1
-            ny = y + 1
-            check_below = false
-        } else {
-            nx = x + 1
-        }
-        dir_shape = "east_west"
-    } else if shape == "ascending_north" {
-        if forward {
-            nz = z + 1
-        } else {
-            nz = z - 1
-            ny = y + 1
-            check_below = false
-        }
-        dir_shape = "north_south"
-    } else if shape == "ascending_south" {
-        if forward {
-            nz = z + 1
-            ny = y + 1
-            check_below = false
-        } else {
-            nz = z - 1
-        }
-        dir_shape = "north_south"
-    }
-    if s6_rail_same_with_power(srv, nx, ny, nz, own_kind, forward, depth, dir_shape) {
+    if !xb_redstone.powered_rail_needs_check(depth) { return false }
+    let step = xb_redstone.powered_rail_step(x, y, z, s6_rail_shape(srv, state_id), forward)
+    if s6_rail_same_with_power(srv, step.nx, step.ny, step.nz, own_kind, forward, depth, step.dir_axis) {
         return true
     }
-    check_below && s6_rail_same_with_power(srv, nx, ny - 1, nz, own_kind, forward, depth, dir_shape)
+    step.check_below && s6_rail_same_with_power(srv, step.nx, step.ny - 1, step.nz, own_kind, forward, depth, step.dir_axis)
 }
 
 priv fn s6_rail_same_with_power(
@@ -560,17 +512,14 @@ priv fn s6_rail_same_with_power(
     own_kind: u8,
     forward: bool,
     depth: i32,
-    dir_shape: str,
+    dir_axis: u8,
 ) -> bool {
     let state = srv.world.get_block(xb_math.BlockPos.new(x, y, z))
     if s6_rail_kind(srv, state) != own_kind {
         return false
     }
     let mine = s6_rail_shape(srv, state)
-    let perpendicular = (dir_shape == "east_west"
-            && (mine == "north_south" || mine == "ascending_north" || mine == "ascending_south"))
-        || (dir_shape == "north_south"
-            && (mine == "east_west" || mine == "ascending_east" || mine == "ascending_west"))
+    let perpendicular = xb_redstone.powered_rail_shapes_perpendicular(dir_axis, mine)
     if perpendicular || !s6_prop_bool(srv, state, "powered") {
         return false
     }
@@ -617,63 +566,33 @@ priv fn s6_rail_powered_update_state(
     }
 }
 
-priv fn s6_detector_should_press(srv: ServerState, pos: xb_math.BlockPos) -> bool {
-    let min_x = pos.x.to_f64()
-    let max_x = min_x + 1.0
-    let min_y = pos.y.to_f64()
-    let max_y = min_y + 1.0
-    let min_z = pos.z.to_f64()
-    let max_z = min_z + 1.0
-    let ids = srv.play_conns.items_view()
-    for i in 0..ids.len() {
-        if !player_in_active_dim(srv, ids[i]) { continue }
-        if srv.sessions.get_view(ids[i]) is .Some(s) {
-            if s.vitals.dead {
-                continue
-            }
-            if s.x + 0.3 >= min_x && s.x - 0.3 <= max_x
-                && s.z + 0.3 >= min_z && s.z - 0.3 <= max_z
-                && s.y + 1.8 >= min_y && s.y <= max_y + 1.0 {
-                return true
-            }
-        }
-    }
+// DetectorRailBlock.getSearchBB is inset 0.2 horizontally and at the top.
+// Select command carts before containers, even when an ordinary cart overlaps.
+priv fn s6_detector_cart(srv: ServerState, pos: xb_math.BlockPos, analog: bool) -> Option<i32> {
     let v = srv.stage8.mobs.hot.view_of()
-    let n = srv.stage8.mobs.hot.len()
-    for i in 0..n {
-        if !v.alive[i] || !in_active_dim(srv, v.entity_id[i].cast_signed()) {
-            continue
-        }
-        if xb_mobs.MobKind.from_id(v.kind_id[i]) is .Some(kind) {
-            let spec = xb_mobs.mob_spec(kind)
-            let hw = spec.width * 0.5
-            let mx = v.x[i]
-            let my = v.y[i]
-            let mz = v.z[i]
-            if mx + hw >= min_x && mx - hw <= max_x
-                && mz + hw >= min_z && mz - hw <= max_z
-                && my + spec.height >= min_y && my <= max_y + 1.0 {
-                return true
-            }
-        }
-    }
-    let ev = srv.entities.rows.view_of()
-    let en = srv.entities.rows.len()
-    for i in 0..en {
-        if !ev.alive[i] {
-            continue
-        }
-        let hw = ev.half_w[i]
-        let mx = ev.x[i]
-        let my = ev.y[i]
-        let mz = ev.z[i]
-        if mx + hw >= min_x && mx - hw <= max_x
-            && mz + hw >= min_z && mz - hw <= max_z
-            && my + ev.height[i] >= min_y && my <= max_y + 1.0 {
-            return true
+    let container: Option<i32> = .None
+    for i in 0..srv.stage8.mobs.hot.len() {
+        if !v.alive[i] || v.kind_id[i] != 37u8 { continue }
+        let id = v.entity_id[i]
+        let eid = id.cast_signed()
+        if !in_active_dim(srv, eid) { continue }
+        let x = v.x[i] - pos.x.to_f64()
+        let y = v.y[i] - pos.y.to_f64()
+        let z = v.z[i] - pos.z.to_f64()
+        if x + 0.49 <= 0.2 || x - 0.49 >= 0.8 || z + 0.49 <= 0.2 || z - 0.49 >= 0.8
+            || y + 0.7 <= 0.0 || y >= 0.8 { continue }
+        if !analog { return .Some(eid) }
+        let name = s8_veh_kind_name(srv, id)
+        if name == "minecraft:command_block_minecart" { return .Some(eid) }
+        if container.is_none() && (name == "minecraft:chest_minecart" || name == "minecraft:hopper_minecart") {
+            container = .Some(eid)
         }
     }
-    false
+    container
+}
+
+priv fn s6_detector_should_press(srv: ServerState, pos: xb_math.BlockPos) -> bool {
+    s6_detector_cart(srv, pos, false).is_some()
 }
 
 priv fn s6_detector_check_pressed(
@@ -975,10 +894,14 @@ priv fn s6_minecart_eid_at_cell(srv: ServerState, cell: xb_math.BlockPos) -> Opt
     .None
 }
 
-/// Vanilla `DetectorRailBlock.getAnalogOutputSignal`: the container minecart on
-/// a powered detector rail.
-priv fn s6_cart_container_signal_at(srv: ServerState, pos: xb_math.BlockPos) -> u8 {
-    let .Some(eid) = s6_minecart_eid_at_cell(srv, pos) else { return 0u8 }
+/// DetectorRailBlock.getAnalogOutputSignal, clamped to the circuit signal range.
+priv fn s6_detector_signal_at(srv: ServerState, pos: xb_math.BlockPos) -> u8 {
+    let .Some(eid) = s6_detector_cart(srv, pos, true) else { return 0u8 }
+    if s8_veh_kind_name(srv, eid.cast_unsigned()) == "minecraft:command_block_minecart" {
+        let .Some(tag) = srv.stage8.mob_nbt_extra.get_view(eid.cast_unsigned()) else { return 0u8 }
+        let count = tag.get_int("SuccessCount") ?? 0
+        return if count <= 0 { 0u8 } else if count >= 15 { 15u8 } else { count.to_u8() }
+    }
     let .Some(slots) = srv.stage6.cart_items.get_view(eid) else { return 0u8 }
     let sum: f32 = 0.0f32
     let non_empty = false
@@ -1071,7 +994,7 @@ priv fn s6_analog_signal_at(srv: ServerState, pos: xb_math.BlockPos) -> u8 {
         if !s6_prop_bool(srv, st, "powered") {
             return 0u8
         }
-        return s6_cart_container_signal_at(srv, pos)
+        return s6_detector_signal_at(srv, pos)
     }
     if s6_state_name_is(srv, st, "minecraft:lectern") {
         if !s6_prop_bool(srv, st, "has_book") {
@@ -1123,7 +1046,7 @@ priv fn s6_build_state_track_flags(
     for bi in 0..n_blocks {
         let bname = reg.blocks[bi].name
         let bf: u8 = 0u8
-        if s6_name_is_analog(bname) {
+        if s6_name_is_analog(bname) || bname == "minecraft:daylight_detector" {
             bf = bf | S6_TF_ANALOG
         }
         let rk = s6_name_rail_kind(bname)
@@ -1168,7 +1091,7 @@ priv fn s6_track_flags_of(srv: ServerState, state_id: u32) -> u8 {
         f = f | S6_TF_RT_FALLBACK
         f = f | S6_TF_RT_LIVE
     }
-    if s6_state_is_analog(srv, state_id) {
+    if s6_state_is_analog(srv, state_id) || s6_state_name_is(srv, state_id, "minecraft:daylight_detector") {
         f = f | S6_TF_ANALOG
     }
     let rk = s6_rail_kind(srv, state_id)
@@ -1224,10 +1147,72 @@ priv fn s6_compute_rt_live_mask(srv: ServerState, cpos: xb_math.ChunkPos) -> u64
     live_mask
 }
 
-priv fn s6_track_analog_position(mut srv: ServerState, pos: xb_math.BlockPos) {
+// The day timeline eases a full revolution from noon to noon. Invert
+// the cubic x coordinate before evaluating the y coordinate (day.json).
+priv fn s6_sun_angle(day_time: i64) -> f64 {
+    let phase = ((day_time % 24000i64 + 42000i64) % 24000i64).to_f64() / 24000.0
+    let lo = 0.0f64
+    let hi = 1.0f64
+    for _ in 0..24 {
+        let t = (lo + hi) * 0.5
+        let u = 1.0 - t
+        let x = 3.0 * u * t * (0.362 * u + 0.638 * t) + t * t * t
+        if x < phase { lo = t } else { hi = t }
+    }
+    let t = (lo + hi) * 0.5
+    let u = 1.0 - t
+    (3.0 * u * t * (0.241 * u + 0.759 * t) + t * t * t) * 6.283185307179586
+}
+
+// WeatherAttributes blends the current sky level toward 4 by the
+// modifier's alpha. Keep the fractional level until Level.updateSkyBrightness.
+priv fn s6_daylight_darken(srv: ServerState) -> i32 {
+    let t = (srv.stage7.world_time.day_time % 24000i64 + 24000i64) % 24000i64
+    let distance = if t < 6000i64 { 6000i64 - t } else if t > 18000i64 { 30000i64 - t } else { t - 6000i64 }
+    let level = 15.0f32
+    if distance >= 7670i64 {
+        level = 4.0f32
+    } else if distance > 5867i64 {
+        let fraction = (distance - 5867i64).to_f32() / 1803.0f32
+        level *= 1.0f32 + fraction * (0.26666668f32 - 1.0f32)
+    }
+    let rain = srv.stage7.weather.rain_level
+    let thunder = srv.stage7.weather.thunder_level * rain
+    level += (rain - thunder) * (0.3125f32 * (4.0f32 - level))
+    level += thunder * (0.52734375f32 * (4.0f32 - level))
+    (15.0f32 - level).to_i32()
+}
+
+priv fn s6_daylight_power(sky: i32, darken: i32, angle: f64, inverted: bool) -> u8 {
+    let light = if sky > darken { sky - darken } else { 0 }
+    if inverted { return if light >= 15 { 0u8 } else { (15 - light).to_u8() } }
+    let noon: f64 = if angle < 3.141592653589793 { 0.0 } else { 6.283185307179586 }
+    let adjusted = angle.to_f32() + (noon.to_f32() - angle.to_f32()) * 0.2f32
+    let signal = light.to_f32() * xb_math.cos(adjusted.to_f64())
+    if signal <= 0.0f32 { 0u8 } else if signal >= 15.0f32 { 15u8 } else { (signal + 0.5f32).floor().to_u8() }
+}
+
+priv fn s6_update_daylight(mut srv: ServerState, pos: xb_math.BlockPos, st: u32) needs { xb_net.NetTransport } {
+    if srv.active_dim == 1u8 { return }
+    let sky = ns_sky_light(srv, srv.active_dim, pos)
+    let darken = if srv.active_dim == 2u8 { 0 } else { s6_daylight_darken(srv) }
+    let angle = if srv.active_dim == 2u8 { 0.0f64 } else { s6_sun_angle(srv.stage7.world_time.day_time) }
+    let power = s6_daylight_power(sky, darken, angle, s6_prop_bool(srv, st, "inverted"))
+    let next = srv.stage6.redstone.table.with_power(st, power)
+    if next != st {
+        s6_apply_block_state(mut srv, pos, next)
+        stage6_on_block_mutated(mut srv, pos, st, next)
+    }
+}
+
+priv fn s6_track_analog_position(mut srv: ServerState, pos: xb_math.BlockPos) needs { xb_net.NetTransport } {
     let pkey = pos.pack_long()
     if (s6_track_flags_of(srv, srv.world.get_block(pos)) & S6_TF_ANALOG) != 0u8 {
         let _ = srv.stage6.analog_blocks.insert(pkey)
+        let st = srv.world.get_block(pos)
+        if s6_state_name_is(srv, st, "minecraft:daylight_detector") {
+            s6_update_daylight(mut srv, pos, st)
+        }
     } else {
         if !srv.stage6.analog_blocks.is_empty() {
             let _ = srv.stage6.analog_blocks.remove(pkey)
@@ -1462,6 +1447,13 @@ priv fn s6_purge_chunk_tracking(mut srv: ServerState, cpos: xb_math.ChunkPos) {
     }
 }
 
+priv fn s6_metadata_signal_be(srv: ServerState, pos: xb_math.BlockPos) -> bool {
+    match srv.stage6.block_entities.get_view(pos) {
+        .Some(.Lectern(_)) | .Some(.ChiseledBookshelf(_)) | .Some(.Crafter(_)) | .Some(.Jukebox(_)) => true,
+        _ => false,
+    }
+}
+
 priv fn s6_sync_comparator_overrides(mut srv: ServerState) needs { xb_net.NetTransport } {
     let has_frame = for fi in 0..srv.stage8.extras.len() {
         let fe = srv.stage8.extras[fi]
@@ -1477,6 +1469,7 @@ priv fn s6_sync_comparator_overrides(mut srv: ServerState) needs { xb_net.NetTra
     let comps = std.mem.replace(mut srv.stage6.be_comp_buf, [])
     comps.clear()
     let overrides: Vec<(xb_math.BlockPos, u8)> = []
+    let metadata_slots: Vec<(xb_math.BlockPos, Vec<(u32, str, i32)>)> = []
     let keys = std.mem.replace(mut srv.stage6.be_keys_buf, [])
     keys.clear()
     {
@@ -1491,7 +1484,20 @@ priv fn s6_sync_comparator_overrides(mut srv: ServerState) needs { xb_net.NetTra
         let sig = s6_analog_signal_at(srv, pos)
         let prev = srv.stage6.last_comp_signals.lookup(pkey) ?? 0u8
         if sig != prev {
-            comps.push((pos, sig))
+            // The live inventory mirror contains slots only. Preserve page,
+            // last-interacted slot, disabled slots and record metadata as well.
+            let metadata_signal = s6_metadata_signal_be(srv, pos)
+            if metadata_signal && s6_live_ensure(mut srv) {
+                if sig == 0u8 {
+                    let _ = srv.stage6.redstone.comparator_overrides.remove(pkey)
+                } else {
+                    srv.stage6.redstone.comparator_overrides.insert(pkey, sig)
+                }
+                metadata_slots.push((pos, s6_collect_be_slots(srv, pos)))
+                overrides.push((pos, sig))
+            } else {
+                comps.push((pos, sig))
+            }
             if sig == 0u8 {
                 let _ = srv.stage6.last_comp_signals.remove(pkey)
             } else {
@@ -1514,6 +1520,10 @@ priv fn s6_sync_comparator_overrides(mut srv: ServerState) needs { xb_net.NetTra
             let pkey = keys[i]
             let pos = xb_math.BlockPos.unpack_long(pkey)
             let st = srv.world.get_block(pos)
+            if s6_state_name_is(srv, st, "minecraft:daylight_detector") {
+                if srv.tick % 20u64 == 0u64 { s6_update_daylight(mut srv, pos, st) }
+                continue
+            }
             if !s6_state_is_analog(srv, st) {
                 let _ = srv.stage6.analog_blocks.remove(pkey)
                 let prev = srv.stage6.last_comp_signals.lookup(pkey) ?? 0u8
@@ -1535,8 +1545,15 @@ priv fn s6_sync_comparator_overrides(mut srv: ServerState) needs { xb_net.NetTra
             }
             let sig = s6_analog_signal_at(srv, pos)
             let prev = srv.stage6.last_comp_signals.lookup(pkey) ?? 0u8
-            if sig != prev {
-                if is_det {
+            // A removed BE can leave an analog block with the same signal.
+            let stale = !is_det && srv.stage6.redstone.comparator_overrides.contains(pkey)
+                && !s6_metadata_signal_be(srv, pos) && s6_live_ensure(mut srv)
+            if sig != prev || stale {
+                if stale {
+                    metadata_slots.push((pos, s6_collect_be_slots(srv, pos)))
+                    let _ = srv.stage6.redstone.comparator_overrides.remove(pkey)
+                    overrides.push((pos, sig))
+                } else if is_det {
                     if sig == 0u8 {
                         let _ = srv.stage6.redstone.comparator_overrides.remove(pkey)
                     } else {
@@ -1606,6 +1623,10 @@ priv fn s6_sync_comparator_overrides(mut srv: ServerState) needs { xb_net.NetTra
                         let (cpos, _) = comps[i]
                         xb_blocks.obu_live_set_container(mut lvl, cpos, slot_lists[i].view_of())
                         xb_blocks.obu_live_update_output_signal(mut lvl, facts, cpos)
+                    }
+                    for i in 0..metadata_slots.len() {
+                        let (mpos, slots) = metadata_slots[i]
+                        xb_blocks.obu_live_set_container(mut lvl, mpos, slots.view_of())
                     }
                     for i in 0..overrides.len() {
                         let (opos, osig) = overrides[i]

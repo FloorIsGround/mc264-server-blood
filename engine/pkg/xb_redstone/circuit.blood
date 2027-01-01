@@ -8,6 +8,7 @@ namespace xb_redstone
 
 pub const TORCH_DELAY_TICKS: u64 = 2u64
 pub const TORCH_BURNOUT_WINDOW_TICKS: u64 = 60u64
+pub const TORCH_BURNOUT_RETRY_TICKS: u64 = 160u64
 pub const TORCH_BURNOUT_THRESHOLD: u64 = 8u64
 pub const STONE_BUTTON_PULSE_TICKS: u64 = 20u64
 pub const OAK_BUTTON_PULSE_TICKS: u64 = 30u64
@@ -292,6 +293,8 @@ pub enum RedstoneKind {
     Bell
     Container
     DetectorRail
+    DaylightDetector
+    CopperBulb
     Crafter
 }
 
@@ -302,6 +305,8 @@ pub struct RedstoneStateInfo {
     pub facing: xb_math.Direction,
     pub power: u8,
     pub lit: bool,
+    pub bulb_powered: bool,
+    pub has_analog_output: bool,
     pub extended: bool,
     pub locked: bool,
     pub delay: u8,
@@ -331,6 +336,8 @@ priv fn default_state_info(kind: RedstoneKind, conducts: bool, blocks_cut: bool)
         blocks_wire_cut: blocks_cut,
         has_block_entity: false,
         push_only: false,
+        bulb_powered: false,
+        has_analog_output: kind == RedstoneKind.Container || kind == RedstoneKind.DetectorRail,
     }
 }
 
@@ -387,6 +394,8 @@ priv fn info_with_block(
         blocks_wire_cut: blocks_cut,
         has_block_entity: has_be,
         push_only: false,
+        bulb_powered: false,
+        has_analog_output: kind == RedstoneKind.Container || kind == RedstoneKind.DetectorRail,
     }
 }
 
@@ -652,6 +661,8 @@ priv fn classify_block_name(name: str, has_be: bool) -> RedstoneKind {
     if name == "minecraft:dispenser" { return RedstoneKind.Dispenser }
     if name == "minecraft:dropper" { return RedstoneKind.Dropper }
     if name == "minecraft:bell" { return RedstoneKind.Bell }
+    if name == "minecraft:daylight_detector" { return RedstoneKind.DaylightDetector }
+    if name.ends_with("copper_bulb") { return RedstoneKind.CopperBulb }
     if name == "minecraft:detector_rail" { return RedstoneKind.DetectorRail }
     if name == "minecraft:crafter" { return RedstoneKind.Crafter }
     if name == "minecraft:piston" { return RedstoneKind.Piston }
@@ -764,6 +775,7 @@ pub fn RedstoneTable.from_registry(blocks: xb_data.BlockRegistry) -> RedstoneTab
     for bi in 0..blocks.blocks.len() {
         let b = blocks.blocks[bi]
         let classified = classify_block_name(b.name, b.has_block_entity)
+        let has_analog = analog_block_has_output(b.name, b.name.ends_with("_shelf"))
         let is_glazed = b.name.ends_with("glazed_terracotta")
         for sid in b.min_state_id..=b.max_state_id {
             let st = blocks.states[sid.to_u64()]
@@ -793,6 +805,7 @@ pub fn RedstoneTable.from_registry(blocks: xb_data.BlockRegistry) -> RedstoneTab
                 b.has_block_entity,
             )
 
+            info.has_analog_output = has_analog
             if classified != RedstoneKind.None && classified != RedstoneKind.Opaque && classified != RedstoneKind.Transparent && classified != RedstoneKind.Immovable && classified != RedstoneKind.Destroyable {
                 if blocks.state_props(sid) is .Some(props) {
                     let pv = props.view_of()
@@ -810,6 +823,8 @@ pub fn RedstoneTable.from_registry(blocks: xb_data.BlockRegistry) -> RedstoneTab
                                 std.Overflow => 0u64,
                             }
                             info.power = (if parsed > 15u64 { 15u64 } else { parsed }).to_u8()
+                        } else if k == "powered" && classified == RedstoneKind.CopperBulb {
+                            info.bulb_powered = v == "true"
                         } else if k == "powered" {
                             info.lit = v == "true"
                         } else if k == "lit" {
@@ -837,7 +852,11 @@ pub fn RedstoneTable.from_registry(blocks: xb_data.BlockRegistry) -> RedstoneTab
 
                     // Populate variant transition lookup keys
                     match classified {
-                        .RedstoneWire => {
+                        .CopperBulb => {
+                            register_registry_bool_prop(mut tbl, blocks, b.name, sid, pv, "lit", TR_LIT_OFF, TR_LIT_ON)
+                            register_registry_bool_prop(mut tbl, blocks, b.name, sid, pv, "powered", TR_POWERED_OFF, TR_POWERED_ON)
+                        },
+                        .RedstoneWire | .DaylightDetector => {
                             for np in 0u8..=15u8 {
                                 let m = props_vec_to_map(pv)
                                 m.insert("power", std.text.show(np))
@@ -1274,17 +1293,20 @@ pub fn RedstoneEngine.set_comparator_override(
     } else {
         eng.comparator_overrides.insert(key, clamped)
     }
-    eng.notify_block_changed(mut world, pos, current_tick)
-    // A comparator also reads a container through one solid block, so it is told as well.
-    let sides: [xb_math.Direction; 4] = [.North, .East, .South, .West]
-    for i in 0..4 {
-        let near = pos.offset_dir(sides[i], 1)
+    update_analog_readers(mut eng, world, pos, current_tick)
+}
+
+// Inventory changes are not block-state changes. Wake only comparators that
+// can read this position, without sending phantom observer pulses.
+priv fn update_analog_readers(mut eng: RedstoneEngine, world: xb_world_core.WorldMap, pos: xb_math.BlockPos, tick: u64) {
+    for hi in 0u8..4u8 {
+        let d = horiz_from_index(hi)
+        let near = pos.offset_dir(d, 1)
         let info = eng.table.info(world.get_block(near))
-        if info.kind != RedstoneKind.Comparator && info.conducts_redstone {
-            let far = near.offset_dir(sides[i], 1)
-            if eng.table.info(world.get_block(far)).kind == RedstoneKind.Comparator {
-                eng.notify_block_changed(mut world, far, current_tick)
-            }
+        let reader = if info.conducts_redstone && !info.has_analog_output { near.offset_dir(d, 1) } else { near }
+        let cmp = eng.table.info(world.get_block(reader))
+        if cmp.kind == RedstoneKind.Comparator && cmp.facing == d.opposite() {
+            schedule_comparator_update(mut eng, world, reader, cmp, tick)
         }
     }
 }
@@ -1318,7 +1340,7 @@ priv fn wire_can_connect_to(tbl: RedstoneTable, world: xb_world_core.WorldMap, p
     match info.kind {
         .RedstoneWire => true,
         .RedstoneBlock => true,
-        .DetectorRail => true,
+        .DetectorRail | .DaylightDetector => true,
         .RedstoneTorch => true,
         .RedstoneWallTorch => true,
         .Lever => true,
@@ -1414,7 +1436,7 @@ priv fn direct_signal_toward(
         .OakButton => {
             if info.lit && toward_dir == attach_support_dir(info.wall_attach, info.facing) { 15u8 } else { 0u8 }
         },
-        .StonePressurePlate => {
+        .StonePressurePlate | .DetectorRail => {
             if info.lit && toward_dir == xb_math.Direction.Down { 15u8 } else { 0u8 }
         },
         .WeightedPressurePlateLight => {
@@ -1427,7 +1449,7 @@ priv fn direct_signal_toward(
             if info.lit && toward_dir == info.facing.opposite() { 15u8 } else { 0u8 }
         },
         .Comparator => {
-            if toward_dir == info.facing.opposite() {
+            if info.lit && toward_dir == info.facing.opposite() {
                 eng.comparator_output_at(src_pos)
             } else {
                 0u8
@@ -1505,12 +1527,12 @@ pub fn signal_toward(
             if info.lit { 15u8 } else { 0u8 }
         },
         .SculkSensor => info.power,
-        .TargetBlock => info.power,
+        .TargetBlock | .DaylightDetector => info.power,
         .Repeater => {
             if info.lit && toward_dir == info.facing.opposite() { 15u8 } else { 0u8 }
         },
         .Comparator => {
-            if toward_dir == info.facing.opposite() {
+            if info.lit && toward_dir == info.facing.opposite() {
                 eng.comparator_output_at(src_pos)
             } else {
                 0u8
@@ -1652,13 +1674,7 @@ priv fn side_alternate_signal(
     match s_info.kind {
         .RedstoneBlock => 15u8,
         .RedstoneWire => s_info.power,
-        .Repeater => {
-            if s_info.lit && s_info.facing == side_dir { 15u8 } else { 0u8 }
-        },
-        .Comparator => {
-            if s_info.facing == side_dir { eng.comparator_output_at(s_pos) } else { 0u8 }
-        },
-        _ => 0u8,
+        _ => direct_signal_toward(eng, world, s_pos, side_dir.opposite()),
     }
 }
 
@@ -1683,24 +1699,31 @@ priv fn diode_input_signal(
     check_containers: bool,
 ) -> u8 {
     let rear_pos = pos.offset_dir(facing, 1)
-    let sig = signal_toward(eng, world, rear_pos, facing.opposite())
+    let rear_info = eng.table.info(world.get_block(rear_pos))
+    let sig = if rear_info.kind == RedstoneKind.RedstoneWire {
+        rear_info.power
+    } else {
+        signal_toward(eng, world, rear_pos, facing.opposite())
+    }
     if check_containers {
         // A block with an analog output (container, detector rail) replaces the
         // plain signal reading rather than competing with it.
-        let rear_info = eng.table.info(world.get_block(rear_pos))
-        let rear_has_analog = rear_info.kind == RedstoneKind.DetectorRail || rear_info.kind == RedstoneKind.Container
-        if eng.comparator_overrides.lookup(rear_pos.pack_long()) is .Some(ov) {
-            sig = ov
-            rear_has_analog = true
-        } else if rear_has_analog {
-            sig = 0u8
+        if rear_info.kind == RedstoneKind.CopperBulb {
+            return if rear_info.lit { 15u8 } else { 0u8 }
         }
-        // Vanilla comparators also read containers through one solid conductive block.
-        if analog_should_check_behind(sig.to_i32(), rear_has_analog, rear_info.conducts_redstone) {
+        if rear_info.has_analog_output {
+            return eng.comparator_overrides.lookup(rear_pos.pack_long()) ?? 0u8
+        }
+        if analog_should_check_behind(sig.to_i32(), rear_info.has_analog_output, rear_info.conducts_redstone) {
             let far_pos = rear_pos.offset_dir(facing, 1)
-            if eng.comparator_overrides.lookup(far_pos.pack_long()) is .Some(ov) {
-                sig = ov
+            let far_info = eng.table.info(world.get_block(far_pos))
+            if far_info.kind == RedstoneKind.CopperBulb {
+                return if far_info.lit { 15u8 } else { 0u8 }
             }
+            if eng.comparator_overrides.lookup(far_pos.pack_long()) is .Some(ov) {
+                return ov
+            }
+            if far_info.has_analog_output { return 0u8 }
         }
     }
     sig
@@ -1718,6 +1741,16 @@ priv fn comparator_target_output(
     let right = side_alternate_signal(eng, world, pos, dir_clock_wise(facing), false)
     let side = if left > right { left } else { right }
     comparator_compute_output(rear, side, subtract)
+}
+
+priv fn schedule_comparator_update(
+    mut eng: RedstoneEngine, world: xb_world_core.WorldMap, pos: xb_math.BlockPos, info: RedstoneStateInfo, tick: u64,
+) {
+    let target = comparator_target_output(eng, world, pos, info.facing, info.subtract)
+    if target != eng.comparator_output_at(pos) || info.lit != (target > 0u8) {
+        let prio = diode_priority(eng, world, pos, info.facing, target > 0u8)
+        let _ = eng.scheduler.schedule(pos, info.block_id, tick, COMPARATOR_DELAY_TICKS, prio)
+    }
 }
 
 priv fn diode_priority(
@@ -1874,18 +1907,17 @@ priv fn recompute_wire_component(
                     comp.push(np)
                 }
             }
-            if n_info.blocks_wire_cut {
-                if !above_cut {
-                    let up_p = np.offset_dir(xb_math.Direction.Up, 1)
-                    if eng.table.info(world.get_block(up_p)).kind == RedstoneKind.RedstoneWire {
-                        let ukey = up_p.pack_long()
-                        if !comp_idx.contains(ukey) {
-                            comp_idx.insert(ukey, comp.len())
-                            comp.push(up_p)
-                        }
+            if !above_cut {
+                let up_p = np.offset_dir(xb_math.Direction.Up, 1)
+                if eng.table.info(world.get_block(up_p)).kind == RedstoneKind.RedstoneWire {
+                    let ukey = up_p.pack_long()
+                    if !comp_idx.contains(ukey) {
+                        comp_idx.insert(ukey, comp.len())
+                        comp.push(up_p)
                     }
                 }
-            } else {
+            }
+            if !n_info.blocks_wire_cut {
                 let down_p = np.offset_dir(xb_math.Direction.Down, 1)
                 if eng.table.info(world.get_block(down_p)).kind == RedstoneKind.RedstoneWire {
                     let dkey = down_p.pack_long()
@@ -1914,7 +1946,8 @@ priv fn recompute_wire_component(
     }
     eng.wire_should_signal = prev_flag
 
-    // 3. Relax decreasing dust strength (`p - 1`) along bidirectional connected edges.
+    // 3. Relax decreasing dust strength (`p - 1`) along directed edges. The upper wire can read
+    // down through open space, but the lower wire only reads up a conductor.
     let rhead: u64 = 0u64
     loop {
         if rhead >= relax_q.len() {
@@ -1928,6 +1961,7 @@ priv fn recompute_wire_component(
         }
         let next_p = up - 1u8
         let cp = comp[ui]
+        let support_conducts = eng.table.info(world.get_block(cp.offset_dir(xb_math.Direction.Down, 1))).blocks_wire_cut
         let above_cut = eng.table.info(world.get_block(cp.offset_dir(xb_math.Direction.Up, 1))).blocks_wire_cut
         for hi in 0u8..4u8 {
             let d = horiz_from_index(hi)
@@ -1943,19 +1977,18 @@ priv fn recompute_wire_component(
                     }
                 }
             }
-            if n_info.blocks_wire_cut {
-                if !above_cut {
-                    let up_p = np.offset_dir(xb_math.Direction.Up, 1)
-                    if comp_idx.lookup(up_p.pack_long()) is .Some(vi) {
-                        if next_p > target_pow[vi] {
-                            target_pow[vi] = next_p
-                            if next_p > 1u8 {
-                                relax_q.push(vi)
-                            }
+            if !above_cut {
+                let up_p = np.offset_dir(xb_math.Direction.Up, 1)
+                if comp_idx.lookup(up_p.pack_long()) is .Some(vi) {
+                    if next_p > target_pow[vi] {
+                        target_pow[vi] = next_p
+                        if next_p > 1u8 {
+                            relax_q.push(vi)
                         }
                     }
                 }
-            } else {
+            }
+            if !n_info.blocks_wire_cut && support_conducts {
                 let down_p = np.offset_dir(xb_math.Direction.Down, 1)
                 if comp_idx.lookup(down_p.pack_long()) is .Some(vi) {
                     if next_p > target_pow[vi] {
@@ -2086,12 +2119,15 @@ priv fn evaluate_position(
                 }
             }
         },
-        .Comparator => {
-            let target = comparator_target_output(eng, world, pos, info.facing, info.subtract)
-            let cur = eng.comparator_output_at(pos)
-            if target != cur {
-                let prio = diode_priority(eng, world, pos, info.facing, target > 0u8)
-                let _ = eng.scheduler.schedule(pos, info.block_id, current_tick, COMPARATOR_DELAY_TICKS, prio)
+        .Comparator => schedule_comparator_update(mut eng, world, pos, info, current_tick),
+        .CopperBulb => {
+            let powered = has_neighbor_signal(eng, world, pos)
+            if powered != info.bulb_powered {
+                let next = eng.table.with_powered(state, powered)
+                if powered { next = eng.table.with_lit(next, !info.lit) }
+                let _ = world.set_block(pos, next)
+                notify_observers_of(mut eng, world, pos, current_tick)
+                if powered { update_analog_readers(mut eng, world, pos, current_tick) }
             }
         },
         .RedstoneLamp => {
@@ -2428,45 +2464,14 @@ priv fn execute_scheduled_tick(
     let info = eng.table.info(st)
 
     match info.kind {
-        .RedstoneTorch => {
+        .RedstoneTorch | .RedstoneWallTorch => {
             let powered = torch_support_is_powered(eng, world, pos, info)
             if info.lit && powered {
                 let next = eng.table.with_lit(st, false)
                 let _ = world.set_block(pos, next)
                 if record_torch_toggle_and_check_burnout(mut eng, pos, current_tick) {
                     out_events.push(RedstoneEvent.TorchBurnout { pos })
-                    let _ = eng.scheduler.schedule(pos, info.block_id, current_tick, TORCH_BURNOUT_WINDOW_TICKS + 1u64, TickPriority.High)
-                }
-                eng.notify_block_changed_with_events(mut world, pos, current_tick, mut out_events)
-            } else if !info.lit && !powered {
-                let key = pos.pack_long()
-                let is_burned = if eng.torch_toggles.get_view(key) is .Some(hist) {
-                    let recent: u64 = 0u64
-                    for i in 0..hist.len() {
-                        let ts = hist[i]
-                        if current_tick >= ts && (current_tick - ts) <= TORCH_BURNOUT_WINDOW_TICKS {
-                            recent += 1u64
-                        }
-                    }
-                    recent >= TORCH_BURNOUT_THRESHOLD
-                } else {
-                    false
-                }
-                if !is_burned {
-                    let next = eng.table.with_lit(st, true)
-                    let _ = world.set_block(pos, next)
-                    eng.notify_block_changed_with_events(mut world, pos, current_tick, mut out_events)
-                }
-            }
-        },
-        .RedstoneWallTorch => {
-            let powered = torch_support_is_powered(eng, world, pos, info)
-            if info.lit && powered {
-                let next = eng.table.with_lit(st, false)
-                let _ = world.set_block(pos, next)
-                if record_torch_toggle_and_check_burnout(mut eng, pos, current_tick) {
-                    out_events.push(RedstoneEvent.TorchBurnout { pos })
-                    let _ = eng.scheduler.schedule(pos, info.block_id, current_tick, TORCH_BURNOUT_WINDOW_TICKS + 1u64, TickPriority.High)
+                    let _ = eng.scheduler.schedule(pos, info.block_id, current_tick, TORCH_BURNOUT_RETRY_TICKS, TickPriority.Normal)
                 }
                 eng.notify_block_changed_with_events(mut world, pos, current_tick, mut out_events)
             } else if !info.lit && !powered {
@@ -2520,7 +2525,7 @@ priv fn execute_scheduled_tick(
         .Comparator => {
             let target = comparator_target_output(eng, world, pos, info.facing, info.subtract)
             let cur = eng.comparator_output_at(pos)
-            if target != cur {
+            if target != cur || info.lit != (target > 0u8) {
                 let key = pos.pack_long()
                 if target == 0u8 {
                     let _ = eng.comparator_outputs.remove(key)
@@ -2530,8 +2535,9 @@ priv fn execute_scheduled_tick(
                 let next_powered = target > 0u8
                 if next_powered != info.lit {
                     let _ = world.set_block(pos, eng.table.with_powered(st, next_powered))
+                    notify_observers_of(mut eng, world, pos, current_tick)
                 }
-                eng.notify_block_changed_with_events(mut world, pos, current_tick, mut out_events)
+                propagate_from(mut eng, mut world, pos, current_tick, mut out_events)
             }
         },
         .Observer => {

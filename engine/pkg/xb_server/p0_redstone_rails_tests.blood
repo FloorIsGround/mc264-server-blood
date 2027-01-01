@@ -1,0 +1,274 @@
+namespace xb_server
+
+test "P0 redstone daylight detector uses effective sky light and eased sun angle" {
+    let noon = s6_sun_angle(6000)
+    let night = s6_sun_angle(18000)
+    assert s6_daylight_power(15, 0, noon, false) == 15
+    assert s6_daylight_power(15, 0, noon, true) == 0
+    assert s6_daylight_power(15, 11, night, false) == 0
+    assert s6_daylight_power(15, 11, night, true) == 11
+    assert s6_daylight_power(2, 11, night, true) == 15
+    assert s6_daylight_power(15, 7, noon, false) == 8
+    assert s6_daylight_power(15, 0, s6_sun_angle(0), false) == 7
+    assert s6_daylight_power(15, 0, s6_sun_angle(12000), false) == 7
+    assert s6_daylight_power(15, 0, s6_sun_angle(-18000), false) == 15
+}
+
+priv fn p0rs_state(srv: ServerState, name: str) -> u32 {
+    let .Some(reg) = srv.block_registry else { assert false; return 0 }
+    let .Some(id) = reg.default_state_id(name) else { assert false; return 0 }
+    id
+}
+
+priv fn p0rs_prop(srv: ServerState, state: u32, key: str, value: str) -> u32 {
+    let .Some(id) = s6_state_with_prop(srv, state, key, value) else { assert false; return 0 }
+    id
+}
+
+priv fn p0rs_rails(mut srv: ServerState) needs { xb_net.NetTransport } {
+    let stone = p0rs_state(srv, "minecraft:stone")
+    let source = p0rs_state(srv, "minecraft:redstone_block")
+    for name in ["minecraft:powered_rail", "minecraft:activator_rail"] {
+        let rail = p0rs_state(srv, name)
+        for sign in [-1i32, 1i32] {
+            let start = xb_math.BlockPos.new(if sign > 0 { 11 } else { 20 }, 70, if sign > 0 { 2 } else { 5 })
+            for i in 0i32..=9i32 {
+                let p = start.offset(i * sign, if i > 4 { 1 } else { 0 }, 0)
+                let shape = if i != 4 { "east_west" } else if sign > 0 { "ascending_east" } else { "ascending_west" }
+                let st = p0rs_prop(srv, rail, "shape", shape)
+                let _ = srv.world.set_block(p.offset(0, -1, 0), if i == 0 { source } else { stone })
+                let _ = srv.world.set_block(p, st)
+                s6_rail_powered_update_state(mut srv, p, st, 0)
+                assert s6_prop_bool(srv, srv.world.get_block(p), "powered") == (i <= 8)
+            }
+            let last = start.offset(8 * sign, 1, 0)
+            let cut = start.offset(6 * sign, 1, 0)
+            let other = if name == "minecraft:powered_rail" { "minecraft:activator_rail" } else { "minecraft:powered_rail" }
+            let foreign = p0rs_prop(srv, p0rs_state(srv, other), "shape", "east_west")
+            for invalid in [foreign, rail] {
+                let on = p0rs_prop(srv, invalid, "powered", "true")
+                let _ = srv.world.set_block(cut, on)
+                let st = srv.world.get_block(last)
+                s6_rail_powered_update_state(mut srv, last, st, 0)
+                assert !s6_prop_bool(srv, srv.world.get_block(last), "powered")
+            }
+        }
+    }
+    for (d, expected) in [(xb_math.Direction.North, "ascending_north"), (.South, "ascending_south"),
+        (.East, "ascending_east"), (.West, "ascending_west")] {
+        let p = xb_math.BlockPos.new(6, 84, 7)
+        let up = p.offset_dir(d, 1).offset(0, 1, 0)
+        let rail = p0rs_state(srv, "minecraft:powered_rail")
+        let _ = srv.world.set_block(p.offset(0, -1, 0), stone)
+        let _ = srv.world.set_block(up.offset(0, -1, 0), stone)
+        let _ = srv.world.set_block(up, rail)
+        let _ = srv.world.set_block(p, rail)
+        s6_rail_place(mut srv, p.x, p.y, p.z, rail, true, "north_south", 0)
+        assert s6_rail_shape(srv, srv.world.get_block(p)) == expected
+        let _ = srv.world.set_block(up, 0)
+    }
+    for dx in [-1i32, 1i32] {
+        for dz in [-1i32, 1i32] {
+            let p = xb_math.BlockPos.new(8 + 3 * dx, 80, 8 + 3 * dz)
+            let expected = if dz < 0 {
+                if dx < 0 { "north_west" } else { "north_east" }
+            } else { if dx < 0 { "south_west" } else { "south_east" } }
+            for name in ["minecraft:rail", "minecraft:powered_rail", "minecraft:activator_rail", "minecraft:detector_rail"] {
+                let rail = p0rs_state(srv, name)
+                for q in [p, p.offset(dx, 0, 0), p.offset(0, 0, dz)] {
+                    let _ = srv.world.set_block(q.offset(0, -1, 0), stone)
+                    let _ = srv.world.set_block(q, rail)
+                }
+                s6_rail_place(mut srv, p.x, p.y, p.z, rail, true, "north_south", 0)
+                let shape = s6_rail_shape(srv, srv.world.get_block(p))
+                assert shape == (if name == "minecraft:rail" { expected } else { "north_south" })
+            }
+        }
+    }
+}
+
+priv fn p0rs_detector(mut srv: ServerState) {
+    let pos = xb_math.BlockPos.new(4, 74, 4)
+    let off = p0rs_state(srv, "minecraft:detector_rail")
+    let on = p0rs_prop(srv, off, "powered", "true")
+    let _ = srv.world.set_block(pos, on)
+    assert s6_analog_signal_at(srv, pos) == 0
+    assert summon_mob_raw(mut srv, "minecraft:pig", 4.5, 74.0, 4.5).is_ok()
+    assert summon_mob_raw(mut srv, "minecraft:minecart", 5.4, 74.0, 4.5).is_ok()
+    assert !s6_detector_should_press(srv, pos)
+    assert summon_mob_raw(mut srv, "minecraft:minecart", 4.5, 74.0, 4.5).is_ok()
+    assert s6_detector_should_press(srv, pos)
+    assert s6_analog_signal_at(srv, pos) == 0
+    let .Ok((_, hopper)) = summon_mob_raw(mut srv, "minecraft:hopper_minecart", 4.5, 74.0, 4.5) else { assert false; return }
+    for i in 0u64..5u64 {
+        assert s6_cart_replace_slot(mut srv, hopper.cast_signed(), i, xb_menu.ItemStack.new(xb_menu.FALLBACK_COBBLESTONE, 64, 64))
+        if i == 0 { assert s6_analog_signal_at(srv, pos) == 3 }
+    }
+    assert s6_analog_signal_at(srv, pos) == 15
+    let .Ok((_, command)) = summon_mob_raw(mut srv, "minecraft:command_block_minecart", 4.5, 74.0, 4.5) else { assert false; return }
+    for (count, expected) in [(0i32, 0u8), (9i32, 9u8), (23i32, 15u8)] {
+        let tag = xb_nbt.NbtCompound.new()
+        tag.put_int("SuccessCount", count)
+        srv.stage8.mob_nbt_extra.insert(command, move tag)
+        assert s6_analog_signal_at(srv, pos) == expected
+    }
+    let _ = srv.world.set_block(pos, off)
+    assert s6_analog_signal_at(srv, pos) == 0
+}
+
+test "P0 redstone registry rails, detector carts, transparent steps, bulbs, daylight and analog readers" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let cfg = ServerConfig.default()
+        cfg.world_dir = .None
+        let srv = ServerState.new_live(move cfg, xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+            for cx in [0i32, 1i32] {
+                srv.world.insert_chunk(xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(cx, 0), -64, 24, 0))
+            }
+            p0rs_rails(mut srv)
+            p0rs_detector(mut srv)
+            p0rs_components(mut srv)
+            p0rs_analog(mut srv)
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+priv fn p0rs_components(mut srv: ServerState) needs { xb_net.NetTransport } {
+    let source = p0rs_state(srv, "minecraft:redstone_block")
+    let wire = p0rs_state(srv, "minecraft:redstone_wire")
+    let slab = p0rs_prop(srv, p0rs_state(srv, "minecraft:stone_slab"), "type", "top")
+    let low = xb_math.BlockPos.new(15, 90, 6)
+    let upper = low.offset(1, 1, 0)
+    let a = low.offset(-1, 0, 0)
+    let b = upper.offset(1, 0, 0)
+    for step in [slab, p0rs_state(srv, "minecraft:glass"), p0rs_state(srv, "minecraft:glowstone")] {
+        let _ = srv.world.set_block(low, wire)
+        let _ = srv.world.set_block(upper, wire)
+        let _ = srv.world.set_block(low.offset(1, 0, 0), step)
+        let _ = srv.world.set_block(a, source)
+        let _ = srv.world.set_block(b, 0)
+        srv.stage6.redstone.notify_block_changed(mut srv.world, a, 0)
+        assert s6_prop_i32(srv, srv.world.get_block(upper), "power") == 14
+        let _ = srv.world.set_block(a, 0)
+        let _ = srv.world.set_block(b, source)
+        srv.stage6.redstone.notify_block_changed(mut srv.world, b, 1)
+        assert s6_prop_i32(srv, srv.world.get_block(low), "power") == 0
+    }
+    let bulb = xb_math.BlockPos.new(15, 95, 8)
+    let input = bulb.offset(1, 0, 0)
+    let initial = p0rs_state(srv, "minecraft:waxed_exposed_copper_bulb")
+    for live in [false, true] {
+        let _ = srv.world.set_block(bulb, initial)
+        let _ = srv.world.set_block(input, 0)
+        for (powered, lit) in [(true, true), (true, true), (false, true), (true, false), (false, false)] {
+            let old = srv.world.get_block(input)
+            let st = if powered { source } else { 0u32 }
+            let _ = srv.world.set_block(input, st)
+            if live {
+                stage6_on_block_mutated(mut srv, input, old, st)
+            } else {
+                srv.stage6.redstone.notify_block_changed(mut srv.world, input, 1)
+            }
+            let state = srv.world.get_block(bulb)
+            assert s6_prop_bool(srv, state, "powered") == powered
+            assert s6_prop_bool(srv, state, "lit") == lit
+            assert s6_analog_signal_at(srv, bulb) == (if lit { 15u8 } else { 0u8 })
+        }
+    }
+    srv.stage7.world_time.day_time = 6000
+    srv.stage7.weather.rain_level = 1.0f32
+    srv.stage7.weather.thunder_level = 0.0f32
+    assert s6_daylight_power(15, s6_daylight_darken(srv), s6_sun_angle(6000), false) == 12
+    srv.stage7.weather.thunder_level = 1.0f32
+    assert s6_daylight_power(15, s6_daylight_darken(srv), s6_sun_angle(6000), true) == 5
+    srv.stage7.weather.rain_level = 0.0f32
+    srv.stage7.weather.thunder_level = 0.0f32
+    let sensor = xb_math.BlockPos.new(4, 95, 4)
+    let normal = p0rs_state(srv, "minecraft:daylight_detector")
+    let inv = p0rs_prop(srv, normal, "inverted", "true")
+    srv.stage7.world_time.day_time = 18000
+    let _ = srv.world.set_block(sensor, inv)
+    s6_track_analog_position(mut srv, sensor)
+    let night = s6_prop_i32(srv, srv.world.get_block(sensor), "power")
+    assert night >= 11
+    assert xb_redstone.best_neighbor_signal(srv.stage6.redstone, srv.world, sensor.offset(1, 0, 0)).to_i32() == night
+    let _ = srv.world.set_block(sensor, normal)
+    s6_track_analog_position(mut srv, sensor)
+    assert s6_prop_i32(srv, srv.world.get_block(sensor), "power") == 0
+}
+
+priv fn p0rs_analog(mut srv: ServerState) needs { xb_net.NetTransport } {
+    let cmp = xb_math.BlockPos.new(14, 100, 4)
+    let wall = cmp.offset(1, 0, 0)
+    let far = cmp.offset(2, 0, 0)
+    let stone = p0rs_state(srv, "minecraft:stone")
+    let comparator = p0rs_prop(srv, p0rs_state(srv, "minecraft:comparator"), "facing", "east")
+    let _ = srv.world.set_block(cmp.offset(0, -1, 0), stone)
+    let _ = srv.world.set_block(far.offset(0, -1, 0), stone)
+    let _ = srv.world.set_block(cmp, comparator)
+    let _ = srv.world.set_block(wall, stone)
+    let events: Vec<xb_redstone.RedstoneEvent> = []
+    let tick = 0u64
+    for (name, expected) in [("barrel", 1u8), ("lectern", 8u8), ("water_cauldron", 3u8), ("composter", 6u8),
+        ("chiseled_bookshelf", 4u8), ("crafter", 2u8), ("jukebox", 9u8), ("copper_bulb", 15u8), ("cauldron", 0u8)] {
+        let st = p0rs_state(srv, "minecraft:$name")
+        let _ = srv.stage6.block_entities.remove(far)
+        let item = xb_menu.ItemStack.new(xb_menu.FALLBACK_COBBLESTONE, 1, 64)
+        if name == "barrel" {
+            let c = xb_block_entities.ContainerBe.new()
+            c.slots[0] = move item
+            srv.stage6.block_entities.insert(far, .Barrel(move c))
+        } else if name == "lectern" {
+            let l = xb_block_entities.LecternBe.new()
+            l.book = move item
+            l.page_count = 3
+            l.page = 1
+            st = p0rs_prop(srv, st, "has_book", "true")
+            srv.stage6.block_entities.insert(far, .Lectern(move l))
+        } else if name == "water_cauldron" || name == "composter" {
+            st = p0rs_prop(srv, st, "level", std.text.show(expected))
+        } else if name == "chiseled_bookshelf" {
+            let shelf = xb_block_entities.BookshelfBe.new()
+            shelf.last_interacted_slot = 3
+            srv.stage6.block_entities.insert(far, .ChiseledBookshelf(move shelf))
+        } else if name == "crafter" {
+            let c = xb_block_entities.CrafterBe.new()
+            c.disabled_slots = 3
+            srv.stage6.block_entities.insert(far, .Crafter(move c))
+        } else if name == "jukebox" {
+            let j = xb_block_entities.JukeboxBe.new()
+            xb_block_entities.jukebox_insert_record(mut j, move item, 9)
+            srv.stage6.block_entities.insert(far, .Jukebox(move j))
+        } else if name == "copper_bulb" {
+            st = p0rs_prop(srv, st, "lit", "true")
+        }
+        let _ = srv.world.set_block(far, st)
+        let output = s6_analog_signal_at(srv, far)
+        assert output == expected
+        srv.stage6.redstone.set_comparator_override(mut srv.world, far, output, tick)
+        tick += 2
+        let _ = xb_redstone.step_redstone_tick(mut srv.stage6.redstone, mut srv.world, tick, mut events)
+        assert srv.stage6.redstone.comparator_output_at(cmp) == expected
+        if name == "lectern" || name == "crafter" || name == "jukebox" || name == "chiseled_bookshelf" {
+            let _ = srv.stage6.redstone.comparator_overrides.remove(far.pack_long())
+            s6_sync_comparator_overrides(mut srv)
+            assert srv.stage6.redstone.comparator_overrides.lookup(far.pack_long()) == .Some(expected)
+            assert srv.stage6.redstone.comparator_output_at(cmp) == expected
+            if name == "lectern" {
+                let _ = srv.stage6.analog_blocks.insert(far.pack_long())
+                let _ = srv.stage6.block_entities.remove(far)
+                s6_sync_comparator_overrides(mut srv)
+                assert !srv.stage6.redstone.comparator_overrides.contains(far.pack_long())
+                assert srv.stage6.last_comp_signals.lookup(far.pack_long()) == .Some(14u8)
+                assert srv.stage6.redstone.comparator_output_at(cmp) == 14u8
+                let _ = srv.stage6.analog_blocks.remove(far.pack_long())
+            }
+        }
+    }
+}
