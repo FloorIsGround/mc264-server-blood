@@ -1,0 +1,211 @@
+namespace xb_server
+
+priv fn p0_map_command(mut srv: ServerState, raw: str, expected: str) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let (reply, _) = handle_rcon_command(mut srv, raw)
+    if !reply.contains(expected) { dbg("$raw -> $reply (expected $expected)") }
+    assert reply.contains(expected)
+}
+
+test "P0 cmd_mapmaking data storage edits and player protection" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let _ = join_offline_player(mut srv, hub, "Alice")
+        p0_map_command(mut srv, "data merge storage test:map {n:-1.25d,list:[2],obj:{old:4}}", "Modified storage")
+        p0_map_command(mut srv, "data get storage test:map n 2", "is -3")
+        p0_map_command(mut srv, "data get storage test:map obj 2", "only numeric")
+        p0_map_command(mut srv, "data modify storage test:map list insert -1 value 4", "Modified")
+        p0_map_command(mut srv, "data modify storage test:map list insert -2 value 3", "Modified")
+        p0_map_command(mut srv, "data modify storage test:map list prepend value 1", "Modified")
+        p0_map_command(mut srv, "data modify storage test:map list append value 5", "Modified")
+        p0_map_command(mut srv, "data modify storage test:map list insert -7 value 0", "Invalid index")
+        p0_map_command(mut srv, "data modify storage test:map obj merge value {new:8}", "Modified")
+        p0_map_command(mut srv, "data modify storage test:map copy set from storage test:map list[-2]", "Modified")
+        p0_map_command(mut srv, "data remove storage test:map obj.old", "Modified")
+        p0_map_command(mut srv, "data merge storage test:map {rows:[{xs:[1]},{xs:[2,3,4]}]}", "Modified")
+        p0_map_command(mut srv, "data modify storage test:map rows[].xs insert -1 value 9", "Modified")
+        p0_map_command(mut srv, "data get storage test:map rows[0].xs[1]", "contents: 9")
+        p0_map_command(mut srv, "data get storage test:map rows[1].xs[3]", "contents: 9")
+        p0_map_command(mut srv, "data modify storage test:map rows[].xs insert -4 value 7", "Invalid index")
+        p0_map_command(mut srv, "data modify storage test:map rows[].xs insert -2 value 8", "Modified")
+        p0_map_command(mut srv, "data get storage test:map rows[0].xs[1]", "contents: 8")
+        p0_map_command(mut srv, "data get storage test:map rows[1].xs[3]", "contents: 8")
+        let comp = s7_data_storage_compound(srv, "test:map")
+        assert comp.get_int("copy") == .Some(4)
+        let .Some(list) = comp.get_list("list") else { assert false; return }
+        assert list.len() == 5
+        for i in 0..list.len() { assert list.get_cloned(i) == .Some(.Int(i.to_i32() + 1)) }
+        let _ = handle_rcon_command(mut srv, "summon minecraft:zombie 1 -60 1")
+        let mob = "@e[type=minecraft:zombie,limit=1]"
+        p0_map_command(mut srv, "data merge entity $mob {Health:12f}", "Modified entity")
+        p0_map_command(mut srv, "data modify entity $mob Health set value 9.5f", "Modified entity")
+        p0_map_command(mut srv, "data get entity $mob Health 2", "is 19")
+        for raw in ["data merge entity Alice {Health:1f}", "data modify entity Alice Health set value 1f", "data remove entity Alice Health"] {
+            p0_map_command(mut srv, raw, "Unable to modify player data")
+        }
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 cmd_mapmaking item slot bounds cursor copies and nested components" {
+    let inv = xb_menu.PlayerInventory.new()
+    assert s7_parse_item_slot("hotbar.8", inv) == .Some(xb_menu.SLOT_HOTBAR_START + 8)
+    assert s7_parse_item_slot("hotbar.9", inv).is_none()
+    assert s7_parse_item_slot("inventory.26", inv) == .Some(xb_menu.SLOT_MAIN_START + 26)
+    assert s7_parse_item_slot("inventory.27", inv).is_none()
+    assert s7_parse_enderchest_slot("enderchest.26") == .Some(26)
+    assert s7_parse_enderchest_slot("enderchest.27").is_none()
+    assert s7_container_slot_index("container.53", 54) == .Some(53)
+    assert s7_container_slot_index("container.54", 256).is_none()
+    for slot in ["weapon.mainhand", "weapon.offhand", "armor.head", "armor.chest", "armor.legs", "armor.feet"] {
+        assert s7_parse_item_slot(slot, inv).is_some()
+    }
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let cid = join_offline_player(mut srv, hub, "Alice")
+        assert s7_mob_equipment_key(" ARMOR.Head ") == "head"
+        let .Some(st) = new_item_stack_by_name(srv, "minecraft:stone", 1) else { assert false; return }
+        st.components.insert("minecraft:custom_name", .String("old"))
+        let patch = xb_nbt.NbtCompound.new()
+        patch.insert("!minecraft:custom_name", .Int(1))
+        patch.insert("minecraft:max_stack_size", .Int(23))
+        patch.insert("minecraft:max_damage", .Int(70000))
+        assert s7_apply_item_modifier(srv, mut st, .Components(move patch))
+        assert !st.components.contains("minecraft:custom_name")
+        assert !st.components.contains("!minecraft:custom_name")
+        assert st.max_stack == 23 && st.max_damage == 65535
+        p0_map_command(mut srv, "item replace entity Alice hotbar.8 with minecraft:stone 3", "Replaced")
+        p0_map_command(mut srv, "item modify entity Alice hotbar.8 {type:set_components,components:{custom_data:{nested:{x:9}}}}", "Modified")
+        p0_map_command(mut srv, "item replace entity Alice player.cursor from entity Alice hotbar.8", "Replaced")
+        p0_map_command(mut srv, "item replace entity Alice enderchest.26 from entity Alice player.cursor", "Replaced")
+        p0_map_command(mut srv, "item modify entity Alice enderchest.26 {type:set_count,count:6}", "Modified")
+        let .Some(st) = s7_get_enderchest_slot(srv, cid.raw, 26) else { assert false; return }
+        assert st.count == 6
+        let .Some(c) = st.components.get_compound("minecraft:custom_data") else { assert false; return }
+        let .Some(nested) = c.get_compound("nested") else { assert false; return }
+        assert nested.get_int("x") == .Some(9)
+        let .Some(s) = srv.sessions.get_view(cid.raw) else { assert false; return }
+        assert s.inventory.cursor.count == 3
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 cmd_mapmaking place pivot and block entity edits" {
+    let anchor = xb_math.BlockPos.new(3, 64, 4)
+    assert sp_command_origin(anchor, 4, 3, "clockwise_90", "none").x == 1
+    assert sp_command_origin(anchor, 4, 3, "clockwise_90", "left_right").x == 3
+    assert sp_command_origin(anchor, 4, 3, "180", "front_back").z == 2
+    assert sp_command_origin(anchor, 4, 3, "counterclockwise_90", "none").z == 1
+    assert sp_transform_dir("north", "clockwise_90", "left_right") == "west"
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        cmd_ensure_chunk_loaded(mut srv, .Overworld, anchor.chunk_pos())
+        p0_map_command(mut srv, "place template test:missing 100000 64 100000", "not loaded")
+        p0_map_command(mut srv, "place structure minecraft:fortress 100000 64 100000", "not loaded")
+        p0_map_command(mut srv, "place template test:x 3 64 4 none none 1.2", "argument.float.big")
+        p0_map_command(mut srv, "place template test:x 3 64 4 none none 0.5 2147483648", "parsing.int.invalid")
+        // A block one step east of the anchor rotates south and mirrors north.
+        let installed = try {
+            let root = xb_nbt.parse_snbt_compound("{size:[2,1,1],palette:[{Name:'minecraft:stone'}],blocks:[{pos:[1,0,0],state:0}]}")?
+            let bytes = xb_nbt.encode_named_gzip("", root)?
+            std.sys.Fs.make_dir_all("map/worldgen/structure")?
+            std.sys.Fs.write("map/worldgen/structure/pivot.nbt", bytes)?
+            true
+        } catch { _ => false, }
+        assert installed
+        srv.config.vanilla_data_dir = .Some("map")
+        cmd_ensure_chunk_loaded(mut srv, .Overworld, xb_math.BlockPos.new(16015, 64, 4).chunk_pos())
+        let neighbor = xb_math.BlockPos.new(16016, 64, 4).chunk_pos()
+        assert !cmd_world_has_chunk(srv, .Overworld, neighbor)
+        p0_map_command(mut srv, "place structure minecraft:pivot 16015 64 4", "not loaded")
+        assert !cmd_world_has_chunk(srv, .Overworld, neighbor)
+        let target = anchor.offset(0, 0, -1)
+        let before = srv.world.get_block(target)
+        p0_map_command(mut srv, "place template minecraft:pivot 3 64 4 clockwise_90 front_back 0 42", "Placed the template")
+        assert srv.world.get_block(target) == before
+        p0_map_command(mut srv, "place template minecraft:pivot 3 64 4 clockwise_90 front_back 1 42", "Placed the template")
+        assert srv.world.get_block(target) == srv.stage6.blocks.ids.stone
+        let tag = xb_nbt.NbtCompound.new()
+        tag.put_int("x", 90)
+        assert sp_apply_block_entity_nbt(mut srv, anchor, "minecraft:chest", tag, 1)
+        assert srv.stage6.block_entities.get_view(anchor).is_some()
+        p0_map_command(mut srv, "data merge block 3 64 4 {CustomName:'Box'}", "Modified block")
+        p0_map_command(mut srv, "data modify block 3 64 4 CustomName set value 'Crate'", "Modified block")
+        p0_map_command(mut srv, "data get block 3 64 4 CustomName", "Crate")
+        p0_map_command(mut srv, "item replace block 3 64 4 container.0 with minecraft:stone 3", "Replaced")
+        p0_map_command(mut srv, "item replace block 3 64 4 container.26 from block 3 64 4 container.0", "Replaced")
+        let .Some(st) = s7_read_container_slot(srv, anchor, "container.26") else { assert false; return }
+        assert st.count == 3
+        p0_map_command(mut srv, "item modify block 3 64 4 container.26 {type:set_count,count:2}", "Modified 1 slot(s)")
+        srv.stage6.block_entities.insert(anchor, xb_block_entities.BlockEntity.Lectern(xb_block_entities.LecternBe.new()))
+        p0_map_command(mut srv, "item replace block 3 64 4 container.0 with minecraft:stone 1", "Replaced")
+        let .Some(book) = s7_read_container_slot(srv, anchor, "container.0") else { assert false; return }
+        assert book.count == 1
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 cmd_mapmaking gated custom clicks and debug subscriptions" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let op = p0ce_join_op(mut srv, hub, "Alice", 2, .Creative, 0.5, 64.0, 0.5)
+        let guest = p0ce_join_op(mut srv, hub, "Guest", 0, .Survival, 0.5, 64.0, 0.5)
+        for pid in [xb_proto.PLAY_SB_CUSTOM_CLICK_ACTION, xb_proto.PLAY_SB_DEBUG_SUBSCRIPTION_REQUEST] {
+            let w = xb_proto.PacketWriter.new()
+            if pid == xb_proto.PLAY_SB_CUSTOM_CLICK_ACTION { w.write_str("test:open") }
+            w.write_varint(1)
+            w.write_u8(0)
+            let r = xb_proto.PacketReader.new(w.view_of())
+            assert !pe_accept_diagnostic(mut srv, guest.raw, pid, mut r)
+            assert r.remaining() == w.view_of().len()
+            assert pe_accept_diagnostic(mut srv, op.raw, pid, mut r)
+            w.write_u8(1)
+            let trailing = xb_proto.PacketReader.new(w.view_of())
+            assert !pe_accept_diagnostic(mut srv, op.raw, pid, mut trailing)
+        }
+        let w = xb_proto.PacketWriter.new()
+        w.write_varint(1)
+        w.write_varint(16)
+        let invalid_id = xb_proto.PacketReader.new(w.view_of())
+        assert !pe_accept_diagnostic(mut srv, op.raw, xb_proto.PLAY_SB_DEBUG_SUBSCRIPTION_REQUEST, mut invalid_id)
+        w.clear()
+        w.write_varint(33)
+        let r = xb_proto.PacketReader.new(w.view_of())
+        assert !pe_accept_diagnostic(mut srv, op.raw, xb_proto.PLAY_SB_DEBUG_SUBSCRIPTION_REQUEST, mut r)
+        w.clear()
+        w.write_str("test:action")
+        w.write_varint(65537)
+        let bad = xb_proto.PacketReader.new(w.view_of())
+        assert !pe_accept_diagnostic(mut srv, op.raw, xb_proto.PLAY_SB_CUSTOM_CLICK_ACTION, mut bad)
+        w.clear()
+        w.write_str("test:action")
+        w.write_varint(1)
+        w.write_u8(0)
+        srv.rx_window = 4097
+        let second = p0ce_join_op(mut srv, hub, "Bob", 2, .Creative, 0.5, 64.0, 0.5)
+        srv.unix_millis += 1000
+        for i in 0..16 {
+            let allowed = xb_proto.PacketReader.new(w.view_of())
+            assert pe_accept_diagnostic(mut srv, op.raw, xb_proto.PLAY_SB_CUSTOM_CLICK_ACTION, mut allowed)
+        }
+        let busy = xb_proto.PacketReader.new(w.view_of())
+        assert !pe_accept_diagnostic(mut srv, op.raw, xb_proto.PLAY_SB_CUSTOM_CLICK_ACTION, mut busy)
+        assert busy.remaining() == w.view_of().len()
+        assert pe_accept_diagnostic(mut srv, second.raw, xb_proto.PLAY_SB_CUSTOM_CLICK_ACTION, mut busy)
+        srv.unix_millis += 1000
+        let fresh = xb_proto.PacketReader.new(w.view_of())
+        assert pe_accept_diagnostic(mut srv, op.raw, xb_proto.PLAY_SB_CUSTOM_CLICK_ACTION, mut fresh)
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}

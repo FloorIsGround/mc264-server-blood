@@ -75,16 +75,8 @@ priv fn sp_hash_pos(seed: i64, x: i32, y: i32, z: i32) -> u64 {
     sp_splitmix64(h ^ z.to_i64().cast_unsigned().wrapping_mul(0x94D049BB133111EBu64))
 }
 
-priv fn sp_integrity_pass(seed: i64, x: i32, y: i32, z: i32, integrity: f32) -> bool {
-    if integrity >= 1.0f32 {
-        return true
-    }
-    if integrity <= 0.0f32 {
-        return false
-    }
-    let h = sp_hash_pos(seed, x, y, z)
-    let unit = ((h >> 40u64).to_f64()) / 16777216.0
-    unit.to_f32() < integrity
+priv fn sp_integrity_pass(mut rng: xb_rng.LegacyRandom, integrity: f32) -> bool {
+    integrity >= 1.0f32 || rng.next_float() <= integrity
 }
 
 // ---------------------------------------------------------------------------
@@ -347,16 +339,16 @@ pub fn sp_transform_props(
             out.insert("rotation", sp_transform_rotation16(v, rot, mirror))
         } else if k == "shape" {
             out.insert("shape", sp_transform_rail_shape(v, rot, mirror))
-        } else if k == "hinge" {
+        } else if k == "hinge" || (k == "type" && (v == "left" || v == "right")) {
             if has_mirror {
                 let nh = match v {
                     "left" => "right",
                     "right" => "left",
                     _ => v.clone(),
                 }
-                out.insert("hinge", nh)
+                out.insert(k.clone(), nh)
             } else {
-                out.insert("hinge", v.clone())
+                out.insert(k.clone(), v.clone())
             }
         } else if k == "orientation" {
             out.insert("orientation", sp_transform_orientation(v, rot, mirror))
@@ -450,7 +442,9 @@ pub fn sp_decode_template_bytes(bytes: [u8]) -> Option<SpTemplate> {
         for i in 0..blist.len() {
             if blist.get_cloned(i) is .Some(.Compound(bc)) {
                 if sp_read_vec3_int(bc, "pos") is .Some((bx, by, bz)) {
-                    let st = (bc.get_int("state") ?? 0).cast_unsigned()
+                    if bx < 0 || by < 0 || bz < 0 || bx >= sx || by >= sy || bz >= sz { return .None }
+                    let st = (bc.get_int("state") ?? -1).cast_unsigned()
+                    if st.to_u64() >= palette.len() { return .None }
                     let nbt_opt: Option<xb_nbt.NbtCompound> = match bc.get_compound("nbt") {
                         .Some(nc) => .Some(nc),
                         .None => .None,
@@ -605,6 +599,12 @@ priv fn sp_apply_block_entity_nbt(
     true
 }
 
+struct SpChunkAccess {
+    seen: Set<i64>,
+    require_loaded: bool,
+    missing: bool = false,
+}
+
 priv fn sp_set_single_block(
     mut srv: ServerState,
     dim: xb_survival.SurvivalDim,
@@ -613,7 +613,7 @@ priv fn sp_set_single_block(
     block_name: str,
     nbt_opt: Option<xb_nbt.NbtCompound>,
     seed: i64,
-    mut loaded_chunks: Set<i64>,
+    mut loaded_chunks: SpChunkAccess,
     mut dirty_chunks: Set<i64>,
 ) -> (bool, bool) needs { std.sys.Fs, xb_net.NetTransport } {
     if !s7_valid_block_xz(bpos.x, bpos.z) {
@@ -624,8 +624,16 @@ priv fn sp_set_single_block(
     }
     let cpos = bpos.chunk_pos()
     let ckey = cpos.pack_long()
-    if loaded_chunks.insert(ckey) {
-        cmd_ensure_chunk_loaded(mut srv, dim, cpos)
+    if loaded_chunks.missing { return (false, false) }
+    if loaded_chunks.seen.insert(ckey) {
+        if loaded_chunks.require_loaded {
+            if !cmd_world_has_chunk(srv, dim, cpos) {
+                loaded_chunks.missing = true
+                return (false, false)
+            }
+        } else {
+            cmd_ensure_chunk_loaded(mut srv, dim, cpos)
+        }
     }
     let old_st = srv.world.get_block(bpos)
     let changed = false
@@ -644,6 +652,7 @@ priv fn sp_set_single_block(
             }
         }
     }
+    if old_st != state_id && !changed { return (false, false) }
     let be_ok = false
     if nbt_opt is .Some(nc) {
         if sp_apply_block_entity_nbt(mut srv, bpos, block_name, nc, seed) {
@@ -679,7 +688,7 @@ priv fn sp_place_template_core(
     integrity: f32,
     seed: i64,
     structure_mode: bool,
-    mut loaded_chunks: Set<i64>,
+    mut loaded_chunks: SpChunkAccess,
     mut dirty_chunks: Set<i64>,
     budget_left: u64,
 ) -> (SpPlaceStats, Vec<SpJigsawAnchor>) needs { std.sys.Fs, xb_net.NetTransport } {
@@ -710,6 +719,7 @@ priv fn sp_place_template_core(
         }
     }
 
+    let integrity_rng = xb_rng.LegacyRandom.new(seed)
     for i in 0..tpl.blocks.len() {
         if stats.placed >= budget_left {
             break
@@ -726,7 +736,7 @@ priv fn sp_place_template_core(
         if structure_mode && entry.name == "minecraft:structure_block" {
             continue
         }
-        if !sp_integrity_pass(seed, blk.x, blk.y, blk.z, integrity) {
+        if !sp_integrity_pass(mut integrity_rng, integrity) {
             continue
         }
         let (tx, ty, tz) = sp_transform_pos(blk.x, blk.y, blk.z, tpl.size_x, tpl.size_z, rot, mirror)
@@ -895,7 +905,7 @@ priv fn sp_place_jigsaw_from_pool(
     start_pool: str,
     origin: xb_math.BlockPos,
     seed: i64,
-    mut loaded_chunks: Set<i64>,
+    mut loaded_chunks: SpChunkAccess,
     mut dirty_chunks: Set<i64>,
 ) -> Option<SpPlaceStats> needs { std.sys.Fs, xb_net.NetTransport } {
     let start_entries = sp_load_pool_entries(vd_dir, start_pool)
@@ -1038,7 +1048,7 @@ priv fn sp_put_named(
     block_name: str,
     nbt_opt: Option<xb_nbt.NbtCompound>,
     seed: i64,
-    mut loaded_chunks: Set<i64>,
+    mut loaded_chunks: SpChunkAccess,
     mut dirty_chunks: Set<i64>,
     mut stats: SpPlaceStats,
 ) needs { std.sys.Fs, xb_net.NetTransport } {
@@ -1064,7 +1074,7 @@ priv fn sp_fill_named(
     z1: i32,
     block_name: str,
     seed: i64,
-    mut loaded_chunks: Set<i64>,
+    mut loaded_chunks: SpChunkAccess,
     mut dirty_chunks: Set<i64>,
     mut stats: SpPlaceStats,
 ) needs { std.sys.Fs, xb_net.NetTransport } {
@@ -1111,7 +1121,7 @@ priv fn sp_build_nether_fortress(
     dim: xb_survival.SurvivalDim,
     origin: xb_math.BlockPos,
     seed: i64,
-    mut loaded_chunks: Set<i64>,
+    mut loaded_chunks: SpChunkAccess,
     mut dirty_chunks: Set<i64>,
 ) -> SpPlaceStats needs { std.sys.Fs, xb_net.NetTransport } {
     let stats = SpPlaceStats { placed: 0u64, block_entities: 0u64 }
@@ -1175,7 +1185,7 @@ priv fn sp_build_ocean_monument(
     dim: xb_survival.SurvivalDim,
     origin: xb_math.BlockPos,
     seed: i64,
-    mut loaded_chunks: Set<i64>,
+    mut loaded_chunks: SpChunkAccess,
     mut dirty_chunks: Set<i64>,
 ) -> SpPlaceStats needs { std.sys.Fs, xb_net.NetTransport } {
     let stats = SpPlaceStats { placed: 0u64, block_entities: 0u64 }
@@ -1225,7 +1235,7 @@ priv fn sp_place_piece(
     pos: xb_math.BlockPos,
     rot: str,
     seed: i64,
-    mut loaded_chunks: Set<i64>,
+    mut loaded_chunks: SpChunkAccess,
     mut dirty_chunks: Set<i64>,
     mut stats: SpPlaceStats,
 ) -> Option<(i32, i32, i32)> needs { std.sys.Fs, xb_net.NetTransport } {
@@ -1247,7 +1257,7 @@ priv fn sp_assemble_end_city(
     vd_dir: str,
     origin: xb_math.BlockPos,
     seed: i64,
-    mut loaded_chunks: Set<i64>,
+    mut loaded_chunks: SpChunkAccess,
     mut dirty_chunks: Set<i64>,
 ) -> Option<SpPlaceStats> needs { std.sys.Fs, xb_net.NetTransport } {
     let stats = SpPlaceStats { placed: 0u64, block_entities: 0u64 }
@@ -1275,7 +1285,7 @@ priv fn sp_assemble_pillager_outpost(
     vd_dir: str,
     origin: xb_math.BlockPos,
     seed: i64,
-    mut loaded_chunks: Set<i64>,
+    mut loaded_chunks: SpChunkAccess,
     mut dirty_chunks: Set<i64>,
 ) -> Option<SpPlaceStats> needs { std.sys.Fs, xb_net.NetTransport } {
     let stats = SpPlaceStats { placed: 0u64, block_entities: 0u64 }
@@ -1294,7 +1304,7 @@ priv fn sp_assemble_mansion(
     vd_dir: str,
     origin: xb_math.BlockPos,
     seed: i64,
-    mut loaded_chunks: Set<i64>,
+    mut loaded_chunks: SpChunkAccess,
     mut dirty_chunks: Set<i64>,
 ) -> Option<SpPlaceStats> needs { std.sys.Fs, xb_net.NetTransport } {
     let stats = SpPlaceStats { placed: 0u64, block_entities: 0u64 }
@@ -1314,7 +1324,7 @@ priv fn sp_assemble_ruined_portal(
     vd_dir: str,
     origin: xb_math.BlockPos,
     seed: i64,
-    mut loaded_chunks: Set<i64>,
+    mut loaded_chunks: SpChunkAccess,
     mut dirty_chunks: Set<i64>,
 ) -> Option<SpPlaceStats> needs { std.sys.Fs, xb_net.NetTransport } {
     let stats = SpPlaceStats { placed: 0u64, block_entities: 0u64 }
@@ -1331,7 +1341,7 @@ priv fn sp_assemble_igloo(
     vd_dir: str,
     origin: xb_math.BlockPos,
     seed: i64,
-    mut loaded_chunks: Set<i64>,
+    mut loaded_chunks: SpChunkAccess,
     mut dirty_chunks: Set<i64>,
 ) -> Option<SpPlaceStats> needs { std.sys.Fs, xb_net.NetTransport } {
     let stats = SpPlaceStats { placed: 0u64, block_entities: 0u64 }
@@ -1377,12 +1387,17 @@ pub fn exec_s7_place(
     reply
 }
 
+priv fn sp_command_origin(anchor: xb_math.BlockPos, sx: i32, sz: i32, rotation: str, mirror: str) -> xb_math.BlockPos {
+    let (dx, _, dz) = sp_transform_pos(0, 0, 0, sx, sz, rotation, mirror)
+    xb_math.BlockPos.new(anchor.x - dx, anchor.y, anchor.z - dz)
+}
+
 priv fn exec_s7_place_here(
     mut srv: ServerState,
     cmd: xb_commands.PlaceCmd,
     ctx: CmdExecCtx,
 ) -> str needs { std.sys.Fs, xb_net.NetTransport } {
-    let loaded_chunks: Set<i64> = Set.new()
+    let loaded_chunks = SpChunkAccess { seen: Set.new(), require_loaded: true }
     let dirty_chunks: Set<i64> = Set.new()
     let default_seed = srv.level_dat.seed ^ srv.tick.cast_signed()
 
@@ -1395,18 +1410,48 @@ priv fn exec_s7_place_here(
             if !s7_valid_block_xz(bpos.x, bpos.z) || bpos.y < srv.light.min_y() || bpos.y >= srv.light.max_y() {
                 return "Failed: position (${bpos.x}, ${bpos.y}, ${bpos.z}) is out of world bounds"
             }
+            if !cmd_world_has_chunk(srv, ctx.dim, bpos.chunk_pos()) { return "That position is not loaded" }
+            if !std.f32.is_finite(integrity) || integrity < 0.0f32 || integrity > 1.0f32 {
+                return "Failed: integrity must be between 0.0 and 1.0"
+            }
+            if seed is .Some(v) && (v < -2147483648i64 || v > 2147483647i64) {
+                return "Failed: template seed must be a signed 32-bit integer"
+            }
             let .Some(vd_dir) = srv.config.vanilla_data_dir else {
                 return "Failed: --vanilla-data is required to load template '$id'"
             }
             let .Some(tpl) = sp_load_template_from_vd(vd_dir, id) else {
                 return "There is no template with type \"$id\""
             }
-            let use_seed = seed ?? default_seed
+            if tpl.blocks.is_empty() || tpl.blocks.len() > SP_MAX_TOTAL_BLOCKS {
+                return "Failed: empty or oversized template"
+            }
+            // The core uses a nonnegative bounding box. Java pivots about
+            // local (0,0,0), so subtract that point's transformed offset.
+            let origin = sp_command_origin(bpos, tpl.size_x, tpl.size_z, rotation, mirror)
+            let (sx, sy, sz) = sp_transformed_size(tpl.size_x, tpl.size_y, tpl.size_z, rotation)
+            let xmax = origin.x + sx - 1
+            let zmax = origin.z + sz - 1
+            if !s7_valid_block_xz(origin.x, origin.z) || !s7_valid_block_xz(xmax, zmax) || origin.y + sy > srv.light.max_y() {
+                return "Failed: template extends out of world bounds"
+            }
+            if s7_count_unloaded_chunks_in_box(srv, origin.x, xmax, origin.z, zmax, 0) > 0 {
+                return "That position is not loaded"
+            }
+            for i in 0..tpl.palette.len() {
+                let entry = tpl.palette[i]
+                if entry.name != "minecraft:structure_void" && sp_resolve_state_id(srv, entry.name, entry.props.view_of(), rotation, mirror).is_none() {
+                    return "Failed: unknown template block ${entry.name}"
+                }
+            }
+            let supplied = seed ?? 0i64
+            let use_seed = if supplied == 0 { srv.unix_millis } else { supplied }
             let (stats, _) = sp_place_template_core(
-                mut srv, ctx.dim, tpl, bpos, rotation, mirror, integrity, use_seed, false,
+                mut srv, ctx.dim, tpl, origin, rotation, mirror, integrity, use_seed, false,
                 mut loaded_chunks, mut dirty_chunks, SP_MAX_TOTAL_BLOCKS,
             )
             sp_flush_dirty_chunks(mut srv, dirty_chunks)
+            if loaded_chunks.missing { return "That position is not loaded" }
             "Placed the template \"$id\" at ${bpos.x}, ${bpos.y}, ${bpos.z} (${stats.placed} blocks, ${stats.block_entities} block entities)"
         },
         .Structure { id, pos } => {
@@ -1417,15 +1462,34 @@ priv fn exec_s7_place_here(
             if !s7_valid_block_xz(bpos.x, bpos.z) || bpos.y < srv.light.min_y() || bpos.y >= srv.light.max_y() {
                 return "Failed: position (${bpos.x}, ${bpos.y}, ${bpos.z}) is out of world bounds"
             }
+            if !cmd_world_has_chunk(srv, ctx.dim, bpos.chunk_pos()) { return "That position is not loaded" }
             let bare = sp_strip_ns(id)
+            if bare == "fortress" || bare == "monument" {
+                // Preflight the full footprint of the two procedural builders.
+                let fortress = bare == "fortress"
+                let dx = if fortress { 17 } else { 14 }
+                let zmin = bpos.z - (if fortress { 16 } else { 14 })
+                let zmax = bpos.z + (if fortress { 10 } else { 14 })
+                let ymin = bpos.y - (if fortress { 12 } else { 0 })
+                let ymax = bpos.y + (if fortress { 5 } else { 16 })
+                if !s7_valid_block_xz(bpos.x - dx, zmin) || !s7_valid_block_xz(bpos.x + dx, zmax)
+                    || ymin < srv.light.min_y() || ymax >= srv.light.max_y() {
+                    return "Failed: structure extends out of world bounds"
+                }
+                if s7_count_unloaded_chunks_in_box(srv, bpos.x - dx, bpos.x + dx, zmin, zmax, 0) > 0 {
+                    return "That position is not loaded"
+                }
+            }
             if bare == "fortress" {
                 let stats = sp_build_nether_fortress(mut srv, ctx.dim, bpos, default_seed, mut loaded_chunks, mut dirty_chunks)
                 sp_flush_dirty_chunks(mut srv, dirty_chunks)
+                if loaded_chunks.missing { return "That position is not loaded" }
                 return "Placed the structure \"$id\" at ${bpos.x}, ${bpos.y}, ${bpos.z} (${stats.placed} blocks, ${stats.block_entities} block entities)"
             }
             if bare == "monument" {
                 let stats = sp_build_ocean_monument(mut srv, ctx.dim, bpos, default_seed, mut loaded_chunks, mut dirty_chunks)
                 sp_flush_dirty_chunks(mut srv, dirty_chunks)
+                if loaded_chunks.missing { return "That position is not loaded" }
                 return "Placed the structure \"$id\" at ${bpos.x}, ${bpos.y}, ${bpos.z} (${stats.placed} blocks, ${stats.block_entities} block entities)"
             }
             let .Some(vd_dir) = srv.config.vanilla_data_dir else {
@@ -1442,6 +1506,7 @@ priv fn exec_s7_place_here(
             }
             if stats_opt is .Some(stats) {
                 sp_flush_dirty_chunks(mut srv, dirty_chunks)
+                if loaded_chunks.missing { return "That position is not loaded" }
                 return "Placed the structure \"$id\" at ${bpos.x}, ${bpos.y}, ${bpos.z} (${stats.placed} blocks, ${stats.block_entities} block entities)"
             }
 
@@ -1456,6 +1521,7 @@ priv fn exec_s7_place_here(
                                 mut loaded_chunks, mut dirty_chunks,
                             ) is .Some(stats) {
                                 sp_flush_dirty_chunks(mut srv, dirty_chunks)
+                                if loaded_chunks.missing { return "That position is not loaded" }
                                 return "Placed the structure \"$id\" at ${bpos.x}, ${bpos.y}, ${bpos.z} (${stats.placed} blocks, ${stats.block_entities} block entities)"
                             }
                         }
@@ -1470,6 +1536,7 @@ priv fn exec_s7_place_here(
                     mut loaded_chunks, mut dirty_chunks, SP_MAX_TOTAL_BLOCKS,
                 )
                 sp_flush_dirty_chunks(mut srv, dirty_chunks)
+                if loaded_chunks.missing { return "That position is not loaded" }
                 return "Placed the structure \"$id\" at ${bpos.x}, ${bpos.y}, ${bpos.z} (${stats.placed} blocks, ${stats.block_entities} block entities)"
             }
             if sp_first_nbt_in_dir(vd_dir, bare) is .Some(first_rel) {
@@ -1479,6 +1546,7 @@ priv fn exec_s7_place_here(
                         mut loaded_chunks, mut dirty_chunks, SP_MAX_TOTAL_BLOCKS,
                     )
                     sp_flush_dirty_chunks(mut srv, dirty_chunks)
+                    if loaded_chunks.missing { return "That position is not loaded" }
                     return "Placed the structure \"$id\" at ${bpos.x}, ${bpos.y}, ${bpos.z} (${stats.placed} blocks, ${stats.block_entities} block entities)"
                 }
             }
@@ -1524,7 +1592,7 @@ pub fn plugin_place_structure(
     let rot = sp_norm_rotation(rotation)
     let entered = dim_enter(mut srv, dim)
     let bpos = xb_math.BlockPos.new(x, y, z)
-    let loaded_chunks: Set<i64> = Set.new()
+    let loaded_chunks = SpChunkAccess { seen: Set.new(), require_loaded: false }
     let dirty_chunks: Set<i64> = Set.new()
     let default_seed = srv.level_dat.seed ^ srv.tick.cast_signed()
     let reply = if !s7_valid_block_xz(bpos.x, bpos.z) || bpos.y < srv.light.min_y() || bpos.y >= srv.light.max_y() {
@@ -1822,9 +1890,11 @@ test "decode synthetic gzip NBT structure template" {
 }
 
 test "deterministic integrity filtering" {
-    assert sp_integrity_pass(42i64, 1, 2, 3, 1.0f32)
-    assert !sp_integrity_pass(42i64, 1, 2, 3, 0.0f32)
-    let a = sp_integrity_pass(123i64, 4, 5, 6, 0.5f32)
-    let b = sp_integrity_pass(123i64, 4, 5, 6, 0.5f32)
-    assert a == b
+    let a = xb_rng.LegacyRandom.new(123)
+    let b = xb_rng.LegacyRandom.new(123)
+    assert sp_integrity_pass(mut a, 1.0f32)
+    for _ in 0..16 {
+        assert sp_integrity_pass(mut a, 0.5f32) == sp_integrity_pass(mut b, 0.5f32)
+    }
+    assert !sp_integrity_pass(mut a, 0.0f32)
 }

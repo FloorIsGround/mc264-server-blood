@@ -2,17 +2,8 @@
 /// inventory dispatch: admin, query, ping, spectator, pick-item, command
 /// suggestions, hashed container-click correction, and item particle helper.
 ///
-/// Reference behaviour mirrors BeichenMC's `crates/server/src/play.rs`:
-/// - implemented: pick item (block/entity), ping request/pong echo, change
-///   game mode (OP 2+), signed chat command (same path as unsigned), set
-///   command block (creative + OP 2+), spectator action / teleport to entity
-///   (spectator camera), resource pack response, command suggestions.
-/// - knowingly ignored with the same reason as the reference: chat ack,
-///   chat session update, cookie response, configuration acknowledged,
-///   debug subscription request, block/entity tag query,
-///   jigsaw generate/set, structure block, test block / test instance block
-///   action, command minecart, custom click action (no dialog game
-///   mode listener).
+/// Custom clicks and debug requests are untrusted. Never log their contents
+/// or let a client select a command, plugin channel, or debug data source.
 namespace xb_server
 
 // ---------------------------------------------------------------------------
@@ -125,8 +116,9 @@ pub fn play_extra_dispatch(
         return
     }
     if pkt_id == xb_proto.PLAY_SB_PONG {
-        // Anticheat-only in the reference (no gameplay effect).
-                return
+        // There is no outstanding play ping tracker. Accept only a fixed-width id.
+        if r.remaining() == 4 { let _ = r.read_remaining() }
+        return
     }
 
     // --- change game mode (OP 2+) ---
@@ -397,14 +389,52 @@ pub fn play_extra_dispatch(
         return
     }
 
-    // --- knowingly ignored (same no-op reason as the reference) ---
-    if pkt_id == xb_proto.PLAY_SB_CONFIGURATION_ACKNOWLEDGED
-        || pkt_id == xb_proto.PLAY_SB_DEBUG_SUBSCRIPTION_REQUEST
-        || pkt_id == xb_proto.PLAY_SB_CUSTOM_CLICK_ACTION {
-        // Reference no-op sinks: debug/admin packets the reference does
-        // not implement; custom dialog clicks have no dialog game mode listener.
+    if pkt_id == xb_proto.PLAY_SB_CONFIGURATION_ACKNOWLEDGED {
+        // This server never requests a switch back to configuration in Play.
+        server_send_play_disconnect(mut srv, conn_id, "Unexpected configuration acknowledgement")
         return
     }
+    if pkt_id == xb_proto.PLAY_SB_CUSTOM_CLICK_ACTION || pkt_id == xb_proto.PLAY_SB_DEBUG_SUBSCRIPTION_REQUEST {
+        let _ = pe_accept_diagnostic(mut srv, conn_raw, pkt_id, mut r)
+        return
+    }
+}
+
+/// Java only debug-logs custom clicks. There is no dialog callback or debug
+/// publisher here. Validate the envelope, discard it, and retain no user data.
+priv fn pe_accept_diagnostic(mut srv: ServerState, cid: u64, pid: i32, mut r: xb_proto.PacketReader) -> bool {
+    let .Some(s) = srv.sessions.get_view(cid) else { return false }
+    let required = if pid == xb_proto.PLAY_SB_DEBUG_SUBSCRIPTION_REQUEST { 1u8 } else { 2u8 }
+    if ac_op_level(srv, s) < required { return false }
+    if s.phase != .Play { return false }
+    // Login timeouts stop at Play. Reuse that session-local word only in Play,
+    // tagging it to distinguish the initial login tick from a diagnostic window.
+    let window = 0x8000000000000000u64 | ((srv.unix_millis.cast_unsigned() / 1000u64) << 5)
+    let used = if (s.login_started >> 5) == (window >> 5) { s.login_started & 31u64 } else { 0u64 }
+    if used >= 16 { return false }
+    let .Some(session) = srv.sessions.remove(cid) else { return false }
+    session.login_started = window | (used + 1)
+    srv.sessions.insert(cid, move session)
+    pe_decode_diagnostic(pid, mut r) catch { _ => false, }
+}
+
+priv fn pe_decode_diagnostic(pid: i32, mut r: xb_proto.PacketReader) -> bool fails { xb_proto.ProtoError } {
+    if pid == xb_proto.PLAY_SB_DEBUG_SUBSCRIPTION_REQUEST {
+        let ids = r.read_varint_array(32)?
+        for i in 0..ids.len() {
+            // DebugSubscriptions registers 16 entries in 26.4.1.
+            if ids[i] < 0 || ids[i] >= 16 { return false }
+        }
+        return r.remaining() == 0
+    }
+    if pid != xb_proto.PLAY_SB_CUSTOM_CLICK_ACTION || r.remaining() > 65800 { return false }
+    let id = r.read_str(256)?
+    if !xb_proto.cb_valid_identifier(id) { return false }
+    let data = r.read_byte_array(65536)?
+    if data.is_empty() || r.remaining() != 0 { return false }
+    let acc = xb_nbt.Accounter.with_depth(32768, 16)
+    let (_, end) = xb_nbt.decode_network_tag(data, 0, mut acc) catch { _ => { return false }, }
+    end == data.len()
 }
 
 // ---------------------------------------------------------------------------
@@ -793,7 +823,7 @@ priv fn a15_handle_jigsaw_generate(
     let origin = pos.offset(dx, dy, dz)
     let dim = stage10_player_dim(srv.stage10, conn_raw)
     let seed = srv.level_dat.seed ^ pos.pack_long()
-    let loaded_chunks: Set<i64> = Set.new()
+    let loaded_chunks = SpChunkAccess { seen: Set.new(), require_loaded: false }
     let dirty_chunks: Set<i64> = Set.new()
     let stats_opt = sp_place_jigsaw_from_pool(
         mut srv,
