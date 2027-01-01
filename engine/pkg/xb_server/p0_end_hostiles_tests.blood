@@ -1,0 +1,227 @@
+namespace xb_server
+
+test "P0 end_hostiles projectile tags and open shell damage" {
+    assert enderman_is_projectile_kind(.WitherSkull)
+    assert enderman_is_projectile_kind(.MobProjectile)
+    assert !enderman_is_projectile_kind(.IndirectMagic)
+    let srv = ServerState.minimal(ServerConfig.default())
+    let shell = srv.stage8.mobs.spawn_mob(.Shulker,0.5,64.0,0.5)
+    assert preview_mob_damage(srv,shell,10.0f32,.Arrow) == (0.0f32,30.0f32)
+    let (closed,_) = preview_mob_damage(srv,shell,10.0f32,.PlayerAttack)
+    srv.stage8.mobs.shulker_peek.insert(shell,100u8)
+    let (open,_) = preview_mob_damage(srv,shell,10.0f32,.Arrow)
+    assert open == 10.0f32 && closed < open
+    let cube = srv.stage8.mobs.spawn_mob(.MagmaCube,0.5,64.0,0.5)
+    let (fall,_) = preview_mob_damage(srv,cube,20.0f32,.Fall)
+    assert fall == 0.0f32
+}
+
+test "P0 end_hostiles rim checks all four directions at the saved exit height" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(lay) } {
+        for (x,z) in [(3.5f64,0.5f64),(-2.5,0.5),(0.5,3.5),(0.5,0.5)] {
+            let _ = s8_spawn_end_crystal(mut srv,2,x,92.0,z)
+        }
+        assert end_rim_crystals(srv,91).is_empty()
+        let _ = s8_spawn_end_crystal(mut srv,2,0.5,92.0,-2.5)
+        assert end_rim_crystals(srv,91).len() == 4
+        assert end_rim_crystals(srv,62).is_empty()
+        s10_ensure_end_chunk(mut srv.stage10,xb_math.ChunkPos.new(0,0))
+        for x in 0..8 {
+            for z in 0..8 {
+                let _ = srv.stage10.end_world.set_block_checked(xb_math.BlockPos.new(x.to_i32(),91,z.to_i32()),1)
+            }
+        }
+        let rim = end_rim_crystals(srv,91)
+        end_consume_rim(mut srv,rim.view_of())
+        assert end_rim_crystals(srv,91).is_empty()
+        for x in 0..8 {
+            for z in 0..8 {
+                let pos = xb_math.BlockPos.new(x.to_i32(),91,z.to_i32())
+                assert dim_get_block(srv,2,pos) == 1
+                assert dim_get_block(srv,2,pos.offset(0,1,0)) == 0
+            }
+        }
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 end_hostiles linked crystal damage and dragon death are each applied once" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(lay) } {
+        s10_spawn_end_dragon(mut srv)
+        let id = srv.stage10.end_dragon_eid.cast_unsigned()
+        srv.stage10.end_origin_y = 61
+        srv.stage10.healing_crystal = 99999
+        end_check_link(mut srv)
+        assert srv.stage8.mobs.hp_of(id) == .Some(200.0f32)
+        let crystal = s8_spawn_end_crystal(mut srv,2,3.5,62.0,0.5)
+        srv.stage10.healing_crystal = crystal
+        assert s8_kill_extra_by_eid(mut srv,crystal)
+        end_check_link(mut srv)
+        end_check_link(mut srv)
+        assert srv.stage8.mobs.hp_of(id) == .Some(190.0f32)
+        end_change_phase(mut srv,id,3)
+        for _ in 0..40 { end_tick_dragon(mut srv) }
+        assert srv.stage8.mobs.pos_of(id) == .Some((0.0,61.0,0.0))
+        assert srv.stage8.mobs.dragon_phase.lookup(id) == .Some(6u8)
+        let lethal = hurt_mob(mut srv,id,MobHit { amount:500.0f32,kind:.Explosion,from_x:0.0,from_z:0.0 })
+        assert lethal.applied && !lethal.died
+        s8_note_player_hurt(mut srv,id,7)
+        srv.entity_to_conn.insert(999,8)
+        let late = hurt_mob(mut srv,id,MobHit { amount:1.0f32,kind:.PlayerAttack,attacker:999,from_x:0.0,from_z:0.0 })
+        assert !late.applied && srv.stage8.mob_last_player_hurt.lookup(id) == .Some((7u64,srv.tick))
+        let _ = srv.entity_to_conn.remove(999)
+        let _ = srv.stage8.mob_last_player_hurt.remove(id)
+        for _ in 0..199 { end_tick_dragon(mut srv) }
+        assert srv.stage8.mobs.contains(id) && !srv.stage10.end_dragon_killed
+        end_tick_dragon(mut srv)
+        assert !srv.stage8.mobs.contains(id) && srv.stage10.end_dragon_killed
+        assert end_kill_reward(false) == 12000 && end_kill_reward(true) == 500
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 end_hostiles live cube death preserves child size name and NoAI" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(lay) } {
+        let id = srv.stage8.mobs.spawn_mob(.Slime,0.5,64.0,0.5)
+        smp_extra_set_i32(mut srv,id,"Size",3)
+        mob_extra_set_str(mut srv,id,"CustomName","Split")
+        let _ = srv.stage7.entity_no_ai.insert(id.cast_signed())
+        let lethal = hurt_mob(mut srv,id,MobHit { amount:500.0f32,kind:.GenericKill,from_x:0.0,from_z:0.0 })
+        assert lethal.died
+        let n = srv.stage8.mobs.len()
+        assert n >= 2 && n <= 4
+        let v = srv.stage8.mobs.hot.view_of()
+        for i in 0..n {
+            let child = v.entity_id[i]
+            assert v.hp[i] == 4.0f32 && smp_extra_get_i32(srv,child,"Size") == .Some(1)
+            assert menu_entity_custom_name(srv,child.cast_signed()) == "Split"
+            assert srv.stage7.entity_no_ai.contains(child.cast_signed())
+        }
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 end_hostiles respawn save retains fight and gateway order" {
+    provide { std.sys.MemFs } {
+        let a = ServerState.minimal(ServerConfig.default())
+        a.stage10.end_dragon_killed = true
+        a.stage10.end_egg_spawned = true
+        a.stage10.end_respawning = true
+        a.stage10.end_respawn_timer = 301
+        a.stage10.end_origin_y = 69
+        let _ = end_next_gateway(mut a)
+        assert end_save_progress(a,"/end").is_ok()
+        let b = ServerState.minimal(ServerConfig.default())
+        end_restore_progress(mut b,"/end")
+        assert b.stage10.end_dragon_killed && b.stage10.end_egg_spawned
+        assert b.stage10.end_respawning && b.stage10.end_respawn_timer == 301
+        assert b.stage10.end_origin_y == 69
+        for _ in 0..19 { assert end_next_gateway(mut a) == end_next_gateway(mut b) }
+        assert end_next_gateway(mut b).is_none()
+    }
+}
+
+test "P0 end_hostiles sulfur children and extreme slime NBT" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(lay) } {
+        for size in [0i32,1,2147483647] {
+            let srv = ServerState.minimal(ServerConfig.default())
+            let kind = if size == 2147483647 { xb_mobs.MobKind.Slime } else { xb_mobs.MobKind.SulfurCube }
+            let id = srv.stage8.mobs.spawn_mob(kind,0.5,64.0,0.5)
+            if size == 0 {
+                let v = srv.stage8.mobs.hot.view_of_mut()
+                v.hp[0] = 4.0f32
+                v.max_hp[0] = 4.0f32
+            } else { smp_extra_set_i32(mut srv,id,"Size",size) }
+            let hit = hurt_mob(mut srv,id,MobHit { amount:500.0f32,kind:.GenericKill,from_x:0.0,from_z:0.0 })
+            assert hit.died
+            let n = srv.stage8.mobs.len()
+            if size == 0 { assert n == 0; continue }
+            if size == 1 { assert n == 2 } else { assert n >= 2 }
+            let v = srv.stage8.mobs.hot.view_of()
+            for i in 0..n {
+                let hp = if size == 1 { 4.0f32 } else { 3969.0f32 }
+                assert v.hp[i] == hp && v.max_hp[i] == hp
+                if size == 1 { assert smp_extra_get_i32(srv,v.entity_id[i],"Size") == .Some(0) }
+            }
+        }
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 end_hostiles closed shell mitigates a shulker bullet" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay) } {
+        let id = srv.stage8.mobs.spawn_mob(.Shulker,0.5,64.0,0.5)
+        let shot = S8ExtraEntity {
+            entity_id:999,kind:S8_EXTRA_SHULKER_BULLET,dim:0,x:-0.5,y:64.5,z:0.5,
+            vx:1.0,vy:0.0,vz:0.0,yaw:0.0f32,pitch:0.0f32,on_ground:false,
+            age:1,fuse:0,size:1,no_ai:false,in_ground:false,alive:true,
+        }
+        srv.stage8.extras.push(shot)
+        let result = et_tick_shulker_bullet(mut srv,mut shot)
+        let hp = srv.stage8.mobs.hp_of(id) ?? 0.0f32
+        assert !result.alive && hp > 26.0f32 && hp < 30.0f32
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 end_hostiles crystal destruction credits its attacker only once" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(lay) } {
+        s10_spawn_end_dragon(mut srv)
+        let id = srv.stage10.end_dragon_eid.cast_unsigned()
+        let crystal = s8_spawn_end_crystal(mut srv,2,3.5,62.0,0.5)
+        srv.stage10.healing_crystal = crystal
+        srv.entity_to_conn.insert(999,8)
+        assert s8_damage_extra_entity(mut srv,crystal,1.0f32,.Explosion,8,999)
+        end_check_link(mut srv)
+        assert srv.stage8.mob_last_player_hurt.lookup(id) == .Some((8u64,srv.tick))
+        assert srv.stage8.mobs.hp_of(id) == .Some(190.0f32)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 end_hostiles thrown water hurts while other projectiles miss" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(lay) } {
+        let id = srv.stage8.mobs.spawn_mob(.Enderman,0.5,64.0,0.5)
+        let shot = S8ExtraEntity {
+            entity_id:999,kind:S8_EXTRA_SPLASH_POTION,dim:0,x:0.5,y:64.5,z:0.5,
+            vx:1.0,vy:0.0,vz:0.0,yaw:0.0f32,pitch:0.0f32,on_ground:false,
+            age:1,fuse:0,size:1,no_ai:false,in_ground:false,alive:true,
+        }
+        srv.stage8.extras.push(shot)
+        let meta = s8_extra_meta_default(shot.kind)
+        meta.potion_id = xb_menu.potion_id_of("minecraft:water")
+        s8_extra_meta_put(mut srv,999,meta)
+        let arrow = hurt_mob(mut srv,id,MobHit { amount:1.0f32,kind:.Arrow,from_x:0.0,from_z:0.0 })
+        assert !arrow.applied
+        let water = hurt_mob(mut srv,id,MobHit { amount:1.0f32,kind:.Thrown,direct:999,from_x:0.0,from_z:0.0 })
+        assert water.applied
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

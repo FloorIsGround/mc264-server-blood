@@ -286,7 +286,11 @@ priv fn mob_move_speed(mobs: MobWorld, eid: u32, kind: MobKind) -> f64 {
 
 pub fn mob_armor_profile(mobs: MobWorld, eid: u32, spec: MobSpec) -> xb_combat.ArmorProfile {
     let extra = mobs.equipment_armor.lookup(eid) ?? (0.0f32, 0.0f32)
-    xb_combat.ArmorProfile.new(spec.armor + extra.0, extra.1, 0.0f32, 0u8, 0u8)
+    // The catalog gives the closed shell value. Opening removes its modifier.
+    let base = if spec.registry_name == "minecraft:shulker" && (mobs.shulker_peek.lookup(eid) ?? 0u8) != 0 {
+        spec.armor - SHULKER_CLOSED_ARMOR_BONUS
+    } else { spec.armor }
+    xb_combat.ArmorProfile.new(base + extra.0, extra.1, 0.0f32, 0u8, 0u8)
 }
 
 priv fn mob_env_hurt(
@@ -464,6 +468,7 @@ pub fn damage_mob(
     }
 
     let spec = mob_spec(mob_kind)
+    if mob_ignores_hit(mobs, entity_id, mob_kind, kind) { return ignored_damage(hp) }
     if mob_kind == .Wither {
         let st0: WitherMemory = match mobs.wither_state.lookup(entity_id) {
             .Some(s) => s,
@@ -2515,26 +2520,28 @@ pub fn step_mobs_before_contact(
         if kind == .Wither || spec.is_vehicle { continue }
         if kind == .EnderDragon {
             let phase = mobs.dragon_phase.lookup(eid) ?? 0u8
-            if (current_tick % DRAGON_PHASE_INTERVAL) == 0 && current_tick > 0 {
-                phase = if phase == 0u8 { 1u8 } else { 0u8 }
+            // The fight controller owns the approach, podium and death phases.
+            if phase == 0 && current_tick > 0 && current_tick % DRAGON_PHASE_INTERVAL == 0 {
+                phase = if current_tick % (2 * DRAGON_PHASE_INTERVAL) == 0 { 2u8 } else { 1u8 }
                 mobs.dragon_phase.insert(eid, phase)
             }
-            if phase == 0u8 {
+            if phase <= 1 {
                 let angle = (current_tick % 200).to_f64() * 0.03141592653589793
                 let tx = angle.cos() * DRAGON_CIRCLE_RADIUS
                 let tz = angle.sin() * DRAGON_CIRCLE_RADIUS
-                let v = mobs.hot.view_of_mut()
-                v.x[i] = mx + (tx - mx) * 0.1; v.z[i] = mz + (tz - mz) * 0.1
-                if (current_tick % 40u64) == 0u64 {
+                if phase == 1 && current_tick % 20 == 0 && current_tick % DRAGON_PHASE_INTERVAL != 0 {
                     if find_nearest_player(players, mx, my, mz, 64.0) is .Some((pid, px, py, pz, _)) {
-                        out.events.push(.DragonFireball {
-                            attacker_id: eid, target_id: pid, origin: (mx, my + 4.0, mz), target_pos: (px, py, pz),
-                        })
+                        if xb_ai.has_line_of_sight(world,node_table,mx,my+4.0,mz,px,py+1.62,pz) {
+                            out.events.push(.DragonFireball {
+                                attacker_id: eid, target_id: pid, origin: (mx, my + 4.0, mz), target_pos: (px, py, pz),
+                            })
+                        }
                     }
+                    mobs.dragon_phase.insert(eid, 0u8)
                 }
-            } else {
                 let v = mobs.hot.view_of_mut()
-                v.x[i] = mx * 0.9; v.z[i] = mz * 0.9
+                v.x[i] = mx + (tx - mx) * 0.1
+                v.z[i] = mz + (tz - mz) * 0.1
             }
             continue
         }
@@ -2597,7 +2604,7 @@ pub fn step_mobs_before_contact(
         // search for a new victim. Covered spaces approximate darkness.
         let spider_hunt = spider_family(kind) && (target_id != 0 || !is_day
             || !is_sky_exposed(world, node_table, xb_math.floor_f64(mx), xb_math.floor_f64(my), xb_math.floor_f64(mz)))
-        if spider_hunt || is_hostile_aggressor(kind, target_id, anger_ticks) || kind == .Enderman || kind == .Piglin {
+        if spider_hunt || (!spider_family(kind) && is_hostile_aggressor(kind, target_id, anger_ticks)) || kind == .Enderman || kind == .Piglin {
             target_id = mob_tick_hostile(
                 mut mobs, world, node_table, players, i, eid, kind, spec, mob_dim_u8,
                 mx, my, mz, attack_cd, target_id, eff_speed, eff_dmg, difficulty, current_tick,

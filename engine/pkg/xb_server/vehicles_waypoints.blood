@@ -37,7 +37,7 @@ priv fn s8_veh_kind_name(srv: ServerState, ueid: u32) -> str {
 
 priv fn s8_veh_is_rideable(srv: ServerState, ueid: u32) -> bool {
     let n = s8_veh_kind_name(srv, ueid)
-    n == "minecraft:minecart" || n == "minecraft:boat"
+    n == "minecraft:minecart" || srv.stage8.mobs.kind_of(ueid) is .Some(.Boat)
 }
 
 priv fn s8_veh_is_furnace(srv: ServerState, ueid: u32) -> bool {
@@ -59,7 +59,7 @@ priv fn s8_veh_is_tnt(srv: ServerState, ueid: u32) -> bool {
 priv fn s8_veh_container_slots(srv: ServerState, ueid: u32) -> u64 {
     if s8_veh_is_hopper(srv, ueid) {
         5u64
-    } else if s8_veh_is_chest(srv, ueid) {
+    } else if s8_veh_is_chest(srv, ueid) || menu_vehicle_chest_boat(srv, ueid) {
         27u64
     } else {
         0u64
@@ -144,6 +144,11 @@ pub fn s8_cart_destroy_drops(mut srv: ServerState, ueid: u32, x: f64, y: f64, z:
             let _ = s8_spawn_mob_drops(mut srv, x, y, z, drops.view_of())
         }
     }
+    let riders = match srv.stage8.vehicle_passengers.lookup(ueid) {
+        .Some(list) => s8_copy_i32_vec(list.view_of()),
+        .None => [],
+    }
+    for rider in riders { let _ = s8_dismount_entity(mut srv, rider, true, true) }
     let _ = srv.stage8.vehicle_state.remove(ueid)
     let _ = srv.stage8.vehicle_passengers.remove(ueid)
     let _ = srv.stage8.vehicle_kinds.remove(ueid)
@@ -154,38 +159,12 @@ pub fn s8_cart_destroy_drops(mut srv: ServerState, ueid: u32, x: f64, y: f64, z:
     let _ = srv.stage8.vehicle_enabled.remove(ueid)
 }
 
-/// Returns `(menu_type, title, slots)` for a chest or hopper minecart's container
-/// menu, or `None` when `entity_id` is not a container minecart. Menu types:
-/// `2` = `minecraft:generic_9x3`, `17` = `minecraft:hopper`.
+/// Every vehicle menu reads the same authoritative inventory and registry metadata.
 pub fn s8_vehicle_menu_items(srv: ServerState, entity_id: i32) -> Option<(i32, str, Vec<xb_menu.ItemStack>)> {
-    let ueid = entity_id.cast_unsigned()
-    if !srv.stage8.mobs.contains(ueid) {
-        return .None
-    }
-    let vname = s8_veh_kind_name(srv, ueid)
-    let slots: u64 = if vname == "minecraft:hopper_minecart" {
-        5u64
-    } else if vname == "minecraft:chest_minecart" {
-        27u64
-    } else {
-        return .None
-    }
-    let items: Vec<xb_menu.ItemStack> = Vec.with_capacity(slots)
-    if srv.stage6.cart_items.get_view(entity_id) is .Some(list) {
-        for i in 0..list.len() {
-            if i < slots {
-                items.push(xb_menu.clone_stack(list[i]))
-            }
-        }
-    }
-    while items.len() < slots {
-        items.push(xb_menu.ItemStack.empty())
-    }
-    if slots == 5u64 {
-        .Some((17i32, "Hopper Minecart", move items))
-    } else {
-        .Some((2i32, "Chest Minecart", move items))
-    }
+    let .Some((slots, kind, key)) = menu_vehicle_meta(srv, entity_id) else { return .None }
+    let items = menu_vehicle_items_list(srv, entity_id, slots)
+    let title = if slots == 5 { "Hopper Minecart" } else if key == "entity.minecraft.chest_minecart" { "Chest Minecart" } else { key }
+    .Some((kind, title, move items))
 }
 
 /// Writes a container minecart's menu slots back to its authoritative inventory.
@@ -702,7 +681,7 @@ priv fn s8_tick_minecart(
     let powered = info.3
     let is_activator_rail = info.4
     st.cart_on_rails = on_rails
-    let horizontal_collision = false
+    let impact_speed_sq = 0.0
     if on_rails {
         st.fall_distance = 0.0
         let old_pos = s8_minecart_get_pos(srv, x, feet, z)
@@ -820,7 +799,7 @@ priv fn s8_tick_minecart(
         if dz > max_speed { dz = max_speed } else if dz < -max_speed { dz = -max_speed }
         let box = s8_veh_aabb(.Minecart, x, feet, z)
         let mv = s8_sweep_aabb_ctx(srv, box, dx, 0.0, dz, s8_ctx_moving(feet))
-        horizontal_collision = mv.x_collision || mv.z_collision
+        if mv.x_collision || mv.z_collision { impact_speed_sq = dx * dx + dz * dz }
         if s8_should_apply_move(dx, 0.0, dz, mv.x, mv.y, mv.z) {
             x += mv.x
             feet += mv.y
@@ -972,7 +951,7 @@ priv fn s8_tick_minecart(
         }
         let box = s8_veh_aabb(.Minecart, x, feet, z)
         let mv = s8_sweep_aabb_ctx(srv, box, vx, vy, vz, s8_ctx_moving(feet))
-        horizontal_collision = mv.x_collision || mv.z_collision
+        if mv.x_collision || mv.z_collision { impact_speed_sq = vx * vx + vz * vz }
         if s8_should_apply_move(vx, vy, vz, mv.x, mv.y, mv.z) {
             x += mv.x
             feet += mv.y
@@ -1005,7 +984,7 @@ priv fn s8_tick_minecart(
         if can_prime {
             if powered {
                 let cur = srv.stage8.vehicle_tnt_fuse.lookup(ueid) ?? -1i32
-                if cur < 0 {
+                if cur == -1 {
                     srv.stage8.vehicle_tnt_fuse.insert(ueid, 80i32)
                 }
             }
@@ -1030,15 +1009,10 @@ priv fn s8_tick_minecart(
                 srv.stage8.vehicle_tnt_fuse.insert(ueid, f)
             }
         }
-        if can_prime && horizontal_collision {
-            let cur_fuse = srv.stage8.vehicle_tnt_fuse.lookup(ueid) ?? -1i32
-            if cur_fuse >= -1i32 {
-                let speed_sqr = vx * vx + vz * vz
-                if speed_sqr >= 0.009999999776482582 {
-                    srv.stage8.vehicle_push.insert(ueid, (speed_sqr, 0.0))
-                    srv.stage8.vehicle_tnt_fuse.insert(ueid, -2i32)
-                }
-            }
+        // Restitution may already have zeroed the velocity on the blocked axis.
+        if can_prime && impact_speed_sq >= 0.009999999776482582 && fuse >= -1 {
+            srv.stage8.vehicle_push.insert(ueid, (impact_speed_sq, 0.0))
+            srv.stage8.vehicle_tnt_fuse.insert(ueid, -2i32)
         }
     }
     (x, feet, z, vx, vy, vz, on_ground, st)
@@ -1611,13 +1585,12 @@ pub fn s8_vehicle_interact(
     if vname == "minecraft:furnace_minecart" {
         let .Some(s) = srv.sessions.remove(conn_raw) else { return true }
         let sel = xb_menu.selected_slot_index(s.inventory)
-        let consumed = false
         if sel < s.inventory.slots.len() {
             let st = s.inventory.slots[sel]
             let iname = s8_item_name_for_stack(srv, st)
             if !xb_menu.is_empty(st) && (iname == "minecraft:coal" || iname == "minecraft:charcoal") {
                 let cur_fuel = srv.stage8.vehicle_fuel.lookup(ueid) ?? 0i32
-                if cur_fuel + 3600 <= 32000 {
+                if cur_fuel <= 32000 - 3600 {
                     srv.stage8.vehicle_fuel.insert(ueid, cur_fuel + 3600)
                     let cx: f64 = 0.0
                     let cz: f64 = 0.0
@@ -1633,12 +1606,10 @@ pub fn s8_vehicle_interact(
                         }
                         let _ = send_container_content(mut srv, s.conn_id, s.inventory)
                     }
-                    consumed = true
                 }
             }
         }
         srv.sessions.insert(conn_raw, move s)
-        let _ = consumed
         return true
     }
     if vname == "minecraft:chest_minecart" || vname == "minecraft:hopper_minecart" {
@@ -1649,7 +1620,7 @@ pub fn s8_vehicle_interact(
     if vname == "minecraft:tnt_minecart" {
         return false
     }
-    if sneaking {
+    if sneaking || !s8_veh_is_rideable(srv, ueid) {
         return false
     }
     let cap: u64 = s8_vehicle_max_passengers(srv, ueid)

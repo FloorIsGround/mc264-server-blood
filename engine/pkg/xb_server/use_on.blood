@@ -1945,38 +1945,8 @@ pub fn wi_use_block_interact(
         }
         return false
     }
-    // Respawn anchor: charge with glowstone; use empty hand in wrong dimension explodes.
     if bare == "respawn_anchor" {
-        let charges = s6_prop_i32(srv, state, "charges")
-        if item_name == "minecraft:glowstone" {
-            if charges < 4i32 {
-                let nv = charges + 1i32
-                if s6_state_with_prop(srv, state, "charges", "$nv") is .Some(ns) {
-                    let _ = pr_set_block_diff(mut srv, pos, ns, .Some(s.conn_id.raw), s.entity_id)
-                    uo_sound(mut srv, "minecraft:block.respawn_anchor.charge", pos, 1.0f32)
-                    uo_consume_one(mut srv, mut s, slot_idx)
-                    return true
-                }
-            }
-            return true
-        }
-        if item_name == "" && charges > 0i32 {
-            if srv.active_dim != 0u8 {
-                // Use in the Nether: explode with fire, destroying the anchor.
-                let ex = pos.x.to_f64() + 0.5
-                let ey = pos.y.to_f64() + 0.5
-                let ez = pos.z.to_f64() + 0.5
-                let _ = s10_cmd_explode(mut srv, ex, ey, ez, 5.0)
-                let air = srv.stage6.blocks.ids.air
-                if s6_state_name_is(srv, srv.world.get_block(pos), "minecraft:respawn_anchor") {
-                    let _ = pr_set_block_diff(mut srv, pos, air, .None, s.entity_id)
-                }
-                return true
-            }
-            broadcast_level_event(mut srv, 1048, pos, 0, false, .None)
-            return true
-        }
-        return false
+        return uo_anchor(mut srv, mut s, pos, state, slot_idx, item_name)
     }
     // Cake: a candle on an untouched cake swaps in the candle cake, else an empty
     // hand eats a slice when cake remains.
@@ -2311,4 +2281,76 @@ pub fn handle_sign_update_pkt(
         stage6_mark_chunk_dirty(mut srv, su.pos.chunk_pos())
         stage6_broadcast_be_at(mut srv, su.pos)
     }
+}
+
+// The water resistance override applies at the blast origin only. A water
+// source there stops every block ray, but entity damage still applies.
+priv fn uo_anchor_water(srv: ServerState, pos: xb_math.BlockPos) -> bool {
+    if s8_is_water_state(s8_fluid_at(srv, pos.x, pos.y + 1, pos.z)) { return true }
+    for q in [pos.offset(1,0,0), pos.offset(-1,0,0), pos.offset(0,0,1), pos.offset(0,0,-1)] {
+        let f = s8_fluid_at(srv, q.x, q.y, q.z)
+        if !s8_is_water_state(f) { continue }
+        if f.waterlogged || f.is_source() || (f.amount() >= 2 && !s8_is_water_state(s8_fluid_at(srv, q.x, q.y - 1, q.z))) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn uo_anchor_works(srv: ServerState) -> bool {
+    let code = srv.active_dim
+    if custom_dim_code_valid(srv, code) {
+        return srv.custom_dims.dims[(code - CUSTOM_DIM_FIRST_CODE).to_u64()].dim_type.respawn_anchor_works
+    }
+    code == 1u8
+}
+
+priv fn uo_anchor(
+    mut srv: ServerState, mut s: Session, pos: xb_math.BlockPos, state: u32, slot: u64, item: str,
+) -> bool needs { xb_net.NetTransport } {
+    let charges = s6_prop_i32(srv, state, "charges")
+    if charges < 4 {
+        if item == "minecraft:glowstone" {
+            let next = charges + 1
+            let .Some(ns) = s6_state_with_prop(srv, state, "charges", "$next") else { return false }
+            if pr_set_block_diff(mut srv, pos, ns, .Some(s.conn_id.raw), s.entity_id) {
+                uo_sound(mut srv, "minecraft:block.respawn_anchor.charge", pos, 1.0f32)
+                uo_consume_one(mut srv, mut s, slot)
+            }
+            return true
+        }
+        if slot != xb_menu.SLOT_OFFHAND && s8_item_name_for_stack(srv, s.inventory.slots[xb_menu.SLOT_OFFHAND]) == "minecraft:glowstone" {
+            return false
+        }
+    }
+    if charges == 0 { return false }
+    let conn = s.conn_id.raw
+    if uo_anchor_works(srv) {
+        // respawn_points currently represents only vanilla SurvivalDim values.
+        if srv.active_dim != 1u8 { return false }
+        let changed = match srv.stage7.respawn_points.lookup(conn) {
+            .Some(old) => old.0 != .Nether || old.1 != pos.x || old.2 != pos.y || old.3 != pos.z,
+            .None => true,
+        }
+        let _ = srv.stage7.respawn_forced.remove(conn)
+        srv.stage7.respawn_points.insert(conn, (.Nether, pos.x, pos.y, pos.z, 0.0f32))
+        if changed {
+            let _ = send_system_chat(mut srv, s.conn_id, "block.minecraft.set_spawn", .None, true)
+            uo_sound(mut srv, "minecraft:block.respawn_anchor.set_spawn", pos, 1.0f32)
+        }
+        return true
+    }
+    let air = srv.stage6.blocks.ids.air
+    if !pr_set_block_diff(mut srv, pos, air, .None, s.entity_id) { return true }
+    let blast = Blast.normal(srv.active_dim, pos.x.to_f64()+0.5, pos.y.to_f64()+0.5, pos.z.to_f64()+0.5, 5.0f32)
+    blast.breaks_blocks = !uo_anchor_water(srv, pos)
+    blast.causes_fire = true
+    blast.drop_all = !srv.stage7.gamerules.block_explosion_drop_decay
+    blast.death_message = "was killed by [Intentional Game Design]"
+    // The use-on handler temporarily owns the session. Include the user in blast damage.
+    let cid = s.conn_id
+    srv.sessions.insert(conn, move std.mem.replace(mut s, Session.new(cid, "")))
+    let _ = explode(mut srv, blast)
+    if srv.sessions.remove(conn) is .Some(player) { s = move player }
+    true
 }

@@ -64,6 +64,8 @@ pub fn preview_mob_damage(
         let .Some(mk) = xb_mobs.MobKind.from_id(v.kind_id[row]) else { return (0.0f32, hp) }
         mob_kind = mk
     }
+    if xb_mobs.mob_ignores_hit(srv.stage8.mobs,ueid,mob_kind,kind)
+        || (mob_kind == .Enderman && !srv.stage8.mobs.rider_of.contains(ueid) && enderman_is_projectile_kind(kind)) { return (0.0f32,hp) }
     let spec = xb_mobs.mob_spec(mob_kind)
     let armor = xb_mobs.mob_armor_profile(srv.stage8.mobs, ueid, spec)
     let eff_resist = srv.stage8.mobs.effect_resist.lookup(ueid) ?? 1.0f32
@@ -103,7 +105,21 @@ pub fn hurt_mob(mut srv: ServerState, ueid: u32, hit: MobHit) -> MobHitResult ne
     let missed = MobHitResult { applied: false, died: false, remaining_hp: 0.0f32, drops: 0u64 }
     let .Some((x, y, z)) = srv.stage8.mobs.pos_of(ueid) else { return missed }
     let .Some(kind) = srv.stage8.mobs.kind_of(ueid) else { return missed }
-    if kind == .Enderman && enderman_is_projectile_kind(hit.kind) {
+    if xb_mobs.mob_ignores_hit(srv.stage8.mobs,ueid,kind,hit.kind) { return missed }
+    let water = false
+    let bullet = false
+    if (kind == .Shulker || kind == .Enderman) && hit.direct >= 0 {
+        for e in srv.stage8.extras {
+            if e.entity_id != hit.direct { continue }
+            bullet = e.kind == S8_EXTRA_SHULKER_BULLET
+            if hit.kind == .Thrown && (e.kind == S8_EXTRA_SPLASH_POTION || e.kind == S8_EXTRA_LINGERING_POTION) {
+                let meta = s8_extra_meta_of(srv,e.entity_id,e.kind)
+                water = splash_contents(srv,e.entity_id,meta.potion_id).water
+            }
+            break
+        }
+    }
+    if kind == .Enderman && !water && !srv.stage8.mobs.rider_of.contains(ueid) && (enderman_is_projectile_kind(hit.kind) || bullet) {
         enderman_on_projectile_hit(mut srv, ueid)
         return missed
     }
@@ -111,8 +127,20 @@ pub fn hurt_mob(mut srv: ServerState, ueid: u32, hit: MobHit) -> MobHitResult ne
     if cancelled {
         return missed
     }
+    if kind == .EnderDragon && hit.kind != .GenericKill && srv.stage8.mobs.dragon_phase.lookup(ueid) == .Some(9u8) { return missed }
     if hit.attacker >= 0 && find_conn_by_entity_id(srv, hit.attacker) is .Some(conn) {
         s8_note_player_hurt(mut srv, ueid, conn)
+    }
+    if kind == .EnderDragon && srv.stage10.end_dragon_eid == ueid.cast_signed() && hit.kind != .GenericKill {
+        let (damage, remaining) = preview_mob_damage(srv,ueid,adj_amount,hit.kind)
+        if damage > 0.0f32 && remaining <= 0.0f32 {
+            end_change_phase(mut srv,ueid,9)
+            if srv.stage8.mobs.row_of(ueid) is .Some(row) {
+                let v = srv.stage8.mobs.hot.view_of_mut()
+                v.hp[row] = 1.0f32
+            }
+            return MobHitResult { applied:true,died:false,remaining_hp:1.0f32,drops:0 }
+        }
     }
     // Advancements look at the victim as it was before it died.
     if mob_kill_credit(srv, ueid).is_some() {
@@ -129,6 +157,11 @@ pub fn hurt_mob(mut srv: ServerState, ueid: u32, hit: MobHit) -> MobHitResult ne
         }
     }
     let attacker: u32 = if hit.attacker > 0 { hit.attacker.cast_unsigned() } else { 0u32 }
+    let cube = kind == .Slime || kind == .MagmaCube || kind == .SulfurCube
+    let size = 1i32
+    if cube && srv.stage8.mobs.row_of(ueid) is .Some(row) {
+        size = xb_mobs.cube_size_for(kind,srv.stage8.mobs.hot.view_of().max_hp[row],smp_extra_get_i32(srv,ueid,"Size"))
+    }
     let outcome = xb_mobs.damage_mob(
         mut srv.stage8.mobs, ueid, adj_amount, hit.kind, attacker, hit.from_x, hit.from_z,
         srv.stage7.loot_reg, mut srv.stage8.loot_rng,
@@ -173,10 +206,22 @@ pub fn hurt_mob(mut srv: ServerState, ueid: u32, hit: MobHit) -> MobHitResult ne
     }
     let drops: u64 = 0u64
     if outcome.died {
+        if cube { split_dead_cube(mut srv,ueid,kind,size,x,y,z) }
         drops = finish_mob_death(
             mut srv, ueid, kind, (x, y, z), hit.kind, hit.attacker, hit.direct, outcome.xp, outcome.drops.view_of(),
         )
     } else if outcome.applied {
+        if kind == .EnderDragon {
+            let phase = srv.stage8.mobs.dragon_phase.lookup(ueid) ?? 0u8
+            if phase >= 5 && phase <= 7 && srv.stage8.mobs.row_of(ueid) is .Some(row) {
+                let limit = srv.stage8.mobs.hot.view_of().max_hp[row]*0.25f32
+                let tag = srv.stage8.mob_nbt_extra.remove(ueid) ?? xb_nbt.NbtCompound.new()
+                let total = (tag.get_float("SittingDamage") ?? 0.0f32) + outcome.final_damage
+                tag.put_float("SittingDamage",if total > limit { 0.0f32 } else { total })
+                srv.stage8.mob_nbt_extra.insert(ueid,move tag)
+                if total > limit { end_change_phase(mut srv,ueid,4) }
+            }
+        }
         if kind == .Villager && hit.attacker >= 0 {
             if find_conn_by_entity_id(srv, hit.attacker) is .Some(conn) {
                 if srv.sessions.get_view(conn) is .Some(player) {
@@ -191,7 +236,12 @@ pub fn hurt_mob(mut srv: ServerState, ueid: u32, hit: MobHit) -> MobHitResult ne
         }
         let player_anger = remember_player_hit(mut srv, ueid, kind, hit.attacker)
         if kind == .Enderman {
-            enderman_after_hurt(mut srv, ueid, hit.attacker >= 0)
+            let living = hit.attacker >= 0 && (find_conn_by_entity_id(srv,hit.attacker).is_some()
+                || srv.stage8.mobs.contains(hit.attacker.cast_unsigned()))
+            if water { enderman_on_projectile_hit(mut srv,ueid) }
+            else { enderman_after_hurt(mut srv, ueid, living) }
+        } else if kind == .Shulker {
+            sh_after_hit(mut srv,ueid,outcome.remaining_hp,bullet)
         } else if !player_anger {
             s8_mob_parity_post_hurt(mut srv, ueid, kind, hit.attacker)
         }
@@ -271,6 +321,13 @@ pub fn finish_mob_death(
             .None => 0u8,
         }
         dropped = s8_spawn_mob_loot_drops(mut srv,eid,x,y,z,drops,credit.is_some(),looting)
+        if kind == .Enderman {
+            let state = enderman_carried_state(srv,ueid)
+            if state != 0 && new_item_stack_by_name(srv,er_state_block_name(srv,state),1) is .Some(stack) {
+                decor_drop_stack(mut srv,x,y,z,stack)
+                dropped += 1
+            }
+        }
         if kind == .Sheep {
             dropped += farm_fleece_drop(mut srv,ueid,drops,credit.is_some(),looting,at)
         }
@@ -300,3 +357,36 @@ pub fn finish_mob_death(
 }
 
 priv fn end_kill_reward(previous: bool) -> i32 { if previous { 500 } else { 12000 } }
+
+priv fn split_dead_cube(mut srv: ServerState, id: u32, kind: xb_mobs.MobKind, size: i32, x: f64, y: f64, z: f64) needs { xb_net.NetTransport } {
+    let primed = (smp_extra_get_i32(srv,id,"fuse") ?? -1) >= 0
+    let count = xb_mobs.cube_split_count(kind,size,primed,mut srv.stage8.rng)
+    if count == 0 { return }
+    let dim = srv.stage8.entity_dims.lookup(id.cast_signed()) ?? 0u8
+    let name = menu_entity_custom_name(srv,id.cast_signed())
+    let team = srv.stage7.scoreboard.team_of(entity_uuid(srv,id).to_dashed_str())
+    let child_size = size / 2
+    let hp = if kind == .SulfurCube { (child_size*4).to_f32() } else { (child_size*child_size).to_f32() }
+    s8_sync_next_id_in(mut srv)
+    for i in 0..count {
+        if srv.stage8.mobs.len() >= MAX_S8_MOBS { break }
+        let cx = x + ((i%2).to_f64()-0.5)*size.to_f64()/4.0
+        let cz = z + ((i/2).to_f64()-0.5)*size.to_f64()/4.0
+        let child = srv.stage8.mobs.spawn_mob(kind,cx,y+0.5,cz)
+        s8_set_entity_dim_u8(mut srv,child.cast_signed(),dim)
+        if srv.stage8.mobs.row_of(child) is .Some(row) {
+            let v = srv.stage8.mobs.hot.view_of_mut()
+            v.hp[row] = hp
+            v.max_hp[row] = hp
+        }
+        smp_extra_set_i32(mut srv,child,"Size",child_size-1)
+        if !name.is_empty() { mob_extra_set_str(mut srv,child,"CustomName",name) }
+        if srv.stage7.entity_no_ai.contains(id.cast_signed()) { let _ = srv.stage7.entity_no_ai.insert(child.cast_signed()) }
+        if team is .Some(t) {
+            let holder = entity_uuid(srv,child).to_dashed_str()
+            let _ = srv.stage7.scoreboard.add_team_member(t,holder)
+        }
+        s8_broadcast_mob_add(mut srv,child,kind,cx,y+0.5,cz,0.0f32,0.0f32)
+    }
+    s8_sync_next_id_out(mut srv)
+}

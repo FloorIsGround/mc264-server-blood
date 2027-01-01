@@ -9,6 +9,9 @@ priv const FRAME_DATA: str = "data/bam/nether_frames.dat"
 priv const LEGACY_FRAME_DATA: str = "data/bloody_arm_mc/nether_frames.dat"
 
 priv struct FrameIndex {
+    // Gateway cooldowns are per block, shared by players and never saved.
+    gateway_links: Map<i64, xb_math.BlockPos> = Map.new(),
+    gateway_until: Map<i64, u64> = Map.new(),
     legacy_path: bool = false,
     by_chunk: Map<S10DimKey, Set<i64>> = Map.new(),
     changed: bool = false,
@@ -62,7 +65,7 @@ priv fn frame_restore(mut index: FrameIndex, root: str) needs { std.sys.Fs } {
         let .Some(cells) = data.get_long_array(name) else { continue }
         for id in cells {
             let p = xb_math.BlockPos.unpack_long(id)
-            if p.x < -29999984 || p.x > 29999984 || p.z < -29999984 || p.z > 29999984 { continue }
+            if p.x < -29999984 || p.x >= 29999984 || p.z < -29999984 || p.z >= 29999984 { continue }
             if p.y < -64 || p.y >= 320 { continue }
             frame_record(mut index, code, p, true)
         }
@@ -139,7 +142,7 @@ priv fn frame_nearest(srv: ServerState, code: u8, origin: xb_math.BlockPos) -> O
                 if (p.x - origin.x).abs() > radius || (p.z - origin.z).abs() > radius { continue }
                 let dist = gate_distance(origin, p)
                 if dist > best || (dist == best && p.y >= level) { continue }
-                if !srv.stage7.world_border.is_inside(srv.tick, p.x.to_f64(), p.z.to_f64()) { continue }
+                if !gate_inside(srv, p.x, p.z) { continue }
                 if dim_has_chunk(srv, code, cp) && !is_nether_portal(srv.stage10, dim_get_block(srv, code, p)) { continue }
                 best = dist
                 level = p.y
@@ -162,4 +165,42 @@ priv fn frame_neighbors(srv: ServerState, code: u8, p: xb_math.BlockPos) -> Vec<
         }
     }
     columns
+}
+
+// End gateways use the retained block entity list merged into chunk NBT on save.
+priv fn gateway_saved_exit(srv: ServerState, pos: xb_math.BlockPos) -> Option<(xb_math.BlockPos, bool)> {
+    let key = S10DimKey { dim: 2, pos: pos.chunk_pos().pack_long() }
+    let .Some(meta) = srv.secondary_meta.get_view(key) else { return .None }
+    for tag in meta.block_entities {
+        if pb_be_pos_key(tag) != .Some(pos.pack_long()) { continue }
+        let id = tag.get_str("id") ?? ""
+        if id != "minecraft:end_gateway" && id != "end_gateway" { continue }
+        let .Some(xyz) = tag.get_int_array("exit_portal") else { return .None }
+        if xyz.len() != 3 || !gate_inside(srv, xyz[0], xyz[2]) || xyz[1] < 0 || xyz[1] > 255 { return .None }
+        return .Some((xb_math.BlockPos.new(xyz[0], xyz[1], xyz[2]), tag.get_bool("ExactTeleport") ?? false))
+    }
+    .None
+}
+
+priv fn gateway_save_exit(mut srv: ServerState, pos: xb_math.BlockPos, peer: xb_math.BlockPos, exact: bool) {
+    let key = S10DimKey { dim: 2, pos: pos.chunk_pos().pack_long() }
+    let meta = srv.secondary_meta.remove(key) ?? PersistedChunkMeta {
+        block_entities: [], extra_root: xb_nbt.NbtCompound.new(), inhabited_time: 0,
+    }
+    let idx = 0u64
+    while idx < meta.block_entities.len() && pb_be_pos_key(meta.block_entities[idx]) != .Some(pos.pack_long()) {
+        idx += 1
+    }
+    if idx == meta.block_entities.len() {
+        let tag = xb_nbt.NbtCompound.new()
+        tag.put_str("id", "minecraft:end_gateway")
+        tag.put_int("x", pos.x)
+        tag.put_int("y", pos.y)
+        tag.put_int("z", pos.z)
+        meta.block_entities.push(move tag)
+    }
+    meta.block_entities[idx].put_int_array("exit_portal", [peer.x, peer.y, peer.z])
+    meta.block_entities[idx].put_bool("ExactTeleport", exact)
+    srv.secondary_meta.insert(key, move meta)
+    set_world_chunk_dirty(mut srv.stage10.end_world, pos.chunk_pos(), true)
 }

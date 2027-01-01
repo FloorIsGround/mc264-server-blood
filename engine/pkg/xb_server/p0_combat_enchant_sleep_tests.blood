@@ -1,0 +1,252 @@
+namespace xb_server
+
+test "P0 combat_enchant_sleep mace curve and spear conditions" {
+    let reg = xb_menu.EnchantmentRegistry.new()
+    let stack = xb_menu.ItemStack.empty()
+    assert mace_attack_bonus(reg, "minecraft:mace", stack, 1.5, false) == 0.0f32
+    assert mace_attack_bonus(reg, "minecraft:mace", stack, 3.0, false) == 12.0f32
+    assert mace_attack_bonus(reg, "minecraft:mace", stack, 8.0, false) == 22.0f32
+    assert mace_attack_bonus(reg, "minecraft:mace", stack, 10.0, false) == 24.0f32
+    assert mace_attack_bonus(reg, "minecraft:mace", stack, 10.0, true) == 0.0f32
+    let condition = SpearKineticCondition { max_duration_ticks: 10, min_speed: 2.0f32, min_relative_speed: 4.0f32 }
+    assert condition.test(10, 2.0, 4.0, 1.0)
+    assert !condition.test(11, 2.0, 4.0, 1.0)
+    assert !condition.test(5, 2.0, 3.99, 1.0)
+}
+
+test "P0 combat_enchant_sleep bed reach, dimension and sleep thresholds" {
+    let dims = CustomDimRegistry.new()
+    assert wi_bed_works(dims, 0u8)
+    assert !wi_bed_works(dims, 1u8) && !wi_bed_works(dims, 2u8)
+    let custom = p0_cd_type("wave:rest", -64, 384)
+    assert dims.register_dimension_type(custom).is_ok()
+    let .Ok(code) = dims.register_dimension("wave:world", "wave:rest", "flat", 1i64) else { assert false; return }
+    assert wi_bed_works(dims, code)
+    dims.dims[0].dim_type.bed_works = false
+    assert !wi_bed_works(dims, code)
+    let pos = xb_math.BlockPos.new(0, 65, 0)
+    assert wi_reachable_bed(3.5, 67.0, 0.5, pos)
+    assert !wi_reachable_bed(3.51, 67.0, 0.5, pos)
+    assert !xb_rules.can_sleep_skip(0, 3, 0)
+    assert xb_rules.can_sleep_skip(1, 3, 0)
+    assert !xb_rules.can_sleep_skip(1, 3, 50)
+    assert xb_rules.can_sleep_skip(2, 3, 50)
+    assert !xb_rules.can_sleep_skip(3, 3, 101)
+}
+
+test "P0 combat_enchant_sleep quick charge sees normalized enchants and riptide follows aim" {
+    let stack = xb_menu.ItemStack.new_tool(1u32, 400u16)
+    assert crossbow_charge_ticks_for(stack) == 25
+    xb_menu.set_enchant_named(mut stack, "minecraft:quick_charge", 3u8)
+    assert crossbow_charge_ticks_for(stack) == 10
+    let launch = riptide_launch(0.0f32, 0.0f32, 3.0f32)
+    assert launch.2 == 3.0 && launch.1 == 0.0
+}
+
+test "P0 combat_enchant_sleep workstation shelves, spear components and obstructed spawns" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let .Some(spear) = new_item_stack_by_name(srv, "minecraft:copper_spear", 1u8) else { assert false; return }
+        let components = resolve_spear(srv, spear)
+        assert components.is_piercing() && components.is_kinetic()
+        assert components.kinetic is .Some(kin) && kin.damage_multiplier == 0.82f32
+        let .Some((_, shelf)) = s7_resolve_block_spec(srv, "bookshelf") else { assert false; return }
+        let .Some((_, stone)) = s7_resolve_block_spec(srv, "stone") else { assert false; return }
+        let .Some((_, grass)) = s7_resolve_block_spec(srv, "short_grass") else { assert false; return }
+        let .Some((_, bed)) = s7_resolve_block_spec(srv, "red_bed[part=head,facing=north]") else { assert false; return }
+        let .Some((_, anchor)) = s7_resolve_block_spec(srv, "respawn_anchor[charges=1]") else { assert false; return }
+        let cp = xb_math.ChunkPos.new(0, 0)
+        let pos = xb_math.BlockPos.new(8, 65, 8)
+        let _ = srv.world.get_or_generate_void(cp, -64, 24, 0u32)
+        let _ = srv.world.set_block_checked(pos.offset(-2, 1, 1), shelf)
+        let _ = srv.world.set_block_checked(pos.offset(-1, 1, 0), grass)
+        assert wi_count_bookshelves(srv, pos) == 1u8
+        let _ = srv.world.set_block_checked(pos.offset(-1, 1, 0), stone)
+        assert wi_count_bookshelves(srv, pos) == 0u8
+        let _ = srv.world.set_block_checked(pos, bed)
+        srv.stage7.respawn_points.insert(1u64, (xb_survival.SurvivalDim.Overworld, 8, 65, 8, 0.0f32))
+        assert stored_player_spawn(srv, 1u64).is_some()
+        let _ = srv.world.set_block_checked(pos.offset(0, 1, 0), stone)
+        assert stored_player_spawn(srv, 1u64).is_none()
+        let _ = srv.stage10.nether_world.get_or_generate_void(cp, 0, 16, 0u32)
+        let _ = srv.stage10.nether_world.set_block_checked(pos, anchor)
+        srv.stage7.respawn_points.insert(1u64, (xb_survival.SurvivalDim.Nether, 8, 65, 8, 0.0f32))
+        assert stored_player_spawn(srv, 1u64) is .Some(at) && at.1 == 66.0
+        let _ = srv.stage10.nether_world.set_block_checked(pos.offset(0, 2, 0), stone)
+        assert stored_player_spawn(srv, 1u64).is_none()
+    }
+}
+
+test "P0 combat_enchant_sleep Loyalty returns from void and drops the original item for a dead owner" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay) } {
+            let cid = xb_net.client_connect(hub, "127.0.0.1:45000")
+            melee_fixture_player(mut srv, cid, 0.0f32, -1, "")
+            srv.next_entity_id = 2
+            let .Some(stack) = new_item_stack_by_name(srv, "minecraft:trident", 1u8) else { assert false; return }
+            xb_menu.set_enchant_named(mut stack, "minecraft:loyalty", 3u8)
+            let nb = xb_nbt.NbtCompound.new()
+            nb.put_int("User", 1)
+            nb.put_int("pickup", 1)
+            nb.put_compound("item", stack_to_template_nbt_for_trident(srv, stack))
+            let .Ok(eid) = s8_load_extra_nbt(mut srv, "minecraft:trident", 3.5, -60.0, 3.5, .Some(xb_nbt.clone_compound(nb))) else { assert false; return }
+            srv.stage7.extra_summon_nbt.insert(eid.cast_unsigned(), move nb)
+            let shot = srv.stage8.extras[0]
+            shot.y = -65.0
+            let returning = s8_tick_arrow_like(mut srv, mut shot)
+            assert returning.alive && returning.vy > 0.0 && returning.y > -65.0
+            let .Some(owner) = srv.sessions.remove(cid.raw) else { assert false; return }
+            let offline = s8_tick_arrow_like(mut srv, mut returning)
+            assert offline.alive && srv.ground_stacks.len() == 0u64
+            owner.vitals.dead = true
+            srv.sessions.insert(cid.raw, move owner)
+            let dropped = s8_tick_arrow_like(mut srv, mut offline)
+            assert !dropped.alive && srv.ground_stacks.len() == 1u64
+            let keys = srv.ground_stacks.keys_view()
+            let .Some(item) = srv.ground_stacks.get_view(keys[0]) else { assert false; return }
+            assert xb_menu.enchant_level_named(item, "minecraft:loyalty") == 3u8
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "P0 combat_enchant_sleep Adventure refuses last durability and throws one worn trident" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay) } {
+            let cid = xb_net.client_connect(hub, "127.0.0.1:45000")
+            melee_fixture_player(mut srv, cid, 0.0f32, -1, "")
+            srv.next_entity_id = 2
+            let .Some(p) = srv.sessions.remove(cid.raw) else { assert false; return }
+            p.vitals.gamemode = .Adventure
+            let slot = slot_for_hand(p, 0)
+            let .Some(st) = new_item_stack_by_name(srv, "minecraft:trident", 1u8) else { assert false; return }
+            assert st.max_damage > 1u16
+            let last = st.max_damage - 1u16
+            st.damage = last
+            p.inventory.slots[slot] = move st
+            srv.sessions.insert(cid.raw, move p)
+            handle_use_item_pkt(mut srv, cid.raw, 0, 0.0f32, 0.0f32)
+            let .Some(s) = srv.sessions.remove(cid.raw) else { assert false; return }
+            assert !s.is_using_item
+            s.use_item_hand = 0
+            s.use_item_elapsed = TRIDENT_THROW_TICKS
+            release_using_item_action(mut srv, mut s)
+            assert srv.stage8.extras.len() == 0u64 && s.inventory.slots[slot].damage == last
+            s.inventory.slots[slot].damage = 0u16
+            release_using_item_action(mut srv, mut s)
+            assert xb_menu.is_empty(s.inventory.slots[slot]) && srv.stage8.extras.len() == 1u64
+            let shot = srv.stage8.extras[0]
+            let meta = s8_extra_meta_of(srv, shot.entity_id, shot.kind)
+            let .Some(item) = s8_projectile_stack(srv, shot, meta) else { assert false; return }
+            assert item.damage == 1u16 && meta.pickup == 1u8
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "P0 combat_enchant_sleep Channeling rejects Creative and shielded hits" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay) } {
+            let cid = xb_net.client_connect(hub, "127.0.0.1:45000")
+            srv.next_entity_id = 2
+            let _ = srv.world.get_or_generate_void(xb_math.ChunkPos.new(0, 0), -64, 24, 0u32)
+            assert smp_sky_exposed(srv, 0u8, 3, -59, 3)
+            for i in 0u64..3u64 {
+                melee_fixture_player(mut srv, cid, 180.0f32, if i == 1 { 20 } else { -1 }, "")
+                let .Some(p) = srv.sessions.remove(cid.raw) else { assert false; return }
+                if i == 0 { p.vitals.gamemode = .Creative }
+                if i == 1 { assert session_shield_blocks(srv, p, .Trident, 3.5, 2.5) }
+                srv.sessions.insert(cid.raw, move p)
+                srv.stage7.weather.thundering = true
+                let .Ok(eid) = s8_load_extra_nbt(mut srv, "minecraft:trident", 3.5, -59.0, 2.5, .None) else { assert false; return }
+                let shot = srv.stage8.extras[i]
+                shot.vz = 2.0
+                let meta = s8_extra_meta_of(srv, eid, shot.kind)
+                meta.channeling = true
+                s8_extra_meta_put(mut srv, eid, meta)
+                let _ = s8_tick_arrow_like(mut srv, mut shot)
+                assert srv.stage8.trident_dealt.lookup(eid) ?? false
+                assert srv.stage7.lightning_bolts.len() == (if i == 2 { 1u64 } else { 0u64 })
+            }
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "P0 combat_enchant_sleep closed shulker deflects slow arrow into a pickup and rejects Channeling" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay) } {
+            let cid = xb_net.client_connect(hub, "127.0.0.1:45000")
+            melee_fixture_player(mut srv, cid, 0.0f32, -1, "")
+            srv.next_entity_id = 2
+            let _ = srv.world.get_or_generate_void(xb_math.ChunkPos.new(0, 0), -64, 24, 0u32)
+            assert smp_sky_exposed(srv, 0u8, 3, -59, 3)
+            let _ = srv.stage8.mobs.spawn_mob(.Shulker, 7.5, -60.0, 7.5)
+            let nb = xb_nbt.NbtCompound.new()
+            nb.put_compound("weapon", xb_nbt.NbtCompound.new())
+            let .Ok(eid) = s8_load_extra_nbt(mut srv, "minecraft:arrow", 7.5, -59.5, 7.5, .None) else { assert false; return }
+            srv.stage7.extra_summon_nbt.insert(eid.cast_unsigned(), move nb)
+            let shot = srv.stage8.extras[0]
+            shot.vz = 0.001
+            let meta = s8_extra_meta_of(srv, eid, shot.kind)
+            meta.owner_eid = 99
+            meta.pickup = 1u8
+            s8_extra_meta_put(mut srv, eid, meta)
+            srv.stage8.extras[0] = shot
+            ge_listener_add(mut srv, xb_math.BlockPos.new(8, -59, 7), GE_LISTENER_SENSOR)
+            s8_tick_extras(mut srv)
+            assert srv.stage8.extras.is_empty() && srv.ground_stacks.len() == 1u64
+            assert srv.stage6.game_vibrations.is_empty()
+            let packets = chunk_pacing_drain(hub, cid)
+            assert chunk_pacing_count_pkt(packets.view_of(), xb_proto.PLAY_CB_SOUND) == 0
+            game_event_dispatch(mut srv, 0u8, GE_PROJECTILE_LAND, 7.5, -59.5, 7.5, eid)
+            assert !srv.stage6.game_vibrations.is_empty()
+            let .Ok(sid) = s8_load_extra_nbt(mut srv, "minecraft:spectral_arrow", 7.5, -59.5, 6.5, .None) else { assert false; return }
+            let spectral = srv.stage8.extras[0]
+            spectral.vz = 2.0
+            let sm = s8_extra_meta_of(srv, sid, spectral.kind)
+            sm.pierce = 2u8
+            s8_extra_meta_put(mut srv, sid, sm)
+            let bounced = s8_tick_arrow_like(mut srv, mut spectral)
+            assert bounced.alive && bounced.vz == -0.2
+            assert s8_extra_meta_of(srv, sid, bounced.kind).pierce == 2u8
+            srv.stage7.weather.thundering = true
+            let .Ok(tid) = s8_load_extra_nbt(mut srv, "minecraft:trident", 7.5, -59.5, 6.5, .None) else { assert false; return }
+            let trident = srv.stage8.extras[1]
+            trident.vz = 2.0
+            let tm = s8_extra_meta_of(srv, tid, trident.kind)
+            tm.channeling = true
+            s8_extra_meta_put(mut srv, tid, tm)
+            let _ = s8_tick_arrow_like(mut srv, mut trident)
+            assert (srv.stage8.trident_dealt.lookup(tid) ?? false)
+            assert srv.stage7.lightning_bolts.len() == 0u64
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}

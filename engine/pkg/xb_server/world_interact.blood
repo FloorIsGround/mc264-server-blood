@@ -754,12 +754,17 @@ priv fn wi_count_bookshelves(srv: ServerState, pos: xb_math.BlockPos) -> u8 {
                 let shelf_pos = xb_math.BlockPos.new(pos.x + ox, pos.y + oy, pos.z + oz)
                 let mid_pos = xb_math.BlockPos.new(pos.x + (ox / 2), pos.y + oy, pos.z + (oz / 2))
                 let shelf_name = s6_block_name_for_state(srv, srv.world.get_block(shelf_pos))
-                let mid_name = s6_block_name_for_state(srv, srv.world.get_block(mid_pos))
+                let mid_state = srv.world.get_block(mid_pos)
+                let mid = srv.stage6.blocks.meta(mid_state)
                 // `#minecraft:enchantment_power_provider` in 26.4 is the plain
                 // bookshelf; chiseled bookshelves do not count.
                 let is_shelf = shelf_name == "minecraft:bookshelf"
-                let is_air = mid_name == "minecraft:air"
-                if is_shelf && is_air {
+                let transmits = mid.is_air || mid.replaceable || mid.liquid
+                if srv.block_registry is .Some(reg) && reg.state_by_id(mid_state) is .Some(rec)
+                    && srv.tags is .Some(tags) && tags.tag_ids("minecraft:block", "minecraft:enchantment_power_transmitter").is_some() {
+                    transmits = tags.tag_contains("minecraft:block", "minecraft:enchantment_power_transmitter", rec.block_id)
+                }
+                if is_shelf && transmits {
                     count += 1
                 }
             }
@@ -1010,6 +1015,7 @@ priv fn wi_mount_armor_kind(srv: ServerState, rule_arg: i64) -> i32 {
     match srv.stage8.mobs.kind_of(ueid) {
         .Some(.Llama) | .Some(.TraderLlama) => 1,
         .Some(.Horse) | .Some(.SkeletonHorse) | .Some(.ZombieHorse) => 2,
+        .Some(.Nautilus) | .Some(.ZombieNautilus) => 3,
         _ => 0,
     }
 }
@@ -2243,6 +2249,7 @@ priv fn wi_click_enchant(
     es.lapis = std.mem.replace(mut menu[1], xb_menu.ItemStack.empty())
     if es.item.item_id != prev_item_id || es.item.count != prev_count || xb_menu.has_any_enchantments(es.item) != prev_has_ench {
         es.offers.clear()
+        es.bookshelf_count = wi_count_bookshelves(srv, xb_math.BlockPos.unpack_long(s.open_container_pos))
         xb_menu.roll_enchant_offers(mut es, srv.stage7.loot_reg.enchantments)
     }
     for i in 0..36u64 {
@@ -3065,16 +3072,13 @@ pub fn handle_container_button_click_pkt(
             if bc.button_id >= 0 && bc.button_id <= 2 {
                 let slot = bc.button_id.to_u64()
                 let lvls: u32 = if s.xp_level < 0 { 0u32 } else { s.xp_level.to_u32() }
-                let real_cost: i32 = if slot < es.offers.len() {
-                    es.offers[slot].level_cost.to_i32()
-                } else {
-                    0i32
-                }
-                if xb_menu.apply_enchant_offer(
+                let real_cost = slot.to_i32() + 1
+                if xb_menu.apply_table_offer(
                     mut es,
                     srv.stage7.loot_reg.enchantments,
                     slot,
                     mut lvls,
+                    s.vitals.gamemode == .Creative,
                 ) {
                     s.xp_level = lvls.to_i32()
                     award_custom_holder(mut srv, s.name, "minecraft:enchant_item")
@@ -3880,12 +3884,39 @@ priv fn wi_dir_clockwise(d: xb_math.Direction) -> xb_math.Direction {
 
 /// `BedBlock.findStandUpPosition`: the first free surrounding cell at the bed's y
 /// with a solid floor, else above the bed.
+priv fn wi_safe_stand(srv: ServerState, dim: u8, pos: xb_math.BlockPos) -> Option<(f64, f64, f64)> {
+    let below = srv.stage6.blocks.meta(dim_get_block(srv, dim, pos.offset(0, -1, 0)))
+    if !below.solid_support || below.liquid { return .None }
+    for y in 0i32..=1i32 {
+        let cell = srv.stage6.blocks.meta(dim_get_block(srv, dim, pos.offset(0, y, 0)))
+        if cell.liquid || !(cell.is_air || cell.replaceable) { return .None }
+    }
+    .Some((pos.x.to_f64() + 0.5, pos.y.to_f64(), pos.z.to_f64() + 0.5))
+}
+
+priv fn wi_anchor_stand(srv: ServerState, dim: u8, pos: xb_math.BlockPos) -> Option<(f64, f64, f64)> {
+    let offsets: [(i32, i32); 8] = [(0,-1),(-1,0),(0,1),(1,0),(-1,-1),(1,-1),(-1,1),(1,1)]
+    for dy in [0i32, -1i32, 1i32] {
+        for i in 0..offsets.len() {
+            let at = pos.offset(offsets[i].0, dy, offsets[i].1)
+            if wi_safe_stand(srv, dim, at) is .Some(p) { return .Some(p) }
+        }
+    }
+    wi_safe_stand(srv, dim, pos.offset(0, 1, 0))
+}
+
 pub fn wi_bed_stand_pos(
     srv: ServerState,
     pos: xb_math.BlockPos,
     facing: xb_math.Direction,
     yaw: f32,
 ) -> (f64, f64, f64) {
+    wi_find_bed_stand(srv, srv.active_dim, pos, facing, yaw)
+        ?? (pos.x.to_f64() + 0.5, pos.y.to_f64() + 1.1, pos.z.to_f64() + 0.5)
+}
+
+priv fn wi_find_bed_stand(srv: ServerState, dim: u8, pos: xb_math.BlockPos,
+    facing: xb_math.Direction, yaw: f32) -> Option<(f64, f64, f64)> {
     let right0 = wi_dir_clockwise(facing)
     let rx = yaw * xb_math.DEG_TO_RAD
     let ldx = -xb_math.sin_f32(rx).to_f64()
@@ -3909,21 +3940,18 @@ pub fn wi_bed_stand_pos(
         (sx + fx, sz + fz),
     ];
     for i in 0..offs.len() {
-        let cx = pos.x + offs[i].0
-        let cz = pos.z + offs[i].1
-        let cell = srv.world.get_block(xb_math.BlockPos.new(cx, pos.y, cz))
-        let below = srv.world.get_block(xb_math.BlockPos.new(cx, pos.y - 1, cz))
-        let cell_meta = srv.stage6.blocks.meta(cell)
-        let below_meta = srv.stage6.blocks.meta(below)
-        if !cell_meta.occludes && below_meta.occludes {
-            return (cx.to_f64() + 0.5, pos.y.to_f64(), cz.to_f64() + 0.5)
+        let at = pos.offset(offs[i].0, 0, offs[i].1)
+        if wi_safe_stand(srv, dim, at) is .Some(p) { return .Some(p) }
+    }
+    for part in [pos, pos.offset(-fx, 0, -fz)] {
+        if !s6_block_name_for_state(srv, dim_get_block(srv, dim, part)).ends_with("_bed") { continue }
+        let lower = srv.stage6.blocks.meta(dim_get_block(srv, dim, part.offset(0, 1, 0)))
+        let upper = srv.stage6.blocks.meta(dim_get_block(srv, dim, part.offset(0, 2, 0)))
+        if lower.is_air && upper.is_air {
+            return .Some((part.x.to_f64() + 0.5, part.y.to_f64() + 0.5625, part.z.to_f64() + 0.5))
         }
     }
-    let above = srv.world.get_block(xb_math.BlockPos.new(pos.x, pos.y + 1, pos.z))
-    if !srv.stage6.blocks.meta(above).occludes {
-        return (pos.x.to_f64() + 0.5, pos.y.to_f64() + 1.0, pos.z.to_f64() + 0.5)
-    }
-    (pos.x.to_f64() + 0.5, pos.y.to_f64() + 1.1, pos.z.to_f64() + 0.5)
+    .None
 }
 
 /// `ServerPlayer.stopSleepInBed`: wake animation, release the bed, stand up, teleport.
@@ -3965,6 +3993,9 @@ priv fn wi_stop_sleeping(
             s.last_tick_y = stand.1
             s.last_tick_z = stand.2
         }
+        s.time_since_rest = 0
+        s.criteria_rest = 0
+        stats_set_custom(mut srv, s.name, "minecraft:time_since_rest", 0)
         s.inventory.sleeping = false
         s.inventory.sleep_x = 0
         s.inventory.sleep_y = 0
@@ -4001,7 +4032,7 @@ priv fn wi_bed_monster_near(srv: ServerState, bed: xb_math.BlockPos) -> bool {
     let hot = srv.stage8.mobs.hot.view_of()
     let n = srv.stage8.mobs.hot.len()
     for i in 0..n {
-        if !hot.alive[i] {
+        if !hot.alive[i] || !in_active_dim(srv, hot.entity_id[i].cast_signed()) {
             continue
         }
         if xb_mobs.MobKind.from_id(hot.kind_id[i]) is .Some(kind) {
@@ -4011,12 +4042,25 @@ priv fn wi_bed_monster_near(srv: ServerState, bed: xb_math.BlockPos) -> bool {
             let dx = hot.x[i] - cx
             let dy = hot.y[i] - cy
             let dz = hot.z[i] - cz
-            if dx > -8.0 && dx < 8.0 && dy > -5.0 && dy < 5.0 && dz > -8.0 && dz < 8.0 {
+            let spec = xb_mobs.mob_spec(kind)
+            let reach = 8.0 + spec.width * 0.5
+            if dx.abs() < reach && dy + spec.height > -5.0 && dy < 5.0 && dz.abs() < reach {
                 return true
             }
         }
     }
     false
+}
+
+priv fn wi_bed_works(dims: CustomDimRegistry, dim: u8) -> bool {
+    if dim == 0u8 { return true }
+    if cd_dim_index(dims, dim) is .Some(i) { return dims.dims[i].dim_type.bed_works }
+    false
+}
+
+priv fn wi_reachable_bed(x: f64, y: f64, z: f64, pos: xb_math.BlockPos) -> bool {
+    (x - (pos.x.to_f64() + 0.5)).abs() <= 3.0 && (y - pos.y.to_f64()).abs() <= 2.0
+        && (z - (pos.z.to_f64() + 0.5)).abs() <= 3.0
 }
 
 /// `AbstractBedBlock.useWithoutItem` / `start_sleepInBed`.
@@ -4049,8 +4093,8 @@ priv fn wi_use_bed(
             return true
         }
     }
-    let dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, s.conn_id.raw))
-    if dim != 0u8 {
+    let dim = srv.active_dim
+    if !wi_bed_works(srv.custom_dims, dim) {
         // Nether / End beds detonate (`BedBlock.destroyOnUse`).
         let facing_opt = s6_prop_value(srv, state, "facing")
         let facing = match facing_opt {
@@ -4072,32 +4116,7 @@ priv fn wi_use_bed(
         return true
     }
     if s6_prop_bool(srv, state, "occupied") {
-        let _ = send_system_chat(mut srv, s.conn_id, "block.minecraft.bed.occupied", .None, true)
-        return true
-    }
-    let is_straw = bed_name.ends_with("straw_bed")
-    // `setRespawnPosition` runs before the can-sleep gate (can_set_spawn is Always
-    // for a bed, Never for a straw bed).
-    if !is_straw {
-        let changed = match srv.stage7.respawn_points.lookup(s.conn_id.raw) {
-            .Some(old) => !(old.1 == pos.x && old.2 == pos.y && old.3 == pos.z),
-            .None => true,
-        }
-        srv.stage7.respawn_points.insert(s.conn_id.raw, (xb_survival.SurvivalDim.Overworld, pos.x, pos.y, pos.z, s.yaw))
-        if changed {
-            let _ = send_system_chat(mut srv, s.conn_id, "block.minecraft.set_spawn", .None, true)
-        }
-    }
-    let dark = xb_rules.is_night(srv.stage7.world_time.day_time) || srv.stage7.weather.thundering
-    if !dark {
-        let _ = send_system_chat(mut srv, s.conn_id, "block.minecraft.bed.no_sleep", .None, true)
-        return true
-    }
-    let bed_in_range = (s.x - (pos.x.to_f64() + 0.5)).abs() <= 3.0
-        && (s.y - pos.y.to_f64()).abs() <= 2.0
-        && (s.z - (pos.z.to_f64() + 0.5)).abs() <= 3.0
-    if !bed_in_range {
-        let _ = send_system_chat(mut srv, s.conn_id, "block.minecraft.bed.too_far_away", .None, true)
+        let _ = send_system_chat_translatable(mut srv, s.conn_id, "block.minecraft.bed.occupied", [], true)
         return true
     }
     // Obstructed: the cells above head and foot must not suffocate.
@@ -4107,16 +4126,39 @@ priv fn wi_use_bed(
         .None => xb_math.Direction.North,
     }
     let foot = pos.offset_dir(xb_math.Direction.opposite(facing), 1)
+    if !wi_reachable_bed(s.x, s.y, s.z, pos) && !wi_reachable_bed(s.x, s.y, s.z, foot) {
+        let _ = send_system_chat_translatable(mut srv, s.conn_id, "block.minecraft.bed.too_far_away", [], true)
+        return true
+    }
     let head_above = srv.world.get_block(pos.offset(0, 1, 0))
     let foot_above = srv.world.get_block(foot.offset(0, 1, 0))
     let head_meta = srv.stage6.blocks.meta(head_above)
     let foot_meta = srv.stage6.blocks.meta(foot_above)
     if head_meta.occludes || foot_meta.occludes {
-        let _ = send_system_chat(mut srv, s.conn_id, "block.minecraft.bed.obstructed", .None, true)
+        let _ = send_system_chat_translatable(mut srv, s.conn_id, "block.minecraft.bed.obstructed", [], true)
+        return true
+    }
+    let is_straw = bed_name.ends_with("straw_bed")
+    // `setRespawnPosition` runs before the can-sleep gate (can_set_spawn is Always
+    // for a bed, Never for a straw bed).
+    if !is_straw && dim < CUSTOM_DIM_FIRST_CODE {
+        let changed = match srv.stage7.respawn_points.lookup(s.conn_id.raw) {
+            .Some(old) => !(old.0 == s8_u8_to_dim(dim) && old.1 == pos.x && old.2 == pos.y && old.3 == pos.z),
+            .None => true,
+        }
+        let _ = srv.stage7.respawn_forced.remove(s.conn_id.raw)
+        srv.stage7.respawn_points.insert(s.conn_id.raw, (s8_u8_to_dim(dim), pos.x, pos.y, pos.z, s.yaw))
+        if changed {
+            let _ = send_system_chat_translatable(mut srv, s.conn_id, "block.minecraft.set_spawn", [], true)
+        }
+    }
+    let dark = xb_rules.is_night(srv.custom_dims.effective_time(dim, srv.stage7.world_time.day_time)) || srv.stage7.weather.thundering
+    if !dark {
+        let _ = send_system_chat_translatable(mut srv, s.conn_id, "block.minecraft.bed.no_sleep", [], true)
         return true
     }
     if s.vitals.gamemode != .Creative && wi_bed_monster_near(srv, pos) {
-        let _ = send_system_chat(mut srv, s.conn_id, "block.minecraft.bed.not_safe", .None, true)
+        let _ = send_system_chat_translatable(mut srv, s.conn_id, "block.minecraft.bed.not_safe", [], true)
         return true
     }
     s.inventory.sleeping = true
@@ -4145,7 +4187,7 @@ priv fn wi_use_bed(
     flush_player_metadata_if_dirty(mut srv, mut s)
     adv_on_player_only_session(mut srv, s, xb_advancements.TriggerKind.SleptInBed)
     if srv.stage7.gamerules.players_sleeping_percentage > 100 {
-        let _ = send_system_chat(mut srv, s.conn_id, "sleep.not_possible", .None, true)
+        let _ = send_system_chat_translatable(mut srv, s.conn_id, "sleep.not_possible", [], true)
     }
     // Announce the sleeper count to overworld players.
     let pct = srv.stage7.gamerules.players_sleeping_percentage
@@ -4162,11 +4204,12 @@ priv fn wi_use_bed(
         }
         let ids = snapshot_play_conns(srv)
         for i in 0..ids.len() {
+            if !player_in_active_dim(srv, ids[i]) { continue }
             if sleeping >= needed {
-                let _ = send_system_chat(mut srv, xb_net.ConnId { raw: ids[i] }, "sleep.skipping_night", .None, true)
+                let _ = send_system_chat_translatable(mut srv, xb_net.ConnId { raw: ids[i] }, "sleep.skipping_night", [], true)
             } else {
                 let msg = "sleep.players_sleeping"
-                let _ = send_system_chat(mut srv, xb_net.ConnId { raw: ids[i] }, msg, .None, true)
+                let _ = send_system_chat_translatable(mut srv, xb_net.ConnId { raw: ids[i] }, msg, ["$sleeping", "$needed"], true)
             }
         }
     }
@@ -4184,6 +4227,7 @@ priv fn wi_count_sleep_status(
     let saw_cur = false
     for i in 0..ids.len() {
         let cid = ids[i]
+        if !player_in_active_dim(srv, cid) { continue }
         if srv.sessions.get_view(cid) is .Some(sv) {
             if cid == cur_conn_raw {
                 saw_cur = true

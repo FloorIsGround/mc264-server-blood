@@ -55,6 +55,21 @@ priv fn s8_extra_hit_mobs(
     knockback: f64,
     impaling: u8,
 ) -> bool needs { xb_net.NetTransport } {
+    s8_extra_mob_contact(mut srv, dim, ox, oy, oz, dx, dy, dz, damage, kind, owner_eid, knockback, impaling).0
+}
+
+/// Returns an accepted contact or the segment fraction of a deflection.
+priv fn s8_extra_mob_contact(
+    mut srv: ServerState,
+    dim: u8,
+    ox: f64, oy: f64, oz: f64,
+    dx: f64, dy: f64, dz: f64,
+    damage: f32,
+    kind: xb_combat.DamageKind,
+    owner_eid: i32,
+    knockback: f64,
+    impaling: u8,
+) -> (bool, Option<f64>) needs { xb_net.NetTransport } {
     let n = srv.stage8.mobs.hot.len()
     for i in 0..n {
         let eid: u32 = 0u32
@@ -83,8 +98,9 @@ priv fn s8_extra_hit_mobs(
         let spec = xb_mobs.mob_spec(mk)
         let hw = spec.width * 0.5
         let box = xb_math.Aabb.new(mx - hw, my, mz - hw, mx + hw, my + spec.height, mz + hw)
-        if !s8_segment_hits_box(ox, oy, oz, dx, dy, dz, box) {
-            continue
+        let .Some(at) = s8_segment_box_t(ox, oy, oz, dx, dy, dz, box) else { continue }
+        if kind == .Arrow && xb_mobs.mob_ignores_hit(srv.stage8.mobs, eid, mk, .Arrow) {
+            return (false, .Some(at))
         }
         if knockback > 0.0 {
             let len = (dx * dx + dy * dy + dz * dz).sqrt()
@@ -116,7 +132,7 @@ priv fn s8_extra_hit_mobs(
                 s8_broadcast_mob_hurt(mut srv, eid, mk, mx, my, mz, outcome.remaining_hp, false)
             }
         }
-        return true
+        return (true, .None)
     }
     // Damageable extras participate in the same projectile sweep.
     for i in 0..srv.stage8.extras.len() {
@@ -152,9 +168,9 @@ priv fn s8_extra_hit_mobs(
         if damage > 0.0f32 {
             let _ = s8_damage_extra_entity(mut srv, ex.entity_id, damage, kind, 0u64, owner_eid)
         }
-        return true
+        return (true, .None)
     }
-    false
+    (false, .None)
 }
 
 priv fn s8_extra_hit_players(
@@ -463,7 +479,9 @@ priv fn s8_load_extra_nbt_ex(
                 }
             }
         }
-        srv.stage8.trident_owner.insert(eid, meta.owner_eid)
+        // S8ExtraMeta already carries both owner identifiers. Registering this
+        // shot in the legacy SMP return loop would grant an unenchanted copy.
+        let _ = srv.stage8.trident_owner.remove(eid)
         srv.stage8.trident_loyalty.insert(eid, loyalty)
         srv.stage8.trident_dealt.insert(eid, dealt)
     }
@@ -670,7 +688,9 @@ pub fn s8_note_player_hurt(mut srv: ServerState, mob_eid: u32, conn_raw: u64) {
 /// across reconnects (a frozen pearl's owner may have logged out and back in).
 priv fn s8_extra_owner_eid(srv: ServerState, eid: i32, kind: u8) -> i32 {
     let m = s8_extra_meta_of(srv, eid, kind)
-    if m.owner_eid != 0i32 && find_conn_by_entity_id(srv, m.owner_eid) is .Some(_) {
+    if m.owner_eid != 0i32 && find_conn_by_entity_id(srv, m.owner_eid) is .Some(cid)
+        && srv.sessions.get_view(cid) is .Some(p)
+        && ((m.owner_hi == 0u64 && m.owner_lo == 0u64) || (p.uuid.hi == m.owner_hi && p.uuid.lo == m.owner_lo)) {
         return m.owner_eid
     }
     if m.owner_hi != 0u64 || m.owner_lo != 0u64 {
@@ -771,6 +791,26 @@ priv fn s8_pearl_teleport_owner(
     }
 }
 
+priv fn s8_projectile_stack(srv: ServerState, e: S8ExtraEntity, m: S8ExtraMeta) -> Option<xb_menu.ItemStack> {
+    let template_opt: Option<xb_menu.ItemStack> = match srv.stage7.extra_summon_nbt.get_cloned(e.entity_id.cast_unsigned()) {
+        .Some(nb) => match nb.get_compound("item") {
+            .Some(ic) => s8_stack_from_template(srv, ic),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    if template_opt is .Some(ts) {
+        .Some(ts)
+    } else {
+        let item_name = if m.item_id != 0u32 {
+            item_name_by_id(srv, m.item_id)
+        } else {
+            s8_extra_registry_name(e.kind)
+        }
+        new_item_stack_by_name(srv, item_name, 1u8)
+    }
+}
+
 /// Picks up a stuck arrow/trident for a nearby player according to `pickup`
 /// (`0` = disallowed, `1` = survival, `2` = creative only).
 priv fn s8_arrow_try_pickup(mut srv: ServerState, mut e: S8ExtraEntity, m: S8ExtraMeta) -> bool needs { xb_net.NetTransport } {
@@ -788,6 +828,7 @@ priv fn s8_arrow_try_pickup(mut srv: ServerState, mut e: S8ExtraEntity, m: S8Ext
         let ok = false
         if srv.sessions.get_view(cid) is .Some(p) {
             if !p.vitals.dead && p.vitals.gamemode != .Spectator {
+                if e.kind == S8_EXTRA_TRIDENT && m.owner_eid > 0 && p.entity_id != m.owner_eid { continue }
                 px = p.x
                 py = p.y
                 pz = p.z
@@ -808,23 +849,11 @@ priv fn s8_arrow_try_pickup(mut srv: ServerState, mut e: S8ExtraEntity, m: S8Ext
         if dx * dx + dz * dz > 1.44 || dy < -0.5 || dy > 2.0 {
             continue
         }
-        let template_opt: Option<xb_menu.ItemStack> = match srv.stage7.extra_summon_nbt.get_cloned(e.entity_id.cast_unsigned()) {
-            .Some(nb) => match nb.get_compound("item") {
-                .Some(ic) => s8_stack_from_template(srv, ic),
-                .None => .None,
-            },
-            .None => .None,
+        if m.pickup == 2u8 {
+            srv.stage8.conn_ids_buf = move ids
+            return true
         }
-        let stack_opt: Option<xb_menu.ItemStack> = if template_opt is .Some(ts) {
-            .Some(ts)
-        } else {
-            let item_name = if m.item_id != 0u32 {
-                item_name_by_id(srv, m.item_id)
-            } else {
-                s8_extra_registry_name(e.kind)
-            }
-            new_item_stack_by_name(srv, item_name, 1u8)
-        }
+        let stack_opt = s8_projectile_stack(srv, e, m)
         let .Some(stack) = stack_opt else { continue }
         let .Some(s) = srv.sessions.remove(cid) else { continue }
         let rem = xb_menu.give_item(mut s.inventory, move stack)
@@ -846,9 +875,49 @@ priv fn s8_arrow_try_pickup(mut srv: ServerState, mut e: S8ExtraEntity, m: S8Ext
 priv fn s8_player_pos_owned(srv: ServerState, entity_id: i32) -> Option<(f64, f64, f64)> {
     let .Some(cid) = find_conn_by_entity_id(srv, entity_id) else { return .None }
     match srv.sessions.get_view(cid) {
-        .Some(op) => .Some((op.x, op.y + 1.0, op.z)),
+        .Some(op) => {
+            if op.vitals.dead || op.vitals.health <= 0.0f32 || op.vitals.gamemode == .Spectator { .None }
+            else { .Some((op.x, op.y + PLAYER_EYE_HEIGHT, op.z)) }
+        },
         .None => .None,
     }
+}
+
+priv fn arrow_deflects(srv: ServerState, victim: i32) -> bool {
+    let id = victim.cast_unsigned()
+    let .Some(kind) = srv.stage8.mobs.kind_of(id) else { return false }
+    xb_mobs.mob_ignores_hit(srv.stage8.mobs, id, kind, .Arrow)
+}
+
+priv fn s8_drop_projectile_item(mut srv: ServerState, e: S8ExtraEntity, move st: xb_menu.ItemStack) needs { xb_net.NetTransport } {
+    let previous = srv.stage8.pending_dim
+    srv.stage8.pending_dim = e.dim
+    let _ = spawn_ground_item(mut srv, e.x, e.y, e.z, 0.0, 0.0, 0.0, move st, 0u16)
+    srv.stage8.pending_dim = previous
+}
+
+priv fn s8_deflect_extra(mut srv: ServerState, mut e: S8ExtraEntity, m: S8ExtraMeta, at: f64) -> S8ExtraEntity needs { xb_net.NetTransport } {
+    e.x += e.vx * at
+    e.y += e.vy * at
+    e.z += e.vz * at
+    e.vx *= -0.1
+    e.vy *= -0.1
+    e.vz *= -0.1
+    if e.vx*e.vx + e.vy*e.vy + e.vz*e.vz < 1.0e-7 {
+        if m.pickup == 1u8 && s8_projectile_stack(srv, e, m) is .Some(st) {
+            s8_drop_projectile_item(mut srv, e, move st)
+        }
+        // A dead, grounded arrow skips impact effects in the outer tick.
+        e.in_ground = true
+        e.alive = false
+        return e
+    }
+    e.x += e.vx
+    e.y += e.vy
+    e.z += e.vz
+    e.age += 1u32
+    s8_extra_meta_put(mut srv, e.entity_id, m)
+    e
 }
 
 priv fn s8_tick_arrow_like(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraEntity needs { xb_net.NetTransport } {
@@ -857,96 +926,66 @@ priv fn s8_tick_arrow_like(mut srv: ServerState, mut e: S8ExtraEntity) -> S8Extr
     if m.fire_ticks > 0i32 {
         m.fire_ticks -= 1
     }
+    let trident = e.kind == S8_EXTRA_TRIDENT
+    let loyalty = if trident { srv.stage8.trident_loyalty.lookup(e.entity_id) ?? 0u8 } else { 0u8 }
+    let dealt = trident && (srv.stage8.trident_dealt.lookup(e.entity_id) ?? false)
+    let resolved_owner = if loyalty > 0u8 { s8_extra_owner_eid(srv, e.entity_id, e.kind) } else { 0i32 }
+    if loyalty > 0u8 && find_conn_by_entity_id(srv, resolved_owner) is .Some(owner_conn)
+        && srv.sessions.get_view(owner_conn) is .Some(owner_session)
+        && ((m.owner_hi == 0u64 && m.owner_lo == 0u64)
+            || (owner_session.uuid.hi == m.owner_hi && owner_session.uuid.lo == m.owner_lo))
+        && (m.loyalty_returning || dealt || m.in_ground_time > 4
+        || e.y < srv.custom_dims.min_y(e.dim).to_f64()) {
+        m.owner_eid = resolved_owner
+        let .Some(target) = s8_player_pos_owned(srv, m.owner_eid) else {
+            if m.pickup == 1u8 {
+                let stack: Option<xb_menu.ItemStack> = match srv.stage7.extra_summon_nbt.get_view(e.entity_id.cast_unsigned()) {
+                    .Some(nb) => match nb.get_compound("item") {
+                        .Some(item) => s8_stack_from_template(srv, item),
+                        .None => .None,
+                    },
+                    .None => .None,
+                }
+                if stack is .Some(st) {
+                    s8_drop_projectile_item(mut srv, e, move st)
+                }
+            }
+            e.alive = false
+            return e
+        }
+        e.in_ground = false
+        m.loyalty_returning = true
+        let tx = target.0 - e.x
+        let ty = target.1 - e.y
+        let tz = target.2 - e.z
+        let dist = (tx * tx + ty * ty + tz * tz).sqrt()
+        if dist <= 1.0 && s8_arrow_try_pickup(mut srv, mut e, m) {
+            e.alive = false
+        } else if dist > 0.001 {
+            let accel = 0.05 * loyalty.to_f64() / dist
+            e.vx = e.vx * 0.95 + tx * accel
+            e.vy = e.vy * 0.95 + ty * accel
+            e.vz = e.vz * 0.95 + tz * accel
+            e.x += e.vx
+            e.y += e.vy + ty * 0.015 * loyalty.to_f64()
+            e.z += e.vz
+        }
+        s8_extra_meta_put(mut srv, e.entity_id, m)
+        e.age += 1u32
+        return e
+    }
     if e.in_ground {
         e.vx = 0.0
         e.vy = 0.0
         e.vz = 0.0
         m.in_ground_time += 1
-        let loyalty_lvl = srv.stage8.trident_loyalty.lookup(e.entity_id) ?? 0u8
-        let is_loyal_trident = e.kind == S8_EXTRA_TRIDENT
-            && loyalty_lvl > 0u8
-            && (m.pickup == 1u8 || m.pickup == 2u8)
-        if !is_loyal_trident {
-            m.life += 1
-            if m.life >= 1200 {
-                e.alive = false
-            }
-        } else {
-            // Loyalty: start returning to the owner.
-            let owner_eid = s8_extra_owner_eid(srv, e.entity_id, e.kind)
-            let owner_pos = s8_player_pos_owned(srv, owner_eid)
-            if owner_pos is .Some(op) {
-                let tx = op.0 - e.x
-                let ty = op.1 - e.y
-                let tz = op.2 - e.z
-                let dist = (tx * tx + ty * ty + tz * tz).sqrt()
-                if dist > 0.001 {
-                    let speed = std.f64.min(1.5, 0.5 + loyalty_lvl.to_f64() * 0.15)
-                    e.vx = tx / dist * speed
-                    e.vy = ty / dist * speed
-                    e.vz = tz / dist * speed
-                }
-                m.loyalty_returning = true
-                e.in_ground = false
-                s8_extra_meta_put(mut srv, e.entity_id, m)
-                e.age += 1u32
-                return e
-            } else {
-                if new_item_stack_by_name(srv, "minecraft:trident", 1u8) is .Some(st) {
-                    let _ = spawn_ground_item(mut srv, e.x, e.y, e.z, 0.0, 0.0, 0.0, move st, 0u16)
-                }
-                e.alive = false
-                s8_extra_meta_put(mut srv, e.entity_id, m)
-                return e
-            }
+        m.life += 1
+        if m.life >= 1200 || (loyalty == 0u8 && s8_arrow_try_pickup(mut srv, mut e, m)) {
+            e.alive = false
         }
         s8_extra_meta_put(mut srv, e.entity_id, m)
-        if e.alive && s8_arrow_try_pickup(mut srv, mut e, m) {
-            e.alive = false
-        }
         e.age += 1u32
         return e
-    }
-    if e.kind == S8_EXTRA_TRIDENT && m.loyalty_returning {
-        let owner_eid = s8_extra_owner_eid(srv, e.entity_id, e.kind)
-        let target_opt: Option<(f64, f64, f64)> = s8_player_pos_owned(srv, owner_eid)
-        if target_opt is .Some(tgt) {
-            let tx = tgt.0 - e.x
-            let ty = tgt.1 - e.y
-            let tz = tgt.2 - e.z
-            let dist = (tx * tx + ty * ty + tz * tz).sqrt()
-            if dist < 1.4 {
-                let picked = s8_arrow_try_pickup(mut srv, mut e, m)
-                if picked {
-                    e.alive = false
-                } else if dist < 0.4 {
-                    e.alive = false
-                }
-                s8_extra_meta_put(mut srv, e.entity_id, m)
-                e.age += 1u32
-                return e
-            }
-            let loyalty_lvl = srv.stage8.trident_loyalty.lookup(e.entity_id) ?? 1u8
-            let speed = std.f64.min(2.0, 0.6 + loyalty_lvl.to_f64() * 0.2)
-            if dist > 0.001 {
-                e.vx = tx / dist * speed
-                e.vy = ty / dist * speed
-                e.vz = tz / dist * speed
-            }
-            e.x += e.vx
-            e.y += e.vy
-            e.z += e.vz
-            e.age += 1u32
-            s8_extra_meta_put(mut srv, e.entity_id, m)
-            return e
-        } else {
-            if new_item_stack_by_name(srv, "minecraft:trident", 1u8) is .Some(st) {
-                let _ = spawn_ground_item(mut srv, e.x, e.y, e.z, 0.0, 0.0, 0.0, move st, 0u16)
-            }
-            e.alive = false
-            s8_extra_meta_put(mut srv, e.entity_id, m)
-            return e
-        }
     }
     let dx = e.vx
     let dy = e.vy
@@ -955,12 +994,12 @@ priv fn s8_tick_arrow_like(mut srv: ServerState, mut e: S8ExtraEntity) -> S8Extr
     // first tick, then the box's water state at the tick's starting position.
     let in_water = e.age > 0u32 && s8_is_water_at_pos(srv, e.x, e.y, e.z)
     let hit = trace_projectile(srv, e.x, e.y, e.z, dx, dy, dz)
-    // A non-pickup bow shot carries the weapon from the moment of
+    // A bow shot carries the weapon from the moment of
     // release. Clip bodies to the wall distance along the same segment.
-    let bow = e.kind == S8_EXTRA_ARROW && m.pickup == 0 && m.owner_eid != 0
+    let bow = e.kind == S8_EXTRA_ARROW && m.owner_eid != 0
         && srv.stage7.extra_summon_nbt.get_view(e.entity_id.cast_unsigned()) is .Some(data)
         && data.contains("weapon")
-    if bow {
+    if bow || (trident && !dealt) {
         let limit = 2.0f64
         if hit is .Some((hx,hy,hz,_,_)) {
             let n = dx*dx+dy*dy+dz*dz
@@ -968,6 +1007,49 @@ priv fn s8_tick_arrow_like(mut srv: ServerState, mut e: S8ExtraEntity) -> S8Extr
         }
         let margin = std.f32.max(0.0f32,std.f32.min(0.3f32,(e.age.to_f32()-1.0f32)/20.0f32))
         if projectile_target(srv,e,m.owner_eid,limit,margin.to_f64()) is .Some((victim,player,at)) {
+            if trident {
+                let owner = s8_extra_owner_eid(srv, e.entity_id, e.kind)
+                let x = e.x + dx * at
+                let y = e.y + dy * at
+                let z = e.z + dz * at
+                let hit_applied = false
+                if player {
+                    hit_applied = s8_apply_mob_damage_to_player_ex(mut srv, victim, 8.0f32, .Trident, owner,
+                        .Some(xb_proto.WireVec3 { x: e.x, y: e.y, z: e.z }), false, false, "was impaled")
+                } else if srv.stage8.mobs.row_of(victim.cast_unsigned()) is .Some(row) {
+                    let kind_id = srv.stage8.mobs.hot.view_of().kind_id[row]
+                    if xb_mobs.MobKind.from_id(kind_id) is .Some(kind) {
+                        let bonus = if is_aquatic_mob(kind) { 2.5f32 * m.impaling.to_f32() } else { 0.0f32 }
+                        let outcome = hurt_mob(mut srv, victim.cast_unsigned(), MobHit {
+                            amount: 8.0f32 + bonus, kind: .Trident, attacker: owner, from_x: e.x, from_z: e.z,
+                        })
+                        hit_applied = outcome.applied
+                        if outcome.applied && !outcome.died {
+                            s8_broadcast_mob_hurt(mut srv, victim.cast_unsigned(), kind, x, y, z, outcome.remaining_hp, false)
+                        }
+                    }
+                }
+                if hit_applied && m.channeling && e.dim == 0u8 && srv.stage7.weather.thundering
+                    && smp_sky_exposed(srv, e.dim, floor_to_i32(x), floor_to_i32(y), floor_to_i32(z)) {
+                    srv.stage7.lightning_bolts.push(S7LightningBolt {
+                        dim: s8_u8_to_dim(e.dim), x, y, z, cause: owner, visual_only: false,
+                    })
+                    game_event_dispatch(mut srv, e.dim, GE_LIGHTNING_STRIKE, x, y, z, e.entity_id)
+                }
+                e.x = x
+                e.y = y
+                e.z = z
+                e.vx *= -0.01
+                e.vy *= -0.1
+                e.vz *= -0.01
+                e.age += 1u32
+                srv.stage8.trident_dealt.insert(e.entity_id, true)
+                s8_extra_meta_put(mut srv, e.entity_id, m)
+                return e
+            }
+            if !player && arrow_deflects(srv, victim) {
+                return s8_deflect_extra(mut srv, mut e, m, at)
+            }
             bow_strike(mut srv,e,m,victim,player)
             e.x += dx*at
             e.y += dy*at
@@ -978,7 +1060,6 @@ priv fn s8_tick_arrow_like(mut srv: ServerState, mut e: S8ExtraEntity) -> S8Extr
         }
     }
     let consumed = false
-    let hit_entity = false
     if hit is .Some(h) {
         let (hx, hy, hz, face, bpos) = h
         let ox = s8_java_signum(dx) * 0.05000000074505806
@@ -994,12 +1075,9 @@ priv fn s8_tick_arrow_like(mut srv: ServerState, mut e: S8ExtraEntity) -> S8Extr
         e.in_ground = true
         e.on_ground = false
         game_event_dispatch(mut srv, e.dim, GE_PROJECTILE_LAND, hx, hy, hz, e.entity_id)
-        if e.kind == S8_EXTRA_TRIDENT {
-            srv.stage8.trident_dealt.insert(e.entity_id, true)
-        }
     } else {
         let speed = (dx * dx + dy * dy + dz * dz).sqrt()
-        let base_dmg = if m.damage > 0.0 { m.damage } else if e.kind == S8_EXTRA_TRIDENT { 8.0 } else { 2.0 }
+        let base_dmg = if m.damage > 0.0 { m.damage } else { 2.0 }
         let pow = speed.to_f32().to_f64()
         let dmg_i = (pow * base_dmg).ceil().to_i32()
         if m.crit {
@@ -1010,7 +1088,7 @@ priv fn s8_tick_arrow_like(mut srv: ServerState, mut e: S8ExtraEntity) -> S8Extr
         }
         let arrow_dmg = dmg_i.to_f32()
         let owner_eid = s8_extra_owner_eid(srv, e.entity_id, e.kind)
-        if bow {
+        if bow || trident {
             // Entity contacts were resolved before block collision.
         } else if s8_arrow_shield_check(mut srv, e.x, e.y, e.z, dx, dy, dz, arrow_dmg, e.x, e.z) {
             consumed = true
@@ -1019,39 +1097,19 @@ priv fn s8_tick_arrow_like(mut srv: ServerState, mut e: S8ExtraEntity) -> S8Extr
             e.x, e.y, e.z,
             dx, dy, dz,
             arrow_dmg,
-            if e.kind == S8_EXTRA_TRIDENT { .Trident } else { .Arrow },
+            .Arrow,
             owner_eid,
         ) {
             consumed = true
-            hit_entity = true
-        } else if s8_extra_hit_mobs(
-            mut srv,
-            e.dim,
-            e.x, e.y, e.z,
-            dx, dy, dz,
-            arrow_dmg,
-            if e.kind == S8_EXTRA_TRIDENT { .Trident } else { .Arrow },
-            owner_eid,
-            0.0,
-            if e.kind == S8_EXTRA_TRIDENT { m.impaling } else { 0u8 },
-        ) {
-            hit_entity = true
-            if m.pierce > 0u8 {
-                m.pierce -= 1u8
-            } else {
-                consumed = true
+        } else {
+            let (struck, deflection) = s8_extra_mob_contact(mut srv, e.dim, e.x, e.y, e.z,
+                dx, dy, dz, arrow_dmg, .Arrow, owner_eid, 0.0, 0u8)
+            if deflection is .Some(at) {
+                return s8_deflect_extra(mut srv, mut e, m, at)
             }
-        }
-        if hit_entity && e.kind == S8_EXTRA_TRIDENT && m.channeling && srv.stage7.weather.raining {
-            srv.stage7.lightning_bolts.push(S7LightningBolt {
-                dim: s8_u8_to_dim(e.dim),
-                x: e.x,
-                y: e.y,
-                z: e.z,
-                cause: owner_eid,
-                visual_only: false,
-            })
-            game_event_dispatch(mut srv, e.dim, GE_LIGHTNING_STRIKE, e.x, e.y, e.z, e.entity_id)
+            if struck {
+                if m.pierce > 0u8 { m.pierce -= 1u8 } else { consumed = true }
+            }
         }
         e.x += dx
         e.y += dy
@@ -1066,9 +1124,6 @@ priv fn s8_tick_arrow_like(mut srv: ServerState, mut e: S8ExtraEntity) -> S8Extr
         e.vz = dz * drag
     }
     if consumed {
-        if e.kind == S8_EXTRA_TRIDENT {
-            srv.stage8.trident_dealt.insert(e.entity_id, true)
-        }
         e.alive = false
     }
     e.age += 1u32
@@ -1732,6 +1787,7 @@ priv fn strike_crystal(
 ) needs { xb_net.NetTransport } {
     if srv.stage7.entity_invulnerable.contains(e.entity_id) { return }
     if !s8_kill_extra_by_eid(mut srv, e.entity_id) { return }
+    if srv.stage10.healing_crystal == e.entity_id { end_crystal_destroyed(mut srv, attacker) }
     if kind.is_blast() { return }
     let blast = Blast.normal(e.dim, e.x, e.y, e.z, 6.0f32)
     blast.source = e.entity_id
@@ -1949,14 +2005,20 @@ priv fn s8_tick_extras(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTrans
             }
         }
         if !e.alive {
+            if e.kind == S8_EXTRA_TRIDENT {
+                let _ = srv.stage8.trident_owner.remove(e.entity_id)
+                let _ = srv.stage8.trident_loyalty.remove(e.entity_id)
+                let _ = srv.stage8.trident_dealt.remove(e.entity_id)
+            }
             let is_proj = s8_is_arrow(e0.kind) || e0.kind == S8_EXTRA_TRIDENT
                 || e0.kind == S8_EXTRA_ENDER_PEARL || e0.kind == S8_EXTRA_SNOWBALL
                 || e0.kind == S8_EXTRA_EGG || e0.kind == S8_EXTRA_XP_BOTTLE
                 || e0.kind == S8_EXTRA_LINGERING_POTION || e0.kind == S8_EXTRA_SPLASH_POTION
-            if is_proj && !e0.in_ground {
+            let impact = !e0.in_ground && !(s8_is_arrow(e.kind) && e.in_ground)
+            if is_proj && impact {
                 game_event_dispatch(mut srv, e.dim, GE_PROJECTILE_LAND, e.x, e.y, e.z, e.entity_id)
             }
-            if !e0.in_ground && !s8_mob_is_silent(srv, e.entity_id.cast_unsigned()) {
+            if impact && !s8_mob_is_silent(srv, e.entity_id.cast_unsigned()) {
                 if s8_is_arrow(e0.kind) {
                     tr_broadcast_sound(mut srv, e.entity_id, "minecraft:entity.arrow.hit", xb_proto.SOUND_SRC_NEUTRAL, e.x, e.y, e.z, 1.0f32, 1.0f32)
                 } else if e0.kind == S8_EXTRA_TRIDENT {

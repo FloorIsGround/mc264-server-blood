@@ -1,0 +1,202 @@
+namespace xb_server
+
+test "P0 travel vehicle seats, container mirrors and mount storage" {
+    let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .None)
+    for wood in ["oak", "spruce", "birch", "jungle", "acacia", "dark_oak", "mangrove", "cherry", "pale_oak", "poplar", "bamboo"] {
+        let hull = if wood == "bamboo" { "raft" } else { "boat" }
+        for chest in [false, true] {
+            let name = if chest { "minecraft:${wood}_chest_$hull" } else { "minecraft:${wood}_$hull" }
+            let .Ok((_, id)) = summon_mob_raw(mut srv, name, 1.5, 64.0, 1.5) else { assert false; return }
+            assert s8_veh_kind_name(srv, id) == name
+            assert s8_veh_is_rideable(srv, id)
+            assert s8_vehicle_max_passengers(srv, id) == (if chest { 1u64 } else { 2u64 })
+            assert s8_veh_container_slots(srv, id) == (if chest { 27u64 } else { 0u64 })
+            if chest {
+                let .Some((kind, _, items)) = s8_vehicle_menu_items(srv, id.cast_signed()) else { assert false; return }
+                assert kind == MENU_TYPE_GENERIC_9X3 && items.len() == 27
+                s8_vehicle_menu_apply(mut srv, id.cast_signed(), items.view_of())
+                assert srv.stage8.vehicle_items.get_view(id) is .Some(list) && list.len() == 27
+            } else {
+                assert menu_vehicle_meta(srv, id.cast_signed()).is_none()
+            }
+        }
+    }
+    let dims = s8_veh_dims(.Boat)
+    assert dims.0 == 1.375 && dims.1 == 0.5625
+    let .Ok((_, donkey)) = summon_mob_raw(mut srv, "donkey", 0.0, 64.0, 0.0) else { assert false; return }
+    assert menu_mount_columns(srv, donkey) == 0
+    cf_set_extra_bool(mut srv, donkey, "ChestedHorse", true)
+    assert menu_mount_columns(srv, donkey) == 5
+    for kind in ["camel", "nautilus", "zombie_nautilus"] {
+        let .Ok((_, id)) = summon_mob_raw(mut srv, kind, 0.0, 64.0, 0.0) else { assert false; return }
+        assert menu_mount_supported(srv, id) && menu_mount_columns(srv, id) == 0
+    }
+}
+
+test "P0 travel anchor, portal frame removal and vehicle rail interactions" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let .Some(anchor) = data.blocks.default_state_id("minecraft:respawn_anchor") else { assert false; return }
+        let .Some(water) = data.blocks.default_state_id("minecraft:water") else { assert false; return }
+        let .Some(dirt) = data.blocks.default_state_id("minecraft:dirt") else { assert false; return }
+        let .Some(rail) = data.blocks.default_state_id("minecraft:activator_rail") else { assert false; return }
+        let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay) } {
+            let cid = xb_net.client_connect(hub, "127.0.0.1:45000")
+            let s = Session.new(cid, "loopback")
+            s.phase = .Play
+            s.entity_id = 10000
+            s.vitals.gamemode = .Survival
+            let pos = xb_math.BlockPos.new(8, 64, 8)
+            let _ = srv.world.get_or_generate_void(pos.chunk_pos(), -64, 24, 0u32)
+            let .Ok((_, boat)) = summon_mob_raw(mut srv, "minecraft:poplar_chest_boat", 8.5, 64.0, 8.5) else { assert false; return }
+            s8_cart_destroy_drops(mut srv, boat, 8.5, 64.0, 8.5)
+            assert srv.ground_stacks.len() == 1
+            let drop_id = srv.ground_stacks.keys_view()[0]
+            assert srv.ground_stacks.get_view(drop_id) is .Some(stack) && item_name_by_id(srv, stack.item_id) == "minecraft:poplar_chest_boat"
+            for kind in ["nautilus", "zombie_nautilus"] {
+                let .Ok((_, mount)) = summon_mob_raw(mut srv, kind, 8.5, 64.0, 8.5) else { assert false; return }
+                srv.sessions.insert(cid.raw, move s)
+                assert !menu_entity_interact(mut srv, cid.raw, mount.cast_signed(), 0, true)
+                cf_set_extra_bool(mut srv, mount, "Tame", true)
+                assert menu_entity_interact(mut srv, cid.raw, mount.cast_signed(), 0, true)
+                let .Some(player) = srv.sessions.remove(cid.raw) else { assert false; return }
+                s = move player
+                let .Some(armor) = new_item_stack_by_name(srv, "minecraft:diamond_nautilus_armor", 1) else { assert false; return }
+                s.inventory.cursor = move armor
+                let click = xb_proto.ContainerClick {
+                    container_id: s.open_container_id, state_id: 0, slot_num: 1, button_num: 0,
+                    container_input: 0, changed_slots: [], carried_item: .Empty,
+                }
+                assert menu_mount_click(mut srv, mut s, click, .Pickup, false)
+                assert xb_menu.is_empty(s.inventory.cursor)
+                assert item_name_by_id(srv, menu_mount_equipment_item(srv, mount, "body").item_id) == "minecraft:diamond_nautilus_armor"
+                wi_close_open_container(mut srv, mut s, true)
+            }
+            let _ = srv.world.set_block(pos, anchor)
+            let .Some(glow) = new_item_stack_by_name(srv, "minecraft:glowstone", 5) else { assert false; return }
+            s.inventory.slots[36] = move glow
+            for n in 1i32..=4i32 {
+                let before = srv.world.get_block(pos)
+                assert uo_anchor(mut srv, mut s, pos, before, 36, "minecraft:glowstone")
+                assert s6_prop_i32(srv, srv.world.get_block(pos), "charges") == n
+            }
+            assert s.inventory.slots[36].count == 1
+            let full = srv.world.get_block(pos)
+            srv.active_dim = 1
+            let _ = srv.stage7.respawn_forced.insert(cid.raw)
+            assert uo_anchor(mut srv, mut s, pos, full, 36, "minecraft:glowstone")
+            assert srv.stage7.respawn_points.lookup(cid.raw) is .Some(rp) && rp.0 == .Nether && rp.2 == pos.y
+            assert !srv.stage7.respawn_forced.contains(cid.raw)
+            assert s.inventory.slots[36].count == 1 && srv.world.get_block(pos) == full
+            for dim in [0u8, 2u8] {
+                srv.active_dim = dim
+                let _ = srv.world.set_block(pos, full)
+                assert uo_anchor(mut srv, mut s, pos, full, 36, "minecraft:stick")
+                assert srv.world.get_block(pos) == 0
+            }
+            srv.active_dim = 0
+            let _ = srv.world.set_block(pos, full)
+            let _ = srv.world.set_block(pos.offset(0,1,0), water)
+            let _ = srv.world.set_block(pos.offset(1,0,0), dirt)
+            assert uo_anchor_water(srv, pos)
+            assert uo_anchor(mut srv, mut s, pos, full, 36, "minecraft:stick")
+            assert srv.world.get_block(pos) == 0
+            assert srv.world.get_block(pos.offset(1,0,0)) == dirt && srv.world.get_block(pos.offset(0,1,0)) == water
+            let site = GateSite { pos, axis_x: false, fallback: true }
+            gate_write(mut srv, site)
+            assert frame_nearest(srv, 0, pos) == .Some(pos)
+            let old = srv.world.get_block(pos)
+            let _ = srv.world.set_block(pos, 0)
+            s10_on_block_mutated(mut srv, pos, old, 0)
+            assert frame_nearest(srv, 0, pos).is_none()
+            assert gate_find(srv, pos, 16).is_none()
+            assert srv.stage10.frames.by_chunk.is_empty()
+            let .Some(powered) = s6_state_with_prop(srv, rail, "powered", "true") else { assert false; return }
+            let _ = srv.world.set_block(pos, powered)
+            let .Ok((_, hopper)) = summon_mob_raw(mut srv, "hopper_minecart", 8.5, 64.0, 8.5) else { assert false; return }
+            let .Ok((_, tnt)) = summon_mob_raw(mut srv, "tnt_minecart", 8.5, 64.0, 8.5) else { assert false; return }
+            for id in [hopper, tnt] {
+                let x = 8.5
+                let y = 64.0
+                let z = 8.5
+                let vx = 0.0
+                let vy = 0.0
+                let vz = 0.0
+                let _ = s8_tick_minecart(mut srv, id, mut x, mut y, mut z, mut vx, mut vy, mut vz, s8_veh_default_state(.Minecart))
+            }
+            assert srv.stage8.vehicle_enabled.lookup(hopper) == .Some(false)
+            assert srv.stage8.vehicle_tnt_fuse.lookup(tnt) == .Some(79)
+            assert srv.stage8.vehicle_items.get_view(hopper) is .Some(slots) && slots.len() == 5
+            let .Ok((_, furnace)) = summon_mob_raw(mut srv, "furnace_minecart", 8.5, 64.0, 8.5) else { assert false; return }
+            let .Some(coal) = new_item_stack_by_name(srv, "minecraft:charcoal", 2) else { assert false; return }
+            s.inventory.slots[36] = move coal
+            s.x = 7.5
+            s.z = 9.5
+            srv.sessions.insert(cid.raw, move s)
+            srv.stage8.vehicle_fuel.insert(furnace, 28400)
+            assert s8_vehicle_interact(mut srv, cid.raw, furnace.cast_signed(), false)
+            assert s8_vehicle_interact(mut srv, cid.raw, furnace.cast_signed(), false)
+            assert srv.stage8.vehicle_fuel.lookup(furnace) == .Some(32000)
+            assert srv.stage8.vehicle_push.lookup(furnace) == .Some((1.0, -1.0))
+            assert srv.sessions.get_view(cid.raw) is .Some(player) && player.inventory.slots[36].count == 1
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "P0 travel gateway selects safe ground and shares a forty tick cooldown" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.stage10.end_gateway_state_id = 902
+        let source = xb_math.BlockPos.new(96, 75, 0)
+        let peer = xb_math.BlockPos.new(1024, 85, 0)
+        let safe = peer.offset(-1,-10,0)
+        dim_ensure_chunk(mut srv, 2, peer.chunk_pos())
+        dim_ensure_chunk(mut srv, 2, safe.chunk_pos())
+        let _ = srv.stage10.end_world.set_block(peer, srv.stage10.end_gateway_state_id)
+        let _ = srv.stage10.end_world.set_block(safe, srv.stage10.obsidian_state_id)
+        let _ = srv.stage10.end_world.set_block(peer.offset(0,2,0), srv.stage10.bedrock_state_id)
+        dim_ensure_chunk(mut srv, 2, source.chunk_pos())
+        let _ = srv.stage10.end_world.set_block(source, srv.stage10.end_gateway_state_id)
+        gateway_save_exit(mut srv, peer, source, true)
+        persistence_stash_chunk_memory(mut srv, .TheEnd, peer.chunk_pos())
+        assert persistence_restore_chunk_memory(mut srv, .TheEnd, peer.chunk_pos()).0
+        srv.stage10.frames.gateway_links.clear()
+        assert gateway_exit(mut srv, peer) == source
+        srv.stage10.frames.gateway_links.insert(source.pack_long(), peer)
+        srv.tick = 12
+        assert gateway_exit(mut srv, source) == safe.offset(0,1,0)
+        assert srv.stage10.frames.gateway_until.lookup(source.pack_long()) == .Some(52)
+        srv.stage10.frames.gateway_links.clear()
+        assert gateway_saved_exit(srv, source) == .Some((peer, false))
+        let low = xb_math.BlockPos.new(1028, 0, 4)
+        let high = xb_math.BlockPos.new(1028, 255, 4)
+        let _ = srv.stage10.end_world.set_block(low, srv.stage10.obsidian_state_id)
+        assert gateway_landing(mut srv, low, 0, true) == .Some(low.offset(0,1,0))
+        let _ = srv.stage10.end_world.set_block(high, srv.stage10.bedrock_state_id)
+        assert gateway_landing(mut srv, high, 0, true) == .Some(high.offset(0,1,0))
+        let _ = srv.stage10.end_world.set_block(high, 0)
+        let cid = xb_net.client_connect(hub, "127.0.0.1:45001")
+        let rider = blaze_viewer(mut srv, cid, .TheEnd, 96.5, .Survival)
+        let .Some(player) = srv.sessions.remove(cid.raw) else { assert false; return }
+        player.y = 75.0
+        player.z = 0.5
+        srv.sessions.insert(cid.raw, move player)
+        srv.stage8.rider_vehicle.insert(rider, 99)
+        srv.stage8.vehicle_passengers.insert(99, [rider])
+        tr_set_insert(mut srv, cid.raw, 99)
+        let _ = s10_portal_transfer(mut srv, cid.raw, .TheEnd, false, true)
+        assert !srv.stage8.rider_vehicle.contains(rider)
+        let frames = drain_s2c(hub, cid)
+        assert has_packet_id(frames.view_of(), xb_proto.PLAY_CB_SET_PASSENGERS)
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

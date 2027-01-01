@@ -400,7 +400,7 @@ priv fn er_player_stares(
     let disguised = false
     let valid = false
     if srv.sessions.get_view(conn_raw) is .Some(p) {
-        if !p.vitals.dead {
+        if !p.vitals.dead && !p.vitals.gamemode.is_invulnerable() && !xb_player.has(p.vitals.effects,.Invisibility) {
             valid = true
             px = p.x
             py = p.y
@@ -741,13 +741,13 @@ pub fn enderman_teleport_towards(
 // ---------------------------------------------------------------------------
 
 pub fn enderman_is_projectile_kind(kind: xb_combat.DamageKind) -> bool {
-    kind == .Arrow || kind == .Trident
+    kind.is_projectile()
 }
 
 /// `Enderman.hurtServer` projectile arm: the hit is cancelled and the enderman
 /// retries random teleports.
 pub fn enderman_on_projectile_hit(mut srv: ServerState, ueid: u32) needs { xb_net.NetTransport } {
-    if !er_is_enderman(srv, ueid) {
+    if !er_is_enderman(srv, ueid) || srv.stage8.mobs.rider_of.contains(ueid) {
         return
     }
     enderman_repeatedly_try_to_teleport(mut srv, ueid)
@@ -1208,16 +1208,13 @@ priv fn er_post_one(mut srv: ServerState, ueid: u32) needs { xb_net.NetTransport
         )
         let in_rain = false
         if dim == 0u8 && srv.stage7.weather.raining {
-            in_rain = er_can_see_sky(
-                srv,
-                dim,
-                xb_math.floor_f64(pos0.0),
-                xb_math.floor_f64(pos0.1),
-                xb_math.floor_f64(pos0.2),
-            )
+            let pos = xb_math.BlockPos.new(xb_math.floor_f64(pos0.0),xb_math.floor_f64(pos0.1),xb_math.floor_f64(pos0.2))
+            let biome = s6_biome_at(srv,pos)
+            in_rain = er_can_see_sky(srv,dim,pos.x,pos.y,pos.z)
+                && s6_precip_kind(mut srv,biome,pos.x,pos.y,pos.z,63) == 1
         }
         if in_water || in_rain {
-            let _ = smp_hurt_mob(mut srv, ueid, 1.0f32, .Generic)
+            let _ = smp_hurt_mob(mut srv, ueid, 1.0f32, .Drown)
         }
     }
     if !srv.stage8.mobs.contains(ueid) {
@@ -1402,7 +1399,7 @@ pub fn shulker_tick(mut srv: ServerState) needs { xb_net.NetTransport } {
     }
     if !ids.is_empty() {
         for i in 0..ids.len() {
-            sh_one(mut srv, ids[i])
+            let _ = sh_one(mut srv, ids[i], false)
         }
     }
     ids.clear()
@@ -1410,8 +1407,8 @@ pub fn shulker_tick(mut srv: ServerState) needs { xb_net.NetTransport } {
 }
 
 /// Pins the shulker to the block grid, then re-attaches or teleports elsewhere.
-priv fn sh_one(mut srv: ServerState, ueid: u32) needs { xb_net.NetTransport } {
-    let .Some(row) = srv.stage8.mobs.row_of(ueid) else { return }
+priv fn sh_one(mut srv: ServerState, ueid: u32, forced: bool) -> bool needs { xb_net.NetTransport } {
+    let .Some(row) = srv.stage8.mobs.row_of(ueid) else { return false }
     let dim = srv.stage8.entity_dims.lookup(ueid.cast_signed()) ?? 0u8
     let no_ai = srv.stage7.entity_no_ai.contains(ueid.cast_signed())
     let mx: f64 = 0.0
@@ -1420,7 +1417,7 @@ priv fn sh_one(mut srv: ServerState, ueid: u32) needs { xb_net.NetTransport } {
     {
         let v = srv.stage8.mobs.hot.view_of()
         if row >= srv.stage8.mobs.hot.len() || !v.alive[row] {
-            return
+            return false
         }
         mx = v.x[row]
         my = v.y[row]
@@ -1452,25 +1449,25 @@ priv fn sh_one(mut srv: ServerState, ueid: u32) needs { xb_net.NetTransport } {
     }
     if no_ai || srv.stage8.mobs.rider_of.contains(ueid) {
         srv.stage8.shulker_state.insert(ueid, st)
-        return
+        return false
     }
     let cell = xb_math.BlockPos.new(
         xb_math.floor_f64(mx),
         xb_math.floor_f64(my + 0.5f64),
         xb_math.floor_f64(mz),
     )
-    if sh_can_stay(srv, dim, cell, st.attach_face) {
+    if !forced && sh_can_stay(srv, dim, cell, st.attach_face) {
         srv.stage8.shulker_state.insert(ueid, st)
-        return
+        return false
     }
     // `Shulker.findNewAttachment`.
-    if sh_find_surface(srv, dim, cell) is .Some(face) {
+    if !forced && sh_find_surface(srv, dim, cell) is .Some(face) {
         if face != st.attach_face {
             st.attach_face = face
             er_send_shulker_meta(mut srv, ueid, st.attach_face, st.peek)
         }
         srv.stage8.shulker_state.insert(ueid, st)
-        return
+        return false
     }
     // `Shulker.teleportSomewhere`: 5 attempts in ±8 around the current cell.
     let min_y = ns_min_y(dim)
@@ -1513,6 +1510,8 @@ priv fn sh_one(mut srv: ServerState, ueid: u32) needs { xb_net.NetTransport } {
         let old_block = cell
         st.attach_face = face
         st.peek = 0u8
+        srv.stage8.mobs.shulker_peek.insert(ueid, 0u8)
+        let _ = srv.stage8.mobs.shulker_attack_time.remove(ueid)
         er_sound_dim(mut srv, dim, "minecraft:entity.shulker.teleport", mx, my, mz)
         er_move_to(mut srv, ueid, target.x.to_f64() + 0.5f64, target.y.to_f64(), target.z.to_f64() + 0.5f64)
         let packed = er_pack_diff(old_block, target, 8i32)
@@ -1527,9 +1526,10 @@ priv fn sh_one(mut srv: ServerState, ueid: u32) needs { xb_net.NetTransport } {
         }
         er_send_shulker_meta(mut srv, ueid, st.attach_face, st.peek)
         srv.stage8.shulker_state.insert(ueid, st)
-        return
+        return true
     }
     srv.stage8.shulker_state.insert(ueid, st)
+    false
 }
 
 test "BAM carried block upgrade preserves legacy properties and accepts modern states" {
@@ -1553,4 +1553,39 @@ test "BAM carried block upgrade preserves legacy properties and accepts modern s
     assert current.get_str("id") == .Some("minecraft:grass_block")
     let kept = current.get_compound("properties") ?? xb_nbt.NbtCompound.new()
     assert kept.get_str("snowy") == .Some("true")
+}
+
+priv fn sh_after_hit(mut srv: ServerState, id: u32, hp: f32, bullet: bool) needs { xb_net.NetTransport } {
+    let .Some(row) = srv.stage8.mobs.row_of(id) else { return }
+    let half = srv.stage8.mobs.hot.view_of().max_hp[row] * 0.5f32
+    if hp < half && srv.stage8.rng.next_int_bounded(4) == 0 {
+        let _ = sh_one(mut srv,id,true)
+        return
+    }
+    if !bullet || (srv.stage8.mobs.shulker_peek.lookup(id) ?? 0u8) == 0 { return }
+    let .Some((x,y,z)) = srv.stage8.mobs.pos_of(id) else { return }
+    let dim = srv.stage8.entity_dims.lookup(id.cast_signed()) ?? 0u8
+    if !sh_one(mut srv,id,true) || srv.stage8.mobs.len() >= MAX_S8_MOBS { return }
+    let nearby = 0u8
+    {
+        let v = srv.stage8.mobs.hot.view_of()
+        for i in 0..srv.stage8.mobs.hot.len() {
+            if v.alive[i] && v.kind_id[i] == xb_mobs.MobKind.Shulker.to_id()
+                && (srv.stage8.entity_dims.lookup(v.entity_id[i].cast_signed()) ?? 0u8) == dim
+                && (v.x[i]-x).abs() < 9.0 && (v.y[i]-y).abs() < 9.0 && (v.z[i]-z).abs() < 9.0 {
+                nearby += 1
+                if nearby >= 6 { return }
+            }
+        }
+    }
+    if !xb_mobs.shulker_duplicate_roll(nearby,srv.stage8.rng.next_float()) { return }
+    s8_sync_next_id_in(mut srv)
+    let child = srv.stage8.mobs.spawn_mob(.Shulker,x,y,z)
+    s8_sync_next_id_out(mut srv)
+    s8_set_entity_dim_u8(mut srv,child.cast_signed(),dim)
+    let tag = xb_nbt.NbtCompound.new()
+    if srv.stage8.mob_nbt_extra.get_view(id) is .Some(old) { tag.put_byte("Color",old.get_byte("Color") ?? 16i8) }
+    srv.stage8.mob_nbt_extra.insert(child,move tag)
+    s8_register_species_state(mut srv,child,.Shulker,dim,x,y,z)
+    s8_broadcast_mob_add(mut srv,child,.Shulker,x,y,z,0.0f32,0.0f32)
 }

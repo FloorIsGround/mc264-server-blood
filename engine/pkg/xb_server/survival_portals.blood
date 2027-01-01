@@ -384,6 +384,130 @@ priv fn s10_block_at(srv: ServerState, dim: xb_survival.SurvivalDim, pos: xb_mat
     dim_get_block(srv, s8_dim_to_u8(dim), pos)
 }
 
+priv fn gateway_empty(mut srv: ServerState, x: f64, z: f64) -> bool needs { std.sys.Fs } {
+    let cp = xb_math.ChunkPos.new(floor_to_i32(x) >> 4, floor_to_i32(z) >> 4)
+    dim_ensure_chunk(mut srv, 2, cp)
+    let .Some(col) = srv.stage10.end_world.get_chunk_view(cp) else { return true }
+    for section in col.sections {
+        if !section.has_only_air() { return false }
+    }
+    true
+}
+
+// Trace the radial line back to the inner edge of an island, then forward
+// across empty chunks. Both passes are capped at 16 steps by vanilla.
+priv fn gateway_target(mut srv: ServerState, source: xb_math.BlockPos) -> xb_math.BlockPos needs { std.sys.Fs } {
+    let x = source.x.to_f64()
+    let z = source.z.to_f64()
+    let length = (x*x + z*z).sqrt()
+    let dx = if length > 0.0 { x / length } else { 1.0 }
+    let dz = if length > 0.0 { z / length } else { 0.0 }
+    let distance = 1024.0
+    for _ in 0..16 {
+        if gateway_empty(mut srv, dx*distance, dz*distance) { break }
+        distance -= 16.0
+    }
+    for _ in 0..16 {
+        if !gateway_empty(mut srv, dx*distance, dz*distance) { break }
+        distance += 16.0
+    }
+    xb_math.BlockPos.new(floor_to_i32(dx*distance + 0.5), 75, floor_to_i32(dz*distance + 0.5))
+}
+
+priv fn gateway_full(srv: ServerState, sid: u32) -> bool {
+    if sid == 0 { return false }
+    if srv.block_registry is .Some(reg) {
+        let boxes = reg.shapes.boxes(sid)
+        for box in boxes {
+            if box.min_x <= 0.0 && box.min_y <= 0.0 && box.min_z <= 0.0 &&
+                box.max_x >= 1.0 && box.max_y >= 1.0 && box.max_z >= 1.0 { return true }
+        }
+        return false
+    }
+    sid == srv.stage10.end_stone_state_id || sid == srv.stage10.obsidian_state_id || sid == srv.stage10.bedrock_state_id
+}
+
+priv fn gateway_landing(mut srv: ServerState, center: xb_math.BlockPos, radius: i32, allow_bedrock: bool) -> Option<xb_math.BlockPos> needs { std.sys.Fs } {
+    for cx in ((center.x-radius) >> 4)..=((center.x+radius) >> 4) {
+        for cz in ((center.z-radius) >> 4)..=((center.z+radius) >> 4) {
+            dim_ensure_chunk(mut srv, 2, xb_math.ChunkPos.new(cx, cz))
+        }
+    }
+    let best: Option<xb_math.BlockPos> = .None
+    let min_y = 0i32
+    for dx in -radius..=radius {
+        for dz in -radius..=radius {
+            if dx == 0 && dz == 0 && !allow_bedrock { continue }
+            let x = center.x + dx
+            let z = center.z + dz
+            let y = 255i32
+            while y >= min_y {
+                let p = xb_math.BlockPos.new(x, y, z)
+                let sid = srv.stage10.end_world.get_block(p)
+                if (allow_bedrock || sid != srv.stage10.bedrock_state_id) && gateway_full(srv, sid)
+                    && !gateway_full(srv, srv.stage10.end_world.get_block(p.offset(0,1,0)))
+                    && !gateway_full(srv, srv.stage10.end_world.get_block(p.offset(0,2,0))) {
+                    best = .Some(p.offset(0,1,0))
+                    min_y = y + 1
+                    break
+                }
+                y -= 1
+            }
+        }
+    }
+    best
+}
+
+priv fn gateway_exit(mut srv: ServerState, source: xb_math.BlockPos) -> xb_math.BlockPos needs { std.sys.Fs, xb_net.NetTransport } {
+    let key = source.pack_long()
+    srv.stage10.frames.gateway_until.insert(key, srv.tick + 40)
+    if gateway_saved_exit(srv, source) is .Some(link) {
+        let peer = link.0
+        dim_ensure_chunk(mut srv, 2, peer.chunk_pos())
+        if link.1 { return peer }
+        srv.stage10.frames.gateway_links.insert(key, peer)
+        return gateway_landing(mut srv, peer, 5, false) ?? peer.offset(0,3,0)
+    }
+    if srv.stage10.frames.gateway_links.lookup(key) is .Some(peer) {
+        dim_ensure_chunk(mut srv, 2, peer.chunk_pos())
+        if srv.stage10.end_world.get_block(peer) == srv.stage10.end_gateway_state_id {
+            gateway_save_exit(mut srv, source, peer, false)
+            return gateway_landing(mut srv, peer, 5, false) ?? peer.offset(0,3,0)
+        }
+    }
+    let target = gateway_target(mut srv, source)
+    let landing = gateway_landing(mut srv, target, 16, true)
+    if landing.is_none() { s10_build_end_platform_at(mut srv, target.x, target.y, target.z) }
+    let base = landing ?? target
+    if base.y > 243 { return base }
+    let peer = base.offset(0,9,0)
+    for dx in -1i32..=1i32 {
+        for dz in -1i32..=1i32 {
+            dim_ensure_chunk(mut srv, 2, peer.offset(dx,0,dz).chunk_pos())
+        }
+    }
+    if dim_enter(mut srv, .TheEnd) {
+        for dx in -1i32..=1i32 {
+            for dz in -1i32..=1i32 {
+                for dy in -2i32..=2i32 {
+                    let axis = dx == 0 && dz == 0
+                    let frame = (axis && dy.abs() == 2) || (dy.abs() == 1 && (dx == 0 || dz == 0))
+                    let sid = if axis && dy == 0 { srv.stage10.end_gateway_state_id }
+                        else if frame { srv.stage10.bedrock_state_id } else { 0u32 }
+                    let _ = set_block_and_propagate(mut srv, peer.offset(dx,dy,dz), sid)
+                }
+            }
+        }
+        dim_leave(mut srv)
+        srv.stage10.frames.gateway_links.insert(key, peer)
+        srv.stage10.frames.gateway_links.insert(peer.pack_long(), source)
+        gateway_save_exit(mut srv, source, peer, false)
+        gateway_save_exit(mut srv, peer, source, false)
+        srv.stage10.portal_cache_gen = srv.stage10.portal_cache_gen.wrapping_add(1)
+    }
+    gateway_landing(mut srv, peer, 5, false) ?? base
+}
+
 priv fn s10_build_end_platform_at(
     mut srv: ServerState,
     cx: i32,
@@ -592,32 +716,22 @@ priv fn s10_portal_cells_valid(srv: ServerState, p: xb_math.BlockPos) -> bool {
 
 priv fn s10_portal_component(srv: ServerState, start: xb_math.BlockPos) -> Vec<xb_math.BlockPos> {
     let out: Vec<xb_math.BlockPos> = Vec.new()
-    let queue: Vec<xb_math.BlockPos> = Vec.new()
+    let state = srv.world.get_block(start)
+    let dx = if state == srv.stage10.nether_portal_state_id { 1i32 } else { 0i32 }
+    let dz = 1 - dx
+    let seen: Set<i64> = Set.new()
+    let queue: Vec<xb_math.BlockPos> = []
     queue.push(start)
     let qi = 0u64
-    while qi < queue.len() && out.len() < 256u64 {
+    while qi < queue.len() && out.len() < 441 {
         let p = queue[qi]
-        qi = qi + 1u64
-        let seen = for i in 0..out.len() {
-            if out[i] == p {
-                break true
-            }
-        } else {
-            false
-        }
-        if seen {
-            continue
-        }
-        if !s10_is_portal_block(srv, p) {
-            continue
-        }
+        qi += 1
+        if !seen.insert(p.pack_long()) || srv.world.get_block(p) != state { continue }
         out.push(p)
-        queue.push(p.offset(1, 0, 0))
-        queue.push(p.offset(-1, 0, 0))
+        queue.push(p.offset(dx, 0, dz))
+        queue.push(p.offset(-dx, 0, -dz))
         queue.push(p.offset(0, 1, 0))
         queue.push(p.offset(0, -1, 0))
-        queue.push(p.offset(0, 0, 1))
-        queue.push(p.offset(0, 0, -1))
     }
     out
 }
@@ -634,6 +748,13 @@ pub fn s10_on_block_mutated(
             if srv.stage10.brush_sources.contains(key) &&
                 s6_block_name_for_state(srv,old_state)!=s6_block_name_for_state(srv,new_state) {
                 let _ = srv.stage10.brush_sources.remove(key)
+            }
+        }
+        if srv.active_dim == 2 && old_state == srv.stage10.end_gateway_state_id {
+            let key = pos.pack_long()
+            let _ = srv.stage10.frames.gateway_until.remove(key)
+            if srv.stage10.frames.gateway_links.remove(key) is .Some(other) {
+                let _ = srv.stage10.frames.gateway_links.remove(other.pack_long())
             }
         }
         let was_gate = is_nether_portal(srv.stage10, old_state)
@@ -658,22 +779,22 @@ pub fn s10_on_block_mutated(
     }
     // Breaking any block next to a portal invalidates its frame (`NetherPortalBlock.updateShape`),
     // except when the changed neighbour is itself a portal block.
-    if new_state != old_state && !s6_state_name_is(srv, old_state, "minecraft:nether_portal")
-        && !s6_state_name_is(srv, new_state, "minecraft:nether_portal") {
+    if new_state != old_state && !is_nether_portal(srv.stage10, new_state) {
         let checks = [pos.offset(1, 0, 0), pos.offset(-1, 0, 0), pos.offset(0, 1, 0),
             pos.offset(0, -1, 0), pos.offset(0, 0, 1), pos.offset(0, 0, -1)]
         for ci in 0..6u64 {
             let q = checks[ci]
             if s10_is_portal_block(srv, q) && !s10_portal_cells_valid(srv, q) {
                 let cells = s10_portal_component(srv, q)
-                for j in 0..cells.len() {
-                    let cp = cells[j]
-                    let oldp = srv.world.get_block(cp)
-                    let air = srv.stage6.blocks.ids.air
-                    if oldp != air && set_block_and_propagate(mut srv, cp, air) {
-                        stage6_on_block_mutated(mut srv, cp, oldp, air)
-                    }
+                // Clear the plane before notifying neighbors. Recursive updates
+                // must not see a partially removed frame or discard a parallel one.
+                let oldp = srv.world.get_block(q)
+                let air = srv.stage6.blocks.ids.air
+                let removed: Vec<xb_math.BlockPos> = []
+                for cp in cells {
+                    if set_block_and_propagate(mut srv, cp, air) { removed.push(cp) }
                 }
+                for cp in removed { stage6_on_block_mutated(mut srv, cp, oldp, air) }
             }
         }
     }
@@ -1903,6 +2024,10 @@ priv fn s10_portal_transfer(
     gateway_outer: bool,
 ) -> str needs { std.sys.Fs, xb_net.NetTransport } {
     dim_leave(mut srv)
+    if srv.sessions.get_view(conn_raw) is .Some(player) {
+        let rider = player.entity_id
+        let _ = s8_dismount_entity(mut srv, rider, false, true)
+    }
     let .Some(s) = srv.sessions.remove(conn_raw) else {
         return "Error: player session missing"
     }
@@ -1924,13 +2049,12 @@ priv fn s10_portal_transfer(
 
     let air_id = srv.stage6.blocks.ids.air
     if gateway_outer {
-        let tx = if prev_x >= 0.0 { 1000i32 } else { -1000i32 }
-        let tz = if prev_z >= 0.0 { 1000i32 } else { -1000i32 }
-        s10_build_end_platform_at(mut srv, tx, 49, tz)
-        dest_x = tx
-        dest_y = 49
-        dest_z = tz
-        built_platform = true
+        let feet = xb_math.BlockPos.new(floor_to_i32(prev_x), floor_to_i32(prev_y), floor_to_i32(prev_z))
+        let source = if srv.stage10.end_world.get_block(feet) == srv.stage10.end_gateway_state_id { feet } else { feet.offset(0,1,0) }
+        let exit = gateway_exit(mut srv, source)
+        dest_x = exit.x
+        dest_y = exit.y
+        dest_z = exit.z
     } else if via_end_exit {
         linked = .Some(end_home(mut srv, conn_raw, s.vitals.gamemode))
         s.yaw = 0.0f32
@@ -1970,7 +2094,7 @@ priv fn s10_portal_transfer(
         dest_x = floor_to_i32(fx)
         dest_y = floor_to_i32(fy)
         dest_z = floor_to_i32(fz)
-    } else if to_dim == .TheEnd {
+    } else if to_dim == .TheEnd && !gateway_outer {
         s.yaw = 90.0f32
         s.pitch = 0.0f32
     }
@@ -2166,7 +2290,13 @@ priv fn s10_tick_portals(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTra
         // This is a destination rule. A player already in the Nether may leave.
         // Keep the cached block independent of live rule changes.
         let blocked = contact == 1 && dim == .Overworld && !srv.stage7.gamerules.allow_entering_nether_using_portals
-        let kind = if blocked { 0u8 } else { contact }
+        let cooling = false
+        if contact == 3 {
+            let feet = xb_math.BlockPos.new(bx, by, bz)
+            let gate = if s10_block_at(srv, dim, feet) == srv.stage10.end_gateway_state_id { feet } else { feet.offset(0,1,0) }
+            cooling = (srv.stage10.frames.gateway_until.lookup(gate.pack_long()) ?? 0u64) > srv.tick
+        }
+        let kind = if blocked || cooling { 0u8 } else { contact }
         let input: xb_survival.PortalTickInput = if kind == 0u8 {
             .Outside
         } else if kind == 1u8 {
