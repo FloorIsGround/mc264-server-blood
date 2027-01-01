@@ -170,8 +170,8 @@ pub fn write_named_gzip_atomic(
 pub fn read_saved_data_file(path: str) -> Option<xb_nbt.NbtCompound> needs { std.sys.Fs } {
     let .Some(named) = read_named_root_file(path) else { return .None }
     let root = named.root
-    if root.get_compound("data") is .Some(d) {
-        return .Some(d)
+    if root.get_view("data") is .Some(.Compound(_)) {
+        if root.remove("data") is .Some(.Compound(d)) { return .Some(d) }
     }
     .Some(root)
 }
@@ -181,6 +181,33 @@ pub fn write_saved_data_file(
     path: str,
     move data: xb_nbt.NbtCompound,
     data_version: i32,
+) needs { std.sys.Fs } fails { AnvilError } {
+    let root = saved_data_root_for_write(path)?
+    publish_saved_data(path, move root, move data, data_version)?
+}
+
+// Keep wrapper extensions and reject downgrades before touching the file.
+// Legacy unwrapped roots belong inside data, not alongside it.
+priv fn saved_data_root_for_write(path: str) -> xb_nbt.NbtCompound needs { std.sys.Fs } fails { AnvilError } {
+    if !file_exists(path)? { return xb_nbt.NbtCompound.new() }
+    let bytes = read_file_bytes(path)?
+    let named = xb_nbt.decode_named_auto(bytes.view_of()) catch {
+        _ => {
+            std.sys.Fs.rename(path, "${path}.corrupt") catch {
+                err => { fail .Io(std.text.show(err)) }
+            }
+            return xb_nbt.NbtCompound.new()
+        },
+    }
+    reject_future_data_version(named.root.get_int("DataVersion") ?? 0)?
+    if named.root.contains("data") { return named.root }
+    let wrapper = xb_nbt.NbtCompound.new()
+    wrapper.put_compound("data", named.root)
+    wrapper
+}
+
+priv fn publish_saved_data(
+    path: str, move root: xb_nbt.NbtCompound, move data: xb_nbt.NbtCompound, data_version: i32,
 ) needs { std.sys.Fs } fails { AnvilError } {
     let parent_opt: Option<str> = try {
         .Some(std.path.parent(path)?)
@@ -192,10 +219,29 @@ pub fn write_saved_data_file(
             ensure_dir_all(parent)?
         }
     }
-    let root = xb_nbt.NbtCompound.new()
     root.put_compound("data", data)
     root.put_int("DataVersion", data_version)
     write_named_gzip_atomic(path, "", root)?
+}
+
+/// Open one SavedData document for an overlay without decoding the file twice.
+pub struct SavedDataEdit {
+    priv root: xb_nbt.NbtCompound,
+    pub data: xb_nbt.NbtCompound,
+}
+
+pub fn edit_saved_data(path: str) -> SavedDataEdit needs { std.sys.Fs } fails { AnvilError } {
+    let root = saved_data_root_for_write(path)?
+    let data = match root.remove("data") {
+        .Some(.Compound(existing)) => existing,
+        .None => xb_nbt.NbtCompound.new(),
+        _ => { fail .InvalidSchema("expected SavedData compound in $path") },
+    }
+    SavedDataEdit { root, data }
+}
+
+pub fn save_edited_data(path: str, move edit: SavedDataEdit, version: i32) needs { std.sys.Fs } fails { AnvilError } {
+    publish_saved_data(path, move edit.root, move edit.data, version)?
 }
 
 /// Read-modify-writes a SavedData file at `path`: keys in `overlay` replace
@@ -206,25 +252,15 @@ pub fn write_saved_data_file_merged(
     overlay: xb_nbt.NbtCompound,
     data_version: i32,
 ) needs { std.sys.Fs } fails { AnvilError } {
-    let data = match read_saved_data_file(path) {
-        .Some(existing) => existing,
-        .None => {
-            if file_exists(path)? {
-                std.sys.Fs.rename(path, "${path}.corrupt") catch {
-                    err => { fail .Io(std.text.show(err)) }
-                }
-            }
-            xb_nbt.NbtCompound.new()
-        },
-    }
+    let edit = edit_saved_data(path)?
     let keys = overlay.keys_view()
     for i in 0..keys.len() {
         let k = keys[i]
         if overlay.get_cloned(k) is .Some(tag) {
-            data.insert(k.clone(), move tag)
+            edit.data.insert(k.clone(), move tag)
         }
     }
-    write_saved_data_file(path, move data, data_version)?
+    save_edited_data(path, move edit, data_version)?
 }
 
 /// Reads a SavedData file under `root_dir` at `rel_path`.

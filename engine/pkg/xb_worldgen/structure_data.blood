@@ -259,8 +259,10 @@ pub struct StructureDef {
     pub biome_mask_hi: u64,
     // Jigsaw fields
     pub start_pool: str,
+    pub start_jigsaw_name: str,
     pub size: i32,
     pub max_distance_from_center: i32,
+    pub max_vertical_distance_from_center: i32,
     pub use_expansion_hack: bool,
     pub project_start_to_heightmap: str,
     pub start_height: HeightProvider,
@@ -600,16 +602,15 @@ priv fn st_parse_block_state_cursor(c: std.json.Cursor) -> (str, Map<str, str>) 
     if as_s.len() > 0 && as_s != " " {
         return (normalize_mc_id(as_s), Map.new())
     }
-    let name = match st_opt_str_field(c, "Name") {
-        .Some(s) => normalize_mc_id(s),
-        .None => match st_opt_str_field(c, "name") {
-            .Some(s) => normalize_mc_id(s),
-            .None => "minecraft:air",
-        },
-    }
-    let props = match st_opt_cursor_field(c, "Properties") {
+    // The 779 codec writes id/properties. Retain the legacy object forms.
+    let name = normalize_mc_id(st_opt_str_field(c, "id") ?? st_opt_str_field(c, "Name") ??
+        st_opt_str_field(c, "name") ?? "minecraft:air")
+    let props = match st_opt_cursor_field(c, "properties") {
         .Some(pc) => st_parse_props_object(pc),
-        .None => Map.new(),
+        .None => match st_opt_cursor_field(c, "Properties") {
+            .Some(pc) => st_parse_props_object(pc),
+            .None => Map.new(),
+        },
     }
     (name, props)
 }
@@ -1092,20 +1093,16 @@ priv fn parse_structure_json(
         .Some(s) => normalize_mc_id(s),
         .None => "",
     }
-    let size = match st_opt_i64_field(root, "size") {
-        .Some(v) => v.to_i32(),
-        .None => 0,
+    let size = std.num.clamp(st_opt_i64_field(root, "size") ?? 0, 0, 20).to_i32()
+    let limit = if ta == .None { 128i64 } else { 116i64 }
+    let horizontal = st_opt_i64_field(root, "max_distance_from_center") ?? 80
+    let vertical: Option<i64> = .None
+    if st_opt_cursor_field(root, "max_distance_from_center") is .Some(mc) {
+        horizontal = st_opt_i64_field(mc, "horizontal") ?? horizontal
+        vertical = st_opt_i64_field(mc, "vertical")
     }
-    let max_dist = match st_opt_i64_field(root, "max_distance_from_center") {
-        .Some(v) => v.to_i32(),
-        .None => match st_opt_cursor_field(root, "max_distance_from_center") {
-            .Some(mc) => match st_opt_i64_field(mc, "horizontal") {
-                .Some(hv) => hv.to_i32(),
-                .None => 80,
-            },
-            .None => 80,
-        },
-    }
+    let max_dist = std.num.clamp(horizontal, 1, limit).to_i32()
+    let max_vertical = std.num.clamp(vertical ?? horizontal, 1, limit).to_i32()
     let use_exp = st_opt_bool_field(root, "use_expansion_hack") == .Some(true)
     let proj_hm = match st_opt_str_field(root, "project_start_to_heightmap") {
         .Some(s) => s,
@@ -1183,8 +1180,10 @@ priv fn parse_structure_json(
         biome_mask_lo: bmask_lo,
         biome_mask_hi: bmask_hi,
         start_pool,
+        start_jigsaw_name: st_opt_str_field(root, "start_jigsaw_name") ?? "",
         size,
         max_distance_from_center: max_dist,
+        max_vertical_distance_from_center: max_vertical,
         use_expansion_hack: use_exp,
         project_start_to_heightmap: proj_hm,
         start_height,
@@ -1494,7 +1493,7 @@ priv fn parse_template_pool_json(id: str, json_bytes: [u8]) -> TemplatePoolDef {
                 .None => break,
                 .Some(item) => {
                     let w = match st_opt_i64_field(item, "weight") {
-                        .Some(v) => v.to_i32(),
+                        .Some(v) => std.num.clamp(v, 1, 150).to_i32(),
                         .None => 1,
                     }
                     let el = match st_opt_cursor_field(item, "element") {
@@ -1889,28 +1888,35 @@ pub fn StructureDataPack.ensure_template_cached(
     template_id: str,
     resolver: BlockStateResolver,
 ) -> bool needs { std.sys.Fs } {
+    cache_structure_template(mut pack.template_cache, mut pack.template_missing, pack.vanilla_root, template_id, resolver)
+}
+
+priv fn cache_structure_template(
+    mut cache: Map<str, StructureTemplate>, mut missing: Map<str, bool>,
+    root: str, template_id: str, resolver: BlockStateResolver,
+) -> bool needs { std.sys.Fs } {
     let norm = if template_id.contains(":") { template_id.clone() } else { "minecraft:$template_id" }
-    if pack.template_cache.contains(norm) {
+    if cache.contains(norm) {
         return true
     }
-    if pack.template_missing.contains(norm) {
+    if missing.contains(norm) {
         return false
     }
     let rel = strip_mc_prefix(norm)
-    let path = st_join_path(pack.vanilla_root, "worldgen/structure/$rel.nbt")
+    let path = st_join_path(root, "worldgen/structure/$rel.nbt")
     let bytes = try { st_read_file_bytes(path, 32 * 1024 * 1024)? } catch {
         xb_worldgen_noise.WorldgenDataError.Io(_) | xb_worldgen_noise.WorldgenDataError.Parse(_) => {
-            pack.template_missing.insert(norm, true)
+            missing.insert(norm, true)
             return false
         },
     }
     let tpl = try { decode_template_nbt(norm, bytes.view_of(), resolver)? } catch {
         xb_worldgen_noise.WorldgenDataError.Io(_) | xb_worldgen_noise.WorldgenDataError.Parse(_) => {
-            pack.template_missing.insert(norm, true)
+            missing.insert(norm, true)
             return false
         },
     }
-    pack.template_cache.insert(norm, tpl)
+    cache.insert(norm, tpl)
     true
 }
 

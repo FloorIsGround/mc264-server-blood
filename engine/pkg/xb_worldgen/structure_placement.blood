@@ -755,6 +755,7 @@ pub struct StructureState264 {
     pub nether_set_indices: Vec<u64>,
     pub end_set_indices: Vec<u64>,
     pub has_any_rings: bool,
+    priv nether_complexes: Option<u64> = .None,
 }
 
 pub fn StructureState264.create(seed: i64, pack: StructureDataPack) -> StructureState264 {
@@ -823,6 +824,7 @@ pub fn StructureState264.create(seed: i64, pack: StructureDataPack) -> Structure
         nether_set_indices: n_idx,
         end_set_indices: e_idx,
         has_any_rings: false,
+        nether_complexes: pack.set_index_by_id.get_cloned("minecraft:nether_complexes"),
     }
 }
 
@@ -918,11 +920,29 @@ priv fn has_in_range_idx(
     sx: i32,
     sz: i32,
     range: i32,
-    depth: i32,
 ) -> bool {
-    if depth > 4 || set_idx >= state.fast_sets.len() {
-        return false
+    let active: Vec<bool> = []
+    if set_idx >= state.fast_sets.len() { return false }
+    if state.fast_sets[set_idx].excl_set_idx != NO_EXCLUSION_SET {
+        for _ in 0..state.fast_sets.len() { active.push(false) }
     }
+    scan_exclusion_range(state, set_idx, sx, sz, range, mut active)
+}
+
+priv fn scan_exclusion_range(state: StructureState264, set_idx: u64, sx: i32, sz: i32,
+    range: i32, mut active: Vec<bool>) -> bool {
+    if set_idx >= state.fast_sets.len() { return false }
+    if !active.is_empty() {
+        if active[set_idx] { return false }
+        active[set_idx] = true
+    }
+    let found = scan_exclusion_candidates(state, set_idx, sx, sz, range, mut active)
+    if !active.is_empty() { active[set_idx] = false }
+    found
+}
+
+priv fn scan_exclusion_candidates(state: StructureState264, set_idx: u64, sx: i32, sz: i32,
+    range: i32, mut active: Vec<bool>) -> bool {
     let spec = state.fast_sets[set_idx]
     let min_x = sx - range
     let max_x = sx + range
@@ -945,7 +965,7 @@ priv fn has_in_range_idx(
                         let excl = if spec.excl_set_idx == NO_EXCLUSION_SET {
                             false
                         } else {
-                            has_in_range_idx(state, spec.excl_set_idx, cx, cz, spec.excl_range, depth + 1)
+                            scan_exclusion_range(state, spec.excl_set_idx, cx, cz, spec.excl_range, mut active)
                         }
                         if !excl {
                             return true
@@ -988,7 +1008,7 @@ pub fn StructureState264.has_structure_chunk_in_range(
     let .Some(set_idx) = state.set_index_by_id.get_cloned(norm) else {
         return false
     }
-    has_in_range_idx(state, set_idx, sx, sz, range, 0)
+    has_in_range_idx(state, set_idx, sx, sz, range)
 }
 
 @inline(always)
@@ -1030,7 +1050,7 @@ pub fn StructureState264.is_structure_chunk_at(
         }
     }
     if spec.excl_set_idx != NO_EXCLUSION_SET {
-        if has_in_range_idx(state, spec.excl_set_idx, cx, cz, spec.excl_range, 0) {
+        if has_in_range_idx(state, spec.excl_set_idx, cx, cz, spec.excl_range) {
             return false
         }
     }
@@ -1067,7 +1087,7 @@ pub fn StructureState264.collect_starts_in_bounds(
                                 || spec.freq_method.should_generate(state.level_seed, spec.salt, px, pz, spec.frequency)
                             if ok_f {
                                 let excl = spec.excl_set_idx != NO_EXCLUSION_SET
-                                    && has_in_range_idx(state, spec.excl_set_idx, px, pz, spec.excl_range, 0)
+                                    && has_in_range_idx(state, spec.excl_set_idx, px, pz, spec.excl_range)
                                 if !excl { out.push((px, pz, si)) }
                             }
                         }
@@ -1084,7 +1104,7 @@ pub fn StructureState264.collect_starts_in_bounds(
                             || spec.freq_method.should_generate(state.level_seed, spec.salt, cx, cz, spec.frequency)
                         if ok_f {
                             let excl = spec.excl_set_idx != NO_EXCLUSION_SET
-                                && has_in_range_idx(state, spec.excl_set_idx, cx, cz, spec.excl_range, 0)
+                                && has_in_range_idx(state, spec.excl_set_idx, cx, cz, spec.excl_range)
                             if !excl { out.push((cx, cz, si)) }
                         }
                         continue(cx + 1)
@@ -1102,7 +1122,7 @@ pub fn StructureState264.collect_starts_in_bounds(
                             || spec.freq_method.should_generate(state.level_seed, spec.salt, p.x, p.z, spec.frequency)
                         if ok_f {
                             let excl = spec.excl_set_idx != NO_EXCLUSION_SET
-                                && has_in_range_idx(state, spec.excl_set_idx, p.x, p.z, spec.excl_range, 0)
+                                && has_in_range_idx(state, spec.excl_set_idx, p.x, p.z, spec.excl_range)
                             if !excl { out.push((p.x, p.z, si)) }
                         }
                     }
@@ -1148,54 +1168,45 @@ pub fn StructureState264.is_any_structure_chunk_in_dim(
     false
 }
 
-/// Vanilla `WeightedSelector`: picks weighted structure entries from a set using
-/// `WorldgenRandom(LegacyRandom(0)).set_large_feature_seed(seed, cx, cz)`.
-pub fn select_weighted_structure_order(
-    entries: Vec<WeightedStructureEntry>,
-    seed: i64,
-    cx: i32,
-    cz: i32,
-) -> Vec<str> {
-    let out: Vec<str> = []
-    if entries.len() == 0 {
-        return out
-    }
-    if entries.len() == 1 {
-        out.push(entries[0].structure.clone())
-        return out
-    }
-    let remaining: Vec<WeightedStructureEntry> = []
-    let total: i32 = 0
+// StructureSet removes the failed entry with ArrayList.remove(index).
+// Move each draw into the prefix, keeping the untried suffix in registry order.
+priv fn structure_draw_order(entries: Vec<WeightedStructureEntry>, seed: i64, cx: i32, cz: i32,
+    mut order: Vec<u64>) {
+    order.clear()
+    let total = 0i32
     for i in 0..entries.len() {
-        let e = entries[i]
-        if e.weight > 0 {
-            total += e.weight
-            remaining.push(WeightedStructureEntry {
-                structure: e.structure.clone(),
-                weight: e.weight,
-            })
+        if entries[i].weight > 0 {
+            total += entries[i].weight
+            order.push(i)
         }
     }
+    if order.len() < 2 { return }
     let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
     rng.set_large_feature_seed(seed, cx, cz)
-    loop () {
-        if remaining.len() == 0 || total <= 0 {
-            break
-        }
+    for first in 0..(order.len()-1) {
         let roll = rng.next_int_bounded(total)
-        let pick_idx: u64 = 0
-        for i in 0..remaining.len() {
-            roll -= remaining[i].weight
-            if roll < 0 {
-                pick_idx = i
-                break
-            }
+        let i = first
+        while roll >= entries[order[i]].weight {
+            roll -= entries[order[i]].weight
+            i += 1
         }
-        let chosen = try { remaining.swap_remove(pick_idx)? } catch { std.NotFound { .. } => break }
-        total -= chosen.weight
-        out.push(chosen.structure)
-        continue()
+        let chosen = order[i]
+        total -= entries[chosen].weight
+        while i > first {
+            order[i] = order[i-1]
+            i -= 1
+        }
+        order[first] = chosen
     }
+}
+
+pub fn select_weighted_structure_order(
+    entries: Vec<WeightedStructureEntry>, seed: i64, cx: i32, cz: i32,
+) -> Vec<str> {
+    let order = Vec.with_capacity<u64>(entries.len())
+    structure_draw_order(entries, seed, cx, cz, mut order)
+    let out = Vec.with_capacity<str>(order.len())
+    for i in order { out.push(entries[i].structure.clone()) }
     out
 }
 
@@ -1254,6 +1265,7 @@ pub struct StructurePiece {
     pub ground_level_delta: i32,
     pub template_id: str,
     pub processor_list_id: str,
+    pub override_liquid_settings: Option<LiquidSettings> = .None,
     pub template_pos_x: i32,
     pub template_pos_y: i32,
     pub template_pos_z: i32,
@@ -1930,7 +1942,7 @@ pub fn place_chunk_structures(
             }
             any_hit = true
             if p.kind == StructurePieceKind.PoolElement && p.template_id.len() > 0 {
-                place_template_piece_in_chunk(mut pack, mut chunk, canvas, p, st.structure_id, seed, mut markers)
+                place_template_piece_in_chunk(mut pack, mut chunk, canvas, p, st.structure_id, p.override_liquid_settings ?? st.liquid_settings, seed, mut markers)
             } else {
                 place_procedural_piece_in_chunk(mut chunk, canvas, p, st.structure_id, mut markers)
             }

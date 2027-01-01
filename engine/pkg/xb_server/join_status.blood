@@ -1,15 +1,23 @@
 namespace xb_server
 
 /// Status reports the server version independently of the version doing the ping.
-/// Rotate the sample without consuming simulation randomness or caching an opt-out.
+/// Choose a contiguous window and shuffle it, refreshing the order every
+/// five seconds without consuming gameplay RNG or caching an opt-out.
 priv fn server_listing(srv: ServerState) -> str {
     let sample: Vec<(xb_proto.Uuid, str)> = []
     let ids = srv.play_conns.items_view()
     if !srv.config.joining.hide_players && ids.len() > 0 {
-        let offset = (srv.tick / 100) % ids.len()
         let count = if ids.len() > 12 { 12u64 } else { ids.len() }
+        let rng = xb_rng.LegacyRandom.new((srv.network_clock / 100).cast_signed())
+        let offset = rng.next_int_bounded((ids.len() - count + 1).to_i32()).to_u64()
+        let order = [0u64; 12]
         for i in 0..count {
-            let id = ids[(offset + i) % ids.len()]
+            let j = rng.next_int_bounded((i + 1).to_i32()).to_u64()
+            order[i] = order[j]
+            order[j] = ids[offset + i]
+        }
+        for i in 0..count {
+            let id = order[i]
             if srv.sessions.get_view(id) is .Some(s) && s.allows_listing && !srv.vanished_players.contains(id) {
                 sample.push((s.uuid, s.name.clone()))
             } else {
@@ -30,4 +38,14 @@ priv fn refuse_version(mut srv: ServerState, conn: xb_net.ConnId, version: i32) 
     let _ = send_packet_from_writer(mut srv, conn, xb_proto.LOGIN_CB_DISCONNECT)
     xb_net.NetTransport.disconnect(conn, key)
     false
+}
+
+priv fn legacy_status(mut srv: ServerState, conn: xb_net.ConnId, version: u8) needs { xb_net.NetTransport } {
+    if srv.config.joining.status_enabled {
+        srv.writer.clear()
+        xb_proto.write_legacy_status(mut srv.writer, version, VERSION_NAME, srv.config.motd,
+            srv.play_conns.len(), srv.config.max_players.to_u64())
+        let _ = send_raw_packet_counted(mut srv.tx_packets_total, mut srv.tx_window, conn, srv.writer.view_of())
+    }
+    xb_net.NetTransport.disconnect(conn, "Status request handled")
 }

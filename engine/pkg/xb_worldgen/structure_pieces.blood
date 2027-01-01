@@ -216,12 +216,19 @@ priv fn st_loot_for_structure(structure_id: str) -> str {
 // Template piece placement (strictly chunk-clipped + processors + rot/mirror)
 // ---------------------------------------------------------------------------
 
+priv fn template_waterlog(settings: LiquidSettings, resolver: BlockStateResolver, existing: u32) -> bool {
+    settings == .ApplyWaterlogging && (existing == resolver.blocks.water ||
+        (existing != resolver.blocks.lava && existing.to_u64() < resolver.tree_categories.len() &&
+        (resolver.tree_categories[existing.to_u64()] & 8) != 0))
+}
+
 pub fn place_template_piece_in_chunk(
     mut pack: StructureDataPack,
     mut chunk: xb_world_core.ChunkColumn,
     canvas: ChunkCanvas,
     piece: StructurePiece,
     structure_id: str,
+    liquid: LiquidSettings,
     seed: i64,
     mut markers: Vec<StructureChestMarker>,
 ) needs { std.sys.Fs } {
@@ -246,7 +253,6 @@ pub fn place_template_piece_in_chunk(
     let has_procs = procs.len() > 0
     let rng = st_piece_rng(seed, 77119, piece.template_pos_x, piece.template_pos_z)
     let kind = structure_kind_from_id(structure_id)
-    let loot = st_loot_for_structure(structure_id)
 
     for bi in 0..tpl.blocks.len() {
         let blk = tpl.blocks[bi]
@@ -264,49 +270,52 @@ pub fn place_template_piece_in_chunk(
         if blk.name == "minecraft:structure_void" {
             continue
         }
-        let bname = blk.name.clone()
-        let bprops = blk.props.clone()
-        if bname == "minecraft:jigsaw" {
-            let fs = match blk.nbt {
-                .Some(nc) => match nc.get_str("final_state") {
-                    .Some(s) if s.len() > 0 => normalize_mc_id(s),
-                    _ => "minecraft:air",
-                },
+        let replacement: Option<(str, Map<str, str>)> = if blk.name == "minecraft:jigsaw" {
+            let raw = match blk.nbt {
+                .Some(nc) => nc.get_str("final_state") ?? "minecraft:air",
                 .None => "minecraft:air",
             }
-            bname = fs
-            bprops = Map.new()
-        }
+            let .Some(state) = jigsaw_final_state(raw) else { continue }
+            .Some(state)
+        } else { .None }
+        let existing = chunk.get_block((wx - canvas.chunk_min_x).to_u64(), wy, (wz - canvas.chunk_min_z).to_u64())
+        let final_name = blk.name.clone()
         let final_state: u32 = if has_procs {
-            match apply_processors_to_block(
-                procs,
-                bname,
-                bprops,
-                "",
-                "minecraft:air",
-                blk.x,
-                blk.y,
-                blk.z,
-                wx,
-                wy,
-                wz,
-                mut rng,
-            ) {
-                .Some((pn, pp)) => transform_block_state(canvas.resolver, pn, pp, piece.rotation, piece.mirror),
-                .None => continue,
+            let world_name = "minecraft:air"
+            if canvas.resolver.registry is .Some(reg) && reg.state_by_id(existing) is .Some(state) &&
+                reg.block_by_id(state.block_id) is .Some(block) { world_name = block.name.clone() }
+            let result = match replacement {
+                .Some((name, props)) => apply_processors_to_block(procs, name, props, "", world_name,
+                    blk.x, blk.y, blk.z, wx, wy, wz, mut rng),
+                .None => apply_processors_to_block(procs, blk.name, blk.props, "", world_name,
+                    blk.x, blk.y, blk.z, wx, wy, wz, mut rng),
             }
+            let .Some((pn, pp)) = result else { continue }
+            final_name = pn.clone()
+            transform_block_state(canvas.resolver, pn, pp, piece.rotation, piece.mirror)
+        } else if replacement is .Some((name, props)) {
+            final_name = name.clone()
+            transform_block_state(canvas.resolver, name, props, piece.rotation, piece.mirror)
+        } else if blk.props.len() == 0 || (piece.rotation == .None && piece.mirror == .None) {
+            blk.state_id
         } else {
-            transform_block_state(canvas.resolver, bname, bprops, piece.rotation, piece.mirror)
+            transform_block_state(canvas.resolver, blk.name, blk.props, piece.rotation, piece.mirror)
+        }
+        if template_waterlog(liquid, canvas.resolver, existing) &&
+            canvas.resolver.registry is .Some(reg) && reg.state_props(final_state) is .Some(properties) {
+            let props: Map<str, str> = Map.new()
+            for (key, value) in properties { props.insert(key.clone(), value.clone()) }
+            if props.get_cloned("waterlogged") == .Some("false") {
+                props.insert("waterlogged", "true")
+                final_state = reg.state_from_name_and_props(final_name, props) ?? final_state
+            }
         }
         st_put_world_clipped(mut chunk, canvas, wx, wy, wz, final_state)
-        if bname == "minecraft:chest" || bname == "minecraft:barrel" {
-            let lt = match blk.nbt {
-                .Some(nc) => match nc.get_str("LootTable") {
-                    .Some(s) if s.len() > 0 => s,
-                    _ => loot.clone(),
-                },
-                .None => loot.clone(),
-            }
+        if final_name == "minecraft:chest" || final_name == "minecraft:barrel" || final_name == "minecraft:trapped_chest" {
+            // Empty template containers must stay empty.
+            let .Some(nc) = blk.nbt else { continue }
+            let .Some(lt) = nc.get_str("LootTable") else { continue }
+            if lt.is_empty() { continue }
             markers.push(StructureChestMarker {
                 pos: xb_math.BlockPos.new(wx, wy, wz),
                 kind,

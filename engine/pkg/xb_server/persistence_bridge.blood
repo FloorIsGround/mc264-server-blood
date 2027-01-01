@@ -8,6 +8,10 @@ priv const PB_DATA_VERSION: i32 = 5141i32
 // Dimension and NBT helpers
 // ---------------------------------------------------------------------------
 
+priv fn pb_region_timestamp(srv: ServerState) -> u32 {
+    if srv.unix_millis >= 1000 { (srv.unix_millis / 1000).to_u32() } else { 1u32 }
+}
+
 priv fn pb_dim_code(dim: xb_survival.SurvivalDim) -> u8 {
     match dim {
         .Overworld => 0u8,
@@ -176,15 +180,15 @@ pub fn pb_resolve_pending_leashes(mut srv: ServerState) {
 }
 
 priv fn pb_nbt_entity_has_uuid(comp: xb_nbt.NbtCompound, u: xb_proto.Uuid, depth: u32) -> bool {
-    if depth > 64u32 {
+    if depth >= xb_nbt.MAX_DEPTH {
         return false
     }
     if pb_comp_uuid(comp) is .Some(cu) && pb_uuid_eq(cu, u) {
         return true
     }
-    if comp.get_list("Passengers") is .Some(plist) {
+    if comp.get_view("Passengers") is .Some(.List(plist)) {
         for i in 0..plist.len() {
-            if plist.get_compound(i) is .Some(child) {
+            if plist.get_view(i) is .Some(.Compound(child)) {
                 if pb_nbt_entity_has_uuid(child, u, depth + 1u32) {
                     return true
                 }
@@ -634,6 +638,13 @@ priv fn pb_weather_overlay(w: xb_rules.WeatherState) -> xb_nbt.NbtCompound {
     c
 }
 
+priv const PB_TEAM_SLOTS: [str; 16] = [
+    "sidebar.team.black", "sidebar.team.dark_blue", "sidebar.team.dark_green", "sidebar.team.dark_aqua",
+    "sidebar.team.dark_red", "sidebar.team.dark_purple", "sidebar.team.gold", "sidebar.team.gray",
+    "sidebar.team.dark_gray", "sidebar.team.blue", "sidebar.team.green", "sidebar.team.aqua",
+    "sidebar.team.red", "sidebar.team.light_purple", "sidebar.team.yellow", "sidebar.team.white",
+]
+
 priv fn pb_load_scoreboard(mut srv: ServerState, data: xb_nbt.NbtCompound) {
     srv.stage7.scoreboard = xb_rules.ScoreboardSystem.new()
     if data.get_list("Objectives") is .Some(objs) {
@@ -703,7 +714,13 @@ priv fn pb_load_scoreboard(mut srv: ServerState, data: xb_nbt.NbtCompound) {
             }
         }
     }
+    srv.extra.team_sidebars.clear()
     if data.get_compound("DisplaySlots") is .Some(slots) {
+        for i in 0..PB_TEAM_SLOTS.len() {
+            if slots.get_str(PB_TEAM_SLOTS[i]) is .Some(name) && srv.stage7.scoreboard.objectives.contains(name) {
+                srv.extra.team_sidebars.insert(i.to_i32() + 3, move name)
+            }
+        }
         if slots.get_str("list") is .Some(name) {
             let _ = srv.stage7.scoreboard.set_display_slot(xb_rules.DisplaySlot.List, name)
         }
@@ -716,7 +733,7 @@ priv fn pb_load_scoreboard(mut srv: ServerState, data: xb_nbt.NbtCompound) {
     }
 }
 
-priv fn pb_scoreboard_overlay(sb: xb_rules.ScoreboardSystem) -> xb_nbt.NbtCompound {
+priv fn pb_scoreboard_overlay(sb: xb_rules.ScoreboardSystem, sidebars: Map<i32, str>) -> xb_nbt.NbtCompound {
     let out = xb_nbt.NbtCompound.new()
     let objectives = xb_nbt.NbtList.new()
     let scores = xb_nbt.NbtList.new()
@@ -748,12 +765,8 @@ priv fn pb_scoreboard_overlay(sb: xb_rules.ScoreboardSystem) -> xb_nbt.NbtCompou
             }
         }
     }
-    if !objectives.is_empty() {
-        out.put_list("Objectives", move objectives)
-    }
-    if !scores.is_empty() {
-        out.put_list("PlayerScores", move scores)
-    }
+    out.put_list("Objectives", move objectives)
+    out.put_list("PlayerScores", move scores)
 
     let slots = xb_nbt.NbtCompound.new()
     if sb.get_display_slot(xb_rules.DisplaySlot.List) is .Some(name) {
@@ -765,9 +778,12 @@ priv fn pb_scoreboard_overlay(sb: xb_rules.ScoreboardSystem) -> xb_nbt.NbtCompou
     if sb.get_display_slot(xb_rules.DisplaySlot.BelowName) is .Some(name) {
         slots.put_str("below_name", move name)
     }
-    if !slots.is_empty() {
-        out.put_compound("DisplaySlots", move slots)
+    for i in 0..PB_TEAM_SLOTS.len() {
+        if sidebars.get_cloned(i.to_i32() + 3) is .Some(name) {
+            slots.put_str(PB_TEAM_SLOTS[i].clone(), move name)
+        }
     }
+    out.put_compound("DisplaySlots", move slots)
 
     let teams = xb_nbt.NbtList.new()
     let team_keys = sb.teams.keys_view()
@@ -806,9 +822,7 @@ priv fn pb_scoreboard_overlay(sb: xb_rules.ScoreboardSystem) -> xb_nbt.NbtCompou
             teams.push(.Compound(move tc))
         }
     }
-    if !teams.is_empty() {
-        out.put_list("Teams", move teams)
-    }
+    out.put_list("Teams", move teams)
     out
 }
 
@@ -1013,6 +1027,273 @@ priv fn pb_save_border_data(srv: ServerState, mut data: xb_nbt.NbtCompound) {
     data.put_long("lerp_time", remaining)
 }
 
+priv fn pb_load_maps(mut srv: ServerState, shared: str) needs { std.sys.Fs } {
+    let dir = std.path.join(shared, "maps")
+    let entries = std.sys.Fs.list(dir) catch { _ => return }
+    for file in entries.view_of() {
+        if !(file.kind is .File) || !file.name.ends_with(".dat") { continue }
+        let .Some(id) = s8_parse_u32_opt(file.name[0..file.name.len() - 4]) else { continue }
+        if file.name != "${id}.dat" { continue }
+        let .Some(data) = xb_anvil.read_saved_data_file(std.path.join(dir, file.name)) else { continue }
+        let .Some(dim) = pb_dim_from_name(data.get_str("dimension") ?? "") else { continue }
+        let .Some(.ByteArray(pixels)) = data.get_view("colors") else { continue }
+        if pixels.len() != xb_survival.MAP_PIXEL_COUNT { continue }
+        let .Some(x) = data.get_int("xCenter") else { continue }
+        let .Some(z) = data.get_int("zCenter") else { continue }
+        let scale = data.get_byte("scale") ?? 0i8
+        if scale < 0 || scale > 4 { continue }
+        let map = xb_survival.MapState.new(id, x, z, scale.to_u8(), dim)
+        map.locked = data.get_bool("locked") ?? false
+        for i in 0..pixels.len() { map.colors[i] = pixels[i].to_u8() }
+        srv.stage10.maps.insert(id, move map)
+    }
+}
+
+priv fn pb_save_maps(srv: ServerState, shared: str) -> Result<(), str> needs { std.sys.Fs } {
+    if srv.stage10.maps.is_empty() { return .Ok(()) }
+    let dir = std.path.join(shared, "maps")
+    let last = -1i32
+    for map in srv.stage10.maps.values_view() {
+        let id = map.map_id
+        if id > 2147483647u32 { return .Err("map id $id exceeds NBT int range") }
+        if id.to_i64() > last.to_i64() { last = id.to_i32() }
+        let path = std.path.join(dir, "${id}.dat")
+        let edit = xb_anvil.edit_saved_data(path) catch { e => return .Err(std.text.show(e)) }
+        let dimension = pb_dim_name(map.dimension)
+        if edit.data.get_view("dimension") is .Some(.String(previous)) && previous == dimension
+            && edit.data.get_int("xCenter") == .Some(map.center_x) && edit.data.get_int("zCenter") == .Some(map.center_z)
+            && edit.data.get_byte("scale") == .Some(map.scale.to_i8()) && edit.data.get_bool("locked") == .Some(map.locked)
+            && edit.data.get_view("colors") is .Some(.ByteArray(old)) && old.len() == map.colors.len() {
+            let same = true
+            for i in 0..old.len() {
+                if old[i].to_u8() != map.colors[i] { same = false; break }
+            }
+            if same { continue }
+        }
+        edit.data.put_str("dimension", dimension)
+        edit.data.put_int("xCenter", map.center_x)
+        edit.data.put_int("zCenter", map.center_z)
+        edit.data.put_byte("scale", map.scale.to_i8())
+        edit.data.put_bool("locked", map.locked)
+        let pixels: Vec<i8> = Vec.with_capacity(map.colors.len())
+        for color in map.colors.view_of() { pixels.push(color.to_i8()) }
+        edit.data.put_byte_array("colors", move pixels)
+        xb_anvil.save_edited_data(path, move edit, PB_DATA_VERSION) catch { e => return .Err(std.text.show(e)) }
+    }
+    let path = std.path.join(dir, "last_id.dat")
+    let index = xb_anvil.edit_saved_data(path) catch { e => return .Err(std.text.show(e)) }
+    if (index.data.get_int("map") ?? -1) < last {
+        index.data.put_int("map", last)
+        xb_anvil.save_edited_data(path, move index, PB_DATA_VERSION) catch { e => return .Err(std.text.show(e)) }
+    }
+    .Ok(())
+}
+
+priv fn pb_load_raids(mut srv: ServerState, dir: str) needs { std.sys.Fs } {
+    let .Some(data) = xb_anvil.read_saved_data_file(std.path.join(dir, "raids.dat")) else { return }
+    let last = data.get_int("next_id") ?? 0
+    if last >= 0 { srv.stage10.next_raid_id = last.to_u32() + 1 }
+    let .Some(.List(rows)) = data.get_view("raids") else { return }
+    for i in 0..rows.len() {
+        let .Some(.Compound(c)) = rows.get_view(i) else { continue }
+        let .Some(id) = c.get_int("id") else { continue }
+        let .Some(pos) = c.get_int_array("center") else { continue }
+        if pos.len() != 3 || id < 0 { continue }
+        let key = id.to_u32()
+        let center = xb_math.BlockPos.new(pos[0], pos[1], pos[2])
+        let raid = xb_survival.RaidState.start(key, center, srv.level_dat.difficulty, (c.get_int("raid_omen_level") ?? 0).to_u8())
+        raid.status = match c.get_str("status") ?? "ongoing" {
+            "victory" => .Victory, "loss" => .Loss, "stopped" => .Stopped, _ => .Ongoing,
+        }
+        let ticks = c.get_long("ticks_active") ?? 0
+        raid.active_ticks = if ticks < 0 { 0u64 } else { ticks.cast_unsigned() }
+        raid.total_wave_hp = c.get_float("total_health") ?? 0.0f32
+        raid.current_wave = (c.get_int("groups_spawned") ?? 0).to_u8()
+        if c.get_int("group_count") is .Some(count) { raid.total_waves = count.to_u8() }
+        let cd = c.get_int("cooldown_ticks") ?? 0
+        if cd > 0 {
+            if raid.current_wave == 0 { srv.stage10.raid_pre.insert(key, cd.to_u32()) }
+            else { srv.stage10.raid_wave_cd.insert(key, cd.to_u32()) }
+        }
+        if c.get_int("post_raid_ticks") is .Some(post) && post > 0 { srv.stage10.raid_post.insert(key, post.to_u32()) }
+        if c.get_view("heroes_of_the_village") is .Some(.List(heroes)) {
+            for j in 0..heroes.len() {
+                if heroes.get_view(j) is .Some(.IntArray(words)) && words.len() == 4 {
+                    for w in words.view_of() { raid.hero_players.push(w.cast_unsigned()) }
+                }
+            }
+        }
+        if key >= srv.stage10.next_raid_id { srv.stage10.next_raid_id = key + 1 }
+        srv.stage10.raids.push(move raid)
+    }
+}
+
+priv fn pb_save_raids(srv: ServerState, dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    let path = std.path.join(dir, "raids.dat")
+    if srv.stage10.raids.is_empty() && srv.stage10.next_raid_id == 1 && !(std.sys.Fs.exists(path) ?? true) { return .Ok(()) }
+    let edit = xb_anvil.edit_saved_data(path) catch { e => return .Err(std.text.show(e)) }
+    let old: Map<i32, xb_nbt.NbtCompound> = Map.new()
+    let rows = xb_nbt.NbtList.new()
+    if edit.data.remove("raids") is .Some(.List(existing)) {
+        for tag in move existing.items {
+            match move tag {
+                .Compound(c) => {
+                    if c.get_int("id") is .Some(id) { old.insert(id, move c) }
+                    else { rows.push(.Compound(move c)) }
+                },
+                other => rows.push(move other),
+            }
+        }
+    }
+    for raid in srv.stage10.raids.view_of() {
+        let id = raid.raid_id
+        let c = old.remove(id.cast_signed()) ?? xb_nbt.NbtCompound.new()
+        c.put_int("id", id.cast_signed())
+        c.put_int_array("center", [raid.center.x, raid.center.y, raid.center.z])
+        c.put_bool("started", raid.current_wave > 0)
+        c.put_bool("active", raid.status != .Stopped && srv.world.contains_chunk(raid.center.chunk_pos()))
+        c.put_long("ticks_active", raid.active_ticks.cast_signed())
+        c.put_int("raid_omen_level", raid.bad_omen_level.to_i32())
+        c.put_int("groups_spawned", raid.current_wave.to_i32())
+        c.put_int("group_count", raid.total_waves.to_i32())
+        c.put_float("total_health", raid.total_wave_hp)
+        let cd = if raid.current_wave == 0 { srv.stage10.raid_pre.lookup(id) } else { srv.stage10.raid_wave_cd.lookup(id) }
+        c.put_int("cooldown_ticks", (cd ?? 0u32).cast_signed())
+        c.put_int("post_raid_ticks", (srv.stage10.raid_post.lookup(id) ?? 0u32).cast_signed())
+        let status = match raid.status {
+            .Victory => "victory", .Loss => "loss", .Stopped => "stopped", .Ongoing => "ongoing",
+        }
+        c.put_str("status", status)
+        let heroes = xb_nbt.NbtList.new()
+        let words = raid.hero_players
+        for h in 0..words.len() / 4 {
+            let j = h * 4
+            heroes.push(.IntArray([words[j].cast_signed(), words[j+1].cast_signed(), words[j+2].cast_signed(), words[j+3].cast_signed()]))
+        }
+        c.put_list("heroes_of_the_village", move heroes)
+        rows.push(.Compound(move c))
+    }
+    edit.data.put_list("raids", move rows)
+    edit.data.put_int("next_id", if srv.stage10.next_raid_id == 0 { 0 } else { (srv.stage10.next_raid_id - 1).cast_signed() })
+    edit.data.put_int("tick", (srv.initial_world_time + srv.tick.cast_signed()).to_i32())
+    xb_anvil.save_edited_data(path, move edit, PB_DATA_VERSION) catch { e => return .Err(std.text.show(e)) }
+    .Ok(())
+}
+
+priv fn pb_ticket_key(ticket: xb_nbt.NbtCompound) -> Option<i64> {
+    let .Some(kind) = ticket.get_str("type") else { return .None }
+    if kind != "minecraft:forced" && kind != "forced" { return .None }
+    let .Some(.IntArray(pos)) = ticket.get_view("chunk_pos") else { return .None }
+    if pos.len() != 2 { return .None }
+    .Some(xb_math.ChunkPos.new(pos[0], pos[1]).pack_long())
+}
+
+priv fn pb_load_tickets(mut srv: ServerState, layout: xb_anvil.WorldLayout) needs { std.sys.Fs } {
+    for code in 0u64..3u64 {
+        if layout.legacy_flat && code != 0 { continue }
+        let path = std.path.join(layout.dim_dirs(code.to_u8()).data_dir, "chunk_tickets.dat")
+        let .Some(data) = xb_anvil.read_saved_data_file(path) else { continue }
+        let .Some(.List(tickets)) = data.get_view("tickets") else { continue }
+        let forced: Set<i64> = Set.new()
+        for i in 0..tickets.len() {
+            if tickets.get_view(i) is .Some(.Compound(t)) && pb_ticket_key(t) is .Some(key) {
+                let _ = forced.insert(key)
+            }
+        }
+        srv.stage7.forced_chunks.insert(code.to_i64(), move forced)
+    }
+}
+
+priv fn pb_save_tickets(srv: ServerState, layout: xb_anvil.WorldLayout) -> Result<(), str> needs { std.sys.Fs } {
+    for code in 0u64..3u64 {
+        if layout.legacy_flat && code != 0 { continue }
+        let path = std.path.join(layout.dim_dirs(code.to_u8()).data_dir, "chunk_tickets.dat")
+        if !srv.stage7.forced_chunks.contains(code.to_i64()) && !(std.sys.Fs.exists(path) ?? true) { continue }
+        let edit = xb_anvil.edit_saved_data(path) catch { e => return .Err(std.text.show(e)) }
+        let tickets = xb_nbt.NbtList.new()
+        let kept: Set<i64> = Set.new()
+        if edit.data.remove("tickets") is .Some(.List(old)) {
+            for tag in move old.items {
+                if tag is .Compound(t) && pb_ticket_key(t) is .Some(key) {
+                    let .Some(forced) = srv.stage7.forced_chunks.get_view(code.to_i64()) else { continue }
+                    if !forced.contains(key) || !kept.insert(key) { continue }
+                }
+                tickets.push(move tag)
+            }
+        }
+        if srv.stage7.forced_chunks.get_view(code.to_i64()) is .Some(forced) {
+            for key in forced.items_view() {
+                if kept.contains(key) { continue }
+                let pos = xb_math.ChunkPos.unpack_long(key)
+                let t = xb_nbt.NbtCompound.new()
+                t.put_int_array("chunk_pos", [pos.x, pos.z])
+                t.put_str("type", "minecraft:forced")
+                t.put_int("level", 31)
+                tickets.push(.Compound(move t))
+            }
+        }
+        edit.data.put_list("tickets", move tickets)
+        xb_anvil.save_edited_data(path, move edit, PB_DATA_VERSION) catch {
+            e => return .Err("cannot save $path: ${std.text.show(e)}"),
+        }
+    }
+    .Ok(())
+}
+
+priv fn pb_load_storage(mut srv: ServerState, root: str) needs { std.sys.Fs } {
+    let dir = std.path.join(root, "data")
+    let entries = std.sys.Fs.list(dir) catch { _ => return }
+    for entry in entries.view_of() {
+        if !(entry.kind is .Dir) || !xb_commands.is_valid_identifier_namespace(entry.name) || entry.name == "." { continue }
+        let path = std.path.join(std.path.join(dir, entry.name), "command_storage.dat")
+        let .Some(data) = xb_anvil.read_saved_data_file(path) else { continue }
+        let .Some(.Compound(contents)) = data.get_view("contents") else { continue }
+        for key in contents.keys_view() {
+            if contents.get_compound(key) is .Some(value) {
+                srv.stage7.scoreboard.set_storage("${entry.name}:$key", move value)
+            }
+        }
+    }
+}
+
+priv fn pb_save_storage(srv: ServerState, root: str) -> Result<(), str> needs { std.sys.Fs } {
+    let groups: Map<str, xb_nbt.NbtCompound> = Map.new()
+    for id in srv.stage7.scoreboard.storage.keys_view() {
+        let colon = id.find(":") catch { _ => id.len() }
+        let ns = if colon == id.len() { "minecraft" } else { id[0..colon].clone() }
+        if ns == "." || !xb_commands.is_valid_identifier_namespace(ns) { return .Err("invalid storage namespace $ns") }
+        let key = if colon == id.len() { id.clone() } else { id[colon + 1..id.len()].clone() }
+        let .Some(value) = srv.stage7.scoreboard.get_storage(id) else { continue }
+        let contents = groups.remove(ns) ?? xb_nbt.NbtCompound.new()
+        if !value.is_empty() { contents.put_compound(move key, move value) }
+        groups.insert(move ns, move contents)
+    }
+    let dir = std.path.join(root, "data")
+    // Include namespaces whose last key was deleted since the previous save.
+    if xb_anvil.file_exists(dir) catch { e => return .Err(std.text.show(e)) } {
+        let entries = std.sys.Fs.list(dir) catch { e => return .Err(std.text.show(e)) }
+        for entry in entries.view_of() {
+            if !(entry.kind is .Dir) || !xb_commands.is_valid_identifier_namespace(entry.name) || entry.name == "." { continue }
+            if groups.get_view(entry.name) is .Some(_) { continue }
+            let path = std.path.join(std.path.join(dir, entry.name), "command_storage.dat")
+            if xb_anvil.file_exists(path) catch { e => return .Err(std.text.show(e)) } {
+                groups.insert(entry.name.clone(), xb_nbt.NbtCompound.new())
+            }
+        }
+    }
+    while !groups.is_empty() {
+        let ns = groups.keys_view()[groups.len() - 1].clone()
+        let path = std.path.join(std.path.join(dir, ns), "command_storage.dat")
+        let .Some(contents) = groups.remove(ns) else { break }
+        let edit = xb_anvil.edit_saved_data(path) catch { e => return .Err(std.text.show(e)) }
+        edit.data.put_compound("contents", move contents)
+        xb_anvil.save_edited_data(path, move edit, PB_DATA_VERSION) catch {
+            e => return .Err("cannot save $path: ${std.text.show(e)}"),
+        }
+    }
+    .Ok(())
+}
+
 /// Loads the server-owned `data/minecraft/*.dat` files and per-dimension border.
 pub fn persistence_load_world_data(mut srv: ServerState) needs { std.sys.Fs } {
     let root: str = ""
@@ -1055,6 +1336,10 @@ pub fn persistence_load_world_data(mut srv: ServerState) needs { std.sys.Fs } {
     if xb_anvil.read_saved_data(root, "data/minecraft/wandering_trader.dat") is .Some(data) {
         special_load_trader_state(mut srv, data)
     }
+    pb_load_maps(mut srv, layout.shared_data_dir)
+    pb_load_raids(mut srv, layout.overworld.data_dir)
+    pb_load_storage(mut srv, root)
+    pb_load_tickets(mut srv, layout)
     let border_path = std.path.join(layout.overworld.data_dir, "world_border.dat")
     if xb_anvil.read_saved_data_file(border_path) is .Some(data) {
         pb_load_border(mut srv, data)
@@ -1073,6 +1358,10 @@ pub fn persistence_save_world_data(mut srv: ServerState) -> Result<(), str> need
         err => return .Err("failed to resolve world layout: ${std.text.show(err)}"),
     }
 
+    pb_save_maps(srv, layout.shared_data_dir)?
+    pb_save_raids(srv, layout.overworld.data_dir)?
+    pb_save_storage(srv, root)?
+    pb_save_tickets(srv, layout)?
     frame_save(mut srv.stage10.frames, root)?
     save_world_sequences(srv, layout.shared_data_dir)?
     end_save_progress(srv, layout.the_end.data_dir)?
@@ -1138,7 +1427,7 @@ pub fn persistence_save_world_data(mut srv: ServerState) -> Result<(), str> need
         return .Err(e)
     }
 
-    let sb_overlay = pb_scoreboard_overlay(srv.stage7.scoreboard)
+    let sb_overlay = pb_scoreboard_overlay(srv.stage7.scoreboard, srv.extra.team_sidebars)
     let sb_res: Result<(), str> = try {
         xb_anvil.write_saved_data_file_merged(
             std.path.join(layout.shared_data_dir, "scoreboard.dat"),
@@ -1968,7 +2257,7 @@ pub fn persistence_save_dimension_chunks(mut srv: ServerState) -> Result<u64, st
     let layout = xb_anvil.WorldLayout.resolve(root) catch {
         err => return .Err("failed to resolve world layout: ${std.text.show(err)}"),
     }
-    let ts: u32 = if srv.tick > 0 { srv.tick.to_u32() } else { 1u32 }
+    let ts: u32 = pb_region_timestamp(srv)
 
     let resume = dim_suspend(mut srv)
     let (n_saved, n_err) = pb_save_one_dimension(mut srv, 1u8, layout.nether.region_dir, ts)
@@ -2137,6 +2426,16 @@ priv fn pb_spawn_loaded_mob(
             v.persistent[row] = persistent
             v.age_ticks[row] = age_ticks
             v.on_ground[row] = comp.get_bool("OnGround") ?? false
+        }
+    }
+    if dcode == 0 && comp.get_int("RaidId") is .Some(id) {
+        for i in 0..srv.stage10.raids.len() {
+            if srv.stage10.raids[i].raid_id == id.cast_unsigned() {
+                if !srv.stage10.raids[i].raiders_alive.contains(eid) {
+                    srv.stage10.raids[i].raiders_alive.push(eid)
+                }
+                break
+            }
         }
     }
     let extra = xb_nbt.clone_compound(comp)
@@ -2584,12 +2883,12 @@ priv fn pb_load_passengers(
     dcode: u8,
     depth: u32,
 ) {
-    if depth > 64u32 {
+    if depth >= xb_nbt.MAX_DEPTH {
         return
     }
-    let .Some(plist) = comp.get_list("Passengers") else { return }
+    let .Some(.List(plist)) = comp.get_view("Passengers") else { return }
     for i in 0..plist.len() {
-        let .Some(child) = plist.get_compound(i) else { continue }
+        let .Some(.Compound(child)) = plist.get_view(i) else { continue }
         let .Some(id) = child.get_str("id") else { continue }
         let norm = if id.contains(":") { id.clone() } else { "minecraft:$id" }
         let .Some(eid) = pb_load_entity_compound(mut srv, norm, child, dcode) else { continue }
@@ -2694,6 +2993,11 @@ pub fn persistence_on_chunk_loaded(
         },
     }
     let .Some(named) = nbt_opt else {
+        pb_resolve_pending_leashes(mut srv)
+        return
+    }
+    if (named.root.get_int("DataVersion") ?? 0) > PB_DATA_VERSION {
+        srv.log_line("skipping future entity chunk at (${pos.x},${pos.z})")
         pb_resolve_pending_leashes(mut srv)
         return
     }
@@ -3039,6 +3343,13 @@ priv fn pb_mob_nbt(
         c.put_bool("Enabled", en)
     }
     pb_put_live_mob_state(mut c, srv, eid_u, kind)
+    for raid in srv.stage10.raids.view_of() {
+        if raid.raiders_alive.contains(eid_u) {
+            c.put_int("RaidId", raid.raid_id.cast_signed())
+            if !c.contains("Wave") { c.put_int("Wave", raid.current_wave.to_i32()) }
+            break
+        }
+    }
     save_neutral_anger(mut c, srv, eid_u, kind)
     if xb_mobs.mob_spec(kind).can_breed && srv.stage8.mobs.row_of(eid_u) is .Some(row) {
         animal_store_age(srv, row, mut c)
@@ -3149,9 +3460,6 @@ priv fn pb_save_entity_dim(
             continue
         }
         let pos = xb_math.ChunkPos.unpack_long(key)
-        let raw_opt = xb_anvil.read_region_chunk_nbt(entity_dir, pos) catch {
-            err => return .Err("failed to read entity region: ${std.text.show(err)}"),
-        }
         let has_live = live.contains(key)
         // Only chunks whose entities were actually instantiated (or that hold
         // live entities) own their disk entity list; merely-loaded block chunks
@@ -3160,6 +3468,9 @@ priv fn pb_save_entity_dim(
         if !owned_chunk {
             continue
         }
+        let raw_opt = xb_anvil.read_region_chunk_nbt(entity_dir, pos) catch {
+            err => return .Err("failed to read entity region: ${std.text.show(err)}"),
+        }
         if raw_opt.is_none() && !has_live {
             continue
         }
@@ -3167,6 +3478,7 @@ priv fn pb_save_entity_dim(
             .Some(named) => named.root,
             .None => xb_nbt.NbtCompound.new(),
         }
+        if (root.get_int("DataVersion") ?? 0) > PB_DATA_VERSION { return .Err("future entity chunk DataVersion at $key") }
         let out_list = xb_nbt.NbtList.new()
         if root.get_list("Entities") is .Some(raw_list) {
             for j in 0..raw_list.len() {
@@ -3320,7 +3632,7 @@ priv fn persistence_entity_tree_nbt(
     eid: i32,
     depth: u32,
 ) -> Option<xb_nbt.NbtCompound> {
-    if depth > 64u32 {
+    if depth >= xb_nbt.MAX_DEPTH {
         return .None
     }
     let .Some(c) = pb_entity_save_base(srv, eid) else { return .None }
@@ -3386,7 +3698,7 @@ pub fn persistence_save_entities(mut srv: ServerState) -> Result<u64, str> needs
     let layout = xb_anvil.WorldLayout.resolve(root) catch {
         err => return .Err("failed to resolve world layout: ${std.text.show(err)}"),
     }
-    let ts: u32 = if srv.tick > 0 { srv.tick.to_u32() } else { 1u32 }
+    let ts: u32 = pb_region_timestamp(srv)
     let live_carts: Vec<(u8, i64)> = []
     let ow_live: Map<i64, Vec<xb_nbt.NbtCompound>> = Map.new()
     let nw_live: Map<i64, Vec<xb_nbt.NbtCompound>> = Map.new()
@@ -3887,7 +4199,34 @@ priv fn pb_load_stats(mut srv: ServerState, holder: str, path: str) needs { std.
     stats_mark_all_dirty(mut srv, holder)
 }
 
+priv fn pb_preflight_stats(path: str) -> Result<(), str> needs { std.sys.Fs } {
+    if std.sys.Fs.exists(path) ?? true {
+        let prior = xb_anvil.read_file_bytes(path) catch { e => return .Err(std.text.show(e)) }
+        let reader = std.json.Pull.new(prior.view_of())
+        let scratch = std.bytes.Bytes.new()
+        reader.enter_object() catch { _ => return .Err("malformed stats file $path") }
+        loop {
+            let field = reader.next_field_key_bytes(mut scratch) catch { _ => return .Err("malformed stats file $path") }
+            let .Some(key) = field else { break }
+            let name = std.text.from_utf8_slice(key) catch { _ => return .Err("malformed stats file $path") }
+            if name == "DataVersion" {
+                let id = reader.read_i64() catch { _ => return .Err("invalid stats DataVersion at $path") }
+                if id > PB_DATA_VERSION.to_i64() { return .Err("future stats DataVersion at $path") }
+            } else {
+                reader.skip_value() catch { _ => return .Err("malformed stats file $path") }
+            }
+        }
+        if !reader.at_end() { return .Err("malformed stats file $path") }
+    }
+    .Ok(())
+}
+
 priv fn pb_save_stats(srv: ServerState, holder: str, path: str) -> Result<(), str> needs { std.sys.Fs } {
+    pb_preflight_stats(path)?
+    pb_write_stats(srv, holder, path)
+}
+
+priv fn pb_write_stats(srv: ServerState, holder: str, path: str) -> Result<(), str> needs { std.sys.Fs } {
     let .Some(ps) = srv.stage7.player_stats.get_view(holder) else {
         return .Ok(())
     }
@@ -4108,6 +4447,7 @@ pub fn persistence_load_player(mut srv: ServerState, mut s: Session) needs { std
         }
         s.xp_total = p.get_int("XpTotal") ?? s.xp_total
         s.xp_progress = p.get_float("XpP") ?? s.xp_progress
+        pb_load_player_attributes(mut srv, mut s, p)
         pb_load_score_and_death(p, mut s)
         load_player_items(mut srv, mut s, p)
         pb_load_respawn(mut srv, s.conn_id.raw, p)
@@ -4146,6 +4486,10 @@ pub fn persistence_load_player(mut srv: ServerState, mut s: Session) needs { std
         return
     }
     let p = named.root
+    if (p.get_int("DataVersion") ?? 0) > PB_DATA_VERSION {
+        srv.log_line("skipping future player DataVersion at $path")
+        return
+    }
 
     if pb_read_vec3(p, "Pos") is .Some(pos) {
         s.x = pos.0
@@ -4209,6 +4553,7 @@ pub fn persistence_load_player(mut srv: ServerState, mut s: Session) needs { std
     }
     s.xp_total = total
     s.xp_progress = prog
+    pb_load_player_attributes(mut srv, mut s, p)
     pb_load_score_and_death(p, mut s)
 
     load_player_items(mut srv, mut s, p)
@@ -4220,6 +4565,41 @@ pub fn persistence_load_player(mut srv: ServerState, mut s: Session) needs { std
     let stats_path = std.path.join(layout.players_stats_dir, "${uuid_str}.json")
     pb_load_stats(mut srv, s.name.clone(), stats_path)
     s.time_since_rest = stats_get_custom(srv, s.name, "minecraft:time_since_rest")
+}
+
+priv fn pb_load_player_attributes(mut srv: ServerState, mut s: Session, root: xb_nbt.NbtCompound) {
+    let prefix = "${s.entity_id}:"
+    let stale: Vec<str> = Vec.new()
+    for key in srv.stage7.player_attributes.keys_view() {
+        if key.starts_with(prefix) { stale.push(key.clone()) }
+    }
+    for key in stale.view_of() { let _ = srv.stage7.player_attributes.remove(key) }
+    stale.clear()
+    for key in srv.stage7.attr_modifiers.keys_view() {
+        if key.starts_with(prefix) { stale.push(key.clone()) }
+    }
+    for key in stale.view_of() { let _ = srv.stage7.attr_modifiers.remove(key) }
+    let .Some(.List(entries)) = root.get_view("attributes") else { return }
+    for i in 0..entries.len() {
+        let .Some(.Compound(entry)) = entries.get_view(i) else { continue }
+        let .Some(id) = entry.get_str("id") else { continue }
+        let attr = s7_normalize_attr(id)
+        if !s7_attr_known(srv, attr) { continue }
+        if entry.get_double("base") is .Some(base) && is_valid_finite_f64(base) {
+            srv.stage7.player_attributes.insert(s7_attr_key(s.entity_id, attr), base)
+        }
+        let .Some(.List(mods)) = entry.get_view("modifiers") else { continue }
+        for j in 0..mods.len() {
+            let .Some(.Compound(m)) = mods.get_view(j) else { continue }
+            let .Some(mid) = m.get_str("id") else { continue }
+            let .Some(op) = m.get_str("operation") else { continue }
+            let .Some(amount) = m.get_double("amount") else { continue }
+            if !is_valid_finite_f64(amount) || (op != "add_value" && op != "add_multiplied_base" && op != "add_multiplied_total") { continue }
+            srv.stage7.attr_modifiers.insert(s7_attr_modifier_key(s.entity_id, attr, s7_norm_id(mid)), (op, amount))
+        }
+    }
+    let max_hp = s7_attr_value(srv, s.entity_id, "max_health")
+    if max_hp >= 1.0 && max_hp <= 1024.0 { s.vitals.max_health = max_hp.to_f32() }
 }
 
 priv fn pb_attr_full_id(norm: str) -> str {
@@ -4289,7 +4669,7 @@ priv fn pb_build_player_attributes(
     root: xb_nbt.NbtCompound,
 ) -> xb_nbt.NbtList {
     let attrs: Vec<xb_nbt.NbtCompound> = []
-    if root.get_list("attributes") is .Some(existing) {
+    if root.get_view("attributes") is .Some(.List(existing)) {
         for i in 0..existing.len() {
             if existing.get_compound(i) is .Some(c) {
                 attrs.push(move c)
@@ -4368,10 +4748,7 @@ priv fn pb_build_player_attributes(
         }
     }
     let out = xb_nbt.NbtList.with_capacity(attrs.len())
-    while !attrs.is_empty() {
-        let .Some(c) = attrs.try_remove(0u64) else { break }
-        out.push(.Compound(move c))
-    }
+    for c in move attrs { out.push(.Compound(move c)) }
     out
 }
 
@@ -4412,12 +4789,9 @@ priv fn pb_build_player_root(srv: ServerState, s: Session, mut root: xb_nbt.NbtC
         let _ = root.remove("LastDeathLocation")
     }
     root.put_bool("seenCredits", s.seen_credits)
-    root.put_bool("spawn_extra_particles_on_fall", false)
-    root.put_int("current_impulse_context_reset_grace_time", 0)
-    root.put_list("post_effects", xb_nbt.NbtList.new())
-    let pbrain = xb_nbt.NbtCompound.new()
-    pbrain.put_compound("memories", xb_nbt.NbtCompound.new())
-    root.put_compound("Brain", move pbrain)
+    pb_default_byte(mut root, "spawn_extra_particles_on_fall")
+    pb_default_int(mut root, "current_impulse_context_reset_grace_time")
+    if !root.contains("post_effects") { root.put_list("post_effects", xb_nbt.NbtList.new()) }
     root.put_compound("warden_spawn_tracker", s.warnings.to_tag())
     if s.raid_origin is .Some(p) {
         root.put_int_array("raid_omen_position", [p.x, p.y, p.z])
@@ -4428,14 +4802,14 @@ priv fn pb_build_player_root(srv: ServerState, s: Session, mut root: xb_nbt.NbtC
     root.put_list("attributes", move pattrs)
     root.put_short("SleepTimer", s.inventory.sleep_timer.to_i16())
     let mode = s.vitals.gamemode
-    let abilities = xb_nbt.NbtCompound.new()
+    let abilities = root.get_compound("abilities") ?? xb_nbt.NbtCompound.new()
     abilities.put_bool("invulnerable", mode == .Creative || mode == .Spectator)
     abilities.put_bool("mayfly", mode == .Creative || mode == .Spectator)
     abilities.put_bool("instabuild", mode == .Creative)
     abilities.put_bool("mayBuild", mode == .Survival || mode == .Creative)
     abilities.put_bool("flying", mode == .Spectator || (mode.allows_flying() && s.flying))
-    abilities.put_float("flySpeed", 0.05f32)
-    abilities.put_float("walkSpeed", 0.1f32)
+    if !abilities.contains("flySpeed") { abilities.put_float("flySpeed", 0.05f32) }
+    if !abilities.contains("walkSpeed") { abilities.put_float("walkSpeed", 0.1f32) }
     root.put_compound("abilities", move abilities)
     root.put_int("foodLevel", s.vitals.food.food)
     root.put_int("foodTickTimer", s.vitals.food.tick_timer.to_i32())
@@ -4519,6 +4893,8 @@ priv fn pb_save_player_session(
     xb_anvil.ensure_dir_all(layout.players_data_dir) catch {
         err => return .Err("failed to create players/data: ${std.text.show(err)}"),
     }
+    let stats_path = std.path.join(layout.players_stats_dir, "${uuid_str}.json")
+    pb_preflight_stats(stats_path)?
     let had_existing = xb_anvil.file_exists(path) catch {
         err => return .Err("failed to check player data: ${std.text.show(err)}"),
     }
@@ -4531,13 +4907,15 @@ priv fn pb_save_player_session(
     }
     let root = if had_existing {
         let decoded_opt: Option<xb_nbt.NamedNbt> = try {
-            .Some(xb_nbt.decode_named_gzip(old_bytes.view_of())?)
+            .Some(xb_nbt.decode_named_auto(old_bytes.view_of())?)
         } catch {
             err => {
                 srv.log_line("player data $path is unreadable (${std.text.show(err)}); moving it to $path.corrupt")
                 std.sys.Fs.rename(path, "${path}.corrupt") catch {
                     rerr => return .Err("failed to preserve unreadable player data: ${std.text.show(rerr)}"),
                 }
+                had_existing = false
+                old_bytes.clear()
                 .None
             },
         }
@@ -4549,8 +4927,8 @@ priv fn pb_save_player_session(
         xb_nbt.NbtCompound.new()
     }
 
+    if (root.get_int("DataVersion") ?? 0) > PB_DATA_VERSION { return .Err("future player DataVersion at $path") }
     pb_build_player_root(srv, s, mut root)
-    let _ = srv.stage8.root_vehicle_cache.remove(s.entity_id)
 
     let gz = xb_nbt.encode_named_gzip("", root) catch {
         err => return .Err("failed to encode player data: ${std.text.show(err)}"),
@@ -4567,8 +4945,8 @@ priv fn pb_save_player_session(
 
     let adv_path = std.path.join(layout.players_advancements_dir, "${uuid_str}.json")
     pb_save_advancements(srv, uuid_str, adv_path)?
-    let stats_path = std.path.join(layout.players_stats_dir, "${uuid_str}.json")
-    pb_save_stats(srv, s.name, stats_path)?
+    pb_write_stats(srv, s.name, stats_path)?
+    let _ = srv.stage8.root_vehicle_cache.remove(s.entity_id)
     .Ok(())
 }
 

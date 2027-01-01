@@ -281,3 +281,107 @@ test "SessionLock holds exclusive lock until released on the real filesystem" {
         assert reopened
     }
 }
+
+test "779 merged SavedData preserves wrapper extensions and refuses future data" {
+    provide { std.sys.MemFs } {
+        let root = xb_nbt.NbtCompound.new()
+        root.put_long("foreign", 44)
+        root.put_int("DataVersion", 5141)
+        root.put_compound("data", xb_nbt.NbtCompound.new())
+        write_named_gzip_atomic("/a.dat", "", root)?
+        let overlay = xb_nbt.NbtCompound.new()
+        overlay.put_bool("updated", true)
+        write_saved_data_file_merged("/a.dat", overlay, 5141)?
+        let .Some(after) = read_named_root_file("/a.dat") else { assert false; return }
+        assert after.root.get_long("foreign") == .Some(44)
+        root.put_int("DataVersion", 5142)
+        write_named_gzip_atomic("/a.dat", "", root)?
+        let before = read_file_bytes("/a.dat")?
+        assert (try write_saved_data_file_merged("/a.dat", overlay, 5141)) is .Err(.InvalidSchema(_))
+        assert before == read_file_bytes("/a.dat")?
+    }
+}
+
+test "779 LZ4 requires a valid terminating block and respects the block level" {
+    let raw = Vec.filled<u8>(2048, 7)
+    let stream = encode_lz4_stream(raw.view_of())
+    assert (try decode_lz4_stream(stream.view_of()[0..stream.len() - 21], 2048)) is .Err(.DecompressError(_))
+    stream[8] = 0x20u8
+    assert (try decode_lz4_stream(stream.view_of(), 2048)) is .Err(.DecompressError(_))
+    let eof = encode_lz4_stream([])
+    eof[8] = 0x36u8
+    assert (try decode_lz4_stream(eof.view_of(), 2048)) is .Err(.DecompressError(_))
+}
+
+test "779 255 sectors stay inline and one extra byte spills at negative coordinates" {
+    provide { std.sys.MemFs } {
+        let pos = xb_math.ChunkPos.new(-33, -1)
+        let path = region_file_path("/", -2, -1)
+        let opts = RegionOptions.default()
+        let a: Vec<PrecompressedRegionEntry> = [
+            PrecompressedRegionEntry.new(pos, Vec.filled<u8>(MAX_INLINE_PAYLOAD_BYTES, 8), 99, CODEC_NONE),
+        ]
+        assert write_region_batch_precompressed("/", -2, -1, move a, opts)? == 1
+        let first = read_file_bytes(path)?
+        assert first.len() == HEADER_BYTES + 255 * SECTOR_BYTES
+        assert first[4095] == 255 && first[8191] == 99
+        let b: Vec<PrecompressedRegionEntry> = [
+            PrecompressedRegionEntry.new(pos, Vec.filled<u8>(MAX_INLINE_PAYLOAD_BYTES + 1, 9), 100, CODEC_NONE),
+        ]
+        assert write_region_batch_precompressed("/", -2, -1, move b, opts)? == 1
+        let after = read_file_bytes(path)?
+        assert after.len() == HEADER_BYTES + SECTOR_BYTES && after[8196] == 131
+        let ext = external_chunk_path("/", pos)
+        assert read_file_bytes(ext)?.len() == MAX_INLINE_PAYLOAD_BYTES + 1
+        std.sys.Fs.write(ext, [])?
+        assert (try read_region_payload("/", pos)) is .Err(.CorruptChunk(_))
+        std.sys.Fs.remove(ext)?
+        assert (try read_region_payload("/", pos)) is .Err(.CorruptChunk(_))
+    }
+}
+
+test "779 level version history appends once and nested future versions block downgrade" {
+    provide { std.sys.MemFs } {
+        let ld = LevelDat.default_flat("History", 19)
+        let root = xb_nbt.NbtCompound.new()
+        let data = xb_nbt.NbtCompound.new()
+        let history = xb_nbt.NbtList.new()
+        history.push(.Int(5140))
+        data.put_list("version_history", move history)
+        data.put_long("mod:flag", 5)
+        root.put_compound("Data", move data)
+        write_named_gzip_atomic("/level.dat", "", root)?
+        write_level_dat("/", ld)?
+        write_level_dat("/", ld)?
+        let .Some(named) = read_named_root_file("/level.dat") else { assert false; return }
+        let .Some(saved) = named.root.get_compound("Data") else { assert false; return }
+        assert saved.get_long("mod:flag") == .Some(5)
+        let .Some(versions) = saved.get_list("version_history") else { assert false; return }
+        assert versions.len() == 2 && versions.get_view(1) is .Some(.Int(5141))
+        saved.put_compound("Version", make_version_compound(5142))
+        root.put_compound("Data", move saved)
+        write_named_gzip_atomic("/level.dat", "", root)?
+        assert (try write_level_dat("/", ld)) is .Err(.InvalidSchema(_))
+    }
+}
+
+test "779 forged LZ4 expansion is rejected before block decode" {
+    let stream = encode_lz4_stream([])
+    stream[8] = 0x2fu8
+    stream[9] = 1
+    stream[16] = 2
+    stream.push(0)
+    assert (try decode_lz4_stream(stream.view_of(), DEFAULT_MAX_DECOMPRESSED_BYTES)) is .Err(.DecompressError("lz4 impossible compression ratio"))
+}
+
+test "779 existing external slots reject unsupported codecs" {
+    provide { std.sys.MemFs } {
+        let bytes = Vec.filled<u8>(HEADER_BYTES + SECTOR_BYTES, 0)
+        bytes[2] = 2
+        bytes[3] = 1
+        bytes[8195] = 1
+        bytes[8196] = 0x85u8
+        std.sys.Fs.write("/bad.mca", bytes)?
+        assert (try load_existing_slots("/bad.mca")) is .Err(.InvalidCodec(5))
+    }
+}

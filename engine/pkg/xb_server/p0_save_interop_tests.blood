@@ -1,0 +1,228 @@
+namespace xb_server
+
+test "P0 save_interop team sidebars and cleared scoreboard survive overlays" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let _ = srv.stage7.scoreboard.add_objective("kills", "dummy", "Kills")
+    srv.extra.team_sidebars.insert(15, "kills")
+    let data = pb_scoreboard_overlay(srv.stage7.scoreboard, srv.extra.team_sidebars)
+    let .Some(slots) = data.get_compound("DisplaySlots") else { assert false; return }
+    assert slots.get_str("sidebar.team.red") == .Some("kills")
+    pb_load_scoreboard(mut srv, data)
+    assert srv.extra.team_sidebars.get_cloned(15) == .Some("kills")
+    srv.extra.team_sidebars.clear()
+    let empty = pb_scoreboard_overlay(xb_rules.ScoreboardSystem.new(), srv.extra.team_sidebars)
+    assert empty.get_compound("DisplaySlots") is .Some(ds) && ds.is_empty()
+    assert empty.get_list("Objectives") is .Some(objs) && objs.is_empty()
+    assert empty.contains("Teams") && empty.contains("PlayerScores")
+}
+
+test "P0 save_interop command storage and forced tickets survive a cold restart" {
+    provide { std.sys.MemFs } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let layout = xb_anvil.WorldLayout.resolve("/world")?
+        let dim = layout.dim_dirs(1)
+        let path = std.path.join(dim.data_dir, "chunk_tickets.dat")
+        let data = xb_nbt.NbtCompound.new()
+        let portal = xb_nbt.NbtCompound.new()
+        portal.put_str("type", "minecraft:portal")
+        let tickets = xb_nbt.NbtList.new()
+        tickets.push(.Compound(move portal))
+        data.put_list("tickets", move tickets)
+        xb_anvil.write_saved_data_file(path, move data, PB_DATA_VERSION)?
+        let key = xb_math.ChunkPos.new(-34, 87).pack_long()
+        let forced: Set<i64> = Set.new()
+        let _ = forced.insert(key)
+        srv.stage7.forced_chunks.insert(1, move forced)
+        let cmd = xb_nbt.NbtCompound.new()
+        cmd.put_long("custom", 777)
+        srv.stage7.scoreboard.set_storage("example:foo/bar", move cmd)
+        assert pb_save_storage(srv, "/world") is .Ok(_)
+        assert pb_save_tickets(srv, layout) is .Ok(_)
+        srv.stage7.scoreboard.storage.clear()
+        srv.stage7.forced_chunks.clear()
+        pb_load_storage(mut srv, "/world")
+        pb_load_tickets(mut srv, layout)
+        assert srv.stage7.forced_chunks.get_view(1) is .Some(keys) && keys.contains(key)
+        assert srv.stage7.scoreboard.get_storage("example:foo/bar") is .Some(c) && c.get_long("custom") == .Some(777)
+        srv.stage7.forced_chunks.clear()
+        assert pb_save_tickets(srv, layout) is .Ok(_)
+        let .Some(after) = xb_anvil.read_saved_data_file(path) else { assert false; return }
+        assert after.get_list("tickets") is .Some(rest) && rest.len() == 1
+    }
+}
+
+test "P0 save_interop player overlays preserve memories and custom ability speeds" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let s = Session.new(xb_net.ConnId { raw: 1u64 }, "Interop")
+    let p = xb_nbt.NbtCompound.new()
+    let brain = xb_nbt.NbtCompound.new()
+    brain.put_int("custom", 7)
+    p.put_compound("Brain", move brain)
+    let abilities = xb_nbt.NbtCompound.new()
+    abilities.put_float("flySpeed", 0.25f32)
+    abilities.put_str("custom", "carry")
+    p.put_compound("abilities", move abilities)
+    pb_build_player_root(srv, s, mut p)
+    assert p.get_compound("Brain") is .Some(b) && b.get_int("custom") == .Some(7)
+    let .Some(a) = p.get_compound("abilities") else { assert false; return }
+    assert a.get_float("flySpeed") == .Some(0.25f32) && a.get_str("custom") == .Some("carry")
+}
+
+test "P0 save_interop hot restart accepts disk sized NBT and rejects trailing bytes" {
+    let c = xb_nbt.NbtCompound.new()
+    c.put_byte_array("payload", Vec.filled<i8>(xb_nbt.DEFAULT_QUOTA + 1, 27))
+    let b = std.bytes.Bytes.new()
+    put_s10_nbt(mut b, c)?
+    let r = hr_new(b.view_of())
+    let restored = read_s10_nbt(mut r)?
+    assert restored.get_view("payload") is .Some(.ByteArray(bytes)) && bytes.len() == xb_nbt.DEFAULT_QUOTA + 1
+    assert hr_remaining(r) == 0
+    assert (try hr_decode_compound([10u8, 0u8, 0u8])) is .Err(_)
+}
+
+test "P0 save_interop map and raid cold restart preserves pixels UUIDs and timers" {
+    provide { std.sys.MemFs } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let map = xb_survival.MapState.new(42, -100, 123, 3, .Nether)
+        map.colors[140] = 253
+        map.locked = true
+        srv.stage10.maps.insert(42, move map)
+        let raid = xb_survival.RaidState.start(7, xb_math.BlockPos.new(-9, 70, 901), 2, 3)
+        raid.hero_players = [0xffffffffu32, 100u32, 101u32, 102u32]
+        raid.active_ticks = 900
+        raid.current_wave = 2
+        srv.stage10.raids.push(move raid)
+        srv.stage10.next_raid_id = 8
+        srv.stage10.raid_wave_cd.insert(7, 151)
+        assert pb_save_maps(srv, "/shared") is .Ok(_)
+        assert pb_save_raids(srv, "/dim") is .Ok(_)
+        let .Some(index) = xb_anvil.read_saved_data_file("/shared/maps/last_id.dat") else { assert false; return }
+        assert index.get_int("map") == .Some(42)
+        let next = ServerState.minimal(ServerConfig.default())
+        pb_load_maps(mut next, "/shared")
+        pb_load_raids(mut next, "/dim")
+        let .Some(restored) = next.stage10.maps.get_view(42) else { assert false; return }
+        assert restored.colors[140] == 253 && restored.locked && restored.dimension == .Nether
+        assert restored.center_x == -100 && restored.scale == 3
+        assert next.stage10.next_raid_id == 8 && next.stage10.raids.len() == 1
+        assert next.stage10.raids[0].hero_players == srv.stage10.raids[0].hero_players
+        assert next.stage10.raids[0].active_ticks == 900 && next.stage10.raid_wave_cd.lookup(7) == .Some(151)
+    }
+}
+
+test "P0 save_interop future player and stats files stay byte identical" {
+    provide { std.sys.MemFs } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let session = Session.new(xb_net.ConnId { raw: 9u64 }, "Future")
+        let layout = xb_anvil.WorldLayout.resolve("/world")?
+        xb_anvil.ensure_dir_all(layout.players_data_dir)?
+        let path = std.path.join(layout.players_data_dir, "${session.uuid.to_dashed_str()}.dat")
+        let root = xb_nbt.NbtCompound.new()
+        root.put_int("DataVersion", 5142)
+        xb_anvil.write_named_gzip_atomic(path, "", root)?
+        let before = xb_anvil.read_file_bytes(path)?
+        assert pb_save_player_session(mut srv, session, layout) is .Err(_)
+        assert before == xb_anvil.read_file_bytes(path)?
+        let json = std.bytes.Bytes.new()
+        json.push_str("{\"stats\":{},\"DataVersion\":5142}")
+        xb_anvil.atomic_write_file("/stats.json", std.bytes.Bytes.into_vec(move json))?
+        let stats = xb_anvil.read_file_bytes("/stats.json")?
+        srv.stage7.player_stats.insert("Future", PlayerStats.new())
+        assert pb_save_stats(srv, "Future", "/stats.json") is .Err(_)
+        assert stats == xb_anvil.read_file_bytes("/stats.json")?
+    }
+}
+
+test "P0 save_interop player attribute modifiers affect the restored session" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let s = Session.new(xb_net.ConnId { raw: 5u64 }, "Attributes")
+    s.entity_id = 33
+    let p = xb_nbt.NbtCompound.new()
+    let attr = xb_nbt.NbtCompound.new()
+    attr.put_str("id", "minecraft:max_health")
+    attr.put_double("base", 28.0)
+    pb_merge_attr_modifier(mut attr, "custom:boost", "add_value", 7.0)
+    let entries = xb_nbt.NbtList.new()
+    entries.push(.Compound(move attr))
+    p.put_list("attributes", move entries)
+    pb_load_player_attributes(mut srv, mut s, p)
+    assert s.vitals.max_health == 35.0f32
+    assert s7_attr_value(srv, 33, "max_health") == 35.0
+}
+
+test "P0 save_interop complete world save and stage10 handoff agree on map and raid state" {
+    provide { std.sys.MemFs } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.anvil = .Some(xb_anvil.AnvilWorldStore.open("/interop")?)
+        srv.stage10.maps.insert(9, xb_survival.MapState.new(9, 111, 222, 2, .Overworld))
+        srv.stage10.raids.push(xb_survival.RaidState.start(1, xb_math.BlockPos.new(41, 72, 59), 2, 1))
+        srv.stage10.next_raid_id = 2
+        srv.stage10.raid_pre.insert(1, 124)
+        let _ = srv.stage7.scoreboard.add_objective("count", "dummy", "Count")
+        srv.extra.team_sidebars.insert(3, "count")
+        assert persistence_save_world_data(mut srv) is .Ok(_)
+        let next = ServerState.minimal(ServerConfig.default())
+        next.anvil = .Some(xb_anvil.AnvilWorldStore.open("/interop")?)
+        persistence_load_world_data(mut next)
+        assert next.stage10.maps.contains(9) && next.stage10.raid_pre.lookup(1) == .Some(124)
+        assert next.extra.team_sidebars.get_cloned(3) == .Some("count")
+        let buf = std.bytes.Bytes.new()
+        put_stage10(mut buf, srv)?
+        let reader = hr_new(buf.view_of())
+        let _ = read_stage10(mut reader, mut next)?
+        assert hr_remaining(reader) == 0 && next.stage10.raids.len() == 1
+        assert next.stage10.maps.get_view(9) is .Some(m) && m.center_x == 111 && m.colors.len() == 16384
+        assert next.stage10.raid_pre.lookup(1) == .Some(124)
+    }
+}
+
+test "P0 save_interop deleted command namespace stays empty after restart" {
+    provide { std.sys.MemFs } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let cmd = xb_nbt.NbtCompound.new()
+        cmd.put_int("value", 1)
+        srv.stage7.scoreboard.set_storage("example:foo/bar", move cmd)
+        assert pb_save_storage(srv, "/world") is .Ok(_)
+        let _ = srv.stage7.scoreboard.storage.remove("example:foo/bar")
+        assert pb_save_storage(srv, "/world") is .Ok(_)
+        let next = ServerState.minimal(ServerConfig.default())
+        pb_load_storage(mut next, "/world")
+        assert next.stage7.scoreboard.get_storage("example:foo/bar") is .None
+    }
+}
+
+test "P0 save_interop corrupt player preserves last good backup" {
+    provide { std.sys.MemFs } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let session = Session.new(xb_net.ConnId { raw: 9u64 }, "Backup")
+        let layout = xb_anvil.WorldLayout.resolve("/world")?
+        xb_anvil.ensure_dir_all(layout.players_data_dir)?
+        let path = std.path.join(layout.players_data_dir, "${session.uuid.to_dashed_str()}.dat")
+        xb_anvil.write_named_gzip_atomic("${path}_old", "", xb_nbt.NbtCompound.new())?
+        let before = xb_anvil.read_file_bytes("${path}_old")?
+        std.sys.Fs.write(path, [1u8, 2u8])?
+        assert pb_save_player_session(mut srv, session, layout) is .Ok(_)
+        assert before == xb_anvil.read_file_bytes("${path}_old")?
+        assert xb_anvil.read_file_bytes("${path}.corrupt")? == [1u8, 2u8]
+    }
+}
+
+test "P0 save_interop invalid stats prevent player and advancement commits" {
+    provide { std.sys.MemFs } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let session = Session.new(xb_net.ConnId { raw: 9u64 }, "Stats")
+        let layout = xb_anvil.WorldLayout.resolve("/world")?
+        xb_anvil.ensure_dir_all(layout.players_stats_dir)?
+        let uuid = session.uuid.to_dashed_str()
+        srv.stage7.player_stats.insert("Stats", PlayerStats.new())
+        srv.stage7.adv_progress.insert(uuid.clone(), xb_rules.PlayerProgress.new())
+        for json in ["{\"DataVersion\":5142}", "{} trailing", "{\"DataVersion\":5141,\"stats\":"] {
+            let bytes = std.bytes.Bytes.new()
+            bytes.push_str(json)
+            xb_anvil.atomic_write_file(std.path.join(layout.players_stats_dir, "${uuid}.json"), std.bytes.Bytes.into_vec(move bytes))?
+            assert pb_save_player_session(mut srv, session, layout) is .Err(_)
+            assert !xb_anvil.file_exists(std.path.join(layout.players_data_dir, "${uuid}.dat"))?
+            assert !xb_anvil.file_exists(std.path.join(layout.players_advancements_dir, "${uuid}.json"))?
+        }
+    }
+}

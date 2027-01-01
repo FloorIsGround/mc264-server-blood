@@ -62,6 +62,9 @@ priv fn step_of(err: std.sys.IoError) -> IoStep {
 }
 
 priv struct LiveConn {
+    first_read: bool = true,
+    legacy_reply: bool = false,
+    inbox_queued: bool = false,
     cipher: u64 = 0,
     sealed: u64 = 0,
     raw_epoch: u64 = 0,
@@ -519,14 +522,15 @@ priv enum DrainOutcome {
     Err(str)
 }
 
-priv fn enqueue_pending_inbox(mut r: LiveReactor, id_raw: u64) {
-    for i in 0..r.pending_inbox_ids.len() {
-        if r.pending_inbox_ids[i] == id_raw {
-            return
-        }
-    }
+priv fn enqueue_pending_inbox(mut r: LiveReactor, id_raw: u64, mut c: LiveConn) {
+    if c.inbox_queued { return }
+    c.inbox_queued = true
     r.pending_inbox_ids.push(id_raw)
 }
+
+// Reserve the high bit only on inbound Frame events. Wire bytes cannot
+// set it. Strip it before session lookup or any transport operation.
+pub const LEGACY_EVENT_BIT: u64 = 0x8000000000000000u64
 
 priv fn conn_drain_budget_hit(c: LiveConn) -> bool {
     c.frames_this_poll >= MAX_FRAMES_PER_CONN_POLL
@@ -542,6 +546,19 @@ priv fn drain_conn_frames(
     if c.inbox.len() > r.config.max_inbox_bytes {
         return .Err("inbox limit exceeded")
     }
+    if c.first_read && !c.inbox.is_empty() {
+        c.first_read = false
+        if legacy_ping_version(c.inbox.view_of()) is .Some(version) {
+            // Pass only the ping flavor to the handshake handler. The next
+            // send is the final UTF-16BE disconnect, without a VarInt prefix.
+            c.legacy_reply = true
+            c.inbox.clear()
+            let payload: Vec<u8> = [254u8]
+            if version == 1 { payload.push(1u8) }
+            out.push(.Frame { id: ConnId { raw: id_raw | LEGACY_EVENT_BIT }, payload: move payload })
+            return .Ok { budget_hit: true }
+        }
+    }
     if c.drain_epoch != r.poll_epoch {
         c.drain_epoch = r.poll_epoch
         c.frames_this_poll = 0u64
@@ -553,7 +570,7 @@ priv fn drain_conn_frames(
     if conn_drain_budget_hit(c) {
         if c.inbox.len() > 0u64 {
             c.raw_epoch = r.poll_epoch
-            enqueue_pending_inbox(mut r, id_raw)
+            enqueue_pending_inbox(mut r, id_raw, mut c)
         }
         return .Ok { budget_hit: true }
     }
@@ -610,7 +627,7 @@ priv fn drain_conn_frames(
                 if c.threshold < 0 {
                     c.raw_epoch = r.poll_epoch
                     if next < total_len {
-                        enqueue_pending_inbox(mut r, id_raw)
+                        enqueue_pending_inbox(mut r, id_raw, mut c)
                     }
                     consumed = next
                     break .None
@@ -619,7 +636,7 @@ priv fn drain_conn_frames(
                     budget_hit = true
                     c.raw_epoch = r.poll_epoch
                     if next < total_len {
-                        enqueue_pending_inbox(mut r, id_raw)
+                        enqueue_pending_inbox(mut r, id_raw, mut c)
                     }
                     consumed = next
                     break .None
@@ -822,6 +839,7 @@ pub fn LiveReactor.poll_events(
             let cid = pending_ids[i]
             let held = r.conns.remove(cid)
             let .Some(c) = held else { continue }
+            c.inbox_queued = false
             if c.closing || c.inbox.is_empty() {
                 r.conns.insert(cid, move c)
                 continue
@@ -880,6 +898,17 @@ pub fn LiveReactor.poll_events(
     out.len() - start_len
 }
 
+priv fn queue_legacy_reply(mut r: LiveReactor, id: ConnId, move c: LiveConn, payload: [u8]) fails { NetError } {
+    if payload.len() > r.config.max_outbox_bytes || !c.outbox.is_empty() {
+        r.conns.insert(id.raw, move c)
+        fail .OutboxFull
+    }
+    c.outbox.push_bytes(payload)
+    c.dirty = true
+    r.dirty_ids.push(id.raw)
+    r.conns.insert(id.raw, move c)
+}
+
 pub fn LiveReactor.send_frame(mut r: LiveReactor, id: ConnId, payload: [u8]) needs { std.sys.Poll, std.sys.Net, SessionWire } fails { NetError } {
     if r.closed {
         fail .InvalidConn
@@ -895,6 +924,10 @@ pub fn LiveReactor.send_frame(mut r: LiveReactor, id: ConnId, payload: [u8]) nee
     let payload_len = payload.len()
     let threshold = c.threshold
     let max_out = r.config.max_outbox_bytes
+    if c.legacy_reply {
+        queue_legacy_reply(mut r, id, move c, payload)?
+        return
+    }
     let direct = threshold < 0 || payload_len == 0u64 || payload_len < threshold.to_u64()
     if direct {
         if frame_exceeds_limit(payload_len, threshold, r.config.max_frame_bytes) {
@@ -2202,24 +2235,10 @@ priv fn submit_frame(
         std.sync.Shared.with_mutex(reactor) { mut r => r.begin_frame(id, payload, frames.wire_pool)? }
     } catch {
         NetError.OutboxFull => {
-            // Drain already-finished work before blocking on the entire pool.
-            let rem_pending = FramePool.drain_ready_inner(frames, reactor, true)
-            let retry_opt: Option<BeginOutcome> = try {
-                .Some(std.sync.Shared.with_mutex(reactor) { mut r => r.begin_frame(id, payload, frames.wire_pool)? })
-            } catch {
-                NetError.OutboxFull => .None,
-                err => fail err,
-            }
-            match move retry_opt {
-                .Some(o) => move o,
-                .None => {
-                    if rem_pending == 0 {
-                        fail .OutboxFull
-                    }
-                    FramePool.drain(frames, reactor)
-                    std.sync.Shared.with_mutex(reactor) { mut r => r.begin_frame(id, payload, frames.wire_pool)? }
-                },
-            }
+            // Reclaim completed reservations once. A slow peer must never
+            // synchronously wait for every connection's compression jobs.
+            FramePool.flush_ready(frames, reactor)
+            std.sync.Shared.with_mutex(reactor) { mut r => r.begin_frame(id, payload, frames.wire_pool)? }
         },
         err => fail err,
     }
@@ -2269,6 +2288,10 @@ priv fn LiveReactor.begin_frame(
     }
     let payload_len = payload.len()
     let threshold = c.threshold
+    if c.legacy_reply {
+        queue_legacy_reply(mut r, id, move c, payload)?
+        return .Sent
+    }
     let fast = if c.pending_jobs == 0 && payload_len <= FRAME_FAST_PATH_BYTES {
         if threshold < 0 {
             true

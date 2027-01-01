@@ -66,7 +66,7 @@ priv fn encode_mc_frame_uncompressed_vec(
 ) fails { NetError } {
     let payload_len = payload.len()
     if threshold < 0 {
-        if payload_len > max_frame_bytes || payload_len > std.u32.MAX.to_u64() {
+        if payload_len > max_frame_bytes || payload_len > DEFAULT_MAX_FRAME_BYTES {
             fail .FrameTooLarge
         }
         let plen_u32 = payload_len.to_u32()
@@ -81,7 +81,7 @@ priv fn encode_mc_frame_uncompressed_vec(
         fail .FrameTooLarge
     }
     let frame_len = 1u64 + payload_len
-    if frame_len > max_frame_bytes {
+    if frame_len > max_frame_bytes || frame_len > DEFAULT_MAX_FRAME_BYTES {
         fail .FrameTooLarge
     }
     let flen_u32 = frame_len.to_u32()
@@ -122,7 +122,7 @@ priv fn encode_mc_frame_compressed_headroom(
         fail .FrameTooLarge
     }
     let frame_len = inner_len + comp_len
-    if frame_len > std.u32.MAX.to_u64() {
+    if frame_len > DEFAULT_MAX_FRAME_BYTES {
         out.clear()
         fail .FrameTooLarge
     }
@@ -151,7 +151,7 @@ pub fn encode_mc_frame(
 ) fails { NetError } {
     let payload_len = payload.len()
     if threshold < 0 {
-        if payload_len > max_frame_bytes || payload_len > std.u32.MAX.to_u64() {
+        if payload_len > max_frame_bytes || payload_len > DEFAULT_MAX_FRAME_BYTES {
             fail .FrameTooLarge
         }
         let plen_u32 = payload_len.to_u32()
@@ -168,7 +168,7 @@ pub fn encode_mc_frame(
             fail .FrameTooLarge
         }
         let frame_len = 1u64 + payload_len
-        if frame_len > max_frame_bytes {
+        if frame_len > max_frame_bytes || frame_len > DEFAULT_MAX_FRAME_BYTES {
             fail .FrameTooLarge
         }
         let flen_u32 = frame_len.to_u32()
@@ -196,7 +196,7 @@ pub fn encode_mc_frame(
         fail .FrameTooLarge
     }
     let frame_len = hdr_len + comp_len
-    if frame_len > std.u32.MAX.to_u64() {
+    if frame_len > DEFAULT_MAX_FRAME_BYTES {
         fail .FrameTooLarge
     }
     let flen_u32 = frame_len.to_u32()
@@ -228,6 +228,10 @@ pub fn decode_mc_frame_from_inbox(
     if at >= total_len {
         return .NeedMore
     }
+    // A third continuation byte cannot ever become a valid VarInt21.
+    if total_len - at >= 3 && inbox[at] >= 128 && inbox[at+1] >= 128 && inbox[at+2] >= 128 {
+        fail .FrameTooLarge
+    }
     let outer_opt: Option<xb_compat.VarIntDecoded> = try {
         .Some(xb_compat.decode_varint(inbox, at)?)
     } catch {
@@ -244,7 +248,7 @@ pub fn decode_mc_frame_from_inbox(
         fail .FrameTooLarge
     }
     let frame_len = outer.value.to_u64()
-    if frame_len > max_frame_bytes {
+    if frame_len > max_frame_bytes || frame_len > DEFAULT_MAX_FRAME_BYTES {
         fail .FrameTooLarge
     }
     let body_start = outer.next
@@ -258,9 +262,8 @@ pub fn decode_mc_frame_from_inbox(
     let body_end = body_start + frame_len
     let body = inbox[body_start..body_end]
     if threshold < 0 {
-        if frame_len > 0 {
-            payload.push_bytes(body)
-        }
+        if frame_len == 0 { fail .DecompressFailed }
+        payload.push_bytes(body)
         return .Decoded { next: body_end }
     }
     // Compressed wire framing requires at least the inner `data_len` VarInt.
@@ -292,7 +295,7 @@ pub fn decode_mc_frame_from_inbox(
     if data_len < threshold.to_u64() {
         fail .DecompressFailed
     }
-    if data_len > max_uncompressed_bytes {
+    if data_len > max_uncompressed_bytes || data_len > MAX_UNCOMPRESSED_BYTES {
         fail .FrameTooLarge
     }
     let opts = std.compress.deflate.Options {
@@ -318,4 +321,24 @@ pub fn decode_mc_frame_from_inbox(
         fail .DecompressFailed
     }
     .Decoded { next: body_end }
+}
+
+/// LegacyQueryHandler probes only the first TCP read. A non-match (including
+/// FE 01 followed by a modern 254-byte handshake) stays in VarInt21 framing.
+pub fn legacy_ping_version(data: [u8]) -> Option<u8> {
+    if data.len() == 0 || data[0] != 254u8 { return .None }
+    if data.len() == 1 { return .Some(0u8) }
+    if data[1] != 1u8 { return .None }
+    if data.len() == 2 { return .Some(1u8) }
+    if data.len() < 36 || data[2] != 250 || data[3] != 0 || data[4] != 11 { return .None }
+    let channel = "MC|PingHost"
+    for i in 0..11u64 {
+        if data[5 + 2*i] != 0 || data[6 + 2*i] != channel.byte(i) { return .None }
+    }
+    let size = data[27].to_u64() * 256 + data[28].to_u64()
+    if size != data.len() - 29 || data[29] < 73 { return .None }
+    let units = data[30].to_u64() * 256 + data[31].to_u64()
+    let port = 32 + 2 * units
+    if port + 4 != data.len() || data[port] != 0 || data[port + 1] != 0 { return .None }
+    .Some(1u8)
 }

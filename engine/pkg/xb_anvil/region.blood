@@ -15,8 +15,8 @@ pub const CODEC_LZ4: u8 = 4u8
 pub const CODEC_EXTERNAL_FLAG: u8 = 128u8
 
 pub const DEFAULT_ZLIB_LEVEL: u8 = 2u8
-/// 16 MiB per-chunk uncompressed limit (hardened against decompression bombs).
-pub const DEFAULT_MAX_DECOMPRESSED_BYTES: u64 = 16 * 1024 * 1024
+/// Vanilla NbtAccounter uncompressed quota (100 MiB).
+pub const DEFAULT_MAX_DECOMPRESSED_BYTES: u64 = 104857600u64
 
 // LZ4Block Java framing constants (net.jpountz.lz4.LZ4Block*).
 const LZ4_MAGIC_0: u8 = 76u8   // 'L'
@@ -123,7 +123,7 @@ pub fn region_coord(chunk_coord: i32) -> i32 {
     if chunk_coord >= 0 {
         chunk_coord / 32
     } else {
-        -(((-chunk_coord - 1) / 32) + 1)
+        -((-(chunk_coord + 1) / 32) + 1)
     }
 }
 
@@ -586,16 +586,27 @@ pub fn decode_lz4_stream(input: [u8], max_out: u64) -> Vec<u8> fails { AnvilErro
         let expected_hash = read_u32_le(input, pos + 17)
         pos += LZ4_HEADER_BYTES
 
+        // The low nibble encodes log2(maximum block size) minus ten.
+        // Check it before reserving space for the claimed expanded length.
+        if method != LZ4_METHOD_RAW && method != LZ4_METHOD_LZ4 {
+            fail .DecompressError("lz4 unknown compression method")
+        }
+        if orig_len > (1u64 << (10u64 + (token & 15u8).to_u64())) || (comp_len == 0) != (orig_len == 0) {
+            fail .DecompressError("lz4 invalid block lengths")
+        }
+        if method == LZ4_METHOD_LZ4 && (comp_len == 0 || comp_len >= orig_len || orig_len > comp_len * 255u64) {
+            fail .DecompressError("lz4 impossible compression ratio")
+        }
         if comp_len == 0 && orig_len == 0 {
             if expected_hash != 0u32 {
                 fail .DecompressError("lz4 nonzero eof checksum")
             }
-            break
+            return out
         }
         if pos + comp_len > input.len() {
             fail .DecompressError("lz4 truncated block payload")
         }
-        if orig_len > max_out || out.len() + orig_len > max_out {
+        if orig_len > max_out - out.len() {
             fail .DecompressError("lz4 decompressed size limit exceeded")
         }
         let block_bytes = input[pos..pos + comp_len]
@@ -609,18 +620,16 @@ pub fn decode_lz4_stream(input: [u8], max_out: u64) -> Vec<u8> fails { AnvilErro
                 fail .DecompressError("lz4 raw checksum mismatch")
             }
             push_slice_vec(mut out, block_bytes)
-        } else if method == LZ4_METHOD_LZ4 {
+        } else {
             let decoded = lz4_decompress_block(block_bytes, orig_len)?
             let got_hash = xxhash32(decoded.view_of(), LZ4_DEFAULT_SEED) & LZ4_CHECKSUM_MASK
             if got_hash != expected_hash {
                 fail .DecompressError("lz4 block checksum mismatch")
             }
             push_slice_vec(mut out, decoded.view_of())
-        } else {
-            fail .DecompressError("lz4 unknown compression method")
         }
     }
-    out
+    fail .DecompressError("lz4 missing end marker")
 }
 
 // ---------------------------------------------------------------------------
@@ -789,6 +798,7 @@ priv fn load_existing_slots(region_path: str) -> Vec<RawSlotData> needs { std.sy
         let codec_byte = view_bytes[byte_offset + 4]
         let is_ext = (codec_byte & CODEC_EXTERNAL_FLAG) != 0u8
         let base_codec = codec_byte & 0x7Fu8
+        if base_codec < CODEC_GZIP || base_codec > CODEC_LZ4 { fail .InvalidCodec(base_codec) }
         if is_ext {
             if len_u64 != 1 { fail .CorruptChunk("external region marker has inline bytes") }
             slots[i] = RawSlotData {
@@ -898,13 +908,15 @@ priv fn region_slot(fd: std.os.Fd, dir: str, pos: xb_math.ChunkPos) -> Option<St
         fail .CorruptChunk("chunk length exceeds its allocated sectors or is empty")
     }
     let codec = prefix[4] & 0x7Fu8
+    if codec < CODEC_GZIP || codec > CODEC_LZ4 { fail .InvalidCodec(codec) }
     let external = (prefix[4] & CODEC_EXTERNAL_FLAG) != 0u8
     let payload = if external {
         if len != 1 { fail .CorruptChunk("external region marker has inline bytes") }
         let path = external_chunk_path(dir, pos)
         if !file_exists(path)? { fail .CorruptChunk("missing external chunk file $path") }
         let stat = std.sys.Fs.stat(path) catch { err => { fail .Io(std.text.show(err)) } }
-        if stat.len > DEFAULT_MAX_DECOMPRESSED_BYTES * 2 {
+        if !(stat.kind is .File) || stat.len == 0 { fail .CorruptChunk("empty or invalid external chunk file $path") }
+        if stat.len > DEFAULT_MAX_DECOMPRESSED_BYTES {
             fail .ChunkTooLarge(stat.len)
         }
         read_file_bytes(path)?

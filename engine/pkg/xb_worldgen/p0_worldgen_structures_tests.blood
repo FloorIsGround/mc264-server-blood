@@ -1,0 +1,153 @@
+namespace xb_worldgen
+
+test "structure retries keep the Java registry order after removal" {
+    let entries: Vec<WeightedStructureEntry> = []
+    for id in ["a", "b", "c", "d", "e"] {
+        entries.push(WeightedStructureEntry { structure: id.clone(), weight: 1 })
+    }
+    // java.util.Random(0), repeated ArrayList.remove(nextInt(size)).
+    let order = select_weighted_structure_order(entries, 0, 0, 0)
+    assert order.len() == 5
+    assert order[0] == "a" && order[1] == "e" && order[2] == "c"
+    assert order[3] == "d" && order[4] == "b"
+}
+
+test "jigsaw replacement preserves properties and skips structure void" {
+    let .Some((name, props)) = jigsaw_final_state("oak_stairs[facing=east,half=top,waterlogged=false]")
+        else { assert false; return }
+    assert name == "minecraft:oak_stairs"
+    assert props.get_cloned("facing") == .Some("east")
+    assert props.get_cloned("half") == .Some("top")
+    assert props.get_cloned("waterlogged") == .Some("false")
+    assert jigsaw_final_state("minecraft:structure_void") is .None
+}
+
+@tag("vanilla")
+test "structure 779 registry coverage and trial processor states" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let .Ok(pack) = try StructureDataPack.load_from_vanilla_data(generation_test_root(), st_test_resolver())
+            else { assert false; return }
+        assert pack.structure_sets.len() == 21 && pack.structures.len() == 52
+        let seen: Set<str> = Set.new()
+        for set in pack.structure_sets {
+            for entry in set.structures {
+                let .Some(i) = pack.structure_idx(entry.structure) else { assert false; return }
+                let def = pack.structures[i]
+                assert !def.biome_ids.is_empty()
+                assert def.biomes_ref.starts_with("#minecraft:has_structure/")
+                assert def.step == "surface_structures" || def.step == "underground_decoration" || def.step == "underground_structures"
+                if def.structure_type == .Jigsaw { assert pack.template_pools.contains(def.start_pool) }
+                let _ = seen.insert(entry.structure.clone())
+            }
+        }
+        assert seen.len() == 52
+        let .Some(city) = pack.get_structure("ancient_city") else { assert false; return }
+        assert city.start_jigsaw_name == "minecraft:city_anchor" && city.size == 7
+        let .Some(trial) = pack.get_structure("trial_chambers") else { assert false; return }
+        assert trial.size == 20 && trial.max_distance_from_center == 116
+        assert trial.dimension_padding_bottom == 10 && trial.dimension_padding_top == 10
+        assert trial.liquid_settings == .IgnoreWaterlogging
+        let .Some(list) = pack.get_processor_list("trial_chambers_copper_bulb_degradation") else { assert false; return }
+        let .Rule { rules } = list.processors[0] else { assert false; return }
+        assert rules[0].output_block == "minecraft:waxed_oxidized_copper_bulb"
+        assert rules[0].output_props.get_cloned("lit") == .Some("true")
+        assert rules[0].output_props.get_cloned("powered") == .Some("false")
+    }
+}
+
+test "bonus chest shuffles both axes and records the Java loot draw" {
+    let r = Region3x3.empty(-1, 0, .Overworld, BIOME_PLAINS, st_test_resolver())
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(42))
+    let stone = r.resolver.blocks.stone
+    for x in -2i32..=0i32 { let _ = r.set_block(x, 63, 2, stone) }
+    assert place_bonus_chest_feature(mut r, xb_math.BlockPos.new(-8, 90, 8), mut rng)
+    assert r.dungeon_markers.len() == 1
+    let .Loot(pos, state, seed, table) = r.dungeon_markers[0] else { assert false; return }
+    assert pos == xb_math.BlockPos.new(-1, 64, 2)
+    assert state == r.resolver.blocks.chest && r.get_block(-1,64,2) == state
+    assert seed == -7482923245497525943i64 && table == "minecraft:chests/spawn_bonus_chest"
+    assert r.get_block(-2,64,2) == r.resolver.torch && r.get_block(0,64,2) == r.resolver.torch
+    assert r.is_air(-1,64,1) && r.is_air(-1,64,3)
+}
+
+test "mutual exclusions stop on reentry even with many unrelated sets" {
+    let state = StructureState264 {
+        level_seed: 0, sets: [], set_index_by_id: Map.new(), ring_positions: Map.new(),
+        ring_lookup: Map.new(), fast_sets: [], overworld_set_indices: [],
+        nether_set_indices: [], end_set_indices: [], has_any_rings: false,
+    }
+    for i in 0..40u64 {
+        state.fast_sets.push(FastSetSpec {
+            set_idx: i, is_concentric: false, spacing: 1, separation: 0, limit: 1,
+            is_triangular: false, salt: 0, freq_method: .Default, frequency: 1.0f32,
+            excl_set_idx: if i == 0 { 1 } else { 0 }, excl_range: 2, dim_mask: 1,
+        })
+    }
+    assert !has_in_range_idx(state, 0, 0, 0, 2)
+}
+
+test "custom jigsaw codec bounds precede integer narrowing and weight expansion" {
+    let raw = std.bytes.of_str("{\"size\":4294967297,\"terrain_adaptation\":\"bury\",\"max_distance_from_center\":{\"horizontal\":999,\"vertical\":37}}")
+    let def = parse_structure_json("test", raw.view_of(), Map.new(), Map.new())
+    assert def.size == 20 && def.max_distance_from_center == 116
+    assert def.max_vertical_distance_from_center == 37
+    let scalar = std.bytes.of_str("{\"size\":-1,\"max_distance_from_center\":999}")
+    let other = parse_structure_json("test", scalar.view_of(), Map.new(), Map.new())
+    assert other.size == 0 && other.max_distance_from_center == 128
+    assert other.max_vertical_distance_from_center == 128
+    let entries = std.bytes.of_str("{\"elements\":[{\"weight\":2147483647},{\"weight\":-3}]}")
+    let pool = parse_template_pool_json("test", entries.view_of())
+    assert pool.total_weight == 151 && pool.elements[0].weight == 150
+    let order: Vec<u64> = []
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(42))
+    append_pool_order(mut order, pool, mut rng)
+    assert order.len() == 151
+}
+
+test "a closer concentric hit survives a farther spread hit while narrowing rings" {
+    let first = 10
+    assert !nearer_spread_hit(3, mut first, 100, 25)
+    assert first == 3
+    assert !nearer_spread_hit(4, mut first, 1, 25)
+    assert nearer_spread_hit(2, mut first, 9, 25)
+}
+
+test "template waterlogging honors pool element override" {
+    let resolver = st_test_resolver()
+    let raw = std.bytes.of_str("{\"element_type\":\"minecraft:single_pool_element\",\"location\":\"test\",\"override_liquid_settings\":\"ignore_waterlogging\"}")
+    let el = parse_pool_element(std.json.Cursor.new(raw.view_of()), 0)
+    let .Some((_, _, _, setting)) = extract_single_meta(el) else { assert false; return }
+    assert !template_waterlog(setting ?? .ApplyWaterlogging, resolver, resolver.blocks.water)
+    assert template_waterlog(.ApplyWaterlogging, resolver, resolver.blocks.water)
+    assert !template_waterlog(.ApplyWaterlogging, resolver, resolver.blocks.stone)
+}
+
+test "rule seed does not change the following block rot random stream" {
+    let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(42))
+    let reference = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(42))
+    let procs: Vec<StructureProcessorDef> = [.Rule { rules: [] }, .BlockRot { integrity: 0.5f32, rottable_blocks: [] }]
+    let result = apply_processors_to_block(procs, "minecraft:stone", Map.new(), "", "minecraft:air",
+        0, 0, 0, 12, 44, 15, mut rng)
+    assert (result is .None) == (reference.next_float() > 0.5f32)
+    assert rng.next_float() == reference.next_float()
+}
+
+test "expansion reserves space above small pieces only" {
+    let box = BoundingBox.new(0, 30, 0, 5, 45, 5)
+    expand_child_box(mut box, 24)
+    assert box.max_y == 55
+    expand_child_box(mut box, 40)
+    assert box.max_y == 55
+}
+
+test "jigsaw lanes preserve FIFO among equal priorities" {
+    let lanes: Vec<JigsawLane> = []
+    for i in 0..3u64 {
+        enqueue_jigsaw(mut lanes, JigsawQueueItem { piece_idx: i, depth: 1, priority: if i == 0 { -1 } else { 3 } })
+    }
+    for expected in [1u64, 2u64, 0u64] {
+        let .Some(item) = pop_highest_priority(mut lanes) else { assert false; return }
+        assert item.piece_idx == expected
+    }
+    assert pop_highest_priority(mut lanes) is .None
+}

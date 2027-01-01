@@ -112,8 +112,8 @@ test "framing round-trips across thresholds -1, 0, and 256" {
     let wire = std.bytes.Bytes.with_capacity(2048)
     let decoded = Vec.new()
 
-    // Threshold -1: uncompressed empty, short, and multi-byte VarInt length.
-    let cases_len: Vec<u64> = [0, 5, 130, 512]
+    // Threshold -1: uncompressed short and multi-byte VarInt length.
+    let cases_len: Vec<u64> = [1, 5, 130, 512]
     for i in 0..cases_len.len() {
         let p = make_pattern(cases_len[i], 3u8)
         wire.clear()
@@ -1256,6 +1256,94 @@ test "live reactor lets oversized frames progress and splits decoded-byte budget
             assert frames[k][big_len - 1u64] == (((big_len - 1u64) % 13u64).to_u8() + k.to_u8()) & 255u8
         }
         std.sys.Net.close_quiet(move client_fd)
+        reactor.close()
+    }
+}
+
+test "legacy query probes v0 v1 and validates PingHost lengths protocol and port" {
+    let q: Vec<u8> = [254,1,250,0,11,0,77,0,67,0,124,0,80,0,105,0,110,0,103,0,72,0,111,0,115,0,116,0,9,73,0,1,0,97,0,0,99,221]
+    assert legacy_ping_version(q.view_of()[0..1]) == .Some(0u8)
+    assert legacy_ping_version(q.view_of()[0..2]) == .Some(1u8)
+    assert legacy_ping_version(q.view_of()) == .Some(1u8)
+    for i in 3..q.len() { assert legacy_ping_version(q.view_of()[0..i]).is_none() }
+    q[29] = 72
+    assert legacy_ping_version(q.view_of()).is_none()
+    q[29] = 73
+    q[35] = 1
+    assert legacy_ping_version(q.view_of()).is_none()
+    q[2] = 0
+    assert legacy_ping_version(q.view_of()).is_none()
+}
+
+test "VarInt21 rejects the third continuation immediately and inflate limits cannot be raised" {
+    let inf = std.compress.deflate.InflateScratch.new()
+    let payload: Vec<u8> = []
+    let zero: Vec<u8> = [0]
+    assert (try decode_mc_frame_from_inbox(zero.view_of(), 0, -1, 9999999, 9999999, mut inf, mut payload)) is .Err(.DecompressFailed)
+    let bad: Vec<u8> = [128,128,128]
+    assert (try decode_mc_frame_from_inbox(bad.view_of(), 0, -1, 9999999, 9999999, mut inf, mut payload)) is .Err(.FrameTooLarge)
+    let bomb: Vec<u8> = [4,129,128,128,4]
+    assert (try decode_mc_frame_from_inbox(bomb.view_of(), 0, 1, 9999999, 9999999, mut inf, mut payload)) is .Err(.FrameTooLarge)
+}
+
+test "live legacy ping flushes a raw disconnect without modern framing" {
+    provide { std.sys.Poll.Live, std.sys.Net.Live, TestWire } {
+        let reactor = LiveReactor.bind(NetConfig.default(0))?
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(DEFAULT_BIND_IP), reactor.local_port())
+        let client = std.sys.Net.connect(addr, .None)?
+        let .Some(id) = live_budget_accept(mut reactor, client) else {
+            std.sys.Net.close_quiet(move client)
+            reactor.close()
+            assert false
+            return
+        }
+        let ping: [u8; 2] = [254,1]
+        write_all_fd(client, ping) ?? fail_here()
+        let frames: Vec<Vec<u8>> = []
+        assert live_budget_collect(mut reactor, mut frames, 1, 1)
+        assert bytes_eq(frames[0].view_of(), ping)
+        let reply: [u8; 5] = [255,0,1,0,65]
+        reactor.send_frame(id, reply) ?? fail_here()
+        reactor.disconnect(id, "done")
+        let got = std.bytes.Bytes.new()
+        while got.len() < 5 {
+            if (std.sys.Net.recv_upto(client, mut got, 6) ?? 0u64) == 0 { break }
+        }
+        assert bytes_eq(got.view_of(), reply)
+        std.sys.Net.close_quiet(move client)
+        reactor.close()
+    }
+}
+
+test "live tags only raw legacy probes and preserves modern FE frame IDs" {
+    provide { std.sys.Poll.Live, std.sys.Net.Live, TestWire } {
+        let reactor = LiveReactor.bind(NetConfig.default(0))?
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(DEFAULT_BIND_IP), reactor.local_port())
+        let probes: Vec<Vec<u8>> = [[1,254], [2,254,1], [254], [254,1]]
+        for i in 0..probes.len() {
+            let client = std.sys.Net.connect(addr, .None)?
+            let .Some(id) = live_budget_accept(mut reactor, client) else {
+                std.sys.Net.close_quiet(move client)
+                reactor.close()
+                assert false
+                return
+            }
+            write_all_fd(client, probes[i].view_of()) ?? fail_here()
+            let events: Vec<NetEvent> = []
+            let _ = reactor.poll_events(.Some(100_000_000u64), mut events) ?? 0u64
+            let seen = false
+            for ev in move events {
+                if ev is .Frame { id: frame_id, payload } {
+                    let expected = if i < 2 { id.raw } else { id.raw | LEGACY_EVENT_BIT }
+                    assert frame_id.raw == expected
+                    assert bytes_eq(payload.view_of(), probes[2 + i % 2].view_of())
+                    seen = true
+                }
+            }
+            assert seen
+            reactor.disconnect(id, "done")
+            std.sys.Net.close_quiet(move client)
+        }
         reactor.close()
     }
 }

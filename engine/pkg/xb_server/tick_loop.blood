@@ -867,7 +867,7 @@ priv fn flush_chunk_list_sync(
             .None => (0i64, Vec.new<xb_nbt.NbtCompound>(), xb_nbt.NbtCompound.new()),
         }
         let block_entities = stage6_export_chunk_block_entities(srv, pos, unknown_be.view_of())
-        let ts_u32: u32 = if srv.tick > 0 { srv.tick.to_u32() } else { 1u32 }
+        let ts_u32: u32 = pb_region_timestamp(srv)
         save_column_timers(srv, col, mut extra_root)
         entries.push(xb_anvil.SaveChunkInput {
             chunk: move col,
@@ -887,7 +887,7 @@ priv fn flush_chunk_list_sync(
         .None => .None,
     }
     let save_res: Result<u64, str> = try {
-        let ts_now: u32 = if srv.tick > 0 { srv.tick.to_u32() } else { 1u32 }
+        let ts_now: u32 = pb_region_timestamp(srv)
         let n = store.save_chunks_batch(entries.view_of(), block_reg_view, srv.biome_names.view_of(), ts_now)?
         .Ok(n)
     } catch {
@@ -1352,6 +1352,10 @@ priv fn drain_net_events(
                 srv.sessions.insert(id.raw, move session)
             },
             .Frame { id, payload } => {
+                if (id.raw & xb_net.LEGACY_EVENT_BIT) != 0 {
+                    handle_legacy_event(mut srv, id, payload.view_of())
+                    continue
+                }
                 // Whatever the packet touches is in its player's dimension.
                 let _ = dim_enter(mut srv, stage10_player_dim(srv.stage10, id.raw))
                 handle_frame(mut srv, id, payload.view_of())
@@ -1374,20 +1378,40 @@ pub fn process_io_once(
     drain_net_events(mut srv, timeout_ns)
 }
 
+/// PlayerList.tick sends a latency-only update when ++sendAllPlayerInfoIn
+/// exceeds 600. Write the shared payload once, without cloning profiles.
+priv fn tick_player_latency(mut srv: ServerState) needs { xb_net.NetTransport } {
+    srv.player_info_ticks += 1
+    if srv.player_info_ticks <= 600 { return }
+    srv.player_info_ticks = 0
+    let ids = srv.play_conns.items_view()
+    if ids.len() == 0 { return }
+    srv.writer.clear()
+    srv.writer.write_u8(xb_proto.PI_UPDATE_LATENCY)
+    srv.writer.write_varint(ids.len().to_i32())
+    for i in 0..ids.len() {
+        let .Some(s) = srv.sessions.get_view(ids[i]) else { return }
+        srv.writer.write_uuid(s.uuid)
+        srv.writer.write_varint(s.latency_ms)
+    }
+    broadcast_all_play(mut srv, xb_proto.PLAY_CB_PLAYER_INFO_UPDATE)
+}
+
 priv fn run_keepalives(mut srv: ServerState) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
     if srv.sessions.is_empty() { return }
     let due = std.mem.replace(mut srv.keepalive_due_buf, [])
     due.clear()
     let now = srv.network_clock
+    let now_ms = now * 50 + srv.network_subtick_ms
     let ids = srv.sessions.keys_view()
     for i in 0..ids.len() {
         let .Some(s) = srv.sessions.get_view(ids[i]) else { continue }
         let ready = if s.phase != .Play && s.phase != .Configuration {
             chunk_batch_clock(srv) >= s.login_started + 600
         } else if s.pending_keepalive_id.is_some() {
-            now >= s.pending_keepalive_tick + KEEPALIVE_TIMEOUT_TICKS
+            now_ms >= (s.pending_keepalive_tick + KEEPALIVE_TIMEOUT_TICKS) * 50 + s.keepalive_subtick_ms
         } else {
-            now >= s.last_keepalive_sent_tick + KEEPALIVE_INTERVAL_TICKS
+            now_ms >= (s.last_keepalive_sent_tick + KEEPALIVE_INTERVAL_TICKS) * 50 + s.keepalive_subtick_ms
         }
         if ready { due.push(ids[i]) }
     }
@@ -1412,15 +1436,15 @@ priv fn run_keepalives(mut srv: ServerState) needs { xb_net.NetTransport, xb_plu
             // window is wedged; disconnect it like a missing keepalive reply.
             let _ = join_refuse(mut srv, s.conn_id, s.phase, "disconnect.timeout")
         } else {
-            let challenge = srv.next_keepalive_id
+            let challenge = now_ms.cast_signed()
             srv.writer.clear()
             let kind = if s.phase == .Configuration { xb_proto.CONFIG_CB_KEEP_ALIVE } else { xb_proto.PLAY_CB_KEEP_ALIVE }
             srv.writer.write_i64_be(challenge)
             let outcome = send_packet_from_writer_outcome(mut srv, s.conn_id, kind)
             if outcome is .Sent {
-                srv.next_keepalive_id += 1
                 s.pending_keepalive_id = .Some(challenge)
                 s.pending_keepalive_tick = now
+                s.keepalive_subtick_ms = srv.network_subtick_ms
                 s.last_keepalive_sent_tick = now
                 s.keepalive_backpressure_since_tick = .None
                 keep_session = true
@@ -1437,7 +1461,7 @@ priv fn run_keepalives(mut srv: ServerState) needs { xb_net.NetTransport, xb_plu
         }
         if keep_session {
             srv.sessions.insert(cid, move s)
-        } else if s.phase == .Play {
+        } else {
             srv.sessions.insert(cid, move s)
             remove_session(mut srv, cid)
         }
@@ -1551,6 +1575,7 @@ pub fn step_tick_timed(
     // Common keepalives are wall-time based even when the game is frozen or sprinting.
     // The deterministic transport supplies no clock, so it uses 50 ms frames.
     let now = clock()
+    srv.network_subtick_ms = (now / 1_000_000) % 50
     srv.network_clock = if now == 0 { chunk_batch_clock(srv) } else { now / 50_000_000 }
     tick_mark(mut srv, 10, now)
     ops_on_tick_start(mut srv)
@@ -1623,6 +1648,7 @@ pub fn step_tick_timed(
     srv.unload_ready_buf = move ready_to_unload
 
     run_keepalives(mut srv)
+    tick_player_latency(mut srv)
     tick_mark(mut srv, 1, clock())
     if pause_empty_world(mut srv) {
         // Connection timeouts, ticket cleanup and new logins keep their own

@@ -616,6 +616,33 @@ priv fn blackstone_replacement_for(name: str) -> Option<str> {
     }
 }
 
+// Vanilla jigsaw NBT stores a block-state expression, including properties.
+priv fn jigsaw_final_state(raw: str) -> Option<(str, Map<str, str>)> {
+    let props: Map<str, str> = Map.new()
+    let bytes: [u8] = raw
+    let end = bytes.len()
+    for i in 0..bytes.len() {
+        if bytes[i] != 91u8 { continue }
+        end = i
+        let start = i + 1
+        let eq = start
+        for j in start..bytes.len() {
+            if bytes[j] == 61u8 { eq = j }
+            if bytes[j] == 44u8 || bytes[j] == 93u8 {
+                if eq > start && eq + 1 < j {
+                    props.insert(raw[start..eq].clone(), raw[(eq+1)..j].clone())
+                }
+                if bytes[j] == 93u8 { break }
+                start = j + 1
+            }
+        }
+        break
+    }
+    let name = if end == 0 { "minecraft:air" } else { normalize_mc_id(raw[0u64..end].clone()) }
+    if name == "minecraft:structure_void" { return .None }
+    .Some((name, props))
+}
+
 /// Applies one `StructureProcessorDef` list to a candidate template block.
 /// Returns `None` if the block should be skipped (e.g. `block_ignore`, `block_rot`).
 pub fn apply_processors_to_block(
@@ -667,13 +694,9 @@ pub fn apply_processors_to_block(
             },
             .JigsawReplacement => {
                 if cur_name == "minecraft:jigsaw" {
-                    let fs = if final_state_if_jigsaw.len() > 0 {
-                        normalize_mc_id(final_state_if_jigsaw)
-                    } else {
-                        "minecraft:air"
-                    }
-                    cur_name = fs
-                    cur_props = Map.new()
+                    let .Some((name, props)) = jigsaw_final_state(final_state_if_jigsaw) else { return .None }
+                    cur_name = name
+                    cur_props = props
                 }
             },
             .BlackstoneReplace => {
@@ -709,11 +732,12 @@ pub fn apply_processors_to_block(
                 let _ = offset
             },
             .Rule { rules } => {
+                let rule_rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(xb_rng.block_seed(wx, wy, wz)))
                 for ri in 0..rules.len() {
                     let r = rules[ri]
-                    if match_block_predicate(r.input_predicate, cur_name, cur_props, mut rng)
-                        && match_block_predicate(r.location_predicate, existing_world_name, existing_props, mut rng)
-                        && match_pos_predicate(r.position_predicate, lx, ly, lz, wx, wy, wz, mut rng)
+                    if match_block_predicate(r.input_predicate, cur_name, cur_props, mut rule_rng)
+                        && match_block_predicate(r.location_predicate, existing_world_name, existing_props, mut rule_rng)
+                        && match_pos_predicate(r.position_predicate, lx, ly, lz, wx, wy, wz, mut rule_rng)
                     {
                         cur_name = r.output_block.clone()
                         cur_props = r.output_props.clone()
@@ -864,7 +888,7 @@ priv fn resolve_pool_id_with_alias(
 priv fn pick_weighted_pool_element_meta(
     pool: TemplatePoolDef,
     mut rng: xb_rng.WorldgenRandom,
-) -> Option<(str, str, Projection)> {
+) -> Option<(str, str, Projection, Option<LiquidSettings>)> {
     if pool.total_weight <= 0 || pool.elements.len() == 0 {
         return .None
     }
@@ -881,10 +905,10 @@ priv fn pick_weighted_pool_element_meta(
     .None
 }
 
-priv fn extract_single_meta(el: PoolElementDef) -> Option<(str, str, Projection)> {
+priv fn extract_single_meta(el: PoolElementDef) -> Option<(str, str, Projection, Option<LiquidSettings>)> {
     match el {
-        .Single(s) => .Some((s.location.clone(), s.processors_ref.clone(), s.projection)),
-        .LegacySingle(s) => .Some((s.location.clone(), s.processors_ref.clone(), s.projection)),
+        .Single(s) => .Some((s.location.clone(), s.processors_ref.clone(), s.projection, s.override_liquid_settings)),
+        .LegacySingle(s) => .Some((s.location.clone(), s.processors_ref.clone(), s.projection, s.override_liquid_settings)),
         .List { elements, .. } => {
             if elements.len() > 0 {
                 extract_single_meta(elements[0])
@@ -924,37 +948,120 @@ priv struct JigsawQueueItem {
     priority: i32,
 }
 
-/// Pops highest-priority item (FIFO within equal priority).
-priv fn pop_highest_priority(mut queue: Vec<JigsawQueueItem>) -> Option<JigsawQueueItem> {
-    if queue.len() == 0 {
-        return .None
-    }
-    let best_idx: u64 = 0
-    let best_prio: i32 = queue[0].priority
-    for i in 1..queue.len() {
-        if queue[i].priority > best_prio {
-            best_prio = queue[i].priority
-            best_idx = i
-        }
-    }
-    try { Option.Some(queue.remove(best_idx)?) } catch { std.NotFound { .. } => Option.None }
+// Vanilla uses a small number of priorities. Keep custom priorities distinct too.
+priv struct JigsawLane {
+    priority: i32,
+    items: Vec<JigsawQueueItem>,
+    head: u64,
 }
 
-priv fn box_overlaps_any(placed: Vec<BoundingBox>, cand: BoundingBox, skip_idx: u64) -> bool {
-    for i in 0..placed.len() {
-        if i == skip_idx {
-            continue
-        }
-        // Shrink by 1 on edges only when testing strict interior overlap (matches Vanilla VoxelShape ONLY_SECOND).
-        let p = placed[i]
-        if cand.max_x > p.min_x && cand.min_x < p.max_x
-            && cand.max_y > p.min_y && cand.min_y < p.max_y
-            && cand.max_z > p.min_z && cand.min_z < p.max_z
-        {
-            return true
+priv fn enqueue_jigsaw(mut lanes: Vec<JigsawLane>, item: JigsawQueueItem) {
+    for i in 0..lanes.len() {
+        if lanes[i].priority == item.priority {
+            lanes[i].items.push(item)
+            return
         }
     }
+    lanes.push(JigsawLane { priority: item.priority, items: [item], head: 0 })
+}
+
+priv fn pop_highest_priority(mut lanes: Vec<JigsawLane>) -> Option<JigsawQueueItem> {
+    let best = lanes.len()
+    for i in 0..lanes.len() {
+        if lanes[i].head < lanes[i].items.len() &&
+            (best == lanes.len() || lanes[i].priority > lanes[best].priority) { best = i }
+    }
+    if best == lanes.len() { return .None }
+    let head = lanes[best].head
+    lanes[best].head += 1
+    .Some(lanes[best].items[head])
+}
+
+// Shuffle before sorting. Equal selection priorities retain their random order.
+priv fn connector_order(mut rng: xb_rng.WorldgenRandom, joints: Vec<JigsawBlockInfo>, mut order: Vec<u64>) {
+    order.clear()
+    for i in 0..joints.len() { order.push(i) }
+    shuffle_pool_suffix(mut order, 0, mut rng)
+    for i in 1u64..order.len() {
+        let saved = order[i]
+        let j = i
+        while j > 0 && joints[order[j-1]].selection_priority < joints[saved].selection_priority {
+            order[j] = order[j-1]
+            j -= 1
+        }
+        order[j] = saved
+    }
+}
+
+// Each copy of a weighted entry occurs exactly once in its shuffled pool.
+priv fn append_pool_order(mut order: Vec<u64>, pool: TemplatePoolDef, mut rng: xb_rng.WorldgenRandom) {
+    let first = order.len()
+    for i in 0..pool.elements.len() {
+        for _ in 0..std.num.clamp(pool.elements[i].weight, 1, 150) { order.push(i) }
+    }
+    shuffle_pool_suffix(mut order, first, mut rng)
+}
+
+priv fn shuffle_pool_suffix(mut order: Vec<u64>, first: u64, mut rng: xb_rng.WorldgenRandom) {
+    let n = order.len() - first
+    while n > 1 {
+        let j = first + rng.next_int_bounded(n.to_i32()).to_u64()
+        n -= 1
+        let tmp = order[first+n]
+        order[first+n] = order[j]
+        order[j] = tmp
+    }
+}
+
+priv fn overlaps_room(boxes: Vec<BoundingBox>, cand: BoundingBox) -> bool {
+    for box in boxes { if cand.intersects(box) { return true } }
     false
+}
+
+// Rotation preserves containment, so inspect inward-facing joints in local space.
+priv fn expansion_pools(tpl: StructureTemplate, aliases: Map<str, str>) -> Vec<str> {
+    let ids: Vec<str> = []
+    if tpl.size_y > 16 { return ids }
+    let box = BoundingBox.new(0, 0, 0, tpl.size_x-1, tpl.size_y-1, tpl.size_z-1)
+    for j in tpl.jigsaw_blocks {
+        let dir = Direction.from_name(j.front)
+        if box.is_inside(j.x+dir.step_x(), j.y+dir.step_y(), j.z+dir.step_z()) {
+            let id = normalize_mc_id(j.pool)
+            ids.push(aliases.get_cloned(id) ?? id)
+        }
+    }
+    ids
+}
+
+priv fn expansion_height(mut cache: Map<str, StructureTemplate>, mut missing: Map<str, bool>,
+    root: str, resolver: BlockStateResolver, pools: Map<str, TemplatePoolDef>,
+    ids: Vec<str>, mut heights: Map<str, i32>) -> i32 needs { std.sys.Fs } {
+    let tallest = 0
+    for id in ids {
+        let .Some(primary) = pools.get_view(id) else { continue }
+        for key in [id.clone(), primary.fallback.clone()] {
+            if heights.get_cloned(key) is .Some(h) {
+                tallest = std.num.max(tallest, h)
+                continue
+            }
+            let .Some(pool) = pools.get_view(key) else { continue }
+            let h = 0
+            for entry in pool.elements {
+                let .Some((loc, _, _, _)) = extract_single_meta(entry.element) else { continue }
+                if cache_structure_template(mut cache, mut missing, root, loc, resolver) &&
+                    cache.get_view(loc) is .Some(child) { h = std.num.max(h, child.size_y) }
+            }
+            heights.insert(key.clone(), h)
+            tallest = std.num.max(tallest, h)
+        }
+    }
+    tallest
+}
+
+priv fn expand_child_box(mut box: BoundingBox, tallest: i32) {
+    if tallest > 0 && box.max_y - box.min_y + 1 <= 16 {
+        box.max_y = box.min_y + std.num.max(tallest + 1, box.max_y - box.min_y + 1)
+    }
 }
 
 /// Runs full Vanilla Jigsaw template-pool assembly starting from `sdef.start_pool`
@@ -977,75 +1084,87 @@ pub fn assemble_jigsaw_start(
     let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
     rng.set_large_feature_seed(seed, cx, cz)
 
-    let aliases = resolve_pool_aliases(sdef.pool_aliases, mut rng)
+    let origin_x = cx << 4
+    let origin_z = cz << 4
+    let start_y = sdef.start_height.sample(mut rng, dim_min_y, dim_max_y)
+    let source = xb_rng.LegacyRandom.new(seed)
+    let alias_rng = xb_rng.WorldgenRandom.new(source.fork_positional().at(origin_x, start_y, origin_z))
+    let aliases = resolve_pool_aliases(sdef.pool_aliases, mut alias_rng)
+    let start_rot = Rotation.random(mut rng)
     let .Some(start_pool_id) = resolve_pool_id_with_alias(pack, aliases, sdef.start_pool) else {
         return .None
     }
     let .Some(start_pool) = pack.template_pools.get_view(start_pool_id) else {
         return .None
     }
-    let .Some((start_loc, start_procs_ref, start_proj)) = pick_weighted_pool_element_meta(start_pool, mut rng) else {
+    let .Some((start_loc, start_procs_ref, start_proj, start_liquid)) = pick_weighted_pool_element_meta(start_pool, mut rng) else {
         return .None
     }
-    let start_rot = Rotation.random(mut rng)
     if !pack.ensure_template_cached(start_loc, resolver) {
         return .None
     }
-    let start_norm = if start_loc.contains(":") { start_loc.clone() } else { "minecraft:$start_loc" }
-    let (start_sx, start_sy, start_sz): (i32, i32, i32) = match pack.template_cache.get_view(start_norm) {
-        .Some(st_tpl) => (st_tpl.size_x, st_tpl.size_y, st_tpl.size_z),
-        .None => return .None,
+    let .Some(root) = pack.template_cache.get_view(start_loc) else { return .None }
+    let source_order: Vec<u64> = []
+    let target_order: Vec<u64> = []
+    let turns = Vec.with_capacity<u64>(4)
+    let base_y = start_y
+    if !sdef.start_jigsaw_name.is_empty() {
+        let found = false
+        connector_order(mut rng, root.jigsaw_blocks, mut source_order)
+        for i in source_order {
+            let joint = root.jigsaw_blocks[i]
+            if joint.name != sdef.start_jigsaw_name { continue }
+            let (dx, dy, dz) = start_rot.rotate_pos(joint.x, joint.y, joint.z)
+            origin_x -= dx
+            base_y -= dy
+            origin_z -= dz
+            found = true
+            break
+        }
+        if !found { return .None }
     }
-
-    let origin_x = cx << 4
-    let origin_z = cz << 4
-    let start_y = sdef.start_height.sample(mut rng, dim_min_y, dim_max_y)
-    let base_y = if sdef.project_start_to_heightmap.len() > 0 {
-        surface_y_at(origin_x + 8, origin_z + 8) + start_y
-    } else {
-        start_y
-    }
-    if base_y < dim_min_y + sdef.dimension_padding_bottom {
-        base_y = dim_min_y + sdef.dimension_padding_bottom
-    }
-
-    let start_bb = template_size_world_bbox(start_sx, start_sy, start_sz, origin_x, base_y, origin_z, start_rot, Mirror.None)
+    let bb = template_size_world_bbox(root.size_x, root.size_y, root.size_z, origin_x, 0, origin_z, start_rot, Mirror.None)
+    let center_x = (bb.min_x + bb.max_x) / 2
+    let center_z = (bb.min_z + bb.max_z) / 2
+    if !sdef.project_start_to_heightmap.is_empty() { base_y += surface_y_at(center_x, center_z) }
+    let center_y = if sdef.project_start_to_heightmap.is_empty() { start_y } else { base_y }
+    let start_bb = bb.moved(0, base_y - 1, 0)
+    let bottom = dim_min_y + sdef.dimension_padding_bottom
+    let top = dim_max_y - sdef.dimension_padding_top
+    if (sdef.dimension_padding_bottom != 0 || sdef.dimension_padding_top != 0) &&
+        (start_bb.min_y < bottom || start_bb.max_y > top) { return .None }
     let start_piece = StructurePiece.new_template(
         start_loc,
         start_procs_ref,
         start_bb,
         origin_x,
-        base_y,
+        base_y - 1,
         origin_z,
         start_rot,
         Mirror.None,
         start_proj,
-        0,
+        1,
     )
 
+    start_piece.override_liquid_settings = start_liquid
     let pieces: Vec<StructurePiece> = [start_piece]
-    let placed_boxes: Vec<BoundingBox> = [start_bb]
-    let queue: Vec<JigsawQueueItem> = []
+    let room_boxes: Vec<Vec<BoundingBox>> = [[start_bb], []]
+    let heights: Map<str, i32> = Map.new()
+    let rooms: Vec<u64> = [0]
+    let candidates: Vec<u64> = []
+    let queue: Vec<JigsawLane> = []
 
     if sdef.size > 0 {
-        queue.push(JigsawQueueItem { piece_idx: 0, depth: 0, priority: 0 })
+        enqueue_jigsaw(mut queue, JigsawQueueItem { piece_idx: 0, depth: 0, priority: 0 })
     }
 
     let max_d = sdef.max_distance_from_center
     let bounds = BoundingBox.new(
-        origin_x - max_d,
-        dim_min_y + sdef.dimension_padding_bottom,
-        origin_z - max_d,
-        origin_x + max_d,
-        dim_max_y - sdef.dimension_padding_top,
-        origin_z + max_d,
+        center_x - max_d, std.num.max(bottom, center_y - sdef.max_vertical_distance_from_center), center_z - max_d,
+        center_x + max_d, std.num.min(top, center_y + sdef.max_vertical_distance_from_center), center_z + max_d,
     )
-    let max_pieces: u64 = 128
 
     loop () {
-        if pieces.len() >= max_pieces {
-            break
-        }
         let .Some(item) = pop_highest_priority(mut queue) else {
             break
         }
@@ -1056,21 +1175,13 @@ pub fn assemble_jigsaw_start(
         let parent_py = pieces[item.piece_idx].template_pos_y
         let parent_pz = pieces[item.piece_idx].template_pos_z
         let parent_gld = pieces[item.piece_idx].ground_level_delta
-        if !pack.ensure_template_cached(parent_tpl_id, resolver) {
-            continue()
-        }
-        let parent_norm = normalize_mc_id(parent_tpl_id)
-        let parent_jigsaws: Vec<JigsawBlockInfo> = match pack.template_cache.get_view(parent_norm) {
-            .Some(pt) => pt.jigsaw_blocks.clone(),
-            .None => continue(),
-        }
-        let use_fallback = item.depth >= sdef.size
-
-        for ji in 0..parent_jigsaws.len() {
-            if pieces.len() >= max_pieces {
-                break
-            }
-            let sj = parent_jigsaws[ji]
+        let parent_proj = pieces[item.piece_idx].projection
+        let .Some(pt) = pack.template_cache.get_view(parent_tpl_id) else { continue }
+        connector_order(mut rng, pt.jigsaw_blocks, mut source_order)
+        for ji in source_order {
+            // A cache insertion can invalidate the parent view between joints.
+            let .Some(parent) = pack.template_cache.get_view(parent_tpl_id) else { break }
+            let sj = parent.jigsaw_blocks[ji].clone()
             if sj.pool == "minecraft:empty" || sj.pool.len() == 0 {
                 continue
             }
@@ -1080,24 +1191,17 @@ pub fn assemble_jigsaw_start(
             let .Some(raw_pool_view) = pack.template_pools.get_view(raw_pool_id) else {
                 continue
             }
-            let active_pool_id = if use_fallback && raw_pool_view.fallback != "minecraft:empty" {
-                match resolve_pool_id_with_alias(pack, aliases, raw_pool_view.fallback) {
-                    .Some(fp) => fp,
-                    .None => continue,
-                }
-            } else {
-                raw_pool_id
+            if raw_pool_id != "minecraft:empty" && raw_pool_view.elements.is_empty() { continue }
+            candidates.clear()
+            if item.depth < sdef.size { append_pool_order(mut candidates, raw_pool_view, mut rng) }
+            let primary = candidates.len()
+            let fallback = raw_pool_view.fallback
+            let tail_view = pack.template_pools.get_view(fallback)
+            if fallback != "minecraft:empty" {
+                let .Some(tail) = tail_view else { continue }
+                append_pool_order(mut candidates, tail, mut rng)
             }
-            let active_tw_opt: Option<i32> = match pack.template_pools.get_view(active_pool_id) {
-                .Some(ap) => Option.Some(ap.total_weight),
-                .None => Option.None,
-            }
-            let .Some(active_tw) = active_tw_opt else {
-                continue
-            }
-            if active_tw <= 0 {
-                continue
-            }
+            if candidates.is_empty() { continue }
 
             let src_front = parent_rot.rotate_dir(Direction.from_name(sj.front))
             let src_top = parent_rot.rotate_dir(Direction.from_name(sj.top))
@@ -1110,29 +1214,39 @@ pub fn assemble_jigsaw_start(
             let attach_z = swz + src_front.step_z()
 
             let placed_match = false
-            // Up to 6 weighted attempts per connector to keep runtime bounded while matching Vanilla pool variety.
-            for attempt in 0..6 {
-                let _ = attempt
+            let inside = pieces[item.piece_idx].bbox.is_inside(attach_x, attach_y, attach_z)
+            let room = if inside { item.piece_idx + 1 } else { rooms[item.piece_idx] }
+            let limits = if room == 0 { bounds } else { pieces[room-1].bbox }
+            let height: Option<i32> = .None
+            for ci in 0..candidates.len() {
                 if placed_match { break }
-                let picked_opt: Option<(str, str, Projection)> = match pack.template_pools.get_view(active_pool_id) {
-                    .Some(ap) => pick_weighted_pool_element_meta(ap, mut rng),
-                    .None => Option.None,
-                }
-                let .Some((cand_loc, cand_procs_ref, cand_proj)) = picked_opt else {
-                    break
-                }
-                if !pack.ensure_template_cached(cand_loc, resolver) {
+                let element = if ci < primary { raw_pool_view.elements[candidates[ci]].element }
+                    else {
+                        let .Some(tail) = tail_view else { break }
+                        tail.elements[candidates[ci]].element
+                    }
+                if element is .Empty { break }
+                let .Some((cand_loc, cand_procs_ref, cand_proj, cand_liquid)) = extract_single_meta(element) else { continue }
+                if !cache_structure_template(mut pack.template_cache, mut pack.template_missing, pack.vanilla_root, cand_loc, resolver) {
                     continue
                 }
-                let cand_norm = if cand_loc.contains(":") { cand_loc.clone() } else { "minecraft:$cand_loc" }
-                let .Some(cand_tpl) = pack.template_cache.get_view(cand_norm) else {
+                let tallest = if sdef.use_expansion_hack {
+                    let .Some(tpl) = pack.template_cache.get_view(cand_loc) else { continue }
+                    let ids = expansion_pools(tpl, aliases)
+                    expansion_height(mut pack.template_cache, mut pack.template_missing, pack.vanilla_root,
+                        resolver, pack.template_pools, ids, mut heights)
+                } else { 0 }
+                let .Some(cand_tpl) = pack.template_cache.get_view(cand_loc) else {
                     continue
                 }
-                let rot_start = rng.next_int_bounded(4)
-                for ri in 0..4 {
+                turns.clear()
+                for i in 0..4u64 { turns.push(i) }
+                shuffle_pool_suffix(mut turns, 0, mut rng)
+                for ri in turns {
                     if placed_match { break }
-                    let cand_rot = Rotation.from_index(rot_start + ri.to_i32())
-                    for dji in 0..cand_tpl.jigsaw_blocks.len() {
+                    let cand_rot = Rotation.from_index(ri.to_i32())
+                    connector_order(mut rng, cand_tpl.jigsaw_blocks, mut target_order)
+                    for dji in target_order {
                         let dj = cand_tpl.jigsaw_blocks[dji]
                         let dst_front = cand_rot.rotate_dir(Direction.from_name(dj.front))
                         let dst_top = cand_rot.rotate_dir(Direction.from_name(dj.top))
@@ -1141,25 +1255,25 @@ pub fn assemble_jigsaw_start(
                         }
                         let (dlx, dly, dlz) = transform_local_pos(dj.x, dj.y, dj.z, Mirror.None, cand_rot)
                         let cpx = attach_x - dlx
-                        let cpy = attach_y - dly
+                        let delta = sly - dly + src_front.step_y()
+                        let cpy = if parent_proj == .Rigid && cand_proj == .Rigid {
+                            attach_y - dly
+                        } else {
+                            if height is .None { height = .Some(surface_y_at(swx, swz)) }
+                            (height ?? 0) - dly
+                        }
                         let cpz = attach_z - dlz
                         let cbb = template_size_world_bbox(cand_tpl.size_x, cand_tpl.size_y, cand_tpl.size_z, cpx, cpy, cpz, cand_rot, Mirror.None)
 
-                        if cbb.min_x < bounds.min_x || cbb.max_x > bounds.max_x
-                            || cbb.min_z < bounds.min_z || cbb.max_z > bounds.max_z
-                            || cbb.min_y < bounds.min_y || cbb.max_y > bounds.max_y
+                        expand_child_box(mut cbb, tallest)
+                        if cbb.min_x < limits.min_x || cbb.max_x > limits.max_x
+                            || cbb.min_z < limits.min_z || cbb.max_z > limits.max_z
+                            || cbb.min_y < limits.min_y || cbb.max_y > limits.max_y
                         {
                             continue
                         }
-                        if box_overlaps_any(placed_boxes, cbb, item.piece_idx) {
-                            continue
-                        }
-                        let new_ground_delta = if cand_proj == Projection.TerrainMatching {
-                            let sy = surface_y_at(attach_x, attach_z)
-                            sy - cbb.min_y
-                        } else {
-                            parent_gld
-                        }
+                        if overlaps_room(room_boxes[room], cbb) { continue }
+                        let new_ground_delta = if cand_proj == .Rigid { parent_gld - delta } else { 1 }
                         let new_piece = StructurePiece.new_template(
                             cand_loc.clone(),
                             cand_procs_ref.clone(),
@@ -1172,22 +1286,28 @@ pub fn assemble_jigsaw_start(
                             cand_proj,
                             new_ground_delta,
                         )
-                        let junction = JigsawJunction {
-                            source_x: swx,
-                            source_ground_y: swy,
-                            source_z: swz,
-                            delta_y: attach_y - swy,
-                            dest_projection: cand_proj,
-                        }
-                        pieces[item.piece_idx].junctions.push(junction)
+                        let ground = if parent_proj == .Rigid { swy } else if cand_proj == .Rigid {
+                            cpy + dly
+                        } else { (height ?? 0) + delta / 2 }
+                        pieces[item.piece_idx].junctions.push(JigsawJunction {
+                            source_x: attach_x, source_ground_y: ground - sly + parent_gld,
+                            source_z: attach_z, delta_y: delta, dest_projection: cand_proj,
+                        })
+                        new_piece.junctions.push(JigsawJunction {
+                            source_x: swx, source_ground_y: ground - dly + new_ground_delta,
+                            source_z: swz, delta_y: -delta, dest_projection: parent_proj,
+                        })
                         let new_idx = pieces.len()
+                        new_piece.override_liquid_settings = cand_liquid
+                        room_boxes[room].push(cbb)
+                        room_boxes.push([])
                         pieces.push(new_piece)
-                        placed_boxes.push(cbb)
-                        if item.depth + 1 < sdef.size {
-                            queue.push(JigsawQueueItem {
+                        rooms.push(room)
+                        if item.depth + 1 <= sdef.size {
+                            enqueue_jigsaw(mut queue, JigsawQueueItem {
                                 piece_idx: new_idx,
                                 depth: item.depth + 1,
-                                priority: dj.placement_priority,
+                                priority: sj.placement_priority,
                             })
                         }
                         placed_match = true

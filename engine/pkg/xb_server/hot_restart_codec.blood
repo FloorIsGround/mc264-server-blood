@@ -28,7 +28,7 @@
 ///   only) and no connection drops.
 /// - `EffectSet` hidden lower-amplifier backups are private; active visible
 ///   effects are carried and re-applied.
-/// - Stage 10 nether/end `WorldMap`s, raids/maps/vaults, plugin runtime state
+/// - Stage 10 nether/end `WorldMap`s, plugin runtime state
 ///   and transient fluid/redstone queues are not carried; they are rebuilt or
 ///   reloaded (world save persists blocks/block entities).
 namespace xb_server
@@ -199,6 +199,15 @@ priv fn hr_str(mut r: HotReader) -> str fails { HotBridgeError } {
     }
 }
 
+// Snapshot records are already bounded by the containing blob and their
+// length prefix. The packet quota would reject valid disk-sized compounds.
+priv fn hr_decode_compound(raw: [u8]) -> xb_nbt.NbtCompound fails { xb_nbt.NbtError } {
+    let acc = xb_nbt.Accounter.unlimited()
+    let (compound, end) = xb_nbt.decode_network_with(raw, 0, mut acc)?
+    if end != raw.len() { fail .UnexpectedEof }
+    compound
+}
+
 priv fn hr_bytes(mut r: HotReader) -> Vec<u8> fails { HotBridgeError } {
     let n = hr_u32(mut r)?.to_u64()
     let raw = hr_take(mut r, n)?
@@ -282,7 +291,8 @@ priv fn read_stack(mut r: HotReader) -> xb_menu.ItemStack fails { HotBridgeError
         enchants.push((ename, level))
     }
     let potion_id = hr_u8(mut r)?
-    let comp_raw = hr_bytes(mut r)?
+    let comp_raw_len = hr_u32(mut r)?.to_u64()
+    let comp_raw = hr_take(mut r, comp_raw_len)?
     let st = xb_menu.ItemStack.empty()
     st.item_id = item_id
     st.count = count
@@ -292,7 +302,7 @@ priv fn read_stack(mut r: HotReader) -> xb_menu.ItemStack fails { HotBridgeError
     st.potion_id = potion_id
     if comp_raw.len() > 0 {
         let comp_res: Result<xb_nbt.NbtCompound, xb_nbt.NbtError> = try {
-            .Ok(xb_nbt.decode_network(comp_raw.view_of())?)
+            .Ok(hr_decode_compound(comp_raw)?)
         } catch {
             e => .Err(e),
         }
@@ -2375,7 +2385,7 @@ priv fn put_chunk_compounds(mut b: std.bytes.Bytes, m: Map<i64, Vec<xb_nbt.NbtCo
         if m.get_view(k) is .Some(list) {
             put_u32(mut b, list.len().to_u32())
             for j in 0..list.len() {
-                put_s10_nbt(mut b, xb_nbt.clone_compound(list[j]))?
+                put_s10_nbt(mut b, list[j])?
             }
         } else {
             put_u32(mut b, 0u32)
@@ -2385,14 +2395,14 @@ priv fn put_chunk_compounds(mut b: std.bytes.Bytes, m: Map<i64, Vec<xb_nbt.NbtCo
 
 priv fn read_chunk_compounds(mut r: HotReader) -> Map<i64, Vec<xb_nbt.NbtCompound>> fails { HotBridgeError } {
     let n = hr_u32(mut r)?.to_u64()
-    if n > 1_000_000u64 {
+    if n > hr_remaining(r) / 12 {
         fail .BadValue
     }
     let out: Map<i64, Vec<xb_nbt.NbtCompound>> = Map.new()
     for _ in 0..n {
         let k = hr_i64(mut r)?
         let cn = hr_u32(mut r)?.to_u64()
-        if cn > 100_000u64 {
+        if cn > hr_remaining(r) / 4 {
             fail .BadValue
         }
         let list: Vec<xb_nbt.NbtCompound> = Vec.with_capacity(cn)

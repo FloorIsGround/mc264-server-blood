@@ -9,7 +9,10 @@ priv const JOIN_DECLINED: str = "multiplayer.requiredTexturePrompt.disconnect"
 
 priv fn join_refuse(mut srv: ServerState, conn: xb_net.ConnId, phase: ConnPhase, key: str) -> bool
     needs { xb_net.NetTransport } {
-    if phase == .Play {
+    if phase == .LoginAwaitAck {
+        // Login Success has already switched the client's outbound codec.
+        xb_net.NetTransport.disconnect(conn, key)
+    } else if phase == .Play {
         play_disconnect_key(mut srv, conn, key)
     } else {
         let reason = xb_proto.TextComponent.translatable(key, [])
@@ -30,6 +33,12 @@ priv fn join_refuse(mut srv: ServerState, conn: xb_net.ConnId, phase: ConnPhase,
 priv fn answer_challenge(mut srv: ServerState, mut s: Session, mut r: xb_proto.PacketReader) -> bool
     needs { xb_net.NetTransport } {
     if (try r.read_i64_be()) is .Ok(id) && r.is_empty() && s.pending_keepalive_id == .Some(id) {
+        let sent = s.pending_keepalive_tick * 50 + s.keepalive_subtick_ms
+        let now = srv.network_clock * 50 + srv.network_subtick_ms
+        let rtt = now.saturating_sub(sent)
+        if rtt <= std.i32.MAX.to_u64() {
+            s.latency_ms = ((s.latency_ms.to_u64() * 3 + rtt) / 4).to_i32()
+        }
         s.pending_keepalive_id = .None
         return true
     }
@@ -43,7 +52,7 @@ priv fn join_links(mut srv: ServerState, conn: xb_net.ConnId, phase: ConnPhase) 
     srv.writer.write_bool(true)
     srv.writer.write_varint(0)
     srv.writer.write_str(srv.config.joining.report)
-    send_packet_from_writer(mut srv, conn, if phase == .Play { 141 } else { xb_proto.CONFIG_CB_SERVER_LINKS })
+    send_packet_from_writer(mut srv, conn, if phase == .Play { xb_proto.PLAY_CB_SERVER_LINKS } else { xb_proto.CONFIG_CB_SERVER_LINKS })
 }
 
 priv fn join_finish(mut srv: ServerState, mut s: Session) -> bool needs { xb_net.NetTransport } {
@@ -67,7 +76,7 @@ pub fn push_resource_pack(mut srv: ServerState, mut s: Session, offer: JoinPack)
     if offer.prompt is .Some(prompt) {
         if (try srv.writer.write_text_component(prompt)) is .Err(_) { return false }
     }
-    let pid = if s.phase == .Play { xb_mod.PLAY_CB_RESOURCE_PACK_PUSH } else { xb_proto.CONFIG_CB_RESOURCE_PACK_PUSH }
+    let pid = if s.phase == .Play { xb_proto.PLAY_CB_RESOURCE_PACK_PUSH } else { xb_proto.CONFIG_CB_RESOURCE_PACK_PUSH }
     if !send_packet_from_writer(mut srv, s.conn_id, pid) { return false }
     let packs: Map<str, bool> = srv.stage7.pending_packs.remove(s.conn_id.raw) ?? Map.new()
     packs.insert(offer.id.to_dashed_str(), offer.required)
@@ -96,7 +105,7 @@ pub fn pop_resource_pack(mut srv: ServerState, mut s: Session, id: Option<xb_pro
     srv.writer.clear()
     srv.writer.write_bool(id.is_some())
     if id is .Some(uuid) { srv.writer.write_uuid(uuid) }
-    if !send_packet_from_writer(mut srv, s.conn_id, if s.phase == .Play { 82 } else { 8 }) { return false }
+    if !send_packet_from_writer(mut srv, s.conn_id, if s.phase == .Play { xb_proto.PLAY_CB_RESOURCE_PACK_POP } else { xb_proto.CONFIG_CB_RESOURCE_PACK_POP }) { return false }
     finish_pack(mut srv, mut s, id, false)
 }
 
@@ -127,6 +136,64 @@ priv fn join_pack_response(mut srv: ServerState, mut s: Session, mut r: xb_proto
     }
     let .Ok(response) = try xb_proto.SbResourcePack.decode(mut r) else { return false }
     if !r.is_empty() { return false }
+    // The common listener checks server policy on every decline, including
+    // after the configuration task has completed and forgotten its UUID.
+    if response.action == xb_proto.RESOURCE_PACK_ACTION_DECLINED
+        && srv.config.joining.pack is .Some(pack) && pack.required {
+        return join_refuse(mut srv, s.conn_id, s.phase, JOIN_DECLINED)
+    }
     if response.action == 3 || response.action == 4 { return true }
     finish_pack(mut srv, mut s, .Some(response.id), response.action == xb_proto.RESOURCE_PACK_ACTION_DECLINED)
+}
+
+/// SynchronizeRegistriesTask compares the entire ordered list to its offer.
+priv fn matches_core_pack(packs: xb_proto.SelectKnownPacks, version: str) -> bool {
+    if packs.known_packs.len() != 1 { return false }
+    let p = packs.known_packs[0]
+    p.r#namespace == "minecraft" && p.id == "core" && p.version == version
+}
+
+/// Only successful sends open a response slot. The slot belongs to this
+/// connection and can never authorize a reply on a reconnect.
+pub fn request_cookie(mut srv: ServerState, mut s: Session, key: str) -> bool needs { xb_net.NetTransport } {
+    if s.pending_cookies.contains(key) { return false }
+    let pid = match s.phase {
+        .Play => xb_proto.PLAY_CB_COOKIE_REQUEST,
+        .Configuration => xb_proto.CONFIG_CB_COOKIE_REQUEST,
+        .LoginAwaitHello | .LoginAwaitKey | .LoginVerifying | .LoginAwaitVelocity => xb_proto.LOGIN_CB_COOKIE_REQUEST,
+        _ => { return false },
+    }
+    srv.writer.clear()
+    if (try xb_proto.CookieRequest { key: key.clone() }.encode(mut srv.writer)) is .Err(_) { return false }
+    if !send_packet_from_writer(mut srv, s.conn_id, pid) { return false }
+    let _ = s.received_cookies.remove(key)
+    s.pending_cookies.insert(key.clone(), true)
+    true
+}
+
+priv fn accept_cookie(mut srv: ServerState, mut s: Session, mut r: xb_proto.PacketReader) -> bool
+    needs { xb_net.NetTransport } {
+    if !s.pending_cookies.is_empty() && (try xb_proto.CookieResponse.decode(mut r)) is .Ok(reply)
+        && r.is_empty() && s.pending_cookies.remove(reply.key) is .Some(_) {
+        s.received_cookies.insert(reply.key, reply.payload)
+        return true
+    }
+    join_refuse(mut srv, s.conn_id, s.phase, JOIN_UNEXPECTED)
+}
+
+pub fn store_cookie(mut srv: ServerState, s: Session, packet: xb_proto.StoreCookieCb) -> bool needs { xb_net.NetTransport } {
+    if s.phase != .Configuration && s.phase != .Play { return false }
+    srv.writer.clear()
+    if (try packet.encode(mut srv.writer)) is .Err(_) { return false }
+    send_packet_from_writer(mut srv, s.conn_id,
+        if s.phase == .Play { xb_proto.PLAY_CB_STORE_COOKIE } else { xb_proto.CONFIG_CB_STORE_COOKIE })
+}
+
+pub fn send_transfer(mut srv: ServerState, s: Session, packet: xb_proto.TransferCb) -> bool needs { xb_net.NetTransport } {
+    if s.phase != .Configuration && s.phase != .Play { return false }
+    srv.writer.clear()
+    if packet.port < 1 || packet.port > 65535 { return false }
+    packet.encode(mut srv.writer)
+    send_packet_from_writer(mut srv, s.conn_id,
+        if s.phase == .Play { xb_proto.PLAY_CB_TRANSFER } else { xb_proto.CONFIG_CB_TRANSFER })
 }

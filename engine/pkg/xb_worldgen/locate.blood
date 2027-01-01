@@ -295,6 +295,7 @@ pub fn locate_vanilla_structure(
         return .Ok(.None)
     }
 
+    let first_ring = radius + 1
     for si in 0..pack.structure_sets.len() {
         let sset = pack.structure_sets[si]
         if (st_set_dim_mask(sset.id.clone()) & dim_bit) == 0u8 {
@@ -330,45 +331,30 @@ pub fn locate_vanilla_structure(
                 if rs.spacing <= 0 {
                     continue
                 }
-                // Probe at the first structure definition's start height.
-                let probe_y = if sset.structures.len() > 0 {
-                    let sid0 = sset.structures[0].structure.clone()
-                    if pack.structure_idx(sid0) is .Some(idx0) {
-                        locate_probe_y(dim, pack.structures[idx0])
-                    } else {
-                        locate_default_probe_y(dim)
-                    }
-                } else {
-                    locate_default_probe_y(dim)
+                let indices = Vec.with_capacity<u64>(sset.structures.len())
+                let wanted = Vec.with_capacity<bool>(sset.structures.len())
+                for entry in sset.structures {
+                    indices.push(pack.structure_idx(entry.structure) ?? std.u64.MAX)
+                    wanted.push(locate_vec_contains(ids, entry.structure))
+                }
+                let order = Vec.with_capacity<u64>(indices.len())
+                let exclusion: Option<u64> = match rs.base.exclusion_zone {
+                    .Some(zone) => data.structure_state.set_index_by_id.get_cloned(zone.other_set),
+                    .None => .None,
                 }
                 let base = rs.base
                 let base_gx = st_floor_div_i32(origin_cx, rs.spacing)
                 let base_gz = st_floor_div_i32(origin_cz, rs.spacing)
+                // ChunkGenerator visits X first and returns the first valid
+                // start on the perimeter. Only compare sets on that ring.
                 let set_found = false
-                let ring: i32 = 0
-                let off_x_abs = if rs.base.locate_offset_x < 0 { -rs.base.locate_offset_x } else { rs.base.locate_offset_x }
-                let off_z_abs = if rs.base.locate_offset_z < 0 { -rs.base.locate_offset_z } else { rs.base.locate_offset_z }
-                let locate_margin = 16i64 + std.num.max(off_x_abs, off_z_abs).to_i64()
-                loop () {
-                    if ring > radius {
-                        break
-                    }
-                    if set_found && ring > 0 {
-                        let min_chunk_dist = (ring - 1) * rs.spacing + 1
-                        let raw_min = min_chunk_dist.to_i64() * 16i64
-                        let min_block_dist = if raw_min > locate_margin { raw_min - locate_margin } else { 0i64 }
-                        if best_dist <= min_block_dist * min_block_dist {
-                            break
-                        }
-                    }
-                    loop (dz: i32 = -ring) {
-                        if dz > ring { break }
-                        loop (dx: i32 = -ring) {
-                            if dx > ring { break }
-                            let on_ring = dx.abs() == ring || dz.abs() == ring
-                            if !on_ring {
-                                continue(dx + 1)
-                            }
+                for ring in 0..=radius {
+                    if set_found || ring > first_ring { break }
+                    for dx in (-ring)..=ring {
+                        if set_found { break }
+                        let stride = if dx.abs() == ring { 1 } else { 2 * ring }
+                        loop (dz: i32 = -ring) {
+                            if dz > ring { break }
                             let gx = base_gx + dx
                             let gz = base_gz + dz
                             let cand = rs.potential_chunk_in_grid(seed, gx, gz)
@@ -376,71 +362,47 @@ pub fn locate_vanilla_structure(
                                 && !base.frequency_reduction_method.should_generate(
                                     seed, base.salt, cand.x, cand.z, base.frequency,
                                 ))
-                            if cont && base.exclusion_zone is .Some(ez) {
-                                if data.structure_state.has_structure_chunk_in_range(
-                                    ez.other_set.clone(), cand.x, cand.z, ez.chunk_count,
-                                ) {
-                                    cont = false
-                                }
+                            if cont && exclusion is .Some(ex) && base.exclusion_zone is .Some(zone) {
+                                cont = !has_in_range_idx(data.structure_state, ex, cand.x, cand.z, zone.chunk_count)
                             }
-                            if cont {
-                                let biome = if data.dim == dim && data.single_biome_id != 0u32 {
-                                    data.single_biome_id
-                                } else {
-                                    let probe_x = (cand.x << 4) + 8
-                                    let probe_z = (cand.z << 4) + 8
-                                    let bname = bsrc.get_noise_biome_name(
-                                        probe_x >> 2, probe_y >> 2, probe_z >> 2, rs_state,
-                                    )
-                                    biome_id_from_name(bname)
-                                }
-                                let order = select_weighted_structure_order(sset.structures, seed, cand.x, cand.z)
-                                let chosen_id = ""
-                                let chosen = false
-                                for oi in 0..order.len() {
-                                    let sid = order[oi].clone()
-                                    let .Some(sidx) = pack.structure_idx(sid.clone()) else {
-                                        continue
-                                    }
-                                    if !pack.is_biome_allowed_by_idx(sidx, biome) {
-                                        continue
-                                    }
-                                    if locate_vec_contains(ids, sid.clone()) {
-                                        chosen_id = sid
-                                        chosen = true
-                                    }
-                                    break
-                                }
-                                if chosen {
-                                    let lp = sset.placement.get_locate_pos(cand.x, cand.z)
-                                    let dxb = lp.x.to_i64() - origin_x.to_i64()
-                                    let dzb = lp.z.to_i64() - origin_z.to_i64()
-                                    let d2 = dxb * dxb + dzb * dzb
-                                    let better = if d2 < best_dist {
-                                        true
-                                    } else if d2 == best_dist {
-                                        if best_pos is .Some(bp) {
-                                            lp.x < bp.x || (lp.x == bp.x && lp.z < bp.z)
-                                        } else {
-                                            true
-                                        }
-                                    } else {
-                                        false
-                                    }
-                                    if better {
-                                        best_dist = d2
-                                        best_pos = .Some(lp)
-                                        best_id = chosen_id
-                                        set_found = true
+                            if !cont { continue(dz + stride) }
+                            structure_draw_order(sset.structures, seed, cand.x, cand.z, mut order)
+                            let last_y = std.i32.MIN
+                            let biome = data.single_biome_id
+                            for oi in order {
+                                let idx = indices[oi]
+                                if idx >= pack.structures.len() { continue }
+                                if data.single_biome_id == 0u32 {
+                                    let def = pack.structures[idx]
+                                    let y = if def.structure_type == .Jigsaw && def.project_start_to_heightmap.is_empty() {
+                                        let rng = xb_rng.WorldgenRandom.new(xb_rng.RandomSource.legacy(0))
+                                        rng.set_large_feature_seed(seed, cand.x, cand.z)
+                                        def.start_height.sample(mut rng, dim.min_y(), dim.min_y() + dim.height() - 1)
+                                    } else { locate_probe_y(dim, def) }
+                                    if y != last_y {
+                                        let name = bsrc.get_noise_biome_name((cand.x << 2) + 2, y >> 2, (cand.z << 2) + 2, rs_state)
+                                        biome = biome_id_from_name(name)
+                                        last_y = y
                                     }
                                 }
+                                if !pack.is_biome_allowed_by_idx(idx, biome) { continue }
+                                if !wanted[oi] { break }
+                                let lp = sset.placement.get_locate_pos(cand.x, cand.z)
+                                let dxb = lp.x.to_i64() - origin_x.to_i64()
+                                let dzb = lp.z.to_i64() - origin_z.to_i64()
+                                let d2 = dxb * dxb + dzb * dzb
+                                if nearer_spread_hit(ring, mut first_ring, d2, best_dist) {
+                                    best_dist = d2
+                                    best_pos = .Some(lp)
+                                    best_id = pack.structures[idx].id.clone()
+                                }
+                                set_found = true
+                                break
                             }
-                            continue(dx + 1)
+                            if set_found { break }
+                            continue(dz + stride)
                         }
-                        continue(dz + 1)
                     }
-                    ring += 1
-                    continue()
                 }
             },
         }
@@ -650,4 +612,10 @@ priv fn locate_climate_channel_cached(
         return df.compute_cached(bx, 0, bz, 0.0f32, mut cache)
     }
     0.0f32
+}
+
+
+priv fn nearer_spread_hit(ring: i32, mut first_ring: i32, d2: i64, best_dist: i64) -> bool {
+    first_ring = std.num.min(first_ring, ring)
+    ring <= first_ring && d2 < best_dist
 }

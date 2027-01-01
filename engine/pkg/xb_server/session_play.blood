@@ -145,10 +145,10 @@ priv fn make_player_info_entry(s: Session) -> xb_proto.PlayerInfoEntry {
         properties: move props,
         game_mode: s.vitals.gamemode.to_wire_u8().to_i32(),
         listed: true,
-        latency: 0,
+        latency: s.latency_ms,
         display_name: .None,
         list_order: 0,
-        show_hat: true,
+        show_hat: (s.skin_parts & 64u8) != 0,
         chat_session: chat_clone_chat_session_opt(s.chat.chat_session),
     }
 }
@@ -194,10 +194,17 @@ priv fn finish_login(mut srv: ServerState, mut s: Session) -> bool needs { xb_pl
         }
         return false
     }
-    let dup_raw = find_duplicate_session(srv, s.name, s.uuid)
-    if dup_raw != 0u64 {
-        if srv.sessions.get_view(dup_raw) is .Some(old) {
-            server_send_play_disconnect(mut srv, old.conn_id, "You are already logged in from another location")
+    loop {
+        let dup_raw = find_duplicate_session(srv, s.name, s.uuid)
+        if dup_raw == 0u64 { break }
+        let .Some(old) = srv.sessions.get_view(dup_raw) else { break }
+        let phase = old.phase
+        let id = old.conn_id
+        if phase == .LoginAwaitAck {
+            // LoginFinished already switched the outgoing protocol.
+            xb_net.NetTransport.disconnect(id, "multiplayer.disconnect.duplicate_login")
+        } else {
+            let _ = join_refuse(mut srv, id, phase, "multiplayer.disconnect.duplicate_login")
         }
         remove_session(mut srv, dup_raw)
     }
@@ -255,18 +262,17 @@ priv fn send_configuration_registries_and_finish(
         srv.reg_cache_with_nbt.len()
     }
     for i in 0..count {
-        let pkt = if s.client_has_core_pack {
-            clone_byte_vec(srv.reg_cache_no_nbt[i].view_of())
+        let bytes = if s.client_has_core_pack {
+            srv.reg_cache_no_nbt[i].view_of()
         } else {
-            clone_byte_vec(srv.reg_cache_with_nbt[i].view_of())
+            srv.reg_cache_with_nbt[i].view_of()
         }
-        if !send_raw_packet(mut srv, s.conn_id, pkt.view_of()) {
+        if !send_raw_packet_counted(mut srv.tx_packets_total, mut srv.tx_window, s.conn_id, bytes) {
             return false
         }
     }
     if srv.update_tags_cache is .Some(tags_pkt) {
-        let tp = clone_byte_vec(tags_pkt.view_of())
-        if !send_raw_packet(mut srv, s.conn_id, tp.view_of()) {
+        if !send_raw_packet_counted(mut srv.tx_packets_total, mut srv.tx_window, s.conn_id, tags_pkt.view_of()) {
             return false
         }
     }
@@ -288,6 +294,7 @@ priv fn enter_play(
     s.pitch = 0.0
     s.on_ground = true
     s.last_keepalive_sent_tick = srv.network_clock
+    s.keepalive_subtick_ms = srv.network_subtick_ms
     s.pending_keepalive_id = .None
     persistence_flush_departed(mut srv)
     if persistence_has_pending_departed(srv, s.uuid) {
@@ -1031,6 +1038,18 @@ priv fn apply_streamed_move(
     validate_and_apply_player_move(mut srv, mut s, x, y, z, on_ground)
 }
 
+priv fn handle_legacy_event(mut srv: ServerState, event_id: xb_net.ConnId, payload: [u8])
+    needs { xb_net.NetTransport } {
+    let conn = xb_net.ConnId { raw: event_id.raw ^ xb_net.LEGACY_EVENT_BIT }
+    let .Some(s) = srv.sessions.get_view(conn.raw) else { return }
+    if s.phase != .Handshake { return }
+    let .Some(version) = xb_net.legacy_ping_version(payload) else { return }
+    let _ = srv.sessions.remove(conn.raw)
+    srv.rx_packets_total += 1
+    srv.rx_window += 1
+    legacy_status(mut srv, conn, version)
+}
+
 priv fn handle_frame(
     mut srv: ServerState,
     conn_id: xb_net.ConnId,
@@ -1069,7 +1088,7 @@ priv fn handle_frame(
 
     if pkt_id == xb_proto.LOGIN_SB_COOKIE_RESPONSE
         && s.phase != .Play && s.phase != .Configuration && s.phase != .Status && s.phase != .Handshake {
-        let _ = join_refuse(mut srv, conn_id, s.phase, JOIN_UNEXPECTED)
+        if accept_cookie(mut srv, mut s, mut r) { srv.sessions.insert(conn_id.raw, move s) }
         return
     }
     let keep_session = true
@@ -1094,6 +1113,11 @@ priv fn handle_frame(
                         keep_session = false
                     },
                     .Some(hs) => {
+                        if !r.is_empty() {
+                            xb_net.NetTransport.disconnect(conn_id, "trailing handshake data")
+                            return
+                        }
+                        s.transferred = hs.next_state == xb_proto.INTENT_TRANSFER
                         s.protocol_version = hs.protocol_version
                         s.server_addr = hs.server_address
                         if hs.next_state == xb_proto.INTENT_STATUS {
@@ -1144,7 +1168,10 @@ priv fn handle_frame(
                     .Some(p) => {
                         srv.writer.clear()
                         xb_proto.PongResponse { time: p.time }.encode(mut srv.writer)
-                        keep_session = send_packet_from_writer(mut srv, conn_id, xb_proto.STATUS_CB_PONG_RESPONSE)
+                        if r.is_empty() {
+                            let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.STATUS_CB_PONG_RESPONSE)
+                        }
+                        keep_session = false
                     },
                     .None => {
                         xb_net.NetTransport.disconnect(conn_id, "invalid ping")
@@ -1175,6 +1202,10 @@ priv fn handle_frame(
                         keep_session = false
                     },
                     .Some(hello) => {
+                        if !r.is_empty() {
+                            xb_net.NetTransport.disconnect(conn_id, "trailing login data")
+                            return
+                        }
                         match srv.config.forwarding {
                             .Modern => {
                                 if srv.velocity_secret_bytes.is_empty() {
@@ -1301,7 +1332,7 @@ priv fn handle_frame(
             }
         },
         .LoginAwaitAck => {
-            if pkt_id != xb_proto.LOGIN_SB_LOGIN_ACKNOWLEDGED {
+            if pkt_id != xb_proto.LOGIN_SB_LOGIN_ACKNOWLEDGED || !r.is_empty() {
                 send_login_disconnect(mut srv, conn_id, "Expected login acknowledged")
                 keep_session = false
             } else {
@@ -1325,6 +1356,7 @@ priv fn handle_frame(
                 if keep_session {
                     s.phase = .Configuration
                     s.last_keepalive_sent_tick = srv.network_clock
+                    s.keepalive_subtick_ms = srv.network_subtick_ms
                     // Server links follow the brand, before feature flags and known packs.
                     srv.writer.clear()
                     srv.writer.write_str("minecraft:brand")
@@ -1379,14 +1411,12 @@ priv fn handle_frame(
                         keep_session = false
                     },
                     .Some(skp) => {
-                        let has_core = for i in 0..skp.known_packs.len() {
-                            let p = skp.known_packs[i]
-                            if p.r#namespace == "minecraft" && p.id == "core" && p.version == srv.core_pack_version {
-                                break true
-                            }
-                        } else {
-                            false
+                        if !r.is_empty() {
+                            let _ = join_refuse(mut srv, conn_id, s.phase, JOIN_UNEXPECTED)
+                            remove_session(mut srv, conn_id.raw)
+                            return
                         }
+                        let has_core = matches_core_pack(skp, srv.core_pack_version)
                         s.client_has_core_pack = has_core
                         if srv.marrow.enabled && srv.marrow.config_waiting.contains(conn_id.raw) {
                             srv.marrow_note_known_packs(conn_id.raw, has_core)
@@ -1423,24 +1453,25 @@ priv fn handle_frame(
                         .None
                     },
                 }
-                if info is .Some(ci) {
+                if info is .Some(ci) && r.is_empty() {
                     apply_client_information(mut srv, mut s, ci)
+                } else {
+                    keep_session = false
                 }
-                keep_session = true
             } else if pkt_id == xb_proto.CONFIG_SB_ACCEPT_CODE_OF_CONDUCT {
                 keep_session = if s.join_wait == .Conduct && r.is_empty() {
                     join_offer(mut srv, mut s)
                 } else {
                     join_refuse(mut srv, conn_id, s.phase, JOIN_UNEXPECTED)
                 }
-            } else if pkt_id == 8 { // Configuration custom_click_action
+            } else if pkt_id == xb_proto.CONFIG_SB_CUSTOM_CLICK_ACTION {
                 keep_session = pe_decode_diagnostic(xb_proto.PLAY_SB_CUSTOM_CLICK_ACTION, mut r) catch { _ => false, }
             } else if pkt_id == xb_proto.CONFIG_SB_RESOURCE_PACK {
                 keep_session = join_pack_response(mut srv, mut s, mut r)
             } else if pkt_id == xb_proto.CONFIG_SB_KEEP_ALIVE {
                 keep_session = answer_challenge(mut srv, mut s, mut r)
             } else if pkt_id == xb_proto.CONFIG_SB_COOKIE_RESPONSE {
-                keep_session = join_refuse(mut srv, conn_id, s.phase, JOIN_UNEXPECTED)
+                keep_session = accept_cookie(mut srv, mut s, mut r)
             } else if pkt_id == xb_proto.CONFIG_SB_CUSTOM_PAYLOAD && srv.marrow.enabled {
                 let cp_opt: Option<xb_proto.CustomPayload> = try {
                     .Some(xb_proto.CustomPayload.decode(mut r)?)
@@ -1473,7 +1504,7 @@ priv fn handle_frame(
         },
         .Play => {
             if pkt_id == xb_proto.PLAY_SB_COOKIE_RESPONSE {
-                keep_session = join_refuse(mut srv, conn_id, s.phase, JOIN_UNEXPECTED)
+                keep_session = accept_cookie(mut srv, mut s, mut r)
             } else if pkt_id == xb_proto.PLAY_SB_RESOURCE_PACK {
                 keep_session = join_pack_response(mut srv, mut s, mut r)
             } else if s.awaiting_credits && pkt_id != xb_proto.PLAY_SB_CLIENT_COMMAND
@@ -1504,10 +1535,11 @@ priv fn handle_frame(
                         .None
                     },
                 }
-                if ci_opt is .Some(ci) {
+                if ci_opt is .Some(ci) && r.is_empty() {
                     apply_client_information(mut srv, mut s, ci.information)
+                } else {
+                    keep_session = false
                 }
-                keep_session = true
             } else if pkt_id == xb_proto.PLAY_SB_CHUNK_BATCH_RECEIVED {
                 let cbr_opt: Option<xb_proto.ChunkBatchReceived> = try {
                     .Some(xb_proto.ChunkBatchReceived.decode(mut r)?)

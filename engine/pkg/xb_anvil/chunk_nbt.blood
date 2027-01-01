@@ -645,7 +645,7 @@ pub fn encode_chunk_nbt(
     for i in 0..block_entities.len() {
         // The disk format carries these two even when they say nothing.
         let be = xb_nbt.clone_compound(block_entities[i])
-        be.put_bool("keepPacked", false)
+        if !be.contains("keepPacked") { be.put_bool("keepPacked", false) }
         if !be.contains("components") {
             be.put_compound("components", xb_nbt.NbtCompound.new())
         }
@@ -1294,7 +1294,7 @@ priv fn write_section_light_direct(
 
 /// Encodes a `SaveChunkInput` directly to named NBT binary bytes ready for Anvil compression.
 /// Streams binary NBT directly without constructing intermediate `NbtCompound`/`NbtList`/`Map`
-/// trees when `extra_root` is empty (the common case for newly generated chunks).
+/// trees, including for existing chunks carrying opaque extensions.
 pub fn encode_save_chunk_bytes(
     entry: SaveChunkInput,
     blocks_reg: Option<view xb_data.BlockRegistry>,
@@ -1303,37 +1303,6 @@ pub fn encode_save_chunk_bytes(
     if entry.extra_root.get_int("DataVersion") is .Some(dv) && dv > MC_26_4_DATA_VERSION {
         fail .InvalidSchema("unsupported future chunk DataVersion $dv (max supported $MC_26_4_DATA_VERSION)")
     }
-    if !entry.extra_root.is_empty() {
-        let light_view: Option<view xb_world_core.ChunkLightData> = match entry.light {
-            .Some(l) => .Some(l),
-            .None => .None,
-        }
-        let root = encode_chunk_nbt(
-            entry.chunk,
-            light_view,
-            entry.inhabited_time,
-            entry.last_update,
-            entry.status,
-            entry.block_entities.view_of(),
-            blocks_reg,
-            biome_names,
-        )
-        let ekeys = entry.extra_root.keys_view()
-        for i in 0..ekeys.len() {
-            let ek = ekeys[i]
-            if ek == "structures" || !root.contains(ek) {
-                if entry.extra_root.get_cloned(ek) is .Some(v) {
-                    root.insert(ek.clone(), move v)
-                }
-            }
-        }
-        let raw = std.bytes.Bytes.with_capacity(16384)
-        xb_nbt.encode_named("", root, mut raw) catch {
-            err => { fail .Nbt(err) }
-        }
-        return std.bytes.Bytes.into_vec(move raw)
-    }
-
     let chunk = entry.chunk
     let light_opt: Option<view xb_world_core.ChunkLightData> = match entry.light {
         .Some(l) => .Some(l),
@@ -1359,12 +1328,20 @@ pub fn encode_save_chunk_bytes(
     }
     nbt_write_long_tag("LastUpdate", entry.last_update, mut raw)
     nbt_write_long_tag("InhabitedTime", entry.inhabited_time, mut raw)
-    nbt_write_header_ascii(xb_nbt.TAG_COMPOUND, "structures", mut raw)
-    nbt_write_header_ascii(xb_nbt.TAG_COMPOUND, "starts", mut raw)
-    raw.push_byte(xb_nbt.TAG_END)
-    nbt_write_header_ascii(xb_nbt.TAG_COMPOUND, "References", mut raw)
-    raw.push_byte(xb_nbt.TAG_END)
-    raw.push_byte(xb_nbt.TAG_END)
+    for key in entry.extra_root.keys_view() {
+        if is_known_chunk_root_key(key) { continue }
+        if entry.extra_root.get_view(key) is .Some(tag) {
+            xb_nbt.encode_named_tag(key, tag, mut raw) catch { err => { fail .Nbt(err) } }
+        }
+    }
+    if !entry.extra_root.contains("structures") {
+        nbt_write_header_ascii(xb_nbt.TAG_COMPOUND, "structures", mut raw)
+        nbt_write_header_ascii(xb_nbt.TAG_COMPOUND, "starts", mut raw)
+        raw.push_byte(xb_nbt.TAG_END)
+        nbt_write_header_ascii(xb_nbt.TAG_COMPOUND, "References", mut raw)
+        raw.push_byte(xb_nbt.TAG_END)
+        raw.push_byte(xb_nbt.TAG_END)
+    }
 
     write_final_heightmaps_direct(chunk, blocks_reg, mut raw)
 
@@ -1402,24 +1379,13 @@ pub fn encode_save_chunk_bytes(
     nbt_write_header_ascii(xb_nbt.TAG_LIST, "block_entities", mut raw)
     raw.push_byte(xb_nbt.TAG_COMPOUND)
     raw.push_u32_be(bes.len().to_u32())
-    if !bes.is_empty() {
-        let be_buf = std.bytes.Bytes.with_capacity(256)
-        for i in 0..bes.len() {
-            let be = xb_nbt.clone_compound(bes[i])
-            be.put_bool("keepPacked", false)
-            if !be.contains("components") {
-                be.put_compound("components", xb_nbt.NbtCompound.new())
-            }
-            be_buf.clear()
-            xb_nbt.encode_network(be, mut be_buf) catch {
-                err => { fail .Nbt(err) }
-            }
-            if be_buf.len() >= 2u64 {
-                raw.push_bytes(be_buf.view_range(1u64, be_buf.len()))
-            } else {
-                raw.push_byte(xb_nbt.TAG_END)
-            }
+    for i in 0..bes.len() {
+        if !bes[i].contains("keepPacked") { nbt_write_byte_tag("keepPacked", 0i8, mut raw) }
+        if !bes[i].contains("components") {
+            nbt_write_header_ascii(xb_nbt.TAG_COMPOUND, "components", mut raw)
+            raw.push_byte(xb_nbt.TAG_END)
         }
+        xb_nbt.write_compound(bes[i], mut raw) catch { err => { fail .Nbt(err) } }
     }
 
     raw.push_byte(xb_nbt.TAG_END)
@@ -1898,6 +1864,8 @@ test "encode_save_chunk_bytes direct stream matches reference encode_chunk_nbt" 
     // Block entity without components
     let be = xb_nbt.NbtCompound.new()
     be.put_str("id", "minecraft:chest")
+    be.put_bool("keepPacked", true)
+    be.put_long("mod:large", 123456789)
     be.put_int("x", -48)
     be.put_int("y", -48)
     be.put_int("z", 112)

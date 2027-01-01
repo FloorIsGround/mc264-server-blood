@@ -1,0 +1,265 @@
+namespace xb_server
+
+test "P0 net_protocol status counts hidden and anonymous players and samples twelve" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    for raw in 1..16u64 {
+        let s = Session.new(xb_net.ConnId { raw }, "localhost")
+        s.phase = .Play
+        s.name = "Player$raw"
+        s.uuid = xb_proto.Uuid.offline_player(s.name)
+        s.allows_listing = false
+        srv.sessions.insert(raw, move s)
+        let _ = srv.play_conns.insert(raw)
+    }
+    let json = server_listing(srv)
+    assert json.contains("\"online\":15")
+    assert json.split("Anonymous Player").len() == 13
+    assert json.split("00000000-0000-0000-0000-000000000000").len() == 13
+    srv.config.joining.hide_players = true
+    let hidden = server_listing(srv)
+    assert hidden.contains("\"online\":15") && !hidden.contains("\"sample\"")
+}
+
+test "P0 net_protocol registry omission requires exactly the offered list" {
+    let packs = xb_proto.SelectKnownPacks { known_packs: [
+        xb_proto.KnownPack { r#namespace: "minecraft", id: "core", version: "26.4.1" },
+    ] }
+    assert matches_core_pack(packs, "26.4.1")
+    assert !matches_core_pack(packs, "26.4")
+    packs.known_packs.push(xb_proto.KnownPack { r#namespace: "minecraft", id: "core", version: "26.4.1" })
+    assert !matches_core_pack(packs, "26.4.1")
+}
+
+test "P0 net_protocol requested cookie survives configuration only on its own connection" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(layer) } {
+        let id = xb_net.client_connect(hub, "localhost")
+        process_io_once(mut srv, .Some(0u64))
+        let .Some(s) = srv.sessions.remove(id.raw) else { assert false; return }
+        s.phase = .Configuration
+        assert request_cookie(mut srv, mut s, "minecraft:test")
+        assert !request_cookie(mut srv, mut s, "minecraft:test")
+        assert store_cookie(mut srv, s, xb_proto.StoreCookieCb { key: "minecraft:test", payload: [9u8] })
+        assert send_transfer(mut srv, s, xb_proto.TransferCb { host: "example.org", port: 25565, properties: [] })
+        srv.sessions.insert(id.raw, move s)
+        let frames = drain_s2c(hub, id)
+        assert frames.len() == 3
+        assert frames[0][0] == 0 && frames[1][0] == 11 && frames[2][0] == 12
+        let w = xb_proto.PacketWriter.new()
+        assert (try xb_proto.CookieResponse { key: "minecraft:test", payload: .Some([9u8]) }.encode(mut w)) is .Ok(_)
+        send_c2s(hub, id, xb_proto.CONFIG_SB_COOKIE_RESPONSE, w)
+        process_io_once(mut srv, .Some(0u64))
+        assert srv.sessions.get_view(id.raw) is .Some(after) && after.received_cookies.contains("minecraft:test")
+        send_c2s(hub, id, xb_proto.CONFIG_SB_COOKIE_RESPONSE, w)
+        process_io_once(mut srv, .Some(0u64))
+        assert !srv.sessions.contains(id.raw)
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 net_protocol duplicate login evicts prior ack configuration and play and cleans preferences" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(layer) } {
+        for i in 0..2u64 {
+            let id = xb_net.client_connect(hub, "localhost")
+            process_io_once(mut srv, .Some(0u64))
+            let .Some(s) = srv.sessions.remove(id.raw) else { assert false; return }
+            s.name = "Rejoin"
+            s.uuid = xb_proto.Uuid.offline_player(s.name)
+            s.phase = if i == 0 { .LoginAwaitAck } else { .Configuration }
+            srv.sessions.insert(id.raw, move s)
+            srv.stage7.client_preferences.insert(id.raw, (true, false, 0i32))
+        }
+        let old = join_offline_player(mut srv, hub, "Rejoin")
+        assert srv.sessions.len() == 1 && srv.stage7.client_preferences.is_empty()
+        let fresh = join_offline_player(mut srv, hub, "Rejoin")
+        assert xb_net.is_client_disconnected(hub, old)
+        assert srv.sessions.len() == 1 && srv.play_conns.contains(fresh.raw)
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 net_protocol keepalive millisecond boundary EWMA and latency only update" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(layer) } {
+        let id = join_offline_player(mut srv, hub, "Ping")
+        let _ = drain_s2c(hub, id)
+        let .Some(s) = srv.sessions.remove(id.raw) else { assert false; return }
+        s.last_keepalive_sent_tick = 1
+        s.keepalive_subtick_ms = 21
+        s.latency_ms = 40
+        srv.sessions.insert(id.raw, move s)
+        srv.network_clock = 301
+        srv.network_subtick_ms = 20
+        run_keepalives(mut srv)
+        assert drain_s2c(hub, id).is_empty()
+        srv.network_subtick_ms = 21
+        run_keepalives(mut srv)
+        let frames = drain_s2c(hub, id)
+        assert frames.len() == 1
+        let .Ok((pid,r)) = try read_pkt_id(frames[0].view_of()) else { assert false; return }
+        assert pid == xb_proto.PLAY_CB_KEEP_ALIVE
+        let w = xb_proto.PacketWriter.new()
+        let challenge = r.read_i64_be() ?? -1i64
+        assert challenge == 15071
+        w.write_i64_be(challenge)
+        srv.network_clock = 303
+        srv.network_subtick_ms = 1
+        send_c2s(hub, id, xb_proto.PLAY_SB_KEEP_ALIVE, w)
+        process_io_once(mut srv, .Some(0u64))
+        assert srv.sessions.get_view(id.raw) is .Some(after) && after.latency_ms == 50
+        srv.player_info_ticks = 599
+        tick_player_latency(mut srv)
+        assert drain_s2c(hub, id).is_empty()
+        tick_player_latency(mut srv)
+        let updates = drain_s2c(hub, id)
+        assert updates.len() == 1
+        let .Ok((info_id,reader)) = try read_pkt_id(updates[0].view_of()) else { assert false; return }
+        assert info_id == xb_proto.PLAY_CB_PLAYER_INFO_UPDATE
+        let .Ok(info) = try xb_proto.PlayerInfoUpdate.decode(mut reader) else { assert false; return }
+        assert info.actions_mask == xb_proto.PI_UPDATE_LATENCY && info.entries[0].latency == 50 && reader.is_empty()
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 net_protocol legacy status and transfer admissions honor destination policy" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    let tap = std.sync.Shared.new_mutex(CaptureTap { frames: Map.new() })
+    let tap_layer = tap.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, CapturingLoopback(layer, tap_layer) } {
+        for i in 0..2u64 {
+            let allow = i == 1
+            srv.config.joining.status_enabled = allow
+            srv.config.joining.accepts_transfers = allow
+            let ping = xb_net.client_connect(hub, "localhost")
+            let transfer = xb_net.client_connect(hub, "localhost")
+            let query: [u8; 2] = [254,1]
+            process_io_once(mut srv, .Some(0u64))
+            handle_legacy_event(mut srv, xb_net.ConnId { raw: ping.raw | xb_net.LEGACY_EVENT_BIT }, query)
+            let w = xb_proto.PacketWriter.new()
+            xb_proto.Intention { protocol_version: 779, server_address: "localhost",
+                server_port: 25565, next_state: xb_proto.INTENT_TRANSFER }.encode(mut w)
+            send_c2s(hub, transfer, xb_proto.HANDSHAKE_SB_INTENTION, w)
+            process_io_once(mut srv, .Some(0u64))
+            let replies = std.sync.Shared.with_mutex(tap) { mut t => t.frames.remove(ping.raw) ?? [] }
+            assert xb_net.is_client_disconnected(hub, ping)
+            if allow {
+                assert replies.len() == 1 && replies[0][0] == 255
+                assert srv.sessions.get_view(transfer.raw) is .Some(s) && s.transferred && s.phase == .LoginAwaitHello
+            } else {
+                assert replies.is_empty()
+                assert xb_net.is_client_disconnected(hub, transfer)
+                let rejected = std.sync.Shared.with_mutex(tap) { mut t => t.frames.remove(transfer.raw) ?? [] }
+                assert rejected.len() == 1 && rejected[0][0] == 0
+            }
+        }
+    }
+    std.sync.Shared.release_mutex(move tap_layer)
+    std.sync.Shared.release_mutex(move tap)
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 net_protocol required pack late decline after successful configuration disconnects in play" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    let pack_id = xb_proto.Uuid.offline_player("pack")
+    cfg.joining.pack = .Some(JoinPack { id: pack_id, url: "https://example.org/pack.zip",
+        hash: "", required: true, prompt: .None })
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    let tap = std.sync.Shared.new_mutex(CaptureTap { frames: Map.new() })
+    let tap_layer = tap.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, CapturingLoopback(layer, tap_layer) } {
+        let id = xb_net.client_connect(hub, "localhost")
+        let w = xb_proto.PacketWriter.new()
+        xb_proto.Intention { protocol_version: 779, server_address: "localhost",
+            server_port: 25565, next_state: xb_proto.INTENT_LOGIN }.encode(mut w)
+        send_c2s(hub, id, xb_proto.HANDSHAKE_SB_INTENTION, w)
+        w.clear()
+        xb_proto.Hello { name: "LateDecline", uuid: xb_proto.Uuid.nil() }.encode(mut w)
+        send_c2s(hub, id, xb_proto.LOGIN_SB_HELLO, w)
+        send_c2s_empty(hub, id, xb_proto.LOGIN_SB_LOGIN_ACKNOWLEDGED)
+        w.clear()
+        xb_proto.SelectKnownPacks { known_packs: [] }.encode(mut w)
+        send_c2s(hub, id, xb_proto.CONFIG_SB_SELECT_KNOWN_PACKS, w)
+        process_io_once(mut srv, .Some(0u64))
+        assert srv.stage7.pending_packs.contains(id.raw)
+        let actions: [i32; 3] = [3,4,0]
+        for i in 0..3u64 {
+            w.clear()
+            xb_proto.SbResourcePack { id: pack_id, action: actions[i] }.encode(mut w)
+            send_c2s(hub, id, xb_proto.CONFIG_SB_RESOURCE_PACK, w)
+        }
+        send_c2s_empty(hub, id, xb_proto.CONFIG_SB_FINISH_CONFIGURATION)
+        process_io_once(mut srv, .Some(0u64))
+        assert srv.play_conns.contains(id.raw) && !srv.stage7.pending_packs.contains(id.raw)
+        let _ = std.sync.Shared.with_mutex(tap) { mut t => t.frames.remove(id.raw) ?? [] }
+        w.clear()
+        xb_proto.SbResourcePack { id: pack_id, action: 1 }.encode(mut w)
+        send_c2s(hub, id, xb_proto.PLAY_SB_RESOURCE_PACK, w)
+        process_io_once(mut srv, .Some(0u64))
+        let frames = std.sync.Shared.with_mutex(tap) { mut t => t.frames.remove(id.raw) ?? [] }
+        assert p0s_disconnect_key(frames.view_of()) == .Some("multiplayer.requiredTexturePrompt.disconnect")
+        assert xb_net.is_client_disconnected(hub, id) && !srv.play_conns.contains(id.raw)
+    }
+    std.sync.Shared.release_mutex(move tap_layer)
+    std.sync.Shared.release_mutex(move tap)
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 net_protocol framed FE probes and unsolicited post-success cookies close silently" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    srv.config.joining.status_enabled = true
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    let tap = std.sync.Shared.new_mutex(CaptureTap { frames: Map.new() })
+    let tap_layer = tap.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, CapturingLoopback(layer, tap_layer) } {
+        for i in 0..3u64 {
+            let id = xb_net.client_connect(hub, "localhost")
+            process_io_once(mut srv, .Some(0u64))
+            if i == 2 {
+                let .Some(s) = srv.sessions.remove(id.raw) else { assert false; return }
+                s.phase = .LoginAwaitAck
+                srv.sessions.insert(id.raw, move s)
+                let w = xb_proto.PacketWriter.new()
+                assert (try xb_proto.CookieResponse { key: "minecraft:test", payload: .None }.encode(mut w)) is .Ok(_)
+                send_c2s(hub, id, xb_proto.LOGIN_SB_COOKIE_RESPONSE, w)
+            } else {
+                let wire: Vec<u8> = if i == 0 { [1,254] } else { [2,254,1] }
+                assert (try xb_net.client_send_wire(hub, id, wire.view_of())) is .Ok(_)
+            }
+            process_io_once(mut srv, .Some(0u64))
+            assert xb_net.is_client_disconnected(hub, id)
+            let replies = std.sync.Shared.with_mutex(tap) { mut t => t.frames.remove(id.raw) ?? [] }
+            assert replies.is_empty()
+        }
+    }
+    std.sync.Shared.release_mutex(move tap_layer)
+    std.sync.Shared.release_mutex(move tap)
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}

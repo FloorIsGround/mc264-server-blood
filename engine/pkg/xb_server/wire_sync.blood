@@ -414,6 +414,14 @@ priv fn sync_appearance(
     skin: u8,
 ) needs { xb_net.NetTransport } {
     if hand == s.main_hand && skin == s.skin_parts { return }
+    if (skin & 64u8) != (s.skin_parts & 64u8) {
+        srv.writer.clear()
+        srv.writer.write_u8(xb_proto.PI_UPDATE_HAT)
+        srv.writer.write_varint(1)
+        srv.writer.write_uuid(s.uuid)
+        srv.writer.write_bool((skin & 64u8) != 0)
+        broadcast_all_play(mut srv, xb_proto.PLAY_CB_PLAYER_INFO_UPDATE)
+    }
     let b = xb_proto.EntityDataBuilder.new()
     if hand != s.main_hand {
         b.push_humanoid_arm(xb_proto.META_PLAYER_MAIN_HAND, hand.to_i32())
@@ -2147,16 +2155,19 @@ pub fn chat_send_disguised_all(
             },
         },
     }.encode(mut srv.writer)
-    let conns = snapshot_play_conns(srv)
+    let buf = std.mem.replace(mut srv.tx_buf, std.bytes.Bytes.new())
+    buf.clear()
+    xb_compat.encode_varint(xb_proto.PLAY_CB_DISGUISED_CHAT.cast_unsigned(), mut buf)
+    buf.push_bytes(srv.writer.view_of())
+    let conns = srv.play_conns.items_view()
     for i in 0..conns.len() {
         let cid = conns[i]
-        if srv.sessions.get_view(cid) is .Some(s) {
-            if s.chat.chat_visibility != CHAT_VISIBILITY_FULL {
-                continue
-            }
+        if srv.sessions.get_view(cid) is .Some(s) && s.chat.chat_visibility != CHAT_VISIBILITY_FULL {
+            continue
         }
-        let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: cid }, xb_proto.PLAY_CB_DISGUISED_CHAT)
+        let _ = send_raw_packet_counted(mut srv.tx_packets_total, mut srv.tx_window, xb_net.ConnId { raw: cid }, buf.view_of())
     }
+    srv.tx_buf = move buf
 }
 
 /// Sends a `DisguisedChat` to one connection.
@@ -2360,41 +2371,38 @@ pub fn chat_broadcast_player_chat(
     salt: i64,
 ) needs { xb_net.NetTransport } {
     let name_tag = chat_player_display_tag(srv, sender_name, sender_uuid)
-    let conns = snapshot_play_conns(srv)
+    // A zero global index occupies one byte. Reuse the remaining fields.
+    srv.writer.clear()
+    xb_proto.PlayerChatCb {
+        global_index: 0,
+        sender: sender_uuid,
+        index: 0,
+        content: content.clone(),
+        timestamp,
+        salt,
+        chat_type: xb_proto.ChatBoundFieldCb {
+            type_id: 0,
+            name: move name_tag,
+            target_name: .None,
+        },
+    }.encode(mut srv.writer)
+    let conns = srv.play_conns.items_view()
     for i in 0..conns.len() {
         let cid = conns[i]
-        let gi = 0
-        let visible = true
-        if srv.sessions.remove(cid) is .Some(s) {
-            if s.chat.chat_visibility != CHAT_VISIBILITY_FULL {
-                visible = false
-                srv.sessions.insert(cid, move s)
-            } else {
-                gi = s.next_chat_index
-                s.next_chat_index = chat_wrap_inc_i32(s.next_chat_index)
-                srv.sessions.insert(cid, move s)
-            }
-        } else {
-            visible = false
+        let .Some(s) = srv.sessions.get_view(cid) else { continue }
+        if s.chat.chat_visibility != CHAT_VISIBILITY_FULL { continue }
+        let gi = s.next_chat_index
+        let buf = std.mem.replace(mut srv.tx_buf, std.bytes.Bytes.new())
+        buf.clear()
+        xb_compat.encode_varint(xb_proto.PLAY_CB_PLAYER_CHAT.cast_unsigned(), mut buf)
+        xb_compat.encode_varint(gi.cast_unsigned(), mut buf)
+        buf.push_bytes(srv.writer.view_of()[1..srv.writer.view_of().len()])
+        let sent = send_raw_packet_counted(mut srv.tx_packets_total, mut srv.tx_window, xb_net.ConnId { raw: cid }, buf.view_of())
+        srv.tx_buf = move buf
+        if sent && srv.sessions.remove(cid) is .Some(receiver) {
+            receiver.next_chat_index = chat_wrap_inc_i32(gi)
+            srv.sessions.insert(cid, move receiver)
         }
-        if !visible {
-            continue
-        }
-        srv.writer.clear()
-        xb_proto.PlayerChatCb {
-            global_index: gi,
-            sender: sender_uuid,
-            index: 0,
-            content: content.clone(),
-            timestamp,
-            salt,
-            chat_type: xb_proto.ChatBoundFieldCb {
-                type_id: 0,
-                name: xb_nbt.clone_tag(name_tag),
-                target_name: .None,
-            },
-        }.encode(mut srv.writer)
-        let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: cid }, xb_proto.PLAY_CB_PLAYER_CHAT)
     }
 }
 
