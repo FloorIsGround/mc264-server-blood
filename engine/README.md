@@ -1,4 +1,4 @@
-# Blood & Metal engine
+# mc264-server-blood engine
 
 Open this directory as the Blood workspace and edit these sources directly.
 From the project root, `scripts/blood` selects the pinned compiler, this
@@ -13,6 +13,8 @@ private test runtime and passes it to older packages when needed.
 | Active worlds and region writes | [server](pkg/xb_server/) and [writer](pkg/xb_server/save_workers.blood) |
 | Chunk lighting and encoding | [world core](pkg/xb_world_core/) |
 | Biome and terrain math | [noise](pkg/xb_worldgen_noise/) |
+| R17 JSON-RPC 2.0 management server (`ws://` / `wss://`) | [xb_mgmt](pkg/xb_mgmt/) and [xb_http_tls](pkg/xb_http_tls/) |
+| Native Marrow runtime & `SyncOp` bridge | [xb_marrow](pkg/xb_marrow/) and [marrow_bridge](pkg/xb_server/marrow_bridge.blood) |
 | Offline samples, ordered replay, and four-worker delivery | [bam_columns](apps/bam_columns/main.blood) |
 
 ## Development
@@ -26,7 +28,9 @@ scripts/build amd64
 scripts/check local
 ```
 
-The standalone inspector binaries are `build/bam-columns-{amd64,arm64}`.
+The standalone server binaries are `build/mc264-server-{amd64,arm64,win64.exe}`
+(with compatibility symlinks `build/bam-{amd64,arm64,win64.exe}`), and the
+inspector binaries are `build/mc264-server-columns-{amd64,arm64}`.
 The release script reads [workspace.blood](workspace.blood) and
 [package.lock](package.lock) and records the actual source hashes beside
 the binary. Set `BAM_BUILD_DIR=build/candidate` to stage a private build

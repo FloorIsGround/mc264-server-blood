@@ -1,66 +1,66 @@
-# Blood & Metal
+# mc264-server-blood
 
-<a href="assets/logo.svg"><img src="assets/logo.png" alt="Blood &amp; Metal Foundry logo" width="152" align="right"></a>
+**A native dedicated server for Minecraft Java Edition 26.4.1 (protocol 779, world data 5141), written in [Blood](https://github.com/anomalyco/blood), with cross-platform Linux & Windows x86-64 builds and native [Marrow](https://github.com/MarrowMC/marrow) modded-server support.**
 
-**An experimental native server for Minecraft Java Edition 26.4.1, written in Blood. Seeking maintainers.**
+`mc264-server-blood` is the actively maintained continuation of the **Blood & Metal** fork of **BeichenMC**. It targets full dedicated-server parity with official Java Edition `26.4.1` while using ~4× less RAM and streaming fresh terrain ~2× faster than the JVM server.
 
-BAM started with a question. Could a four-core Android TV box running Debian host a playable Java Edition world with less than 2 GiB of RAM? It did. Stock clients joined, players explored newly generated terrain, and a checkpointed Survival run reached the End and returned home. The broader goal is one server that scales from unusual low-power devices to large machines.
+**Unofficial project. Mojang and Microsoft have no affiliation with `mc264-server-blood` and have not approved it.** No game download, runtime pack, player data, or world is included.
 
-Active development by the original maintainer has ended. This is a source handoff for people who want to run experiments, reproduce the results or maintain a fork. There is no support commitment or public game server.
+[Start here](docs/handoff.md) · [Parity checklist](docs/parity-779.md) · [Performance and accuracy](docs/performance-779.md) · [Engine map](engine/README.md)
 
-**Unofficial project. Mojang and Microsoft have no affiliation with BAM and have not approved it.** No game download, runtime pack, player data or world is included.
+## Platform targets
 
-[Start here](docs/handoff.md) · [Performance and accuracy](docs/performance-779.md) · [Open work](docs/parity-779.md) · [Engine map](engine/README.md)
+| Target | Command | Output binary (compat symlink) | Status |
+| --- | --- | --- | --- |
+| **Linux x86-64** | `scripts/build amd64 server` | `build/mc264-server-amd64` (`build/bam-amd64`) | Primary target, live verified |
+| **Windows x86-64** | `scripts/build win64 server` | `build/mc264-server-win64.exe` (`build/bam-win64.exe`) | Self-contained PE32+ (static OpenSSL 3.5.10), native Windows 11 verified |
+| **Linux ARM64** | `scripts/build arm64 server` | `build/mc264-server-arm64` (`build/bam-arm64`) | Supported cross-target |
 
-## What you can try
+## Key capabilities
 
-| Area | Evidence | Important limit |
-| --- | --- | --- |
-| Play | A stock 26.4.1 client reached [diamond tools](docs/mining-779.md). A [Survival protocol client](docs/expedition-779.md) continued through the Nether, stronghold, Dragon and credits. | The run used seed inspection, checkpoints and more than one build. Dragon combat is still predictable. |
-| Terrain | The [new comparison](docs/performance-779.md) matched all sampled biome volumes and 99.869% of occupied block states. | Only 48.83% of compared chunks matched every block state. Decoration order and seed selection matter. |
-| Saving | [Both writer orders](docs/exchange-779.md) were exercised on disposable Java and BAM saves across all three dimensions. | Many entity and block-entity fields, upgrades and crash recovery paths need testing. Keep your original world elsewhere. |
-| Gameplay | [81 targeted observations](docs/swarm2-779.md) matched Java on the last ARM64 build across two courses. | The tests target particular fixes. They do not measure the fraction of the game implemented. |
-| Multiplayer | [Network tests](docs/join-779.md) and [two-player interactions](docs/storage-779.md) run locally. | Real-account validation, signed chat and sustained multi-player load remain open. |
+- **Vanilla 26.4.1 Protocol & Identity:** Protocol `779`, direct online-mode Mojang authentication (`N01`), Mojang RSA signed chat & signed commands with last-seen/deletion/enforcement (`N03`), 36/36 Java-matched admission/ban/expiry semantics (`N04`), `Either<UUID, String>` waypoints (`N18`), and bounded `OutboxFull` backpressure + inbound frame budgets.
+- **Configuration, Rules & Management:** All 75 `DedicatedServerProperties` keys + 32-chunk view distance (`R12`/`R14`), all 59 `GameRules` (`R04`), and the full **MC 26.4.1 JSON-RPC 2.0 WebSocket Management Server (`R17`)** with Bearer / `minecraft-v1` + `Origin` auth, CSPRNG secrets, 89 `rpc.discover` methods, 69 incoming + 21 outgoing methods, and **OpenSSL `wss://` TLS 1.2/1.3** (PKCS#12 `.p12`/`.pfx` and PEM keystores on both Linux and Windows).
+- **Worldgen, Dimensions & Saves:** All 5 world presets (`Normal`, `Flat`, `LargeBiomes`, `Amplified`, `SingleBiome`) with strict `generator-settings` validation (`W23`), custom pack-defined dimensions (`W24`), full `/locate structure|biome|poi` (`A05`), datapack ZIP/folder reconciliation (`X01`), and deep two-way Anvil save exchange (leashes, recursive passengers, nested vehicle/container inventories, block-entity NBT, `SessionLock`, `DataVersion` guard).
+- **Gameplay, Commands & Block Entities:** Full selector parity (`A06`: multi-`nbt=`, `advancements={...}`, `predicate=`), all-49 block-entity `getUpdateTag`/`getUpdatePacket` sync (`B06`), `PistonStructureResolver` & `MovingPiston` parity (`B15`), `/compute`, `/fetchprofile`, `/posteffect`, `/debug`, `/perf`, `/jfr`, A15 edit packets, loot/advancement predicate reconciliation (`L01`/`L05`), and real-world mob AI (`M16`/`M19`/`M22`/`M25`/`M35`/`M36`).
+- **Native Marrow Modded-Server Bridge:** Opt-in `--marrow-runtime <libmarrow.so|marrow.dll>`, `--marrow-clot <pack.clot>`, and `--marrow-required` support implementing Marrow ABI v1 (`0.3.26`–`0.3.29`), 1-RTT Configuration `pack_sync` / `MHS1` / `MPS1` / `MCS1` handshake, zero-copy BLAKE3 `data_only` `.clot` streaming, `CmdRing` server execution, and `CFG_HOST_SYNC_CALL` synchronous host callbacks (`42` server `SyncOp` codecs), with zero overhead when disabled.
 
-**Use loopback or a trusted, isolated LAN.** The local examples accept unverified player names. Keep the port private and use a disposable world. BAM is not ready to replace a public dedicated server or to be the only writer of an important save.
+## Live measurements vs. official Java 26.4.1
 
-## Measured on the same desktop
+Measured on the same 4-core Linux x86-64 desktop (`seed=34`, view distance `8`, simulation distance `3`, three disjoint 329-chunk Overworld views = `987` chunks):
 
-One protocol client visited three fresh Overworld locations in three new worlds per server. Each server had the same four CPU cores, seed, view distance 8 and simulation distance 3. The table gives medians.
-
-| Measurement | Official Java 26.4.1 | BAM |
+| Measurement | Official Java 26.4.1 | `mc264-server-blood` |
 | --- | ---: | ---: |
-| First chunk after teleport | 802 ms | 156 ms |
-| Full 329-chunk view | 3.903 s | 2.001 s |
-| Peak server RSS through the route | 1,307 MiB | 351 MiB |
+| First chunk after teleport | 796–1,152 ms | **149–205 ms** |
+| Full 329-chunk view | 3.91–4.45 s | **2.00–2.10 s** |
+| Peak server RSS | 1,283 MiB | **339 MiB** |
+| Biome agreement (`97,026,048` cells) | baseline | **100.000% (0 diffs)** |
+| Occupied block-state agreement | baseline (`0.166%` Java self-variance) | **99.811%** (`abs_height_delta`: `11,242` vs Java repeat `22,412`) |
+| Determinism across repeated runs | `578/987` exact chunks | **987/987 exact (0 diffs)** |
 
-The full view arrived **49% sooner** in this test. That includes generation, encoding, packet scheduling and loopback delivery. Java and BAM perform different amounts of simulation work. This result cannot predict a busy world's TPS.
-
-In a separate [lever test](docs/performance-779.md#lever-response-in-a-loaded-chunk), both servers returned the correct state and acknowledgement on all 144 measured clicks each. The median first block update took 25.618 ms on Java and 0.101 ms on BAM. BAM can process input between ticks. Timing-sensitive redstone still needs its own tests.
-
-On the original TV box, an [earlier ARM64 build](docs/arm64-779.md) averaged 20 TPS during flight at 22 and 36 blocks/s. Mean delivered coverage fell from 94.62% to 78.91% as speed increased. The desktop comparison and the TV test answer different questions.
+Cross-dimension paired check on holdout seed `250748728133048522` (329 chunks per site, `0` biome diffs across all 3 dimensions):
+- **End (`end_highlands`):** `329/329` exact chunks (**0.0000% diff**).
+- **Nether (`basalt_deltas`):** `1.4882%` diff (`170/329` exact) — squarely inside Java `26.4.1`'s own `0.795%–1.746%` repeat variance band.
+- **Overworld (`jagged_peaks`):** `130/329` exact (`0.3797%` diff, inside Java's `129–191` exact band).
 
 ## Build and run
 
-The build host is **Linux x86-64**. Output targets are **Linux AMD64 and ARM64**. The runtime is native. JDK 25 is used on the preparation host for private data and comparison tests. See [setup and first launch](docs/handoff.md#setup-and-first-launch) for dependencies, EULA handling and the loopback command.
+The primary build host is **Linux x86-64** (supporting Linux AMD64, Linux ARM64, and cross-compiled Windows x86-64 targets). JDK 25 is used only on the preparation host to extract private vanilla 26.4.1 data and run Java-vs-native comparison suites. See [setup and first launch](docs/handoff.md#setup-and-first-launch) for full dependencies and EULA setup.
 
 ```bash
 scripts/setup
 scripts/check source
 scripts/build amd64 server
-build/bam-amd64 --version
-# For a Linux ARM64 target
+build/mc264-server-amd64 --version
+
+# Cross-compile self-contained Windows x86-64 binary (static OpenSSL)
+scripts/build win64 server
+
+# Cross-compile Linux ARM64 binary
 scripts/build arm64 server
 ```
 
-The primary workspace is [engine/](engine/). The old [workshop](docs/workshop.md) in `server/` is reference code with an incompatible save format. The test suite still uses its protocol tables. Historical build IDs in the research notes refer to pre-handoff revisions.
-
-## Where a new maintainer can help
-
-Start with the [handoff priorities](docs/handoff.md#where-to-start) and the [274-item checklist](docs/parity-779.md). Good first projects include a new terrain holdout, a save round trip with one more entity type, or repeating the delivery course on a different CPU. See [how to contribute evidence or start a fork](CONTRIBUTING.md).
+The Blood workspace lives in [engine/](engine/). Backward-compatible `build/bam-*` symlinks are created alongside `build/mc264-server-*` for legacy test and benchmark scripts.
 
 ## Origin and license
 
-BAM is an independent fork of [BeichenMC](https://github.com/beichenmc/beichenmc) built with [Blood](https://github.com/anomalyco/blood). It retains significant upstream code and adds its own networking, generation, gameplay, testing and ARM64 work. See [NOTICE](NOTICE) for the upstream revision.
-
-Original contributions use the [MIT license](LICENSE). Retain [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES), NOTICE and LICENSE when redistributing. Game files are separate. See the [Minecraft EULA](https://www.minecraft.net/en-us/eula) and [Usage Guidelines](https://www.minecraft.net/en-us/usage-guidelines).
+`mc264-server-blood` is forked from **Blood & Metal**, which is an independent fork of [BeichenMC](https://github.com/beichenmc/beichenmc) built with [Blood](https://github.com/anomalyco/blood). Original contributions use the [MIT license](LICENSE). Retain [LICENSE](LICENSE), [NOTICE](NOTICE), and [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES) when redistributing. Game files are separate; see the [Minecraft EULA](https://www.minecraft.net/en-us/eula) and [Usage Guidelines](https://www.minecraft.net/en-us/usage-guidelines).
