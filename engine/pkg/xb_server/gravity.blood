@@ -2,6 +2,39 @@
 /// lifecycle as a summoned falling block, including tracking and saves.
 namespace xb_server
 
+priv fn gravity_stalactite(tbl: xb_blocks.BlockSemanticsTable, st: u32) -> bool {
+    tbl.state_name_is(st, "minecraft:pointed_dripstone") && tbl.state_prop_is(st, "vertical_direction", "down")
+}
+
+priv fn gravity_detach(mut srv: ServerState, support: xb_math.BlockPos) needs { xb_net.NetTransport } {
+    let top = support.offset(0, -1, 0)
+    let st = srv.world.get_block(top)
+    if !gravity_stalactite(srv.stage6.blocks, st) { return }
+    let above = srv.world.get_block(support)
+    if gravity_stalactite(srv.stage6.blocks, above)
+        || srv.stage6.blocks.face_sturdy_center(above, xb_math.Direction.Down.index()) { return }
+    let length = 1i32
+    while gravity_stalactite(srv.stage6.blocks, srv.world.get_block(top.offset(0, -length, 0))) {
+        length += 1
+    }
+    // Remove bottom first so each mutation sees an already detached tip.
+    for i in 0..length {
+        let pos = top.offset(0, i + 1 - length, 0)
+        let state = srv.world.get_block(pos)
+        let wet = srv.stage6.blocks.state_prop_true(state, "waterlogged")
+        let replacement = if wet { sc_default_state(srv, "minecraft:water") } else { srv.stage6.blocks.ids.air }
+        wi_set_block_state(mut srv, pos, replacement)
+        if srv.world.get_block(pos) != replacement { continue }
+        let eid = srv.next_entity_id
+        gravity_spawn(mut srv, pos, state)
+        if i == 0 && srv.next_entity_id != eid {
+            let extra = xb_nbt.NbtCompound.new()
+            extra.put_float("FallHurtAmount", if length > 6 { length.to_f32() } else { 6.0f32 })
+            srv.stage7.extra_summon_nbt.insert(eid.cast_unsigned(), move extra)
+        }
+    }
+}
+
 priv fn gravity_spawn(mut srv: ServerState, pos: xb_math.BlockPos, state: u32) {
     let x = pos.x.to_f64() + 0.5
     let y = pos.y.to_f64()
@@ -17,7 +50,9 @@ priv fn gravity_spawn(mut srv: ServerState, pos: xb_math.BlockPos, state: u32) {
         entity_id: eid, pos_x: x, pos_y: y, pos_z: z,
         vel_x: 0.0, vel_y: 0.0, vel_z: 0.0, state_id: state,
         start_y: y, fall_ticks: 0,
-        hurt_entities: xb_blocks.falling_block_hurts_entities(srv.stage6.blocks.meta(state).kind),
+        hurt_entities: xb_blocks.falling_block_hurts_entities(srv.stage6.blocks.meta(state).kind)
+            || (gravity_stalactite(srv.stage6.blocks, state) && (srv.stage6.blocks.state_prop_is(state, "thickness", "tip")
+                || srv.stage6.blocks.state_prop_is(state, "thickness", "tip_merge"))),
         alive: true,
     })
     mark_entity_chunk_dirty(mut srv, srv.active_dim, pos.chunk_pos().pack_long())
@@ -25,7 +60,8 @@ priv fn gravity_spawn(mut srv: ServerState, pos: xb_math.BlockPos, state: u32) {
 }
 
 priv fn gravity_vertical(srv: ServerState, fb: S7FallingBlock) -> bool {
-    fb.vel_x == 0.0 && fb.vel_z == 0.0 && srv.stage6.blocks.meta(fb.state_id).falls_by_gravity
+    fb.vel_x == 0.0 && fb.vel_z == 0.0 && (srv.stage6.blocks.meta(fb.state_id).falls_by_gravity
+        || gravity_stalactite(srv.stage6.blocks, fb.state_id))
 }
 
 priv fn gravity_remove(mut srv: ServerState, fb: S7FallingBlock) needs { xb_net.NetTransport } {
@@ -58,7 +94,7 @@ priv fn gravity_step_active(mut srv: ServerState) needs { xb_net.NetTransport } 
             state_id: fb.state_id, start_y: fb.start_y, fall_ticks: fb.fall_ticks,
             hurt_entities: fb.hurt_entities, alive: true,
         }
-        if body.fall_ticks >= 600 || (body.fall_ticks >= 100 && (pos.y < srv.light.min_y() || pos.y >= srv.light.max_y())) {
+        if body.fall_ticks >= 100 && (pos.y < srv.light.min_y() || pos.y >= srv.light.max_y()) {
             stage6_spawn_falling_drop(mut srv, pos, body.state_id)
             body.alive = false
         } else {
@@ -124,24 +160,54 @@ priv fn gravity_send_add(mut srv: ServerState, conn: xb_net.ConnId, cand: TrCand
     }
 }
 
+priv fn gravity_worn_anvil(tbl: xb_blocks.BlockSemanticsTable, st: u32) -> u32 {
+    let name = tbl.state_block_name(st)
+    if name == "minecraft:damaged_anvil" { return tbl.ids.air }
+    let next = if name == "minecraft:anvil" { "minecraft:chipped_anvil" } else { "minecraft:damaged_anvil" }
+    tbl.with_properties_of(st, next) ?? st
+}
+
 priv fn gravity_advance(mut srv: ServerState, mut fb: xb_blocks.FallingBlockEntity, live: bool, eid: i32)
     needs { xb_net.NetTransport } {
     let (res, old_state) = xb_blocks.step_falling_block_with_old(mut fb, mut srv.world, srv.stage6.blocks)
     match res {
         .Airborne => {},
         .Landed { pos, state_id, anvil_damage } => {
+            if gravity_stalactite(srv.stage6.blocks, state_id) {
+                let _ = srv.world.set_block(pos, old_state)
+                if fb.hurt_entities {
+                    let factor = match srv.stage7.extra_summon_nbt.get_view(eid.cast_unsigned()) {
+                        .Some(tag) => tag.get_float("FallHurtAmount") ?? 6.0f32,
+                        .None => 6.0f32,
+                    }
+                    let dmg = xb_blocks.stalactite_damage(fb.start_y - fb.pos_y, factor)
+                    if dmg > 0 { stage6_crush_damage(mut srv, pos, dmg, eid, .FallingStalactite) }
+                }
+                stage6_spawn_falling_drop(mut srv, pos, state_id)
+                return
+            }
+            let landed = state_id
+            let shattered = false
+            if anvil_damage > 0 {
+                stage6_anvil_crush_damage(mut srv, pos, anvil_damage, eid)
+                if xb_blocks.anvil_degrades(fb.start_y - fb.pos_y, srv.stage6.random_tick_rng.next_float()) {
+                    landed = gravity_worn_anvil(srv.stage6.blocks, state_id)
+                    if landed == srv.stage6.blocks.ids.air { shattered = true; landed = old_state }
+                    let _ = srv.world.set_block(pos, landed)
+                }
+            }
+            if srv.stage6.blocks.meta(state_id).kind == .Anvil {
+                broadcast_level_event(mut srv, if shattered { 1029 } else { 1031 }, pos, 0, false, .None)
+            }
             stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
-            stage6_update_light_for_change(mut srv, pos, old_state, state_id)
+            stage6_update_light_for_change(mut srv, pos, old_state, landed)
             if live {
-                s6_live_on_block_mutated(mut srv, pos, old_state, state_id)
+                s6_live_on_block_mutated(mut srv, pos, old_state, landed)
             } else {
                 if srv.stage6.use_real_registry_ids {
                     srv.stage6.fluids.notify_neighbors(srv.world, pos, srv.tick)
                 }
                 srv.stage6.redstone.notify_block_changed(mut srv.world, pos, srv.tick)
-            }
-            if anvil_damage > 0 && xb_blocks.falling_block_hurts_entities(srv.stage6.blocks.meta(state_id).kind) {
-                stage6_anvil_crush_damage(mut srv, pos, anvil_damage, eid)
             }
             stage6_emit_dirty_batches_as_block_updates(mut srv)
         },

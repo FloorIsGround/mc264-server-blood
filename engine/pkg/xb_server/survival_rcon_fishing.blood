@@ -187,11 +187,7 @@ priv fn s10_cmd_fish(
     let by = floor_to_i32(s.y)
     let bz = floor_to_i32(s.z)
     let pdim = stage10_player_dim(srv.stage10, conn_raw)
-    let open_water = match pdim {
-        .Overworld => xb_survival.check_open_water(srv.world, bx, by, bz, srv.stage6.fluids.table),
-        .Nether => false,
-        .TheEnd => xb_survival.check_open_water(srv.stage10.end_world, bx, by, bz, srv.stage6.fluids.table),
-    }
+    let open_water = s10_open_water(srv, s8_dim_to_u8(pdim), bx, by, bz)
 
     let bobber = xb_survival.FishingBobber.new(
         s.entity_id.cast_unsigned(),
@@ -404,9 +400,11 @@ pub fn s10_fishing_rod_use(
     }
     if owned_key != 0i32 {
         let .Some(st) = srv.stage10.fishing.remove(owned_key) else { return false }
+        let grounded = false
         // Remove the bobber entity from Stage 8 extras (tick loop broadcasts remove).
         for i in 0..srv.stage8.extras.len() {
             if srv.stage8.extras[i].entity_id == owned_key {
+                grounded = srv.stage8.extras[i].on_ground
                 srv.stage8.extras[i].alive = false
             }
         }
@@ -421,25 +419,8 @@ pub fn s10_fishing_rod_use(
             }
             let no_loot: Vec<xb_menu.ItemStack> = []
             adv_on_fishing_hooked_session(mut srv, s, rod_hook, st.hooked_eid, no_loot.view_of())
-            // Pull the hooked entity toward the player.
-            if find_conn_by_entity_id(srv, st.hooked_eid) is .Some(hcid) {
-                if srv.sessions.remove(hcid) is .Some(hs) {
-                    if !hs.vitals.dead {
-                        hs.x = s.x + (hs.x - s.x) * 0.1
-                        hs.y = s.y + 0.5
-                        hs.z = s.z + (hs.z - s.z) * 0.1
-                        sync_session_to_entity_table(mut srv, hs)
-                        broadcast_sound(mut srv, "minecraft:entity.fishing_bobber.retrieve", xb_proto.SOUND_SRC_NEUTRAL, bx, by, bz, 1.0f32, 1.0f32, .None)
-                    }
-                    srv.sessions.insert(hcid, move hs)
-                }
-            } else {
-                let ueid = st.hooked_eid.cast_unsigned()
-                if srv.stage8.mobs.contains(ueid) {
-                    let _ = srv.stage8.mobs.set_pos(ueid, s.x, s.y + 0.5, s.z)
-                }
-                broadcast_sound(mut srv, "minecraft:entity.fishing_bobber.retrieve", xb_proto.SOUND_SRC_NEUTRAL, bx, by, bz, 1.0f32, 1.0f32, .None)
-            }
+            s10_pull_hooked(mut srv, s8_dim_to_u8(stage10_player_dim(srv.stage10, s.conn_id.raw)), st.hooked_eid, (s.x - bx) * 0.1, (s.y - by) * 0.1, (s.z - bz) * 0.1)
+            broadcast_sound(mut srv, "minecraft:entity.fishing_bobber.retrieve", xb_proto.SOUND_SRC_NEUTRAL, bx, by, bz, 1.0f32, 1.0f32, .None)
         } else if st.bobber.hooked {
             let item_reg_view: Option<view xb_data.ItemRegistry> = match srv.item_registry {
                 .Some(reg) => .Some(reg),
@@ -479,8 +460,8 @@ pub fn s10_fishing_rod_use(
         } else {
             broadcast_sound(mut srv, "minecraft:entity.fishing_bobber.retrieve", xb_proto.SOUND_SRC_NEUTRAL, bx, by, bz, 1.0f32, 1.0f32, .None)
         }
-        // Rod durability 1 (Unbreaking chance).
-        let _ = damage_held_tool(mut srv, mut s, rod_slot, 1u16)
+        let cost = s10_retrieve_cost(grounded, st.hooked_eid != 0, st.bobber.hooked)
+        if cost > 0 { let _ = damage_held_tool(mut srv, mut s, rod_slot, cost) }
         return true
     }
     if rod_slot >= s.inventory.slots.len() {
@@ -490,14 +471,8 @@ pub fn s10_fishing_rod_use(
     let lure = xb_menu.enchant_level_named(rod, "minecraft:lure")
     let luck = xb_menu.enchant_level_named(rod, "minecraft:luck_of_the_sea")
     let pdim = stage10_player_dim(srv.stage10, s.conn_id.raw)
-    let bx = floor_to_i32(s.x)
-    let by = floor_to_i32(s.y)
-    let bz = floor_to_i32(s.z)
-    let open_water = match pdim {
-        .Overworld => xb_survival.check_open_water(srv.world, bx, by, bz, srv.stage6.fluids.table),
-        .Nether => false,
-        .TheEnd => xb_survival.check_open_water(srv.stage10.end_world, bx, by, bz, srv.stage6.fluids.table),
-    }
+    // Eligibility is determined at the hook during approach and bite.
+    let open_water = true
     let (dx, dy, dz) = wi_view_vector(s.yaw, s.pitch)
     let sp_y = s.y + PLAYER_EYE_HEIGHT - 0.1
     let r = srv.stage8.rng
@@ -536,15 +511,101 @@ pub fn s10_fishing_rod_use(
     true
 }
 
+// FishingHook.retrieve overrides any other cost when the hook is grounded.
+priv fn s10_retrieve_cost(grounded: bool, living_target: bool, caught: bool) -> u16 {
+    if grounded { 2 } else if living_target { 5 } else if caught { 1 } else { 0 }
+}
+
+priv fn s10_can_fish(srv: ServerState, owner: i32, e: S8ExtraEntity) -> bool {
+    let .Some(cid) = find_conn_by_entity_id(srv, owner) else { return false }
+    if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != e.dim { return false }
+    let .Some(p) = srv.sessions.get_view(cid) else { return false }
+    if p.vitals.dead || p.vitals.health <= 0.0f32 || p.vitals.gamemode == .Spectator { return false }
+    let dx = p.x - e.x
+    let dy = p.y - e.y
+    let dz = p.z - e.z
+    if !(dx * dx + dy * dy + dz * dz <= 1024.0) { return false }
+    let .Some(rod) = resolve_item_id(srv, "minecraft:fishing_rod") else { return false }
+    let slot = xb_menu.selected_slot_index(p.inventory)
+    let off = xb_menu.SLOT_OFFHAND
+    (slot < p.inventory.slots.len() && p.inventory.slots[slot].item_id == rod && !xb_menu.is_empty(p.inventory.slots[slot]))
+        || (off < p.inventory.slots.len() && p.inventory.slots[off].item_id == rod && !xb_menu.is_empty(p.inventory.slots[off]))
+}
+
+priv fn s10_pull_hooked(
+    mut srv: ServerState, dim: u8, eid: i32, dx: f64, dy: f64, dz: f64,
+) needs { xb_net.NetTransport } {
+    if !dx.is_finite() || !dy.is_finite() || !dz.is_finite() { return }
+    let velocity = if find_conn_by_entity_id(srv, eid) is .Some(cid) {
+        if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != dim { return }
+        let .Some(p) = srv.sessions.remove(cid) else { return }
+        if p.vitals.dead {
+            srv.sessions.insert(cid, move p)
+            return
+        }
+        p.vel_x += dx
+        p.vel_y += dy
+        p.vel_z += dz
+        let result = (p.vel_x, p.vel_y, p.vel_z)
+        sync_session_to_entity_table(mut srv, p)
+        srv.sessions.insert(cid, move p)
+        result
+    } else {
+        if s8_entity_dim_u8(srv, eid) != dim { return }
+        let .Some(row) = srv.stage8.mobs.row_of(eid.cast_unsigned()) else { return }
+        let v = srv.stage8.mobs.hot.view_of_mut()
+        if !v.alive[row] { return }
+        v.vx[row] += dx
+        v.vy[row] += dy
+        v.vz[row] += dz
+        (v.vx[row], v.vy[row], v.vz[row])
+    }
+    send_entity_motion_all(mut srv, eid, velocity.0, velocity.1, velocity.2)
+}
+
+priv fn s10_open_water(srv: ServerState, dim: u8, x: i32, y: i32, z: i32) -> bool {
+    let world = er_world(srv, dim)
+    if srv.block_registry is .Some(reg) {
+        return xb_survival.fishing_open_water(world, x, y, z, srv.stage6.fluids.table, .Some(reg))
+    }
+    xb_survival.check_open_water(world, x, y, z, srv.stage6.fluids.table)
+}
+
 /// Per-tick fishing bobber entity update, called from the Stage 8 extra tick loop.
 pub fn s10_fishing_extra_tick(mut srv: ServerState, mut e: S8ExtraEntity) -> S8ExtraEntity needs { xb_net.NetTransport } {
     let .Some(st0) = srv.stage10.fishing.remove(e.entity_id) else {
         e.alive = false
         return e
     }
+    if !s10_can_fish(srv, st0.bobber.owner_id.cast_signed(), e) {
+        e.alive = false
+        return e
+    }
     let st = st0
     let in_water = e.age > 0u32 && s8_is_water_at_pos(srv, e.x, e.y, e.z)
-    if in_water {
+    if st.hooked_eid != 0 {
+        let target = st.hooked_eid
+        let pos: Option<(f64, f64, f64)> = if find_conn_by_entity_id(srv, target) is .Some(cid) {
+            if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != e.dim { e.alive = false }
+            if s8_player_pos_owned(srv, target) is .Some((px, eye, pz)) {
+                .Some((px, eye - PLAYER_EYE_HEIGHT, pz))
+            } else { .None }
+        } else {
+            if s8_entity_dim_u8(srv, target) != e.dim || (srv.stage8.mobs.hp_of(target.cast_unsigned()) ?? 0.0f32) <= 0.0f32 { e.alive = false }
+            srv.stage8.mobs.pos_of(target.cast_unsigned())
+        }
+        let .Some((tx, ty, tz)) = pos else {
+            e.alive = false
+            return e
+        }
+        if !e.alive { return e }
+        let height = if srv.stage8.mobs.kind_of(target.cast_unsigned()) is .Some(kind) {
+            xb_mobs.mob_spec(kind).height
+        } else { xb_player.PLAYER_HEIGHT }
+        e.x = tx
+        e.y = ty + height * 0.8
+        e.z = tz
+    } else if in_water {
         e.vx *= 0.8
         e.vz *= 0.8
         e.vy = 0.0
@@ -571,26 +632,21 @@ pub fn s10_fishing_extra_tick(mut srv: ServerState, mut e: S8ExtraEntity) -> S8E
     st.bobber.y = e.y
     st.bobber.z = e.z
     if in_water && st.hooked_eid == 0i32 {
-        if st.bobber.hooked {
-            st.bobber.bite_ticks -= 1
-            if st.bobber.bite_ticks <= 0 {
-                st.bobber.hooked = false
-                st.bobber.bite_ticks = 0
-                st.bobber.wait_ticks = xb_survival.roll_fishing_wait_ticks(st.bobber.lure, mut srv.stage8.loot_rng)
-                st.has_bite = false
-            }
-        } else {
-            if st.bobber.wait_ticks <= 0 {
-                st.bobber.wait_ticks = xb_survival.roll_fishing_wait_ticks(st.bobber.lure, mut srv.stage8.loot_rng)
-            } else {
-                st.bobber.wait_ticks -= 1
-            }
-            if st.bobber.wait_ticks <= 0 {
-                st.bobber.hooked = true
-                st.bobber.bite_ticks = xb_survival.FISHING_BITE_MIN_TICKS + srv.stage8.loot_rng.next_int_bounded(xb_survival.FISHING_BITE_MAX_TICKS - xb_survival.FISHING_BITE_MIN_TICKS + 1)
-                st.has_bite = true
-                broadcast_sound(mut srv, "minecraft:entity.fishing_bobber.splash", xb_proto.SOUND_SRC_NEUTRAL, e.x, e.y, e.z, 1.0f32, 1.0f32, .None)
-            }
+        let x = floor_to_i32(e.x)
+        let y = floor_to_i32(e.y)
+        let z = floor_to_i32(e.z)
+        if !st.bobber.hooked && st.bobber.approach_ticks <= 0 {
+            st.bobber.open_water = true
+        } else if st.bobber.open_water {
+            st.bobber.open_water = s10_open_water(srv, e.dim, x, y, z)
+        }
+        let sky = er_can_see_sky(srv, e.dim, x, y + 1, z)
+        let rain = sky && e.dim == 0 && srv.stage7.weather.raining
+            && s6_fire_is_rain_biome(s7_biome_at(srv, .Overworld, xb_math.BlockPos.new(x, y + 1, z)))
+        let step = xb_survival.tick_fishing_weather(mut st.bobber, rain, sky, mut srv.stage8.loot_rng)
+        st.has_bite = st.bobber.hooked
+        if step == .BiteStarted {
+            broadcast_sound(mut srv, "minecraft:entity.fishing_bobber.splash", xb_proto.SOUND_SRC_NEUTRAL, e.x, e.y, e.z, 1.0f32, 1.0f32, .None)
         }
     }
     // Hook nearby entities while the bobber is flying or floating.
@@ -602,7 +658,8 @@ pub fn s10_fishing_extra_tick(mut srv: ServerState, mut e: S8ExtraEntity) -> S8E
             let peid: i32 = 0
             let hit = false
             if srv.sessions.get_view(cid) is .Some(p) {
-                if p.entity_id != st.bobber.owner_id.cast_signed() && !p.vitals.dead {
+                if p.entity_id != st.bobber.owner_id.cast_signed() && !p.vitals.dead && p.vitals.gamemode != .Spectator
+                    && s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) == e.dim {
                     let pb = xb_math.Aabb.new(
                         p.x - xb_player.PLAYER_HALF_WIDTH,
                         p.y,
@@ -643,10 +700,13 @@ pub fn s10_fishing_extra_tick(mut srv: ServerState, mut e: S8ExtraEntity) -> S8E
                         mx = v.x[mi]
                         my = v.y[mi]
                         mz = v.z[mi]
-                        mh = 0.8
+                        let .Some(kind) = xb_mobs.MobKind.from_id(v.kind_id[mi]) else { continue }
+                        let spec = xb_mobs.mob_spec(kind)
+                        let half = spec.width * 0.5
+                        mh = spec.height
                         if (srv.stage8.entity_dims.lookup(meid.cast_signed()) ?? 0u8) == e.dim {
-                            hit = mx + 0.5 > box.min_x && mx - 0.5 < box.max_x
-                                && mz + 0.5 > box.min_z && mz - 0.5 < box.max_z
+                            hit = mx + half > box.min_x && mx - half < box.max_x
+                                && mz + half > box.min_z && mz - half < box.max_z
                                 && my + mh > box.min_y && my < box.max_y
                         }
                     }
@@ -660,12 +720,6 @@ pub fn s10_fishing_extra_tick(mut srv: ServerState, mut e: S8ExtraEntity) -> S8E
                 }
             }
         }
-    }
-    // Owner left or moved far away: drop the bobber.
-    let owner_ok = s8_player_pos_owned(srv, st.bobber.owner_id.cast_signed()) is .Some(_)
-    if !owner_ok {
-        e.alive = false
-        return e
     }
     srv.stage10.fishing.insert(e.entity_id, st)
     e

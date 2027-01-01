@@ -1423,7 +1423,9 @@ pub fn last_death_global(s: Session) -> Option<xb_proto.GlobalPos> {
 priv fn stored_player_spawn(srv: ServerState, conn: u64) -> Option<(f64, f64, f64, f32)> {
     if srv.stage7.respawn_points.lookup(conn) is .Some(rp) {
         let bed = xb_math.BlockPos.new(rp.1, rp.2, rp.3)
-        let bed_state = dim_get_block(srv, s8_dim_to_u8(rp.0), bed)
+        let dim = srv.stage7.respawn_dim_codes.lookup(conn) ?? s8_dim_to_u8(rp.0)
+        if dim >= CUSTOM_DIM_FIRST_CODE && !custom_dim_code_valid(srv, dim) { return .None }
+        let bed_state = dim_get_block(srv, dim, bed)
         let bed_name = s6_block_name_for_state(srv, bed_state)
         if bed_name.ends_with("_bed") {
             let facing_opt = s6_prop_value(srv, bed_state, "facing")
@@ -1437,13 +1439,14 @@ priv fn stored_player_spawn(srv: ServerState, conn: u64) -> Option<(f64, f64, f6
                 },
                 .None => xb_math.Direction.North,
             }
-            let dim = s8_dim_to_u8(rp.0)
             if !wi_bed_works(srv.custom_dims, dim) || bed_name.ends_with("straw_bed") { return .None }
             let .Some(stand) = wi_find_bed_stand(srv, dim, bed, facing, rp.4) else { return .None }
             return .Some((stand.0, stand.1, stand.2, rp.4))
         } else if bed_name == "minecraft:respawn_anchor" && !srv.stage7.respawn_forced.contains(conn) {
-            if rp.0 != .Nether || s6_prop_i32(srv, bed_state, "charges") <= 0 { return .None }
-            let .Some(stand) = wi_anchor_stand(srv, s8_dim_to_u8(rp.0), bed) else { return .None }
+            let works = dim == 1u8 || (dim >= CUSTOM_DIM_FIRST_CODE
+                && srv.custom_dims.dims[(dim - CUSTOM_DIM_FIRST_CODE).to_u64()].dim_type.respawn_anchor_works)
+            if !works || s6_prop_i32(srv, bed_state, "charges") <= 0 { return .None }
+            let .Some(stand) = wi_anchor_stand(srv, dim, bed) else { return .None }
             return .Some((stand.0, stand.1, stand.2, rp.4))
         } else if srv.stage7.respawn_forced.contains(conn) {
             let y = rp.2.to_f64() + (if srv.stage7.respawn_forced.contains(conn) { 0.1 } else { 0.0 })
@@ -1513,36 +1516,46 @@ pub fn handle_player_respawn(
     srv.stage10.portal_tracker.reset_entity(s.entity_id.cast_unsigned())
     let (def_x, def_y, def_z) = default_player_spawn_pos(mut srv, .Overworld, s.vitals.gamemode)
     let dest = xb_survival.SurvivalDim.Overworld
+    let dest_code = 0u8
     let home: Option<(f64, f64, f64, f32)> = .None
     if srv.stage7.respawn_points.lookup(s.conn_id.raw) is .Some(point) {
         let pos = xb_math.BlockPos.new(point.1, point.2, point.3)
-        let code = s8_dim_to_u8(point.0)
+        let code = srv.stage7.respawn_dim_codes.lookup(s.conn_id.raw) ?? s8_dim_to_u8(point.0)
         for dx in [-2i32, 0i32, 2i32] {
             for dz in [-2i32, 0i32, 2i32] {
                 let cp = pos.offset(dx, 0, dz).chunk_pos()
-                if !dim_has_chunk(srv, code, cp) {
-                    if code == 0u8 { ensure_chunk_loaded(mut srv, cp) }
-                    else { dim_ensure_chunk(mut srv, code, cp) }
-                }
+                load_spawn_chunk(mut srv, code, cp)
             }
         }
         home = stored_player_spawn(srv, s.conn_id.raw)
         if home.is_some() {
+            dest_code = code
             dest = point.0
             if dest != .Overworld { srv.stage10.player_dims.insert(s.conn_id.raw, dest) }
-            if dest == .Nether && !srv.stage7.respawn_forced.contains(s.conn_id.raw) {
-                let entered = dim_enter(mut srv, dest)
-                let state = srv.world.get_block(pos)
-                let left = s6_prop_i32(srv, state, "charges") - 1
-                if left >= 0 && s6_state_with_prop(srv, state, "charges", "$left") is .Some(next) {
-                    wi_set_block_state(mut srv, pos, next)
+            if !srv.stage7.respawn_forced.contains(s.conn_id.raw)
+                && s6_block_name_for_state(srv, dim_get_block(srv, code, pos)) == "minecraft:respawn_anchor" {
+                let resume = dim_suspend(mut srv)
+                let entered = dim_enter_code(mut srv, code)
+                if entered {
+                    let state = srv.world.get_block(pos)
+                    let left = s6_prop_i32(srv, state, "charges") - 1
+                    if left >= 0 && s6_state_with_prop(srv, state, "charges", "$left") is .Some(next) {
+                        wi_set_block_state(mut srv, pos, next)
+                        if cd_dim_index(srv.custom_dims, code) is .Some(i) {
+                            cd_mark_dirty(mut srv.custom_dims.dims[i], pos.chunk_pos().pack_long())
+                        }
+                    }
+                    dim_leave(mut srv)
                 }
-                if entered { dim_leave(mut srv) }
+                dim_resume(mut srv, resume)
             }
         } else {
+            let _ = srv.stage7.respawn_dim_codes.remove(s.conn_id.raw)
             let _ = srv.stage7.respawn_points.remove(s.conn_id.raw)
             let _ = srv.stage7.respawn_forced.remove(s.conn_id.raw)
-            let _ = send_system_chat_translatable(mut srv, s.conn_id, "block.minecraft.spawn.not_valid", [], false)
+            if s.chat.chat_visibility != CHAT_VISIBILITY_HIDDEN {
+                let _ = send_system_chat_translatable(mut srv, s.conn_id, "block.minecraft.spawn.not_valid", [], false)
+            }
         }
     }
     let (rsx, rsy, rsz, rsyaw) = home ?? (def_x, def_y, def_z, 0.0f32)
@@ -1574,7 +1587,10 @@ pub fn handle_player_respawn(
     sync_session_to_entity_table(mut srv, s)
 
     tr_retire_view(mut srv, s.conn_id)
-    let (respawn_dim_key, respawn_dim_type_id): (str, u32) = if dest != .Overworld {
+    let (respawn_dim_key, respawn_dim_type_id): (str, u32) = if cd_dim_index(srv.custom_dims, dest_code) is .Some(i) {
+        let world = srv.custom_dims.dims[i]
+        (world.id.clone(), srv.synced_registries.entry_index("minecraft:dimension_type", world.dim_type.id) ?? srv.overworld_dim_type_id)
+    } else if dest != .Overworld {
         (s10_dim_name(dest), s10_dim_type_id(srv.stage10, dest))
     } else if srv.stage9.enabled {
         s9_login_dim_info(srv.stage9)
@@ -1591,7 +1607,10 @@ pub fn handle_player_respawn(
             is_flat: !srv.stage9.enabled,
             last_death_location: last_death_global(s),
             portal_cooldown: 0,
-            sea_level: s10_dim_sea_level(srv, dest),
+            sea_level: if cd_dim_index(srv.custom_dims, dest_code) is .Some(i) {
+                let world = srv.custom_dims.dims[i]
+                if world.generator_kind == "flat" { -63 } else { world.dim_type.min_y + 1 }
+            } else { s10_dim_sea_level(srv, dest) },
         },
         data_to_keep: 0u8,
     }.encode(mut srv.writer)
@@ -1614,7 +1633,21 @@ pub fn handle_player_respawn(
     }.encode(mut srv.writer)
     let _ = send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_PLAYER_POSITION)
 
-    if prev_dim != dest || dest != .Overworld {
+    if dest_code >= CUSTOM_DIM_FIRST_CODE {
+        dim_stop_streams(mut srv, s.conn_id.raw)
+        chunk_batch_clear_for_dim_change(mut srv, s.conn_id.raw)
+        let center = xb_math.ChunkPos.new(floor_to_i32(s.x) >> 4, floor_to_i32(s.z) >> 4)
+        srv.writer.clear()
+        xb_proto.SetChunkCacheCenter { x: center.x, z: center.z }.encode(mut srv.writer)
+        let _ = send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_SET_CHUNK_CACHE_CENTER)
+        begin_respawn_terrain(mut srv, s.conn_id)
+        srv.stage9.secondary.viewer_world.insert(s.conn_id.raw, dest_code)
+        let entered: Vec<xb_math.ChunkPos> = []
+        let vd = player_view_distance(srv, s)
+        srv.stage10.dim_streamer.add_player(s.conn_id.raw, center, vd, mut entered)
+        let _ = dim_stream_player(mut srv, s.conn_id.raw, dest_code, S9_DEFAULT_MAX_CHUNKS_PER_TICK)
+        await_dimension_landing(mut srv, s.conn_id.raw, tid, s.x, s.z)
+    } else if prev_dim != dest || dest != .Overworld || srv.stage9.secondary.viewer_world.contains(s.conn_id.raw) {
         s10_send_dim_chunks(mut srv, s.conn_id, dest, s.x, s.z)
         await_dimension_landing(mut srv, s.conn_id.raw, tid, s.x, s.z)
     } else {

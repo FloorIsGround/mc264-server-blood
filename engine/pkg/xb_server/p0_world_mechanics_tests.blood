@@ -1,0 +1,232 @@
+namespace xb_server
+
+test "P0 world_mechanics gravity tip and anvil impact thresholds" {
+    assert xb_blocks.stalactite_damage(1.0, 6.0f32) == 0
+    assert xb_blocks.stalactite_damage(2.01, 6.0f32) == 12
+    assert xb_blocks.stalactite_damage(3.0, 8.0f32) == 16
+    assert xb_blocks.stalactite_damage(20.0, 8.0f32) == 40
+    assert xb_blocks.compute_anvil_fall_damage(2.01) == 4
+}
+
+test "P0 world_mechanics rays traverse short cell crossings and negative coordinates" {
+    let ray = xb_survival.VoxelRay.new(xb_math.Vec3.new(-1.5, 0.5, 0.5), xb_math.Vec3.new(1.5, 0.5, 3.49))
+    assert ray.cell.x == -2
+    assert ray.advance() && ray.cell.x == -1 && ray.cell.z == 0
+    assert ray.advance() && ray.cell.x == -1 && ray.cell.z == 1
+    while ray.advance() {}
+    assert ray.cell.x == 1 && ray.cell.z == 3
+}
+
+test "P0 world_mechanics live blast shields wool gravity and jukebox registry" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let .Ok(regs) = try xb_synced_reg.SyncedRegistries.load(root) else { assert false; return }
+        let srv = ServerState.new_live(ServerConfig.default(), move regs, .Some(move data))
+        let p = xb_math.BlockPos.new(5, 64, 5)
+        let _ = srv.world.get_or_generate_void(p.chunk_pos(), -64, 24, 0u32)
+        let b = Blast.normal(0, 3.5, 64.9, 5.5, 4.0f32)
+        let .Some(full) = blast_hit(srv, b, 7.5, 64.0, 5.5, 0.3, 1.8, 65.62) else { assert false; return }
+        let _ = srv.world.set_block(p, channel_state(srv, "stone_slab[type=bottom]"))
+        let .Some(slab) = blast_hit(srv, b, 7.5, 64.0, 5.5, 0.3, 1.8, 65.62) else { assert false; return }
+        let _ = srv.world.set_block(p, channel_state(srv, "stone"))
+        let .Some(partial) = blast_hit(srv, b, 7.5, 64.0, 5.5, 0.3, 1.8, 65.62) else { assert false; return }
+        assert partial.push.x > 0.0 && partial.push.x < slab.push.x && slab.push.x < full.push.x
+        let _ = srv.world.set_block(p.offset(0, 1, 0), channel_state(srv, "stone"))
+        let .Some(blocked) = blast_hit(srv, b, 7.5, 64.0, 5.5, 0.3, 1.8, 65.62) else { assert false; return }
+        assert blocked.push.x == 0.0 && blocked.damage == 1.0f32
+        let _ = srv.world.set_block(p, channel_state(srv, "white_wool"))
+        assert ge_occluded(srv, 3.1, 64.2, 5.8, 7.5, 64.5, 5.5)
+        let _ = srv.world.set_block(p, channel_state(srv, "white_carpet"))
+        assert !ge_occluded(srv, 3.1, 64.2, 5.8, 7.5, 64.5, 5.5)
+        let anvil = channel_state(srv, "anvil[facing=east]")
+        let chipped = gravity_worn_anvil(srv.stage6.blocks, anvil)
+        assert chipped == channel_state(srv, "chipped_anvil[facing=east]")
+        let damaged = gravity_worn_anvil(srv.stage6.blocks, chipped)
+        assert damaged == channel_state(srv, "damaged_anvil[facing=east]")
+        assert gravity_worn_anvil(srv.stage6.blocks, damaged) == 0
+        let .Some(disc) = new_item_stack_by_name(srv, "minecraft:music_disc_11", 1u8) else { assert false; return }
+        assert s6_disc_info(srv, disc) == .Some((11u8, 1440u64))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay) } {
+            let cid = xb_net.client_connect(hub, "127.0.0.1:45000")
+            world_mechanics_live(mut srv, p, move disc)
+            let player = Session.new(cid, "loopback")
+            player.phase = .Play
+            player.loaded = true
+            player.name = "Miner"
+            player.entity_id = 3000
+            player.vitals.gamemode = .Survival
+            player.x = 5.5
+            player.y = 64.0
+            player.z = 5.5
+            let .Some(helmet) = new_item_stack_by_name(srv, "minecraft:iron_helmet", 1u8) else { assert false; return }
+            player.inventory.slots[xb_menu.SLOT_ARMOR_START] = move helmet
+            let slot = xb_menu.SLOT_ARMOR_START + 1
+            for name in ["minecraft:iron_chestplate", "minecraft:iron_leggings", "minecraft:iron_boots"] {
+                let .Some(piece) = new_item_stack_by_name(srv, name, 1u8) else { assert false; return }
+                player.inventory.slots[slot] = move piece
+                slot += 1
+            }
+            srv.sessions.insert(cid.raw, move player)
+            let _ = srv.play_conns.insert(cid.raw)
+            stage6_anvil_crush_damage(mut srv, p, 8, 901)
+            let .Some(victim) = srv.sessions.get_view(cid.raw) else { assert false; return }
+            assert victim.vitals.health >= 14.0f32 && victim.vitals.health < 20.0f32
+            assert victim.inventory.slots[xb_menu.SLOT_ARMOR_START].damage == 2
+            for i in (xb_menu.SLOT_ARMOR_START + 1)..=xb_menu.SLOT_ARMOR_END {
+                assert victim.inventory.slots[i].damage == 0
+            }
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+priv fn world_mechanics_live(mut srv: ServerState, p: xb_math.BlockPos, move disc: xb_menu.ItemStack)
+    needs { xb_net.NetTransport } {
+    srv.tickets.mark_loaded(p.chunk_pos(), false)
+    assert s6_live_ensure(mut srv)
+    let j = xb_block_entities.JukeboxBe.new()
+    xb_block_entities.jukebox_insert_record(mut j, move disc, 1)
+    j.ticks_since_song_started = 1440
+    srv.stage6.block_entities.insert(p, .Jukebox(move j))
+    s6_disc_update(mut srv, p)
+    let .Some(.Jukebox(playing)) = srv.stage6.block_entities.get_view(p) else { assert false; return }
+    assert playing.playing && playing.comparator_signal == 11
+    let .Some(.Jukebox(next)) = srv.stage6.block_entities.remove(p) else { assert false; return }
+    let listener = xb_mobs.AllayState.new()
+    assert xb_mobs.allay_hear_jukebox(mut listener, p, 5.5, 64.5, 5.5)
+    srv.stage8.ambient_store.allays.insert(902u32, listener)
+    assert xb_block_entities.tick_jukebox_be(mut next)
+    srv.stage6.block_entities.insert(p, .Jukebox(move next))
+    s6_disc_update(mut srv, p)
+    let .Some(.Jukebox(ended)) = srv.stage6.block_entities.remove(p) else { assert false; return }
+    let .Some(stopped) = srv.stage8.ambient_store.allays.remove(902u32) else { assert false; return }
+    assert !stopped.dancing && stopped.jukebox_pos is .None
+    assert !ended.playing && xb_block_entities.jukebox_comparator_signal(ended) == 11
+
+    let copper = channel_state(srv, "oxidized_copper")
+    let near = p.offset(1, 0, 0)
+    let _ = srv.world.set_block(near, copper)
+    let _ = srv.world.set_block(p, channel_state(srv, "stone"))
+    for _ in 0..16 { s6_lightning_clean(mut srv, p) }
+    assert srv.world.get_block(near) == copper
+    let wax = channel_state(srv, "waxed_oxidized_copper")
+    let _ = srv.world.set_block(near, wax)
+    let _ = srv.world.set_block(p, copper)
+    s6_lightning_clean(mut srv, p)
+    assert srv.world.get_block(p) == channel_state(srv, "copper_block")
+    assert srv.world.get_block(near) == wax
+    assert s6_copper_previous(srv.stage6.blocks, wax) is .None
+
+    let next_id = srv.next_entity_id
+    srv.stage7.gamerules.do_entity_drops = false
+    stage6_spawn_falling_drop(mut srv, p, channel_state(srv, "sand"))
+    assert srv.next_entity_id == next_id
+    srv.stage7.gamerules.do_entity_drops = true
+    stage6_spawn_falling_drop(mut srv, p, channel_state(srv, "sand"))
+    assert srv.next_entity_id == next_id + 1
+
+    let sensor = p.offset(5, 0, 0)
+    let st = channel_state(srv, "calibrated_sculk_sensor[facing=north]")
+    let _ = srv.world.set_block(sensor, st)
+    game_event_block_mutated(mut srv, sensor, 0, st)
+    let back = sensor.offset(0, 0, 1)
+    let _ = srv.world.set_block(back, channel_state(srv, "redstone_block"))
+    assert es_sensor_back_signal(srv, sensor, st) == 15
+    game_event_dispatch(mut srv, 0, GE_STEP, 6.1, 64.5, 5.5, -1)
+    assert !srv.stage6.game_vibrations.contains(sensor.pack_long())
+    game_event_dispatch(mut srv, 0, GE_EXPLODE, 6.1, 64.5, 5.5, -1)
+    let .Some(v) = srv.stage6.game_vibrations.lookup(sensor.pack_long()) else { assert false; return }
+    assert v.remaining == 4
+    let _ = srv.stage6.game_vibrations.remove(sensor.pack_long())
+    let _ = srv.world.set_block(back, 0)
+    game_event_dispatch(mut srv, 0, GE_STEP, 6.1, 64.5, 5.5, -1)
+    assert srv.stage6.game_vibrations.contains(sensor.pack_long())
+
+    let cat = p.offset(0, 0, 4)
+    let _ = srv.world.set_block(cat, channel_state(srv, "sculk_catalyst"))
+    srv.stage8.dying_player_xp = 8
+    assert sc_catalyst_consume_death(mut srv, cat, 5.5, 64.0, 9.5, 3000)
+    assert srv.stage6.blocks.state_prop_true(srv.world.get_block(cat), "bloom")
+    let .Some(cursors) = srv.stage6.sculk_catalysts.get_view(cat.pack_long()) else { assert false; return }
+    assert cursors.len() == 1 && cursors[0].charge == 8
+    sc_catalyst_tick(mut srv, srv.tick + SC_PULSE_TICKS)
+    assert !srv.stage6.blocks.state_prop_true(srv.world.get_block(cat), "bloom")
+
+    let flame = p.offset(1, 5, 1)
+    let base = flame.offset(0, -1, 0)
+    let stone = channel_state(srv, "stone")
+    let _ = srv.world.set_block(base, channel_state(srv, "soul_soil"))
+    assert s6_fire_state_with_age(srv, flame, 0) == channel_state(srv, "soul_fire")
+    let _ = srv.world.set_block(base, stone)
+    let fire = channel_state(srv, "fire[age=15]")
+    let _ = srv.world.set_block(flame, fire)
+    let .Some(level) = std.mem.replace(mut srv.stage6.obu_level, .None) else { assert false; return }
+    level.schedule_block_tick_at(flame, "minecraft:fire", 1, 0)
+    srv.stage6.obu_level = .Some(move level)
+    srv.stage7.gamerules.do_fire_tick = true
+    srv.stage7.gamerules.fire_spread_radius_around_player = 8
+    s6_live_local_fire(mut srv, 1)
+    assert srv.world.get_block(flame) == fire
+    srv.stage7.gamerules.fire_spread_radius_around_player = -1
+    srv.stage7.gamerules.do_fire_tick = false
+    s6_live_local_fire(mut srv, 41)
+    assert srv.world.get_block(flame) == fire
+    srv.stage7.gamerules.do_fire_tick = true
+    s6_live_local_fire(mut srv, 81)
+    assert srv.stage6.obu_level is .Some(flushed) && flushed.changes.is_empty() && flushed.fire_events.is_empty()
+    assert srv.world.get_block(flame) == 0
+    srv.stage7.weather.raining = true
+    let biome = s6_biome_at(srv, flame)
+    srv.stage6.biome_climate.insert(biome, (false, 2.0f32))
+    assert !s6_fire_raining_at(mut srv, flame)
+    srv.stage6.biome_climate.insert(biome, (true, 0.8f32))
+    assert s6_fire_raining_at(mut srv, flame)
+    let _ = srv.world.set_block(flame.offset(0, 2, 0), stone)
+    assert !s6_fire_raining_at(mut srv, flame)
+
+    let note = p.offset(5, 5, 5)
+    let _ = srv.world.set_block(note, channel_state(srv, "note_block[note=24]"))
+    wi_set_block_state(mut srv, note.offset(0, -1, 0), channel_state(srv, "gold_block"))
+    assert srv.stage6.blocks.state_prop_is(srv.world.get_block(note), "instrument", "bell")
+    wi_set_block_state(mut srv, note.offset(1, 0, 0), channel_state(srv, "redstone_block"))
+    assert srv.stage6.blocks.state_prop_true(srv.world.get_block(note), "powered")
+    assert srv.stage6.blocks.state_prop_num(srv.world.get_block(note), "note") == .Some(24)
+    wi_set_block_state(mut srv, note.offset(1, 0, 0), 0)
+    assert !srv.stage6.blocks.state_prop_true(srv.world.get_block(note), "powered")
+
+    let slab = p.offset(2, 6, 0)
+    let _ = srv.world.set_block(slab, channel_state(srv, "stone_slab[type=bottom]"))
+    let fb = xb_blocks.FallingBlockEntity {
+        pos_x: 7.5, pos_y: 71.5, pos_z: 5.5, vy: -1.0, state_id: channel_state(srv, "sand"),
+        start_y: 73.0, fall_ticks: 5, hurt_entities: false, alive: true,
+    }
+    assert xb_blocks.step_falling_block(mut fb, mut srv.world, srv.stage6.blocks) is .BrokenToDrop { .. }
+
+    let tip = p.offset(3, 8, 0)
+    let _ = srv.world.set_block(tip, channel_state(srv, "pointed_dripstone[vertical_direction=down,thickness=tip]"))
+    let _ = srv.world.set_block(tip.offset(0, -4, 0), stone)
+    gravity_detach(mut srv, tip.offset(0, 1, 0))
+    assert gravity_alive(srv) == 1
+    for _ in 0..20 { gravity_step_active(mut srv) }
+    assert gravity_alive(srv) == 0
+    assert srv.world.get_block(tip.offset(0, -3, 0)) == 0
+    srv.active_dim = 1
+    let sponge = channel_state(srv, "wet_sponge")
+    let _ = srv.world.set_block(tip, sponge)
+    game_event_block_mutated(mut srv, tip, 0, sponge)
+    assert srv.world.get_block(tip) == channel_state(srv, "sponge")
+    srv.active_dim = 0
+}
+
+test "P0 world_mechanics note pitch and explosion resistance bounds" {
+    assert uo_note_pitch(0) == 0.5f32
+    assert uo_note_pitch(12) == 1.0f32
+    assert uo_note_pitch(24) == 2.0f32
+    assert xb_survival.blast_push_fraction(1.2) == 0.0
+    assert xb_survival.blast_push_fraction(0.25) == 0.75
+    assert xb_survival.blast_push_fraction(-0.1) == 1.0
+}

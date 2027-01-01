@@ -73,7 +73,12 @@ priv fn blast_hit(srv: ServerState, b: Blast, x: f64, y: f64, z: f64, half: f64,
     if far > 1.0 {
         return .None
     }
-    let seen = xb_survival.compute_entity_exposure(
+    let registry: Option<view xb_data.BlockRegistry> = match srv.block_registry {
+        .Some(reg) => .Some(reg),
+        .None => .None,
+    }
+    let seen = xb_survival.exposure_with_shapes(
+        registry,
         er_world(srv, b.dim),
         srv.stage6.blocks,
         srv.stage6.fluids.table,
@@ -242,7 +247,7 @@ priv fn blast_players(mut srv: ServerState, b: Blast) -> Map<u64, xb_math.Vec3> 
         }
         let .Some(s) = srv.sessions.remove(cid) else { continue }
         if mortal || !s.flying {
-            let keep = 1.0 - attr_value_with_base(srv, s, "minecraft:explosion_knockback_resistance", 0.0)
+            let keep = xb_survival.blast_push_fraction(attr_value_with_base(srv, s, "minecraft:explosion_knockback_resistance", 0.0))
             let push = xb_math.Vec3.new(h.push.x * keep, h.push.y * keep, h.push.z * keep)
             s.on_ground = false
             pushes.insert(cid, push)
@@ -354,6 +359,22 @@ pub fn explode(mut srv: ServerState, b: Blast) -> Vec<BlastKill> needs { xb_net.
     }
     let blocks = if b.breaks_blocks {
         s6_apply_explosion_blocks(mut srv, b.dim, b.x, b.y, b.z, b.radius, b.source, b.attacker, b.causes_fire, b.drop_all)
+    } else if b.causes_fire && b.dim == srv.active_dim && b.radius > 0.0f32 {
+        // KEEP still computes affected positions and runs the ignition pass.
+        let spec = xb_survival.ExplosionSpec {
+            center_x: b.x, center_y: b.y, center_z: b.z, power: b.radius,
+            source_entity_id: 0u32, causes_fire: true, break_blocks: false, drop_all_blocks: false,
+        }
+        let targets: Vec<xb_survival.ExplosionEntityTarget> = []
+        let result = xb_survival.resolve_explosion(mut srv.world, spec, srv.stage6.blocks, srv.stage6.fluids.table,
+            targets.view_of(), srv.stage10.fire_state_id, mut srv.stage6.random_tick_rng)
+        for pos in result.fires_placed {
+            let state = srv.world.get_block(pos)
+            let air = srv.stage6.blocks.ids.air
+            stage6_update_light_for_change(mut srv, pos, air, state)
+            stage6_on_block_mutated(mut srv, pos, air, state)
+        }
+        result.affected_blocks.len().to_u32()
     } else {
         b.touched_blocks
     }
@@ -376,7 +397,7 @@ pub fn wind_burst(mut srv: ServerState, dim: u8, x: f64, y: f64, z: f64, radius:
     let _ = explode(mut srv, b)
 }
 
-/// Visits every block the burst reaches and returns how many. Wind passes through all blocks.
+/// Only blocks in the wind-charge immunity tag stop the trigger rays.
 priv fn wind_trigger_blocks(mut srv: ServerState, x: f64, y: f64, z: f64, radius: f32) -> u32 needs { xb_net.NetTransport } {
     let seen: Set<i64> = Set.new()
     // Only bedrock and barriers stop the wind.
@@ -399,7 +420,7 @@ priv fn wind_trigger_blocks(mut srv: ServerState, x: f64, y: f64, z: f64, radius
                 while power > 0.0f32 {
                     let pos = xb_math.BlockPos.new(floor_to_i32(px), floor_to_i32(py), floor_to_i32(pz))
                     let here = srv.world.get_block(pos)
-                    if here != 0u32 && (here == bedrock || here == barrier) {
+                    if here != 0u32 && (here == bedrock || here == barrier || sc_in_tag(srv, "minecraft:blocks_wind_charge_explosions", here)) {
                         break
                     }
                     if seen.insert(pos.pack_long()) {

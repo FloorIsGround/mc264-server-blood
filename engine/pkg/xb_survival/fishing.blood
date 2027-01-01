@@ -6,7 +6,6 @@ namespace xb_survival
 pub const FISHING_WAIT_MIN_BASE: i32 = 100
 pub const FISHING_WAIT_MAX_BASE: i32 = 600
 pub const FISHING_WAIT_LURE_REDUCTION: i32 = 100
-pub const FISHING_WAIT_MIN_CLAMP: i32 = 20
 pub const FISHING_BITE_MIN_TICKS: i32 = 20
 pub const FISHING_BITE_MAX_TICKS: i32 = 40
 
@@ -22,6 +21,7 @@ pub struct FishingBobber {
     pub luck_of_the_sea: u8,
     pub lure: u8,
     pub wait_ticks: i32,
+    pub approach_ticks: i32,
     pub bite_ticks: i32,
     pub hooked: bool,
 }
@@ -62,81 +62,100 @@ pub fn FishingBobber.new(
         luck_of_the_sea,
         lure,
         wait_ticks: 0,
+        approach_ticks: 0,
         bite_ticks: 0,
         hooked: false,
     }
 }
 
-/// Checks the vanilla `5x4x5` open-water volume (`dx in -2..=2`, `dz in -2..=2`, `dy in -2..=1`)
-/// around `(bx, by, bz)` required for treasure loot eligibility.
-/// Lower two layers (`by-2`, `by-1`) must be water; layer `by` must be water or air;
-/// layer `by+1` must be air (no roof or lily pad obstruction).
+/// The origin is the hook's block, not the block above the surface.
 pub fn check_open_water(
-    world: xb_world_core.WorldMap,
-    bx: i32,
-    by: i32,
-    bz: i32,
-    fluids: xb_fluids.FluidTable,
+    world: xb_world_core.WorldMap, bx: i32, by: i32, bz: i32, fluids: xb_fluids.FluidTable,
 ) -> bool {
-    for dx_i in 0..5 {
-        let dx = dx_i.to_i32() - 2
-        for dz_i in 0..5 {
-            let dz = dz_i.to_i32() - 2
-            // Lower two layers must be water.
-            let st_m2 = world.get_block(xb_math.BlockPos.new(bx + dx, by - 2, bz + dz))
-            if !fluids.is_same_fluid(st_m2, xb_fluids.FluidKind.Water) {
-                return false
-            }
-            let st_m1 = world.get_block(xb_math.BlockPos.new(bx + dx, by - 1, bz + dz))
-            if !fluids.is_same_fluid(st_m1, xb_fluids.FluidKind.Water) {
-                return false
-            }
-            // Middle layer (`by`) may be water or air (not solid/lily pad).
-            let st_0 = world.get_block(xb_math.BlockPos.new(bx + dx, by, bz + dz))
-            if st_0 != fluids.air_state && !fluids.is_same_fluid(st_0, xb_fluids.FluidKind.Water) {
-                return false
-            }
-            // Top layer (`by + 1`) must be open air above the bobber.
-            let st_p1 = world.get_block(xb_math.BlockPos.new(bx + dx, by + 1, bz + dz))
-            if st_p1 != fluids.air_state {
-                return false
+    fishing_open_water(world, bx, by, bz, fluids, .None)
+}
+
+/// FishingHook.calculateOpenWater scans four uniform layers from -1 to +2.
+/// Source water must come first and cannot resume above an air/lily layer.
+pub fn fishing_open_water(
+    world: xb_world_core.WorldMap, bx: i32, by: i32, bz: i32, fluids: xb_fluids.FluidTable,
+    blocks: Option<view xb_data.BlockRegistry>,
+) -> bool {
+    let lily: Option<u32> = if blocks is .Some(reg) { reg.default_state_id("minecraft:lily_pad") } else { .None }
+    let above = false
+    for layer in 0..4 {
+        let air = false
+        for dx in 0..5 {
+            for dz in 0..5 {
+                let pos = xb_math.BlockPos.new(bx + dx.to_i32() - 2, by + layer.to_i32() - 1, bz + dz.to_i32() - 2)
+                let st = world.get_block(pos)
+                let dry = st == fluids.air_state || lily == .Some(st)
+                if !dry && blocks is .Some(reg) {
+                    if reg.state_by_id(st) is .Some(record) { dry = record.is_air }
+                }
+                if dx == 0 && dz == 0 { air = dry }
+                if dry != air { return false }
+                if !dry {
+                    let fs = fluids.fluid_of(st)
+                    if fs.kind != .Water || !fs.is_source() { return false }
+                    if blocks is .Some(reg) {
+                        if !reg.collision_boxes(st).is_empty() { return false }
+                    } else if fs.waterlogged { return false }
+                }
             }
         }
+        if (air && layer == 0) || (!air && above) { return false }
+        above = air
     }
     true
 }
 
-/// Computes initial fishing wait time in ticks: `max(20, [100..=600] - lure * 100)`.
+/// Preserve the minimum for callers requesting a single usable delay.
+pub const FISHING_WAIT_MIN_CLAMP: i32 = 20
+
 pub fn roll_fishing_wait_ticks(lure: u8, mut rng: xb_loot.LootRandom) -> i32 {
-    let base = FISHING_WAIT_MIN_BASE + rng.next_int_bounded(FISHING_WAIT_MAX_BASE - FISHING_WAIT_MIN_BASE + 1)
-    let reduced = base - lure.to_i32() * FISHING_WAIT_LURE_REDUCTION
-    if reduced < FISHING_WAIT_MIN_CLAMP { FISHING_WAIT_MIN_CLAMP } else { reduced }
+    std.num.max(FISHING_WAIT_MIN_CLAMP, fishing_wait_roll(lure, mut rng))
 }
 
-/// Advances a fishing bobber by one server tick, managing wait countdown and `20..=40t` bite window.
-pub fn tick_fishing_bobber(
-    mut b: FishingBobber,
-    mut rng: xb_loot.LootRandom,
+priv fn fishing_wait_roll(lure: u8, mut rng: xb_loot.LootRandom) -> i32 {
+    let base = FISHING_WAIT_MIN_BASE + rng.next_int_bounded(FISHING_WAIT_MAX_BASE - FISHING_WAIT_MIN_BASE + 1)
+    base - lure.to_i32() * FISHING_WAIT_LURE_REDUCTION
+}
+
+pub fn tick_fishing_bobber(mut b: FishingBobber, mut rng: xb_loot.LootRandom) -> FishingTickResult {
+    tick_fishing_weather(mut b, false, true, mut rng)
+}
+
+/// Weather affects the wait and approach, never the player's bite window.
+pub fn tick_fishing_weather(
+    mut b: FishingBobber, raining: bool, sky: bool, mut rng: xb_loot.LootRandom,
 ) -> FishingTickResult {
     if b.hooked {
         b.bite_ticks -= 1
         if b.bite_ticks <= 0 {
             b.hooked = false
             b.bite_ticks = 0
-            b.wait_ticks = roll_fishing_wait_ticks(b.lure, mut rng)
             return .BiteMissed
         }
         return .BiteActive
     }
-    if b.wait_ticks <= 0 {
-        b.wait_ticks = roll_fishing_wait_ticks(b.lure, mut rng)
-        return .Waiting
-    }
-    b.wait_ticks -= 1
-    if b.wait_ticks <= 0 {
-        b.hooked = true
-        b.bite_ticks = FISHING_BITE_MIN_TICKS + rng.next_int_bounded(FISHING_BITE_MAX_TICKS - FISHING_BITE_MIN_TICKS + 1)
-        return .BiteStarted
+    let speed = 1i32
+    if raining && rng.next_int_bounded(4) == 0 { speed += 1 }
+    if !sky && rng.next_int_bounded(2) == 0 { speed -= 1 }
+    if b.approach_ticks > 0 {
+        b.approach_ticks -= speed
+        if b.approach_ticks <= 0 {
+            b.approach_ticks = 0
+            b.hooked = true
+            b.bite_ticks = FISHING_BITE_MIN_TICKS + rng.next_int_bounded(FISHING_BITE_MAX_TICKS - FISHING_BITE_MIN_TICKS + 1)
+            return .BiteStarted
+        }
+    } else if b.wait_ticks > 0 {
+        b.wait_ticks -= speed
+        if b.wait_ticks <= 0 { b.approach_ticks = 20 + rng.next_int_bounded(61) }
+    } else {
+        // Nonpositive rolls are rolled again on the next tick.
+        b.wait_ticks = fishing_wait_roll(b.lure, mut rng)
     }
     .Waiting
 }

@@ -706,20 +706,20 @@ priv fn s6_fire_is_rain_biome(name: str) -> bool {
     true
 }
 
-priv fn s6_fire_raining_at(srv: ServerState, pos: xb_math.BlockPos) -> bool {
-    if !srv.stage7.weather.raining || srv.active_dim != 0u8 {
-        return false
-    }
-    let biome = s7_biome_at(srv, s8_u8_to_dim(srv.active_dim), pos)
-    s6_fire_is_rain_biome(biome)
+priv fn s6_fire_raining_at(mut srv: ServerState, pos: xb_math.BlockPos) -> bool {
+    if !srv.stage7.weather.raining || srv.active_dim != 0u8 { return false }
+    let .Some(col) = srv.world.get_chunk_view(pos.chunk_pos()) else { return false }
+    if col.motion_blocking.first_available((pos.x & 15).to_u64(), (pos.z & 15).to_u64()) > pos.y { return false }
+    let biome = s6_biome_at(srv, pos)
+    s6_precip_kind(mut srv, biome, pos.x, pos.y, pos.z, 63) == 1u8
 }
 
-priv fn s6_fire_near_rain(srv: ServerState, pos: xb_math.BlockPos) -> bool {
-    if s6_fire_raining_at(srv, pos) { return true }
-    if s6_fire_raining_at(srv, pos.offset(-1, 0, 0)) { return true }
-    if s6_fire_raining_at(srv, pos.offset(1, 0, 0)) { return true }
-    if s6_fire_raining_at(srv, pos.offset(0, 0, -1)) { return true }
-    s6_fire_raining_at(srv, pos.offset(0, 0, 1))
+priv fn s6_fire_near_rain(mut srv: ServerState, pos: xb_math.BlockPos) -> bool {
+    if s6_fire_raining_at(mut srv, pos) { return true }
+    if s6_fire_raining_at(mut srv, pos.offset(-1, 0, 0)) { return true }
+    if s6_fire_raining_at(mut srv, pos.offset(1, 0, 0)) { return true }
+    if s6_fire_raining_at(mut srv, pos.offset(0, 0, -1)) { return true }
+    s6_fire_raining_at(mut srv, pos.offset(0, 0, 1))
 }
 
 priv fn s6_fire_spread_around(srv: ServerState, pos: xb_math.BlockPos) -> bool {
@@ -733,7 +733,7 @@ priv fn s6_fire_spread_around(srv: ServerState, pos: xb_math.BlockPos) -> bool {
     for i in 0..conns.len() {
         let cid = conns[i]
         if srv.sessions.get_view(cid) is .Some(p) {
-            if p.vitals.gamemode == .Spectator {
+            if !player_in_active_dim(srv, cid) || p.vitals.dead || p.vitals.gamemode == .Spectator {
                 continue
             }
             let dx = p.x - pos.x.to_f64()
@@ -881,7 +881,7 @@ priv fn s6_fire_check_burn_out(
     }
     let rng2 = srv.stage6.random_tick_rng
     let young = rng2.next_int_bounded(age + 10i32)
-    if young < 5i32 && !s6_fire_raining_at(srv, nb_pos) {
+    if young < 5i32 && !s6_fire_raining_at(mut srv, nb_pos) {
         let bump = rng2.next_int_bounded(5i32) / 4i32
         srv.stage6.random_tick_rng = rng2
         let nage = if age + bump > 15i32 { 15i32 } else { age + bump }
@@ -907,9 +907,11 @@ priv fn s6_fire_tick(
     let delay = 30i32 + rngf.next_int_bounded(10i32)
     srv.stage6.random_tick_rng = rngf
     let _ = srv.stage6.fire_tick_due.insert(pos.pack_long(), cur_tick + delay.to_u64())
-    if !srv.stage7.gamerules.do_fire_tick {
-        return
-    }
+    s6_fire_burn(mut srv, pos, state)
+}
+
+priv fn s6_fire_burn(mut srv: ServerState, pos: xb_math.BlockPos, state: u32) needs { xb_net.NetTransport } {
+    if !srv.stage7.gamerules.do_fire_tick { return }
     if !s6_fire_spread_around(srv, pos) {
         return
     }
@@ -919,11 +921,11 @@ priv fn s6_fire_tick(
     let below_pos = pos.offset(0, -1, 0)
     let below = srv.world.get_block(below_pos)
     let bname = s6_block_name_for_state(srv, below)
-    let infini = (srv.active_dim == 1u8 && (bname == "minecraft:netherrack" || bname == "minecraft:magma_block"))
+    let infini = bname == "minecraft:netherrack" || bname == "minecraft:magma_block"
         || (srv.active_dim == 2u8 && bname == "minecraft:bedrock")
     let age = s6_prop_i32(srv, state, "age")
     let raining_now = srv.stage7.weather.raining
-    if !infini && raining_now && s6_fire_near_rain(srv, pos) {
+    if !infini && raining_now && s6_fire_near_rain(mut srv, pos) {
         let rng = srv.stage6.random_tick_rng
         let roll = rng.next_float()
         srv.stage6.random_tick_rng = rng
@@ -939,7 +941,7 @@ priv fn s6_fire_tick(
     let age_state = state
     if age != new_age {
         age_state = s6_fire_state_with_age(srv, pos, new_age)
-        let _ = srv.world.set_block(pos, age_state)
+        s6_fire_set(mut srv, pos, age_state)
     }
     if !infini {
         if !s6_fire_valid_location(srv, pos) {
@@ -997,7 +999,7 @@ priv fn s6_fire_tick(
                 let rng = srv.stage6.random_tick_rng
                 let roll = rng.next_int_bounded(rate)
                 srv.stage6.random_tick_rng = rng
-                if roll <= odds && (!raining_now || !s6_fire_near_rain(srv, tp)) {
+                if roll <= odds && (!raining_now || !s6_fire_near_rain(mut srv, tp)) {
                     let rngb = srv.stage6.random_tick_rng
                     let sbump = rngb.next_int_bounded(5i32) / 4i32
                     srv.stage6.random_tick_rng = rngb
@@ -1010,6 +1012,45 @@ priv fn s6_fire_tick(
                     }
                 }
             }
+        }
+    }
+}
+
+priv fn s6_live_local_fire(mut srv: ServerState, now: i64) needs { xb_net.NetTransport } {
+    let .Some(level) = std.mem.replace(mut srv.stage6.obu_level, .None) else { return }
+    let due = xb_blocks.live_due_fires(level, now)
+    // The live engine has a single biome flag. In rain keep its timer, but
+    // resolve each burn and spread target against its own biome and roof.
+    let local_rain = srv.stage7.weather.raining && srv.active_dim == 0u8
+    if !due.is_empty() {
+        let settings: Vec<xb_blocks.ObuFireEnv> = []
+        let base = s6_live_env(srv)
+        for (_, pos) in due {
+            let env = xb_blocks.obu_live_fire_env(base, s6_fire_increased_burnout(srv, pos), false)
+            env.can_spread_fire_around = !local_rain && base.do_fire_tick && s6_fire_spread_around(srv, pos)
+            settings.push(env)
+        }
+        xb_blocks.obu_live_sync_env(mut level, s6_live_dim_name(srv.active_dim), now,
+            srv.stage7.weather.raining, srv.stage7.weather.thundering)
+        let world = std.mem.replace(mut srv.world, xb_world_core.WorldMap.new())
+        xb_blocks.obu_live_swap_in_world(mut level, move world)
+        if srv.stage6.obu_facts is .Some(facts) {
+            for i in 0..due.len() {
+                xb_blocks.live_fire_at(mut level, facts, due[i].0, due[i].1, settings[i])
+            }
+        }
+        srv.world = xb_blocks.obu_live_swap_out_world(mut level)
+    }
+    let changes = xb_blocks.obu_live_take_changes(mut level)
+    let events = xb_blocks.obu_live_take_events(mut level)
+    let fires = xb_blocks.obu_live_take_fire_events(mut level)
+    let drops = xb_blocks.obu_live_take_drop_events(mut level)
+    srv.stage6.obu_level = .Some(move level)
+    s6_live_flush_deltas_full(mut srv, move changes, move events, move fires, move drops, [], [])
+    if local_rain {
+        for (_, pos) in due {
+            let st = srv.world.get_block(pos)
+            if srv.stage6.blocks.state_name_is(st, "minecraft:fire") { s6_fire_burn(mut srv, pos, st) }
         }
     }
 }
@@ -1092,7 +1133,10 @@ priv fn step_stage6_timed(mut srv: ServerState, clock: () -> u64) needs { xb_net
 
     // Scheduled gravity blocks become entities before the entity phase,
     // so their very first movement belongs to this same simulation step.
-    if live_on { s6_live_step_tick(mut srv, cur_tick) }
+    if live_on {
+        s6_live_local_fire(mut srv, cur_tick.to_i64())
+        s6_live_step_tick(mut srv, cur_tick)
+    }
     tick_mark(mut srv, 2, clock())
 
     gravity_step_active(mut srv)
@@ -1834,6 +1878,7 @@ priv fn step_stage6_timed(mut srv: ServerState, clock: () -> u64) needs { xb_net
         }
         for i in 0..be_events.len() {
             match be_events[i] {
+                .JukeboxTicked { pos, .. } => s6_disc_update(mut srv, pos),
                 .CrafterFinished { pos } => s6_set_crafter_crafting(mut srv, pos, false),
                 .HopperTransferred { pos, target_pos, pushed, pulled } => {
                     stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
@@ -1878,7 +1923,6 @@ priv fn step_stage6_timed(mut srv: ServerState, clock: () -> u64) needs { xb_net
                         req.entity_nbt,
                     )
                 },
-                _ => {},
             }
         }
         be_events.clear()
@@ -1890,5 +1934,63 @@ priv fn step_stage6_timed(mut srv: ServerState, clock: () -> u64) needs { xb_net
     s6_sync_comparator_overrides(mut srv)
     if srv.active_dim != 0u8 {
         stage6_flush_block_updates(mut srv)
+    }
+}
+
+// LightningBolt.clearCopperOnLightningStrike cleans the struck block fully,
+// then each successful step of a random walk removes one weathering stage.
+priv fn s6_copper_previous(tbl: xb_blocks.BlockSemanticsTable, st: u32) -> Option<u32> {
+    let name = tbl.state_block_name(st)
+    if name.starts_with("minecraft:waxed_") { return .None }
+    let prev = if name.starts_with("minecraft:oxidized_") {
+        let rest = name[19..name.len()].clone()
+        "minecraft:weathered_${rest}"
+    } else if name.starts_with("minecraft:weathered_") {
+        let rest = name[20..name.len()].clone()
+        "minecraft:exposed_${rest}"
+    } else if name.starts_with("minecraft:exposed_") {
+        let rest = name[18..name.len()].clone()
+        "minecraft:${rest}"
+    } else { return .None }
+    tbl.with_properties_of(st, if prev == "minecraft:copper" { "minecraft:copper_block" } else { prev })
+}
+
+priv fn s6_lightning_clean(mut srv: ServerState, strike: xb_math.BlockPos) needs { xb_net.NetTransport } {
+    let origin = strike
+    let hit = srv.world.get_block(strike)
+    if srv.stage6.blocks.state_block_name(hit).ends_with("lightning_rod") {
+        let facing = wi_dir_from_name(srv.stage6.blocks.state_prop(hit, "facing") ?? "up") ?? xb_math.Direction.Up
+        origin = strike.offset_dir(facing.opposite(), 1)
+    }
+    let before = srv.world.get_block(origin)
+    if srv.stage6.blocks.copper_next_state(before) == 0 && s6_copper_previous(srv.stage6.blocks, before) is .None { return }
+    let clean = before
+    for _ in 0..3 {
+        let .Some(previous) = s6_copper_previous(srv.stage6.blocks, clean) else { break }
+        clean = previous
+    }
+    if clean != before { wi_set_block_state(mut srv, origin, clean) }
+    let walks = 3 + srv.stage6.random_tick_rng.next_int_bounded(3)
+    for _ in 0..walks {
+        let pos = origin
+        let steps = 1 + srv.stage6.random_tick_rng.next_int_bounded(8)
+        for _ in 0..steps {
+            let found = false
+            for _ in 0..10 {
+                let dx = srv.stage6.random_tick_rng.next_int_bounded(3) - 1
+                let dy = srv.stage6.random_tick_rng.next_int_bounded(3) - 1
+                let dz = srv.stage6.random_tick_rng.next_int_bounded(3) - 1
+                let q = pos.offset(dx, dy, dz)
+                let st = srv.world.get_block(q)
+                if s6_copper_previous(srv.stage6.blocks, st) is .Some(prev) {
+                    wi_set_block_state(mut srv, q, prev)
+                } else if srv.stage6.blocks.copper_next_state(st) == 0 { continue }
+                broadcast_level_event(mut srv, 3002, q, -1, false, .None)
+                pos = q
+                found = true
+                break
+            }
+            if !found { break }
+        }
     }
 }

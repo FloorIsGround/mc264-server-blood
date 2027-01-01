@@ -36,14 +36,14 @@ priv fn answer_challenge(mut srv: ServerState, mut s: Session, mut r: xb_proto.P
     join_refuse(mut srv, s.conn_id, s.phase, "disconnect.timeout")
 }
 
-priv fn join_links(mut srv: ServerState, conn: xb_net.ConnId) -> bool needs { xb_net.NetTransport } {
+priv fn join_links(mut srv: ServerState, conn: xb_net.ConnId, phase: ConnPhase) -> bool needs { xb_net.NetTransport } {
     if srv.config.joining.report.is_empty() { return true }
     srv.writer.clear()
     srv.writer.write_varint(1)
     srv.writer.write_bool(true)
     srv.writer.write_varint(0)
     srv.writer.write_str(srv.config.joining.report)
-    send_packet_from_writer(mut srv, conn, xb_proto.CONFIG_CB_SERVER_LINKS)
+    send_packet_from_writer(mut srv, conn, if phase == .Play { 141 } else { xb_proto.CONFIG_CB_SERVER_LINKS })
 }
 
 priv fn join_finish(mut srv: ServerState, mut s: Session) -> bool needs { xb_net.NetTransport } {
@@ -54,20 +54,58 @@ priv fn join_finish(mut srv: ServerState, mut s: Session) -> bool needs { xb_net
     send_packet_from_writer(mut srv, s.conn_id, xb_proto.CONFIG_CB_FINISH_CONFIGURATION)
 }
 
-priv fn join_offer(mut srv: ServerState, mut s: Session) -> bool needs { xb_net.NetTransport } {
-    if srv.config.joining.pack is .Some(offer) {
-        srv.writer.clear()
-        srv.writer.write_uuid(offer.id)
-        srv.writer.write_str(offer.url)
-        srv.writer.write_str(offer.hash)
-        srv.writer.write_bool(offer.required)
-        srv.writer.write_bool(offer.prompt.is_some())
-        if offer.prompt is .Some(prompt) {
-            if (try srv.writer.write_text_component(prompt)) is .Err(_) { return false }
-        }
-        s.join_wait = .Pack
-        return send_packet_from_writer(mut srv, s.conn_id, xb_proto.CONFIG_CB_RESOURCE_PACK_PUSH)
+/// Only successful sends create obligations. A repeated UUID replaces its policy.
+pub fn push_resource_pack(mut srv: ServerState, mut s: Session, offer: JoinPack) -> bool needs { xb_net.NetTransport } {
+    if s.phase != .Configuration && s.phase != .Play { return false }
+    if s.phase == .Configuration && s.join_wait == .Finish { return false }
+    srv.writer.clear()
+    srv.writer.write_uuid(offer.id)
+    srv.writer.write_str(offer.url)
+    srv.writer.write_str(offer.hash)
+    srv.writer.write_bool(offer.required)
+    srv.writer.write_bool(offer.prompt.is_some())
+    if offer.prompt is .Some(prompt) {
+        if (try srv.writer.write_text_component(prompt)) is .Err(_) { return false }
     }
+    let pid = if s.phase == .Play { xb_mod.PLAY_CB_RESOURCE_PACK_PUSH } else { xb_proto.CONFIG_CB_RESOURCE_PACK_PUSH }
+    if !send_packet_from_writer(mut srv, s.conn_id, pid) { return false }
+    let packs: Map<str, bool> = srv.stage7.pending_packs.remove(s.conn_id.raw) ?? Map.new()
+    packs.insert(offer.id.to_dashed_str(), offer.required)
+    srv.stage7.pending_packs.insert(s.conn_id.raw, move packs)
+    true
+}
+
+priv fn finish_pack(mut srv: ServerState, mut s: Session, id: Option<xb_proto.Uuid>, declined: bool) -> bool
+    needs { xb_net.NetTransport } {
+    let .Some(packs) = srv.stage7.pending_packs.remove(s.conn_id.raw) else { return true }
+    if id is .Some(uuid) {
+        let required = packs.remove(uuid.to_dashed_str()) ?? false
+        if required && declined { return join_refuse(mut srv, s.conn_id, s.phase, JOIN_DECLINED) }
+        if !packs.is_empty() {
+            srv.stage7.pending_packs.insert(s.conn_id.raw, move packs)
+            return true
+        }
+    }
+    if s.phase == .Configuration && s.join_wait == .Pack { return join_finish(mut srv, mut s) }
+    true
+}
+
+pub fn pop_resource_pack(mut srv: ServerState, mut s: Session, id: Option<xb_proto.Uuid>) -> bool
+    needs { xb_net.NetTransport } {
+    if s.phase != .Configuration && s.phase != .Play { return false }
+    srv.writer.clear()
+    srv.writer.write_bool(id.is_some())
+    if id is .Some(uuid) { srv.writer.write_uuid(uuid) }
+    if !send_packet_from_writer(mut srv, s.conn_id, if s.phase == .Play { 82 } else { 8 }) { return false }
+    finish_pack(mut srv, mut s, id, false)
+}
+
+priv fn join_offer(mut srv: ServerState, mut s: Session) -> bool needs { xb_net.NetTransport } {
+    s.join_wait = .Pack
+    if srv.config.joining.pack is .Some(offer) {
+        return push_resource_pack(mut srv, mut s, offer)
+    }
+    if srv.stage7.pending_packs.contains(s.conn_id.raw) { return true }
     join_finish(mut srv, mut s)
 }
 
@@ -84,13 +122,11 @@ priv fn join_options(mut srv: ServerState, mut s: Session) -> bool needs { xb_ne
 /// response ends configuration. An explicit decline also applies during play.
 priv fn join_pack_response(mut srv: ServerState, mut s: Session, mut r: xb_proto.PacketReader) -> bool
     needs { xb_net.NetTransport } {
+    if s.phase == .Configuration && s.join_wait != .Pack {
+        return join_refuse(mut srv, s.conn_id, s.phase, JOIN_UNEXPECTED)
+    }
     let .Ok(response) = try xb_proto.SbResourcePack.decode(mut r) else { return false }
     if !r.is_empty() { return false }
-    if response.action == xb_proto.RESOURCE_PACK_ACTION_DECLINED
-        && srv.config.joining.pack is .Some(offer) && offer.required {
-        return join_refuse(mut srv, s.conn_id, s.phase, JOIN_DECLINED)
-    }
-    if s.phase == .Play || response.action == 3 || response.action == 4 { return true }
-    if s.join_wait != .Pack { return join_refuse(mut srv, s.conn_id, s.phase, JOIN_UNEXPECTED) }
-    join_finish(mut srv, mut s)
+    if response.action == 3 || response.action == 4 { return true }
+    finish_pack(mut srv, mut s, .Some(response.id), response.action == xb_proto.RESOURCE_PACK_ACTION_DECLINED)
 }

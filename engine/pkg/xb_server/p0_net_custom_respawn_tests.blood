@@ -1,0 +1,258 @@
+namespace xb_server
+
+priv fn w20_reply(mut srv: ServerState, mut s: Session, id: xb_proto.Uuid, action: i32) -> bool
+    needs { xb_net.NetTransport } {
+    let w = xb_proto.PacketWriter.new()
+    xb_proto.SbResourcePack { id, action }.encode(mut w)
+    let r = xb_proto.PacketReader.new(w.view_of())
+    join_pack_response(mut srv, mut s, mut r)
+}
+
+test "P0 net_custom_respawn stacked offers, UUID removal and required failures" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let a = JoinPack { id: xb_proto.Uuid.new(1, 2), required: true, url: "https://example.org/a", hash: "", prompt: .None }
+        let b = JoinPack { id: xb_proto.Uuid.new(1, 3), required: false, url: "https://example.org/b", hash: "", prompt: .None }
+        for wait in [JoinWait.Registries, JoinWait.Conduct, JoinWait.Finish] {
+            let id = xb_net.client_connect(hub, "127.0.0.1:46009")
+            let player = Session.new(id, "Early")
+            player.phase = .Configuration
+            player.join_wait = wait
+            assert !w20_reply(mut srv, mut player, a.id, 0)
+        }
+        for phase in [ConnPhase.Configuration, ConnPhase.Play] {
+            for action in [1i32, 2i32, 5i32, 6i32, 7i32] {
+                let cid = xb_net.client_connect(hub, "127.0.0.1:46000")
+                let s = Session.new(cid, "Test")
+                s.phase = phase
+                s.join_wait = .Pack
+                assert push_resource_pack(mut srv, mut s, a)
+                assert push_resource_pack(mut srv, mut s, b)
+                assert w20_reply(mut srv, mut s, a.id, 3)
+                assert w20_reply(mut srv, mut s, a.id, 4)
+                assert w20_reply(mut srv, mut s, xb_proto.Uuid.nil(), action)
+                assert w20_reply(mut srv, mut s, b.id, action)
+                if phase == .Configuration { assert s.join_wait == .Pack }
+                assert w20_reply(mut srv, mut s, a.id, action) == (action != 1)
+                assert !srv.stage7.pending_packs.contains(cid.raw)
+            }
+            let cid = xb_net.client_connect(hub, "127.0.0.1:46001")
+            let s = Session.new(cid, "Test")
+            s.phase = phase
+            s.join_wait = .Pack
+            assert push_resource_pack(mut srv, mut s, a)
+            assert push_resource_pack(mut srv, mut s, b)
+            assert pop_resource_pack(mut srv, mut s, .Some(a.id))
+            assert w20_reply(mut srv, mut s, a.id, 1)
+            assert srv.stage7.pending_packs.contains(cid.raw)
+            assert push_resource_pack(mut srv, mut s, a)
+            assert w20_reply(mut srv, mut s, b.id, 0)
+            assert pop_resource_pack(mut srv, mut s, .None)
+            assert !srv.stage7.pending_packs.contains(cid.raw)
+            assert w20_reply(mut srv, mut s, a.id, 1) == (phase == .Play)
+            if phase == .Configuration { assert s.join_wait == .Finish }
+        }
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 net_custom_respawn live appearance listing chat and server links" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let cid = xb_net.client_connect(hub, "127.0.0.1:46002")
+        let player = Session.new(cid, "WaveTwenty")
+        player.phase = .Play
+        player.entity_id = 1
+        player.name = "WaveTwenty"
+        player.uuid = xb_proto.Uuid.offline_player("WaveTwenty")
+        let ctx = make_player_ctx(player)
+        srv.entity_to_conn.insert(player.entity_id, cid.raw)
+        srv.sessions.insert(cid.raw, move player)
+        let _ = srv.play_conns.insert(cid.raw)
+        let tracker = xb_net.client_connect(hub, "127.0.0.1:46003")
+        let _ = srv.play_conns.insert(tracker.raw)
+        srv.stage7.respawn_dim_codes.insert(tracker.raw, 4u8)
+        let _ = srv.stage7.respawn_forced.insert(tracker.raw)
+        srv.stage7.respawn_dim_codes.insert(cid.raw, 3u8)
+        let _ = exec_s7_spawnpoint(mut srv, .None, .None, .None, ctx)
+        assert !srv.stage7.respawn_dim_codes.contains(cid.raw)
+        for clear in [false, true] {
+            srv.stage7.respawn_dim_codes.insert(cid.raw, 3u8)
+            assert marrow_sync_player_respawn_set(mut srv, 1u32, if clear { .None } else { .Some((0, 1, 2, 3, 0.0f32, 1u8)) })
+            assert !srv.stage7.respawn_dim_codes.contains(cid.raw)
+            assert srv.stage7.respawn_dim_codes.lookup(tracker.raw) == .Some(4u8)
+        }
+        let _ = test_drain_packets(hub, cid)
+        srv.config.joining.report = "https://example.org/bugs"
+        assert join_links(mut srv, cid, .Configuration)
+        assert join_links(mut srv, cid, .Play)
+        let links = test_drain_packets(hub, cid)
+        assert test_count_pkt(links.view_of(), 17) == 1
+        assert test_count_pkt(links.view_of(), 141) == 1
+        for mode in [0i32, 1i32, 2i32] {
+            let .Some(s) = srv.sessions.remove(cid.raw) else { assert false; return }
+            tr_set_insert(mut srv, tracker.raw, s.entity_id)
+            let hand = 1 - s.main_hand.to_i32()
+            let skin = s.skin_parts ^ 7u8
+            apply_client_information(mut srv, mut s, xb_proto.ClientInformation {
+                language: "en_US", view_distance: 5i8, chat_visibility: mode, chat_colors: true,
+                model_customisation: skin, main_hand: hand, text_filtering_enabled: true,
+                allows_listing: mode != 1, particle_status: 2,
+            })
+            assert s.main_hand == hand.to_u8() && s.skin_parts == skin && s.locale == "en_us"
+            let packets = test_drain_packets(hub, cid)
+            assert test_count_pkt(packets.view_of(), xb_proto.PLAY_CB_SET_ENTITY_DATA) >= 1
+            let updates = test_drain_packets(hub, tracker)
+            assert !updates.is_empty()
+            let (pid, payload) = updates[0]
+            assert pid == xb_proto.PLAY_CB_SET_ENTITY_DATA
+            let valid = try {
+                let r = xb_proto.PacketReader.new(payload.view_of())
+                r.read_varint()? == s.entity_id
+                    && r.read_u8()? == 15 && r.read_varint()? == 42 && r.read_varint()? == hand
+                    && r.read_u8()? == 16 && r.read_varint()? == 0 && r.read_u8()? == skin
+                    && r.read_u8()? == 255 && r.is_empty()
+            } catch { _ => false, }
+            assert valid
+            srv.sessions.insert(cid.raw, move s)
+            assert server_listing(srv).contains("WaveTwenty") == (mode != 1)
+            chat_send_disguised_to(mut srv, cid.raw, 0, "hello", .String("Tester"), .None)
+            let _ = send_system_chat(mut srv, cid, "system", .None, false)
+            let _ = send_system_chat(mut srv, cid, "overlay", .None, true)
+            let _ = send_system_chat_translatable(mut srv, cid, "block.minecraft.spawn.not_valid", [], false)
+            let msgs = test_drain_packets(hub, cid)
+            assert test_count_pkt(msgs.view_of(), xb_proto.PLAY_CB_DISGUISED_CHAT) == (if mode == 0 { 1u64 } else { 0u64 })
+            assert test_count_pkt(msgs.view_of(), xb_proto.PLAY_CB_SYSTEM_CHAT) == (if mode == 2 { 1u64 } else { 3u64 })
+        }
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 net_custom_respawn bed and anchor playerdat hot restart death and destruction" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let layer = hub.share()
+        provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+            let ty = p0_cd_type("wave:home_type", -64, 384)
+            ty.respawn_anchor_works = true
+            assert srv.custom_dims.register_dimension_type(ty).is_ok()
+            let .Ok(code) = srv.custom_dims.register_dimension("wave:home", "wave:home_type", "flat", 12) else { assert false; return }
+            let pos = xb_math.BlockPos.new(8, 65, 8)
+            assert custom_dim_ensure_chunk(mut srv, code, pos.chunk_pos())
+            let .Some((_, bed)) = s7_resolve_block_spec(srv, "red_bed[part=head,facing=north]") else { assert false; return }
+            let .Some((_, anchor)) = s7_resolve_block_spec(srv, "respawn_anchor[charges=2]") else { assert false; return }
+            let cid = xb_net.client_connect(hub, "127.0.0.1:46100")
+            let s = Session.new(cid, "Tester")
+            s.uuid = xb_proto.Uuid.offline_player("Tester")
+            s.name = "Tester"
+            s.entity_id = 1
+            s.phase = .Play
+            let .Ok(store) = try xb_anvil.AnvilWorldStore.open("/wave20") else { assert false; return }
+            srv.anvil = .Some(move store)
+            let .Ok(layout) = try xb_anvil.WorldLayout.resolve("/wave20") else { assert false; return }
+            for state in [bed, anchor] {
+                s.x = 8.5
+                s.y = 65.0
+                s.z = 8.5
+                s.yaw = 32.0f32
+                assert custom_dim_set_block(mut srv, code, pos, state)
+                assert dim_enter_code(mut srv, code)
+                if state == bed { assert wi_use_bed(mut srv, mut s, pos) }
+                else { assert uo_anchor(mut srv, mut s, pos, state, 0, "") }
+                dim_leave(mut srv)
+                assert srv.stage7.respawn_dim_codes.lookup(cid.raw) == .Some(code)
+                assert stored_player_spawn(srv, cid.raw).is_some()
+                let .Some(home) = stored_player_spawn(srv, cid.raw) else { assert false; return }
+                srv.stage10.player_dims.insert(cid.raw, .TheEnd)
+                let exit = end_home(mut srv, cid.raw, s.vitals.gamemode)
+                assert exit.0 != home.0 || exit.1 != home.1 || exit.2 != home.2
+                let _ = srv.stage10.player_dims.remove(cid.raw)
+                let tag = xb_nbt.NbtCompound.new()
+                pb_build_player_root(srv, s, mut tag)
+                assert tag.get_compound("respawn").is_some()
+                srv.stage7.respawn_dim_codes.insert(cid.raw, 254u8)
+                pb_build_player_root(srv, s, mut tag)
+                assert tag.get_compound("respawn").is_none()
+                srv.stage7.respawn_dim_codes.insert(cid.raw, code)
+                assert pb_save_player_session(mut srv, s, layout).is_ok()
+                srv.stage7.respawn_points.clear()
+                srv.stage7.respawn_dim_codes.clear()
+                persistence_load_player(mut srv, mut s)
+                assert srv.stage7.respawn_dim_codes.lookup(cid.raw) == .Some(code)
+                let buf = std.bytes.Bytes.with_capacity(1024)
+                assert (try put_stage7(mut buf, srv)).is_ok()
+                srv.stage7.respawn_points.clear()
+                srv.stage7.respawn_dim_codes.clear()
+                let old = hr_new(buf.view_of())
+                assert (try read_stage7(mut old, mut srv, 15u32)).is_err()
+                let reader = hr_new(buf.view_of())
+                assert (try read_stage7(mut reader, mut srv, HOT_SNAPSHOT_SCHEMA)).is_ok()
+                assert srv.stage7.respawn_dim_codes.lookup(cid.raw) == .Some(code)
+                s.vitals.dead = true
+                if state == anchor {
+                    srv.stage7.gamerules.do_immediate_respawn = true
+                    srv.stage9.async_gen_active = true
+                    srv.stage10.player_dims.insert(cid.raw, .Nether)
+                    dim_ensure_chunk(mut srv, 1u8, pos.chunk_pos())
+                    assert dim_enter_code(mut srv, 1u8)
+                    wi_set_block_state(mut srv, pos, anchor)
+                    dim_leave(mut srv)
+                    let _ = srv.play_conns.insert(cid.raw)
+                    srv.sessions.insert(cid.raw, move s)
+                    tick_players(mut srv)
+                    let .Some(after) = srv.sessions.remove(cid.raw) else { assert false; return }
+                    s = move after
+                    assert dim_get_block(srv, 1u8, pos) == anchor
+                    srv.stage10.dim_streamer.on_chunk_batch_received(cid.raw, 1.0f32)
+                    chunk_batch_on_received(mut srv, cid.raw)
+                    let _ = test_drain_packets(hub, cid)
+                    srv.tick += 1u64
+                    dim_flush_streams(mut srv)
+                    let packets = test_drain_packets(hub, cid)
+                    assert test_count_pkt(packets.view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT) == 1
+                    srv.stage9.async_gen_active = false
+                } else {
+                    handle_player_respawn(mut srv, mut s)
+                }
+                assert srv.stage9.secondary.viewer_world.lookup(cid.raw) == .Some(code)
+                assert !s.vitals.dead && s.yaw == 32.0f32
+                if state == anchor {
+                    assert s6_prop_i32(srv, dim_get_block(srv, code, pos), "charges") == 1
+                }
+                assert custom_dim_set_block(mut srv, code, pos, 0u32)
+                assert stored_player_spawn(srv, cid.raw).is_none()
+                s.vitals.dead = true
+                handle_player_respawn(mut srv, mut s)
+                assert !srv.stage7.respawn_dim_codes.contains(cid.raw)
+                assert !srv.stage7.respawn_points.contains(cid.raw)
+                assert !srv.stage9.secondary.viewer_world.contains(cid.raw)
+            }
+        }
+        std.sync.Shared.release_mutex(move layer)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "P0 net_custom_respawn dialog click validates optional tag and clear has no payload" {
+    let w = xb_proto.PacketWriter.new()
+    w.write_str("wave:answer")
+    w.write_varint(1)
+    w.write_u8(0)
+    let r = xb_proto.PacketReader.new(w.view_of())
+    assert pe_decode_diagnostic(xb_proto.PLAY_SB_CUSTOM_CLICK_ACTION, mut r)?
+    w.write_u8(0)
+    let bad = xb_proto.PacketReader.new(w.view_of())
+    assert !pe_decode_diagnostic(xb_proto.PLAY_SB_CUSTOM_CLICK_ACTION, mut bad)?
+    w.clear()
+    xb_proto.encode_cb_clear_dialog(mut w)
+    assert w.view_of().is_empty()
+}

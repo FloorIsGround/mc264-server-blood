@@ -100,8 +100,14 @@ priv fn cf_spawn_golem(
     if name == "minecraft:iron_golem" && player_created {
         extra.put_bool("PlayerCreated", true)
     }
+    if name == "minecraft:snow_golem" { extra.put_bool("Pumpkin", true) }
     if name == "minecraft:copper_golem" {
         extra.put_int("Oxidation", weather)
+        let golem = xb_mobs.CopperGolemState.new()
+        golem.oxidation = match weather {
+            1 => .Exposed, 2 => .Weathered, 3 => .Oxidized, _ => .Unaffected,
+        }
+        srv.stage8.ambient_store.copper_golems.insert(eid, move golem)
     }
     extra.put_byte("PersistenceRequired", 1i8)
     srv.stage8.mob_nbt_extra.insert(eid, move extra)
@@ -397,7 +403,7 @@ pub fn cf_kind_is_equine(kind: xb_mobs.MobKind) -> bool {
 
 pub fn cf_kind_is_tameable(kind: xb_mobs.MobKind) -> bool {
     match kind {
-        .Wolf | .Cat | .Parrot | .Horse | .Donkey | .Mule | .SkeletonHorse
+        .Wolf | .Cat | .Parrot | .Nautilus | .ZombieNautilus | .Horse | .Donkey | .Mule | .SkeletonHorse
         | .ZombieHorse | .Llama | .TraderLlama => true,
         _ => false,
     }
@@ -451,7 +457,7 @@ priv fn cf_is_cat_food(srv: ServerState, held_name: str, stack: xb_menu.ItemStac
         return true
     }
     let n = cf_bare(held_name)
-    n == "cod" || n == "salmon" || n == "tropical_fish" || n == "pufferfish" || n == "cooked_cod" || n == "cooked_salmon"
+    n == "cod" || n == "salmon"
 }
 
 priv fn cf_is_parrot_food(srv: ServerState, held_name: str, stack: xb_menu.ItemStack) -> bool {
@@ -595,47 +601,29 @@ priv fn cf_feed_horse(
             is_food = false
         }
     } else {
-        if n == "wheat" {
-            heal = 2.0f32
-            age_up = 20i32
-            temper_add = 3i32
-        } else if n == "sugar" {
-            heal = 1.0f32
-            age_up = 30i32
-            temper_add = 3i32
-        } else if n == "hay_block" {
-            heal = 20.0f32
-            age_up = 180i32
-            temper_add = 0i32
-        } else if n == "apple" {
-            heal = 3.0f32
-            age_up = 60i32
-            temper_add = 3i32
-        } else if n == "red_mushroom" {
-            heal = 3.0f32
-            age_up = 0i32
-            temper_add = 3i32
-        } else if n == "golden_carrot" {
-            heal = 4.0f32
-            age_up = 60i32
-            temper_add = 5i32
-        } else if n == "golden_apple" || n == "enchanted_golden_apple" {
-            heal = 10.0f32
-            age_up = 240i32
-            temper_add = 10i32
-        } else {
-            is_food = false
-        }
+        let stats = xb_mobs.equine_horse_food_stats(n)
+        heal = stats.0
+        age_up = stats.1
+        temper_add = stats.2
+        is_food = heal > 0.0f32
     }
-    if !is_food {
-        return false
+    if !is_food { return false }
+    let tame = camel || cf_extra_bool(srv, ueid, "Tame")
+    let breed = match kind {
+        .Horse | .Donkey => xb_mobs.equine_horse_food_stats(n).3,
+        .Camel => true,
+        .Llama | .TraderLlama => n == "hay_block",
+        _ => false,
     }
+    let ate = breed && tame && cf_start_love(mut srv, ueid, s.entity_id)
     if heal > 0.0f32 {
+        let before = srv.stage8.mobs.hp_of(ueid)
         cf_heal_mob(mut srv, ueid, heal)
+        if srv.stage8.mobs.hp_of(ueid) != before { ate = true }
     }
     let age_ticks = mob_age_ticks(srv, ueid)
     let aged_up = false
-    if age_ticks < 0i32 && age_up > 0i32 {
+    if age_ticks < 0i32 && age_up > 0i32 && !srv.stage8.mobs.age_locked.contains(ueid) {
         if srv.stage8.mobs.row_of(ueid) is .Some(row) {
             if row < srv.stage8.mobs.hot.len() {
                 let v = srv.stage8.mobs.hot.view_of_mut()
@@ -652,8 +640,12 @@ priv fn cf_feed_horse(
         let max = if llama { 30i32 } else { 100i32 }
         let cur = cf_extra_i32(srv, ueid, "Temper", 0)
         let next = if cur + temper_add > max { max } else { cur + temper_add }
-        cf_set_extra_i32(mut srv, ueid, "Temper", next)
+        if next > cur {
+            cf_set_extra_i32(mut srv, ueid, "Temper", next)
+            ate = true
+        }
     }
+    if !ate && !aged_up { return false }
     let _ = consume_held_or_creative(mut srv, mut s, slot, .None)
     let snd = if camel { "minecraft:entity.camel.eat" }
         else if llama { "minecraft:entity.llama.eat" }
@@ -667,6 +659,31 @@ priv fn cf_feed_horse(
     }
     send_mob_metadata_and_equipment(mut srv, ueid)
     true
+}
+
+priv fn cf_wolf_armor(mut srv: ServerState, id: u32) -> xb_mobs.WolfState {
+    if srv.stage8.passive_store.wolves.lookup(id) is .Some(w) { return w }
+    let w = xb_mobs.WolfState.new(0)
+    w.tamed = true
+    let body = menu_mount_equipment_item(srv, id, "body")
+    if !xb_menu.is_empty(body) && item_name_by_id(srv, body.item_id) == "minecraft:wolf_armor" {
+        w.has_armor = true
+        w.armor_durability = std.num.max(1, xb_mobs.WOLF_ARMOR_MAX_DURABILITY - body.damage.to_i32())
+        w.armor_crack_stage = xb_mobs.wolf_crack_stage(w.armor_durability)
+        srv.stage8.passive_store.wolves.insert(id, w)
+    }
+    w
+}
+
+priv fn cf_store_wolf_armor(mut srv: ServerState, id: u32, w: xb_mobs.WolfState, body: xb_menu.ItemStack) {
+    srv.stage8.passive_store.wolves.insert(id, w)
+    cf_set_extra_i32(mut srv, id, "ArmorDurability", w.armor_durability)
+    cf_set_extra_i32(mut srv, id, "ArmorCrack", w.armor_crack_stage.to_i32())
+    let armor = xb_menu.clone_stack(body)
+    armor.damage = (xb_mobs.WOLF_ARMOR_MAX_DURABILITY - w.armor_durability).to_u16()
+    armor.components.put_int("minecraft:damage", armor.damage.to_i32())
+    equip_mob_nbt_item(mut srv, id, "body", armor)
+    animal_dirty(mut srv, id)
 }
 
 /// Handles tameable-mob and equine item interactions. Returns true when the
@@ -688,6 +705,128 @@ pub fn cf_item_use_on_mob(
     let owned = cf_is_owner(extra, s.uuid)
     let spec = xb_mobs.mob_spec(kind)
 
+    if kind == .Wolf && held_name == "minecraft:wolf_armor" {
+        if !tame || !owned || mob_age_ticks(srv, ueid) < 0 { return true }
+        let w = cf_wolf_armor(mut srv, ueid)
+        w.tamed = true
+        if !xb_mobs.wolf_equip_armor(mut w) { return true }
+        w.armor_durability = std.num.max(1, w.armor_durability - stack.damage.to_i32())
+        w.armor_crack_stage = xb_mobs.wolf_crack_stage(w.armor_durability)
+        cf_store_wolf_armor(mut srv, ueid, w, stack)
+        send_mob_metadata_and_equipment(mut srv, ueid)
+        let _ = consume_held_or_creative(mut srv, mut s, slot, .None)
+        broadcast_sound(mut srv, "minecraft:item.armor.equip_wolf", xb_proto.SOUND_SRC_NEUTRAL, mx, my + 0.8, mz, 1.0f32, 1.0f32, .None)
+        award_item_used_holder(mut srv, s.name, held_name)
+        return true
+    }
+    if kind == .Wolf && held_name == "minecraft:armadillo_scute" && tame && owned && cf_extra_bool(srv, ueid, "Sitting") {
+        let w = cf_wolf_armor(mut srv, ueid)
+        if xb_mobs.wolf_repair_armor_with_scute(mut w) {
+            let body = menu_mount_equipment_item(srv, ueid, "body")
+            cf_store_wolf_armor(mut srv, ueid, w, body)
+            let _ = consume_one_in_slot(mut srv, mut s, slot, .None)
+            send_mob_metadata_and_equipment(mut srv, ueid)
+            return true
+        }
+    }
+    if kind == .IronGolem && cf_bare(held_name) == "iron_ingot" {
+        let before = srv.stage8.mobs.hp_of(ueid) ?? 0.0f32
+        cf_heal_mob(mut srv, ueid, 25.0f32)
+        if srv.stage8.mobs.hp_of(ueid) == .Some(before) { return false }
+        let _ = consume_held_or_creative(mut srv, mut s, slot, .None)
+        animal_dirty(mut srv, ueid)
+        send_mob_metadata_and_equipment(mut srv, ueid)
+        broadcast_sound(mut srv, "minecraft:entity.iron_golem.repair", xb_proto.SOUND_SRC_NEUTRAL, mx, my, mz, 1.0f32, 1.0f32, .None)
+        return true
+    }
+    // The caller writes golem NBT and consumes honeycomb or damages the axe.
+    // Keep the ticking state in sync so wax also suspends weathering.
+    if kind == .CopperGolem && (held_name == "minecraft:honeycomb" || held_name.ends_with("_axe")) {
+        if srv.stage8.ambient_store.copper_golems.remove(ueid) is .Some(golem) {
+            if held_name == "minecraft:honeycomb" {
+                let _ = xb_mobs.copper_golem_wax(mut golem)
+            } else {
+                let _ = xb_mobs.copper_golem_scrape(mut golem)
+            }
+            srv.stage8.ambient_store.copper_golems.insert(ueid, move golem)
+        }
+        return false
+    }
+    if kind == .Allay {
+        let al = srv.stage8.ambient_store.allays.lookup(ueid) ?? xb_mobs.AllayState.new()
+        if cf_bare(held_name) == "amethyst_shard" {
+            let dancing = al.dancing
+            cf_allay_music(srv, ueid, mut al)
+            if dancing != al.dancing { cf_send_flag(mut srv, ueid, 16, al.dancing) }
+            srv.stage8.ambient_store.allays.insert(ueid, al)
+            if al.dancing && al.dup_cooldown == 0 && srv.stage8.mobs.len() >= MAX_S8_MOBS { return true }
+        }
+        if !xb_mobs.allay_try_duplicate(mut al, held_name) {
+            if al.held_item_id != 0 || !s8_mob_mainhand_empty(srv, ueid) || xb_menu.is_empty(stack) { return false }
+            let sample = xb_menu.clone_stack(stack)
+            sample.count = 1
+            al.held_item_id = sample.item_id
+            al.held_count = 1
+            al.owner_id = s.entity_id.cast_unsigned()
+            srv.stage8.ambient_store.allays.insert(ueid, al)
+            equip_mob_nbt_item(mut srv, ueid, "mainhand", sample)
+            let _ = consume_held_or_creative(mut srv, mut s, slot, .None)
+            animal_dirty(mut srv, ueid)
+            send_mob_metadata_and_equipment(mut srv, ueid)
+            broadcast_sound(mut srv, "minecraft:entity.allay.item_given", xb_proto.SOUND_SRC_NEUTRAL, mx, my, mz, 2.0f32, 1.0f32, .None)
+            return true
+        }
+        let dim = s8_entity_dim_u8(srv, ueid.cast_signed())
+        let child = srv.stage8.mobs.spawn_mob(.Allay, mx, my, mz)
+        s8_set_entity_dim_u8(mut srv, child.cast_signed(), dim)
+        s8_register_species_state(mut srv, child, .Allay, dim, mx, my, mz)
+        let duplicate = xb_mobs.AllayState.new()
+        duplicate.dup_cooldown = al.dup_cooldown
+        srv.stage8.ambient_store.allays.insert(child, duplicate)
+        srv.stage8.ambient_store.allays.insert(ueid, al)
+        let _ = srv.stage8.mobs.set_persistent(child, true)
+        s8_announce_summoned(mut srv, child)
+        broadcast_dimension_sound(mut srv, .Some(dim), "minecraft:block.amethyst_block.chime", xb_proto.SOUND_SRC_NEUTRAL, mx, my, mz, 2.0f32, 1.0f32, .None)
+        cf_entity_event(mut srv, ueid, 18i8)
+        let _ = consume_held_or_creative(mut srv, mut s, slot, .None)
+        return true
+    }
+    let food = cf_bare(held_name)
+    let nautilus = kind == .Nautilus || kind == .ZombieNautilus
+    if nautilus || kind == .HappyGhast || kind == .Strider {
+        let age = mob_age_ticks(srv, ueid)
+        let taming = nautilus && !tame && age >= 0
+        let tag = if taming { "minecraft:nautilus_taming_items" }
+            else if nautilus { "minecraft:nautilus_food" }
+            else if kind == .HappyGhast { "minecraft:happy_ghast_food" }
+            else { "minecraft:strider_food" }
+        let accepts = if srv.tags is .Some(tags) && tags.tag_ids("minecraft:item", tag).is_some() {
+            tags.tag_contains("minecraft:item", tag, stack.item_id)
+        } else { mount_food_default(tag, food) }
+        // Untamed adults cannot fall through to generic fish breeding.
+        if !accepts { return taming && cf_item_in_tag(srv, "minecraft:nautilus_food", stack) }
+        if age < 0 {
+            if srv.stage8.mobs.age_locked.contains(ueid) { return true }
+            let .Some(row) = srv.stage8.mobs.row_of(ueid) else { return false }
+            let v = srv.stage8.mobs.hot.view_of_mut()
+            v.age_ticks[row] = age - (age / 200) * 20
+            animal_dirty(mut srv, ueid)
+            cf_entity_event(mut srv, ueid, 60)
+        } else if taming {
+            cf_tame_roll_pet(mut srv, mut s, ueid, kind, 3, false)
+        } else if nautilus && (srv.stage8.mobs.hp_of(ueid) ?? spec.max_hp) < spec.max_hp {
+            cf_heal_mob(mut srv, ueid, 2.0f32)
+            animal_dirty(mut srv, ueid)
+        } else if kind == .HappyGhast || kind == .ZombieNautilus || !cf_start_love(mut srv, ueid, s.entity_id) {
+            return true
+        }
+        let replacement: Option<xb_menu.ItemStack> = if nautilus && food.ends_with("_bucket") {
+            new_item_stack_by_name(srv, "minecraft:water_bucket", 1u8)
+        } else { .None }
+        let _ = consume_held_or_creative(mut srv, mut s, slot, replacement)
+        return true
+    }
+
     // Wolf / Cat collar dye.
     if (kind == .Wolf || kind == .Cat) && tame && owned && cf_is_collar_dye(srv, kind, stack, held_name) {
         let color = dye_color_index(held_name)
@@ -704,8 +843,8 @@ pub fn cf_item_use_on_mob(
     if kind == .Parrot && cf_is_parrot_poisonous(srv, held_name, stack) {
         let _ = consume_held_or_creative(mut srv, mut s, slot, .None)
         smp_apply_effect_to_entity(mut srv, ueid.cast_signed(), .Poison, 0u8, 900)
-        if s.vitals.gamemode != .Creative {
-            let _ = smp_hurt_mob(mut srv, ueid, 1000.0f32, .Generic)
+        if s.vitals.gamemode == .Creative || !cf_extra_bool(srv, ueid, "Invulnerable") {
+            let _ = smp_hurt_mob(mut srv, ueid, 3.4028235e38f32, .Generic)
         }
         return true
     }
@@ -723,6 +862,10 @@ pub fn cf_item_use_on_mob(
             let _ = consume_held_or_creative(mut srv, mut s, slot, .None)
             send_mob_metadata_and_equipment(mut srv, ueid)
             broadcast_sound(mut srv, "minecraft:entity.generic.eat", xb_proto.SOUND_SRC_NEUTRAL, mx, my + 0.8, mz, 1.0f32, 1.0f32, .None)
+            return true
+        }
+        if is_food && cf_start_love(mut srv, ueid, s.entity_id) {
+            let _ = consume_held_or_creative(mut srv, mut s, slot, .None)
             return true
         }
         if owned && kind == .Wolf && held_name != "minecraft:wolf_armor" && !held_name.ends_with("_dye") {
@@ -843,6 +986,24 @@ pub fn cf_empty_hand_on_mob(
     let extra = cf_extra_of(srv, ueid)
     let tame = (extra.get_bool("Tame") ?? false) || cf_kind_tame_always(kind)
     let owned = cf_is_owner(extra, s.uuid)
+    if kind == .Allay {
+        let sample = menu_mount_equipment_item(srv, ueid, "mainhand")
+        if xb_menu.is_empty(sample) { return false }
+        let .Some(eq) = extra.get_compound("equipment") else { return false }
+        let _ = eq.remove("mainhand")
+        extra.put_compound("equipment", move eq)
+        srv.stage8.mob_nbt_extra.insert(ueid, move extra)
+        let al = srv.stage8.ambient_store.allays.lookup(ueid) ?? xb_mobs.AllayState.new()
+        al.held_item_id = 0
+        al.held_count = 0
+        al.owner_id = 0
+        srv.stage8.ambient_store.allays.insert(ueid, al)
+        give_player_stack(mut srv, mut s, move sample)
+        animal_dirty(mut srv, ueid)
+        send_mob_metadata_and_equipment(mut srv, ueid)
+        broadcast_sound(mut srv, "minecraft:entity.allay.item_taken", xb_proto.SOUND_SRC_NEUTRAL, mx, my, mz, 2.0f32, 1.0f32, .None)
+        return true
+    }
     if cf_kind_is_equine(kind) {
         if s.sneaking && tame {
             // Mount inventory is handled by the menu path; leave this click unhandled here.
@@ -876,9 +1037,83 @@ priv fn cf_kind_angry_sound(kind: xb_mobs.MobKind) -> str {
     }
 }
 
+priv fn cf_allay_music(srv: ServerState, id: u32, mut al: xb_mobs.AllayState) {
+    let .Some((x, y, z)) = srv.stage8.mobs.pos_of(id) else { return }
+    al.dancing = false
+    al.jukebox_pos = .None
+    let .Some(stage) = marrow_sync_stage6_view(srv, s8_entity_dim_u8(srv, id.cast_signed())) else { return }
+    if stage.block_entities.entries.is_empty() { return }
+    let cx = floor_to_i32(x) >> 4
+    let cz = floor_to_i32(z) >> 4
+    for dx in -1i32..=1i32 {
+        for dz in -1i32..=1i32 {
+            let key = xb_math.ChunkPos.new(cx + dx, cz + dz).pack_long()
+            let .Some(keys) = stage.block_entities.by_chunk.get_view(key) else { continue }
+            for i in 0..keys.len() {
+                let pos = xb_math.BlockPos.unpack_long(keys[i])
+                if stage.block_entities.get_view(pos) is .Some(.Jukebox(j)) {
+                    if j.playing && xb_mobs.allay_hear_jukebox(mut al, pos, x, y, z) { return }
+                }
+            }
+        }
+    }
+}
+
+priv fn cf_follow_owner(mut srv: ServerState, id: u32) {
+    if srv.stage8.mobs.leashed_to.contains(id) || srv.stage8.rider_vehicle.contains(id.cast_signed())
+        || srv.stage7.entity_no_ai.contains(id.cast_signed()) { return }
+    let .Some(owner) = srv.stage8.mobs.tame_owners.lookup(id) else { return }
+    let .Some(kind) = srv.stage8.mobs.kind_of(id) else { return }
+    if kind != .Wolf && kind != .Cat && kind != .Parrot { return }
+    let .Some(cid) = find_conn_by_entity_id(srv, owner.cast_signed()) else { return }
+    let dim = s8_entity_dim_u8(srv, id.cast_signed())
+    if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != dim { return }
+    let .Some(player) = srv.sessions.get_view(cid) else { return }
+    if player.vitals.dead || player.vitals.health <= 0.0f32 || player.vitals.gamemode == .Spectator { return }
+    let (x, y, z) = (player.x, player.y, player.z)
+    let .Some((mx, my, mz)) = srv.stage8.mobs.pos_of(id) else { return }
+    let dx0 = x - mx
+    let dy0 = y - my
+    let dz0 = z - mz
+    if dx0 * dx0 + dy0 * dy0 + dz0 * dz0 < 144.0 { return }
+    for _ in 0..10 {
+        let dx = srv.stage8.rng.next_int_bounded(7) - 3
+        let dz = srv.stage8.rng.next_int_bounded(7) - 3
+        if dx.abs() < 2 && dz.abs() < 2 { continue }
+        let dy = srv.stage8.rng.next_int_bounded(3) - 1
+        let pos = xb_math.BlockPos.new(floor_to_i32(x) + dx, floor_to_i32(y) + dy, floor_to_i32(z) + dz)
+        let world = er_world(srv, dim)
+        let ground = world.get_block(pos.offset(0, -1, 0))
+        if !er_state_blocks_motion(srv, ground) { continue }
+        let name = s6_block_name_for_state(srv, ground)
+        if name.ends_with("_leaves") || name == "minecraft:magma_block" || name == "minecraft:fire" || name == "minecraft:soul_fire"
+            || name == "minecraft:lava" || name == "minecraft:cactus" || name == "minecraft:sweet_berry_bush" || name == "minecraft:powder_snow"
+            || name == "minecraft:campfire" || name == "minecraft:soul_campfire" { continue }
+        if !er_state_is_air(srv, world.get_block(pos)) || !er_state_is_air(srv, world.get_block(pos.offset(0, 1, 0))) { continue }
+        let _ = srv.stage8.mobs.set_pos(id, pos.x.to_f64() + 0.5, pos.y.to_f64(), pos.z.to_f64() + 0.5)
+        animal_dirty(mut srv, id)
+        return
+    }
+}
+
 /// Per-tick taming roll for ridden untamed equines (RunAroundLikeCrazy) and
 /// sitting-pet velocity zeroing.
 pub fn cf_tick_taming(mut srv: ServerState) needs { xb_net.NetTransport } {
+    cf_tick_species(mut srv)
+    if srv.tick % 10 == 0 && !srv.stage8.ambient_store.allays.is_empty() {
+        let ids: Vec<u32> = []
+        for key in srv.stage8.ambient_store.allays.keys_view() { ids.push(key) }
+        for id in ids {
+            if srv.stage8.ambient_store.allays.lookup(id) is .Some(saved) {
+                let al = saved
+                cf_allay_music(srv, id, mut al)
+                if al.dancing != saved.dancing {
+                    cf_send_flag(mut srv, id, 16, al.dancing)
+                }
+                srv.stage8.ambient_store.allays.insert(id, al)
+            }
+        }
+    }
     // Sitting pets stay put.
     if !srv.stage8.mob_nbt_extra.is_empty() && !srv.stage8.mobs.is_empty() {
         let extra_keys: Vec<u32> = []
@@ -890,7 +1125,9 @@ pub fn cf_tick_taming(mut srv: ServerState) needs { xb_net.NetTransport } {
         }
         for i in 0..extra_keys.len() {
             let ueid = extra_keys[i]
-            if cf_extra_bool(srv, ueid, "Sitting") {
+            if !cf_extra_bool(srv, ueid, "Sitting") {
+                if srv.tick % 10 == 0 { cf_follow_owner(mut srv, ueid) }
+            } else {
                 if srv.stage8.mobs.row_of(ueid) is .Some(row) {
                     if row < srv.stage8.mobs.hot.len() {
                         let h = srv.stage8.mobs.hot.view_of_mut()
@@ -1680,4 +1917,219 @@ pub fn cf_maybe_sculk_catalyst_session(
     ev.has_entity = ev.entity.exists
     ev.damage = adv_damage_snap(srv, kind, direct_eid, cause_eid)
     adv_dispatch_session(mut srv, s, move ev)
+}
+
+priv fn cf_send_flag(mut srv: ServerState, id: u32, field: u8, value: bool) needs { xb_net.NetTransport } {
+    let b = xb_proto.EntityDataBuilder.new()
+    b.push_bool(field, value)
+    srv.writer.clear()
+    b.finish(id.cast_signed()).encode(mut srv.writer)
+    tr_broadcast_to_trackers(mut srv, id.cast_signed(), xb_proto.PLAY_CB_SET_ENTITY_DATA)
+}
+
+// The SMP pass just applied missing effects. Refresh weak or expiring
+// effects on the elder's staggered interval and signal affected clients.
+priv fn cf_elder_effect(mut srv: ServerState, id: u32, dim: u8, x: f64, y: f64, z: f64) needs { xb_net.NetTransport } {
+    if srv.play_conns.is_empty() { return }
+    let silent = s8_mob_is_silent(srv, id)
+    let ids = snapshot_play_conns(srv)
+    for cid in ids {
+        if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != dim { continue }
+        let .Some(p) = srv.sessions.get_view(cid) else { continue }
+        if p.vitals.dead || p.vitals.gamemode == .Creative || p.vitals.gamemode == .Spectator { continue }
+        let dx = x - p.x
+        let dy = y - p.y
+        let dz = z - p.z
+        if dx * dx + dy * dy + dz * dz >= 2500.0 { continue }
+        let conn = p.conn_id
+        let target = p.entity_id
+        let effect = xb_player.get_effect(p.vitals.effects, .MiningFatigue)
+        if effect is .Some(inst) && !xb_mobs.elder_needs_fatigue(inst.amplifier, inst.duration_ticks) { continue }
+        smp_apply_effect_to_entity(mut srv, target, .MiningFatigue, 2, 6000)
+        srv.writer.clear()
+        xb_proto.GameEvent { event: 10, param: if silent { 0.0f32 } else { 1.0f32 } }.encode(mut srv.writer)
+        let _ = send_packet_from_writer(mut srv, conn, xb_proto.PLAY_CB_GAME_EVENT)
+    }
+}
+
+priv fn cf_bear_guard(mut srv: ServerState, id: u32, dim: u8, x: f64, y: f64, z: f64) {
+    let .Some(row) = srv.stage8.mobs.row_of(id) else { return }
+    let v = srv.stage8.mobs.hot.view_of()
+    if v.age_ticks[row] < 0 || v.anger_ticks[row] > 0 { return }
+    let cub = false
+    for i in 0..srv.stage8.mobs.hot.len() {
+        if v.kind_id[i] != xb_mobs.MobKind.PolarBear.to_id() || !v.alive[i] || v.age_ticks[i] >= 0 { continue }
+        if (v.x[i] - x).abs() < 9.4 && (v.y[i] - y).abs() < 5.4 && (v.z[i] - z).abs() < 9.4
+            && s8_entity_dim_u8(srv, v.entity_id[i].cast_signed()) == dim {
+            cub = true
+            break
+        }
+    }
+    if !cub { return }
+    let best = 100.0
+    let target = 0u32
+    for cid in srv.play_conns.items_view() {
+        if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != dim { continue }
+        let .Some(p) = srv.sessions.get_view(cid) else { continue }
+        if p.vitals.dead || p.vitals.gamemode == .Creative || p.vitals.gamemode == .Spectator { continue }
+        let dx = p.x - x
+        let dy = p.y - y
+        let dz = p.z - z
+        let d = dx * dx + dy * dy + dz * dz
+        if d < best && smp_dim_los(srv, dim, x, y + 1.0, z, p.x, p.y + PLAYER_EYE_HEIGHT, p.z) {
+            best = d
+            target = p.entity_id.cast_unsigned()
+        }
+    }
+    if target != 0 {
+        let h = srv.stage8.mobs.hot.view_of_mut()
+        h.target_entity_id[row] = target
+        h.anger_ticks[row] = 20
+    }
+}
+
+priv fn cf_tick_species(mut srv: ServerState) needs { xb_net.NetTransport } {
+    let n = srv.stage8.mobs.hot.len()
+    for i in 0..n {
+        let v = srv.stage8.mobs.hot.view_of()
+        if !v.alive[i] { continue }
+        let kind = v.kind_id[i]
+        let id = v.entity_id[i]
+        if !srv.play_conns.is_empty() && xb_mobs.MobKind.from_id(kind) is .Some(species) {
+            mount_follow_lure(mut srv, i, id, species)
+        }
+        if kind == xb_mobs.MobKind.Pufferfish.to_id() {
+            let .Some((puff, _, _)) = srv.stage8.mobs.puffer_state.lookup(id) else { continue }
+            if cf_extra_i32(srv, id, "PuffState", 0) == puff { continue }
+            cf_set_extra_i32(mut srv, id, "PuffState", puff)
+            let b = xb_proto.EntityDataBuilder.new()
+            b.push_varint(17, puff)
+            srv.writer.clear()
+            b.finish(id.cast_signed()).encode(mut srv.writer)
+            tr_broadcast_to_trackers(mut srv, id.cast_signed(), xb_proto.PLAY_CB_SET_ENTITY_DATA)
+        } else if kind == xb_mobs.MobKind.ElderGuardian.to_id() {
+            if (srv.tick + id.to_u64()) % 1200 != 0 { continue }
+            let dim = s8_entity_dim_u8(srv, id.cast_signed())
+            cf_elder_effect(mut srv, id, dim, v.x[i], v.y[i], v.z[i])
+        } else if kind == xb_mobs.MobKind.Strider.to_id() {
+            let dim = s8_entity_dim_u8(srv, id.cast_signed())
+            let pos = xb_math.BlockPos.new(floor_to_i32(v.x[i]), floor_to_i32(v.y[i]), floor_to_i32(v.z[i]))
+            let cold = !srv.stage6.fluids.table.is_same_fluid(ns_block(srv, dim, pos), .Lava)
+                && !srv.stage6.fluids.table.is_same_fluid(ns_block(srv, dim, pos.offset(0, -1, 0)), .Lava)
+            let chilled_speed = xb_mobs.mob_spec(.Strider).movement_speed * (1.0 - 0.3400000035762787)
+            let speed = srv.stage8.mobs.movement_speed_override.lookup(id)
+            if cold && speed.is_none() {
+                srv.stage8.mobs.movement_speed_override.insert(id, chilled_speed)
+            } else if !cold && speed == .Some(chilled_speed) {
+                let _ = srv.stage8.mobs.movement_speed_override.remove(id)
+            }
+            if cold != cf_extra_bool(srv, id, "Shivering") {
+                cf_set_extra_bool(mut srv, id, "Shivering", cold)
+                cf_send_flag(mut srv, id, 19, cold)
+            }
+        } else if kind == xb_mobs.MobKind.Goat.to_id() {
+            if srv.stage7.entity_no_ai.contains(id.cast_signed()) { continue }
+            let .Some(saved) = srv.stage8.passive_store.goats.lookup(id) else { continue }
+            if saved.ram_target_id == 0 && saved.ram_cooldown != 0 { continue }
+            let goat = saved
+            cf_goat_ram(mut srv, id, i, mut goat)
+            srv.stage8.passive_store.goats.insert(id, goat)
+        } else if kind == xb_mobs.MobKind.PolarBear.to_id() && srv.tick % 20 == id.to_u64() % 20 {
+            if srv.stage7.entity_no_ai.contains(id.cast_signed()) { continue }
+            let dim = s8_entity_dim_u8(srv, id.cast_signed())
+            cf_bear_guard(mut srv, id, dim, v.x[i], v.y[i], v.z[i])
+        }
+    }
+}
+
+priv fn cf_snap_horn(
+    mut srv: ServerState, id: u32, dim: u8, mut goat: xb_mobs.GoatState, pos: xb_math.BlockPos,
+) needs { xb_net.NetTransport } {
+    let state = ns_block(srv, dim, pos)
+    let name = smp_state_block_name(srv, state)
+    let snaps = if srv.tags is .Some(tags) && tags.tag_ids("minecraft:block", "minecraft:snaps_goat_horn").is_some() {
+        tags.tag_contains("minecraft:block", "minecraft:snaps_goat_horn", srv.stage6.blocks.block_id_of_state(state))
+    } else { xb_mobs.goat_is_horn_break_block(name) }
+    if !snaps { return }
+    if srv.stage8.mob_nbt_extra.get_view(id) is .Some(tag) {
+        goat.has_left_horn = tag.get_bool("HasLeftHorn") ?? goat.has_left_horn
+        goat.has_right_horn = tag.get_bool("HasRightHorn") ?? goat.has_right_horn
+        goat.screaming = tag.get_bool("IsScreamingGoat") ?? goat.screaming
+    }
+    let .Some(variant) = xb_mobs.goat_drop_horn(mut goat, mut srv.stage8.nat_rng) else { return }
+    cf_set_extra_bool(mut srv, id, "HasLeftHorn", goat.has_left_horn)
+    cf_set_extra_bool(mut srv, id, "HasRightHorn", goat.has_right_horn)
+    send_mob_metadata_and_equipment(mut srv, id)
+    animal_dirty(mut srv, id)
+    let instruments: [str; 8] = ["ponder", "sing", "seek", "feel", "admire", "call", "yearn", "dream"]
+    let .Some(horn) = new_item_stack_by_name(srv, "minecraft:goat_horn", 1) else { return }
+    let instrument = instruments[variant.to_u64()]
+    horn.components.put_str("minecraft:instrument", "minecraft:${instrument}_goat_horn")
+    let .Some((x, y, z)) = srv.stage8.mobs.pos_of(id) else { return }
+    let prev = s8_use_entity_dim(mut srv, id.cast_signed())
+    let _ = drop_at(mut srv, x, y + 0.5, z, move horn)
+    srv.stage8.pending_dim = prev
+}
+
+priv fn cf_goat_ram(mut srv: ServerState, id: u32, row: u64, mut goat: xb_mobs.GoatState) needs { xb_net.NetTransport } {
+    let dim = s8_entity_dim_u8(srv, id.cast_signed())
+    let .Some((x, y, z)) = srv.stage8.mobs.pos_of(id) else { return }
+    if goat.ram_target_id == 0 {
+        if srv.tick % 20 != id.to_u64() % 20 { return }
+        for cid in srv.play_conns.items_view() {
+            let .Some(p) = srv.sessions.get_view(cid) else { continue }
+            if p.vitals.dead || p.vitals.gamemode == .Creative || p.vitals.gamemode == .Spectator { continue }
+            if s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != dim || (p.y - y).abs() > 1.0 { continue }
+            let dx = p.x - x
+            let dz = p.z - z
+            let d2 = dx * dx + dz * dz
+            if d2 < 16.0 || d2 > 49.0 || !smp_dim_los(srv, dim, x, y + 0.8, z, p.x, p.y + 0.8, p.z) { continue }
+            goat.ram_target_id = p.entity_id.cast_unsigned()
+            goat.ram_target_pos = (p.x, p.y, p.z)
+            goat.ram_preparing_ticks = xb_mobs.GOAT_RAM_PREPARE_TICKS
+            // goat_tick decrements both timers. During a ram the cooldown counts down to timeout.
+            goat.ram_cooldown = goat.ram_preparing_ticks.to_u16() + 200u16
+            break
+        }
+        if goat.ram_target_id != 0 { cf_entity_event(mut srv, id, 58) }
+        return
+    }
+    if goat.ram_preparing_ticks != 0 { return }
+    if goat.ram_cooldown == 0 {
+        goat.ram_target_id = 0
+        goat.ram_cooldown = xb_mobs.goat_roll_ram_cooldown(goat.screaming, mut srv.stage8.nat_rng)
+        cf_entity_event(mut srv, id, 59)
+        return
+    }
+    let dx = goat.ram_target_pos.0 - x
+    let dz = goat.ram_target_pos.2 - z
+    let distance = (dx * dx + dz * dz).sqrt()
+    let target = goat.ram_target_id.cast_signed()
+    let baby = mob_age_ticks(srv, id) < 0
+    let hit = false
+    if find_conn_by_entity_id(srv, target) is .Some(cid) && s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) == dim {
+        if srv.sessions.get_view(cid) is .Some(p) {
+            hit = !p.vitals.dead && p.vitals.gamemode != .Creative && p.vitals.gamemode != .Spectator
+                && (p.x - x).abs() < 0.9 && (p.z - z).abs() < 0.9 && (p.y - y).abs() < 1.3
+        }
+    }
+    if hit {
+        let _ = mob_strike_player(mut srv, id, target, if baby { 1.0f32 } else { 2.0f32 })
+    } else if distance > 0.35 && distance < 10.0 {
+        let ux = dx / distance
+        let uz = dz / distance
+        let next = xb_math.BlockPos.new(floor_to_i32(x + ux * 0.8), floor_to_i32(y), floor_to_i32(z + uz * 0.8))
+        let above = next.offset(0, 1, 0)
+        let blocked = er_state_blocks_motion(srv, ns_block(srv, dim, next))
+        if !blocked && !er_state_blocks_motion(srv, ns_block(srv, dim, above)) {
+            let v = srv.stage8.mobs.hot.view_of_mut()
+            v.vx[row] = ux * 0.6
+            v.vz[row] = uz * 0.6
+            return
+        }
+        if !baby { cf_snap_horn(mut srv, id, dim, mut goat, if blocked { next } else { above }) }
+    }
+    goat.ram_target_id = 0
+    goat.ram_cooldown = xb_mobs.goat_roll_ram_cooldown(goat.screaming, mut srv.stage8.nat_rng)
+    cf_entity_event(mut srv, id, 59)
 }

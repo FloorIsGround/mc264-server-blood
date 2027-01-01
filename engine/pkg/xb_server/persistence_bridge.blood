@@ -4030,6 +4030,25 @@ pub fn persistence_player_exists(srv: ServerState, uuid_str: str) -> bool needs 
     exists
 }
 
+priv fn pb_load_respawn(mut srv: ServerState, conn: u64, p: xb_nbt.NbtCompound) {
+    let _ = srv.stage7.respawn_dim_codes.remove(conn)
+    let _ = srv.stage7.respawn_points.remove(conn)
+    let _ = srv.stage7.respawn_forced.remove(conn)
+    let .Some(rc) = p.get_compound("respawn") else { return }
+    let .Some(dn) = rc.get_str("dimension") else { return }
+    let .Some(arr) = rc.get_int_array("pos") else { return }
+    if arr.len() < 3 { return }
+    let code = match pb_dim_from_name(dn) {
+        .Some(dim) => s8_dim_to_u8(dim),
+        .None => {
+            let .Some(custom) = srv.custom_dims.resolve_code(dn) else { return }
+            custom
+        },
+    }
+    let _ = record_spawn(mut srv.stage7, conn, code, xb_math.BlockPos.new(arr[0], arr[1], arr[2]), rc.get_float("yaw") ?? 0.0f32)
+    if rc.get_bool("forced") ?? false { let _ = srv.stage7.respawn_forced.insert(conn) }
+}
+
 pub fn persistence_load_player(mut srv: ServerState, mut s: Session) needs { std.sys.Fs } {
     if srv.anvil.is_none() {
         let uuid_str = s.uuid.to_dashed_str()
@@ -4091,21 +4110,7 @@ pub fn persistence_load_player(mut srv: ServerState, mut s: Session) needs { std
         s.xp_progress = p.get_float("XpP") ?? s.xp_progress
         pb_load_score_and_death(p, mut s)
         load_player_items(mut srv, mut s, p)
-        if p.get_compound("respawn") is .Some(rc) {
-            if rc.get_str("dimension") is .Some(dn) && pb_dim_from_name(dn) is .Some(dim) {
-                if rc.get_int_array("pos") is .Some(arr) {
-                    if arr.len() >= 3u64 {
-                        let yaw = rc.get_float("yaw") ?? 0.0f32
-                        srv.stage7.respawn_points.insert(s.conn_id.raw, (dim, arr[0], arr[1], arr[2], yaw))
-                    }
-                }
-            }
-            if rc.get_bool("forced") ?? false {
-                let _ = srv.stage7.respawn_forced.insert(s.conn_id.raw)
-            } else {
-                let _ = srv.stage7.respawn_forced.remove(s.conn_id.raw)
-            }
-        }
+        pb_load_respawn(mut srv, s.conn_id.raw, p)
         pb_load_root_vehicle(mut srv, s.entity_id, s.conn_id.raw, p)
         return
     }
@@ -4208,25 +4213,7 @@ pub fn persistence_load_player(mut srv: ServerState, mut s: Session) needs { std
 
     load_player_items(mut srv, mut s, p)
 
-    if p.get_compound("respawn") is .Some(rc) {
-        if rc.get_str("dimension") is .Some(dn) && pb_dim_from_name(dn) is .Some(dim) {
-            if rc.get_int_array("pos") is .Some(arr) {
-                if arr.len() >= 3u64 {
-                    let yaw = rc.get_float("yaw") ?? 0.0f32
-                    srv.stage7.respawn_points.insert(
-                        s.conn_id.raw,
-                        (dim, arr[0], arr[1], arr[2], yaw),
-                    )
-                }
-            }
-        }
-        if rc.get_bool("forced") ?? false {
-            let _ = srv.stage7.respawn_forced.insert(s.conn_id.raw)
-        } else {
-            let _ = srv.stage7.respawn_forced.remove(s.conn_id.raw)
-        }
-    }
-
+    pb_load_respawn(mut srv, s.conn_id.raw, p)
     pb_load_root_vehicle(mut srv, s.entity_id, s.conn_id.raw, p)
     let adv_path = std.path.join(layout.players_advancements_dir, "${uuid_str}.json")
     pb_load_advancements(mut srv, uuid_str, adv_path)
@@ -4489,9 +4476,10 @@ priv fn pb_build_player_root(srv: ServerState, s: Session, mut root: xb_nbt.NbtC
         }
         root.put_list("EnderItems", move elist)
     }
-    if srv.stage7.respawn_points.lookup(s.conn_id.raw) is .Some(rp) {
+    if srv.stage7.respawn_points.lookup(s.conn_id.raw) is .Some(rp)
+        && srv.custom_dims.dim_name(srv.stage7.respawn_dim_codes.lookup(s.conn_id.raw) ?? s8_dim_to_u8(rp.0)) is .Some(name) {
         let rc = xb_nbt.NbtCompound.new()
-        rc.put_str("dimension", pb_dim_name(rp.0))
+        rc.put_str("dimension", name)
         let parr: Vec<i32> = Vec.with_capacity(3)
         parr.push(rp.1)
         parr.push(rp.2)
@@ -4683,6 +4671,7 @@ pub fn persistence_flush_departed(mut srv: ServerState) needs { std.sys.Fs } {
         if saved_ok {
             let _ = srv.ender_chests.remove(conn_raw)
             let _ = srv.stage7.respawn_points.remove(conn_raw)
+            let _ = srv.stage7.respawn_dim_codes.remove(conn_raw)
             let _ = srv.stage7.respawn_forced.remove(conn_raw)
         } else {
             srv.departed_players.push(move dp)

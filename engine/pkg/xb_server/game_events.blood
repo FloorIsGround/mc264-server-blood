@@ -49,6 +49,7 @@ pub const GE_SPLASH: u8 = 40u8
 pub const GE_BOUNCE: u8 = 41u8
 pub const GE_SCULK_SENSOR_TENDRILS_CLICKING: u8 = 42u8
 pub const GE_SHRIEK: u8 = 43u8
+pub const GE_JUKEBOX_STOP_PLAY: u8 = 45u8
 pub const GE_ELYTRA_GLIDE: u8 = 44u8
 
 pub const GE_LISTENER_SENSOR: u8 = 1u8
@@ -306,6 +307,21 @@ pub fn game_event_block_mutated(
     if old_state == new_state {
         return
     }
+    if srv.stage6.use_real_registry_ids && old_state != 0u32 && srv.world.get_block(pos) == new_state {
+        gravity_detach(mut srv, pos)
+    }
+    if srv.stage6.blocks.state_name_is(new_state, "minecraft:wet_sponge")
+        && (srv.active_dim == 1u8 || (cd_dim_index(srv.custom_dims, srv.active_dim) is .Some(idx)
+            && srv.custom_dims.dims[idx].dim_type.ultrawarm))
+        && srv.world.get_block(pos) == new_state {
+        wi_set_block_state(mut srv, pos, sc_default_state(srv, "minecraft:sponge"))
+        broadcast_level_event(mut srv, 2009, pos, 0, false, .None)
+        uo_sound(mut srv, "minecraft:block.wet_sponge.dries", pos, 1.0f32)
+    }
+    if srv.stage6.blocks.state_name_is(new_state, "minecraft:jukebox")
+        && srv.stage6.blocks.state_prop_true(new_state, "has_record") {
+        s6_disc_update(mut srv, pos)
+    }
     let old_kind = ge_listener_kind(srv, old_state)
     let new_kind = ge_listener_kind(srv, new_state)
     if old_kind != new_kind {
@@ -322,33 +338,24 @@ pub fn game_event_block_mutated(
 }
 
 priv fn ge_occluded(srv: ServerState, x0: f64, y0: f64, z0: f64, x1: f64, y1: f64, z1: f64) -> bool {
-    let dx = x1 - x0
-    let dy = y1 - y0
-    let dz = z1 - z0
-    let dist = (dx * dx + dy * dy + dz * dz).sqrt()
-    if dist <= 0.5 {
-        return false
-    }
-    let steps = dist / 0.5
-    let step_i = 1i32
-    let count = steps.to_i32()
-    while step_i < count {
-        let t = step_i.to_f64() / count.to_f64()
-        let bp = xb_math.BlockPos.new(
-            xb_math.floor_f64(x0 + dx * t),
-            xb_math.floor_f64(y0 + dy * t),
-            xb_math.floor_f64(z0 + dz * t),
-        )
-        let st = srv.world.get_block(bp)
-        if st != 0u32 {
-            let n = s6_block_name_for_state(srv, st)
-            if n.contains("wool") || n.ends_with("_carpet") {
-                return true
-            }
+    // Vanilla centers both cells, then requires all six slightly displaced
+    // rays to be blocked. A ray grazing a wool corner can still get through.
+    let end = xb_math.Vec3.new(x1.floor() + 0.5, y1.floor() + 0.5, z1.floor() + 0.5)
+    for i in 0u8..6u8 {
+        let .Some(d) = xb_math.Direction.from_index(i) else { continue }
+        let eps = 9.999999747378752e-6
+        let start = xb_math.Vec3.new(x0.floor() + 0.5 + d.step_x().to_f64() * eps,
+            y0.floor() + 0.5 + d.step_y().to_f64() * eps, z0.floor() + 0.5 + d.step_z().to_f64() * eps)
+        let ray = xb_survival.VoxelRay.new(start, end)
+        if ray.remaining_steps == 0 { return true }
+        loop {
+            let st = srv.world.get_block(ray.cell)
+            if st != 0u32 && (sc_in_tag(srv, "minecraft:occludes_vibration_signals", st)
+                || (srv.tags is .None && s6_block_name_for_state(srv, st).ends_with("_wool"))) { break }
+            if !ray.advance() { return ray.remaining_steps == 0 }
         }
-        step_i += 1i32
     }
-    false
+    true
 }
 
 priv fn ge_source_world(srv: ServerState, source_eid: i32, event: u8) -> i32 {
@@ -440,6 +447,26 @@ priv fn game_event_dispatch_active(
     source_eid: i32,
     force_living: bool,
 ) -> bool needs { xb_net.NetTransport } {
+    // Jukebox events reach allays directly and have no sculk frequency.
+    if event == GE_JUKEBOX_STOP_PLAY {
+        let pos = xb_math.BlockPos.new(xb_math.floor_f64(x), xb_math.floor_f64(y), xb_math.floor_f64(z))
+        let ids: Vec<u32> = []
+        for id in srv.stage8.ambient_store.allays.keys_view() {
+            if srv.stage8.ambient_store.allays.lookup(id) is .Some(al) && al.jukebox_pos == .Some(pos)
+                && s8_entity_dim_u8(srv, id.cast_signed()) == srv.active_dim { ids.push(id) }
+        }
+        for id in ids {
+            let .Some(al) = srv.stage8.ambient_store.allays.lookup(id) else { continue }
+            al.dancing = false
+            al.jukebox_pos = .None
+            srv.stage8.ambient_store.allays.insert(id, al)
+            cf_send_flag(mut srv, id, 16, false)
+        }
+        return false
+    }
+    if event == GE_LIGHTNING_STRIKE {
+        s6_lightning_clean(mut srv, xb_math.BlockPos.new(xb_math.floor_f64(x), xb_math.floor_f64(y - 1.0e-6), xb_math.floor_f64(z)))
+    }
     let freq = game_event_frequency(event)
     if freq == 0u8 && event != GE_SCULK_SENSOR_TENDRILS_CLICKING {
         return false
@@ -466,6 +493,7 @@ priv fn game_event_dispatch_active(
         ge_anger_wardens(mut srv, event, x, y, z, source_eid)
     }
     let consumed = false
+    let has_catalyst = false
     let cat_key: i64 = 0i64
     let cat_dist: f64 = 0.0
     if mask != 0u32 {
@@ -495,7 +523,8 @@ priv fn game_event_dispatch_active(
             if kind == GE_LISTENER_CATALYST {
                 // Catalysts react synchronously to living ENTITY_DIE events within 8 blocks.
                 if event == GE_ENTITY_DIE && source_eid > 0 && (force_living || ge_source_is_living(srv, source_eid)) {
-                    if cat_key == 0i64 || dist < cat_dist {
+                    if !has_catalyst || dist < cat_dist {
+                        has_catalyst = true
                         cat_key = lkey
                         cat_dist = dist
                     }
@@ -548,7 +577,7 @@ priv fn game_event_dispatch_active(
             ge_send_vibration_particle(mut srv, pos, source_eid, travel, x, y, z)
         }
     }
-    if cat_key != 0i64 {
+    if has_catalyst {
         let cat_pos = xb_math.BlockPos.unpack_long(cat_key)
         if sc_catalyst_consume_death(mut srv, cat_pos, x, y, z, source_eid) {
             consumed = true

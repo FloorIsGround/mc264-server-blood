@@ -548,7 +548,10 @@ priv fn s6_drop_be_contents(
         .DecoratedPot(p) => drop_from_container(mut srv, pos, move p.item),
         .Lectern(l) => s6_drop_stack(mut srv, pos, move l.book),
         .ChiseledBookshelf(b) => s6_drop_slots(mut srv, pos, move b.slots),
-        .Jukebox(j) => s6_drop_stack(mut srv, pos, move j.record_item),
+        .Jukebox(j) => {
+            if j.playing { broadcast_level_event(mut srv, 1011, pos, 0, false, .None) }
+            s6_drop_stack(mut srv, pos, move j.record_item)
+        },
         _ => {},
     }
 }
@@ -1918,7 +1921,38 @@ priv fn stage6_anvil_crush_damage(
     anvil_damage: u32,
     falling_eid: i32,
 ) needs { xb_net.NetTransport } {
-    let dmg = anvil_damage.to_f32()
+    stage6_crush_damage(mut srv, pos, anvil_damage, falling_eid, .FallingAnvil)
+}
+
+priv fn stage6_crush_damage(mut srv: ServerState, pos: xb_math.BlockPos, amount: u32,
+    falling_eid: i32, kind: xb_combat.DamageKind) needs { xb_net.NetTransport } {
+    let victims: Vec<u32> = []
+    let x = pos.x.to_f64() + 0.5
+    let z = pos.z.to_f64() + 0.5
+    {
+        let v = srv.stage8.mobs.hot.view_of()
+        for i in 0..srv.stage8.mobs.hot.len() {
+            if !v.alive[i] || (srv.stage8.entity_dims.lookup(v.entity_id[i].cast_signed()) ?? 0u8) != srv.active_dim { continue }
+            let .Some(mob) = xb_mobs.MobKind.from_id(v.kind_id[i]) else { continue }
+            if mob == .Boat || mob == .Minecart { continue }
+            let spec = xb_mobs.mob_spec(mob)
+            let radius = 0.49 + spec.width * 0.5
+            if (v.x[i] - x).abs() < radius && (v.z[i] - z).abs() < radius
+                && v.y[i] + spec.height > pos.y.to_f64() && v.y[i] < pos.y.to_f64() + 0.98 {
+                victims.push(v.entity_id[i])
+            }
+        }
+    }
+    for eid in victims {
+        let .Some(mob) = srv.stage8.mobs.kind_of(eid) else { continue }
+        let .Some((mx, my, mz)) = srv.stage8.mobs.pos_of(eid) else { continue }
+        let hit = hurt_mob(mut srv, eid, MobHit {
+            amount: amount.to_f32(), kind, direct: falling_eid, from_x: x, from_z: z,
+        })
+        if hit.applied && !hit.died {
+            s8_broadcast_mob_hurt(mut srv, eid, mob, mx, my, mz, hit.remaining_hp, false)
+        }
+    }
     let ids = snapshot_play_conns(srv)
     for i in 0..ids.len() {
         let cid = ids[i]
@@ -1936,25 +1970,34 @@ priv fn stage6_anvil_crush_damage(
             && pz > pos.z.to_f64() - 0.29 && pz < pos.z.to_f64() + 1.29
             && py + height > pos.y.to_f64() && py < pos.y.to_f64() + 0.98
         if affected {
+            let helmet = !xb_menu.is_empty(s.inventory.slots[xb_menu.SLOT_ARMOR_START])
+            let dmg = amount.to_f32() * (if helmet { 0.75f32 } else { 1.0f32 })
             let hurt = session_hurt_state(srv, s)
-            let armor = armor_profile_for_damage(srv, s, .FallingAnvil)
-            let res = xb_combat.apply_hurt_with_iframes(hurt, dmg, .FallingAnvil, armor, .None)
+            let armor = armor_profile_for_damage(srv, s, kind)
+            let res = xb_combat.apply_hurt_with_iframes(hurt, dmg, kind, armor, .None)
             let pname = s.name.clone()
-            let incoming = if hurt.invuln_ticks > xb_combat.INVULN_THRESHOLD_TICKS { dmg - hurt.last_hurt_raw } else { dmg }
-            let wear = if res.applied && incoming > 0.0f32 {
-                std.f32.max(1.0f32, incoming * 0.25f32).floor().to_u16()
-            } else { 0u16 }
+            if helmet && res.applied {
+                let slot = xb_menu.SLOT_ARMOR_START
+                let wear = std.f32.max(1.0f32, amount.to_f32() * 0.25f32).floor().to_u16()
+                let prior = s.inventory.slots[slot].damage
+                let broke = cf_damage_item_slot_session(mut srv, mut s, slot, wear)
+                if broke || prior != s.inventory.slots[slot].damage {
+                    let _ = xb_menu.bump_state(mut s.inventory)
+                    sync_inventory_slot(mut srv, s, slot)
+                    if broke { sync_player_attributes_if_changed(mut srv, mut s) }
+                }
+            }
             apply_hurt_with_armor_wear(
                 mut srv,
                 mut s,
                 res,
-                .FallingAnvil,
+                kind,
                 falling_eid,
                 falling_eid,
                 .None,
                 0.0f32,
-                "$pname was squashed by a falling anvil",
-                wear,
+                if kind == .FallingStalactite { "$pname was skewered by a falling stalactite" } else { "$pname was squashed by a falling anvil" },
+                0u16,
             )
         }
         srv.sessions.insert(cid, move s)
@@ -1966,6 +2009,7 @@ priv fn stage6_spawn_falling_drop(
     pos: xb_math.BlockPos,
     state_id: u32,
 ) needs { xb_net.NetTransport } {
+    if !srv.stage7.gamerules.do_entity_drops { return }
     let drop_name = srv.stage6.blocks.drop_item_name(state_id)
     if drop_name.is_empty() || drop_name == "minecraft:air" {
         return
@@ -1988,4 +2032,42 @@ pub fn s6_capture_be_nbt(srv: ServerState, pos: xb_math.BlockPos) -> Option<xb_n
         return .Some(xb_block_entities.encode_block_entity_nbt(pos, be, items_reg))
     }
     .None
+}
+
+priv fn s6_disc_info(srv: ServerState, item: xb_menu.ItemStack) -> Option<(u8, u64)> {
+    let name = uo_strip_mc(menu_item_name(srv, item.item_id))
+    if !name.starts_with("music_disc_") { return .None }
+    let song = name[11..name.len()].clone()
+    let registry = "minecraft:jukebox_song"
+    let .Some(ri) = srv.synced_registries.find_registry(registry) else { return .None }
+    let .Some(si) = srv.synced_registries.entry_index(registry, "minecraft:$song") else { return .None }
+    let .Some(bytes) = srv.synced_registries.registries[ri].entries[si.to_u64()].nbt_bytes else { return .None }
+    let .Ok(tag) = try xb_nbt.decode_network(bytes.view_of()) else { return .None }
+    let .Some(output) = tag.get_int("comparator_output") else { return .None }
+    let .Some(seconds) = tag.get_float("length_in_seconds") else { return .None }
+    if output < 1 || output > 15 || !(seconds > 0.0f32 && seconds < 1.0e8f32) { return .None }
+    .Some((output.to_u8(), (seconds * 20.0f32).ceil().to_u64() + 20u64))
+}
+
+priv fn s6_disc_update(mut srv: ServerState, pos: xb_math.BlockPos) needs { xb_net.NetTransport } {
+    let .Some(.Jukebox(record)) = srv.stage6.block_entities.get_view(pos) else { return }
+    let .Some((signal, duration)) = s6_disc_info(srv, record.record_item) else { return }
+    // tick_all already advanced the clock. The player checks the old time.
+    let stop = record.playing && record.ticks_since_song_started > duration
+    let changed = signal != record.comparator_signal
+    if !stop && !changed { return }
+    let .Some(.Jukebox(j)) = srv.stage6.block_entities.remove(pos) else { return }
+    j.comparator_signal = signal
+    if stop {
+        j.playing = false
+        j.ticks_since_song_started = 0
+        broadcast_level_event(mut srv, 1011, pos, 0, false, .None)
+    }
+    srv.stage6.block_entities.insert(pos, .Jukebox(move j))
+    stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
+    if changed { s6_sync_comparator_overrides(mut srv) }
+    if stop {
+        game_event_dispatch(mut srv, srv.active_dim, GE_JUKEBOX_STOP_PLAY,
+            pos.x.to_f64() + 0.5, pos.y.to_f64() + 0.5, pos.z.to_f64() + 0.5, 0)
+    }
 }

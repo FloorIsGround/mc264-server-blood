@@ -112,14 +112,92 @@ priv fn is_occlusion_blocker(
     state_id: u32,
     air_id: u32,
 ) -> bool {
-    if state_id == air_id || fluids.is_fluid(state_id) {
+    if state_id == air_id || (fluids.is_fluid(state_id) && !fluids.is_waterlogged(state_id)) {
         return false
     }
     let meta = semantics.meta(state_id)
     meta.occludes || meta.solid_support
 }
 
+/// Grid traversal shared by blast visibility and vibration occlusion.
+/// Boundary ties advance Z before Y before X, as in BlockGetter.traverseBlocks.
+pub struct VoxelRay {
+    pub cell: xb_math.BlockPos,
+    pub remaining_steps: u32,
+    sx: i32, sy: i32, sz: i32,
+    tx: f64, ty: f64, tz: f64,
+    dx: f64, dy: f64, dz: f64,
+}
+
+priv fn voxel_axis(start: f64, delta: f64) -> (i32, f64, f64) {
+    if delta == 0.0 { return (0, 2.0, 2.0) }
+    let frac = start - start.floor()
+    let interval = 1.0 / delta.abs()
+    if delta > 0.0 { (1, (1.0 - frac) * interval, interval) }
+    else { (-1, frac * interval, interval) }
+}
+
+pub fn VoxelRay.new(start: xb_math.Vec3, end: xb_math.Vec3) -> VoxelRay {
+    // Reject invalid positions before flooring or converting to block coordinates.
+    for v in [start.x, start.y, start.z, end.x, end.y, end.z] {
+        if !std.f64.is_finite(v) || v.abs() > 2147483647.0 {
+            return VoxelRay { cell: xb_math.BlockPos.new(0, 0, 0), remaining_steps: 0,
+                sx: 0, sy: 0, sz: 0, tx: 2.0, ty: 2.0, tz: 2.0, dx: 0.0, dy: 0.0, dz: 0.0 }
+        }
+    }
+    let d = end.sub(start)
+    let (sx, tx, dx) = voxel_axis(start.x, d.x)
+    let (sy, ty, dy) = voxel_axis(start.y, d.y)
+    let (sz, tz, dz) = voxel_axis(start.z, d.z)
+    let cell = xb_math.BlockPos.new(xb_math.floor_f64(start.x), xb_math.floor_f64(start.y), xb_math.floor_f64(start.z))
+    VoxelRay { cell, remaining_steps: 4096, sx, sy, sz, tx, ty, tz, dx, dy, dz }
+}
+
+pub fn VoxelRay.advance(mut ray: VoxelRay) -> bool {
+    if ray.tx >= 1.0 && ray.ty >= 1.0 && ray.tz >= 1.0 { return false }
+    if ray.remaining_steps == 0 { return false }
+    ray.remaining_steps -= 1
+    if ray.tx < ray.ty && ray.tx < ray.tz {
+        ray.cell = ray.cell.offset(ray.sx, 0, 0)
+        ray.tx += ray.dx
+    } else if ray.ty < ray.tz {
+        ray.cell = ray.cell.offset(0, ray.sy, 0)
+        ray.ty += ray.dy
+    } else {
+        ray.cell = ray.cell.offset(0, 0, ray.sz)
+        ray.tz += ray.dz
+    }
+    true
+}
+
+// Intersect the segment with each collision box, in block-local coordinates.
+// A ray through the empty half of a slab must still reach the explosion.
+priv fn blast_axis(start: f64, delta: f64, lo: f64, hi: f64) -> (f64, f64) {
+    if delta == 0.0 {
+        return if start >= lo && start <= hi { (0.0, 1.0) } else { (1.0, 0.0) }
+    }
+    let a = (lo - start) / delta
+    let b = (hi - start) / delta
+    (a.min(b), a.max(b))
+}
+
+priv fn blast_shape_blocks(reg: xb_data.BlockRegistry, st: u32, cell: xb_math.BlockPos,
+    start: xb_math.Vec3, delta: xb_math.Vec3) -> bool {
+    let boxes = reg.collision_boxes(st)
+    if boxes.is_empty() { return false }
+    let (ox, oz) = reg.shape_offset_delta(st, cell.x, cell.z)
+    for i in 0..boxes.len() {
+        let box = boxes[i]
+        let x = blast_axis(start.x - cell.x.to_f64() - ox, delta.x, box.min_x, box.max_x)
+        let y = blast_axis(start.y - cell.y.to_f64(), delta.y, box.min_y, box.max_y)
+        let z = blast_axis(start.z - cell.z.to_f64() - oz, delta.z, box.min_z, box.max_z)
+        if x.0.max(y.0).max(z.0).max(0.0) < x.1.min(y.1).min(z.1).min(1.0) { return true }
+    }
+    false
+}
+
 priv fn ray_unoccluded(
+    registry: Option<view xb_data.BlockRegistry>,
     world: xb_world_core.WorldMap,
     semantics: xb_blocks.BlockSemanticsTable,
     fluids: xb_fluids.FluidTable,
@@ -127,31 +205,17 @@ priv fn ray_unoccluded(
     target: xb_math.Vec3,
     air_id: u32,
 ) -> bool {
-    let delta = target.sub(origin)
-    let dist = delta.length()
-    if dist < 1.0e-5 {
-        return true
-    }
-    let step_len = 0.25
-    let steps = xb_math.ceil_f64(dist / step_len)
-    if steps <= 0 {
-        return true
-    }
-    let inv = 1.0 / steps.to_f64()
-    let sx = delta.x * inv
-    let sy = delta.y * inv
-    let sz = delta.z * inv
-    for i in 1..steps {
-        let px = origin.x + sx * i.to_f64()
-        let py = origin.y + sy * i.to_f64()
-        let pz = origin.z + sz * i.to_f64()
-        let bp = xb_math.BlockPos.new(xb_math.floor_f64(px), xb_math.floor_f64(py), xb_math.floor_f64(pz))
-        let st = world.get_block(bp)
-        if is_occlusion_blocker(semantics, fluids, st, air_id) {
-            return false
+    let ray = VoxelRay.new(target, origin)
+    if ray.remaining_steps == 0 { return false }
+    loop {
+        let st = world.get_block(ray.cell)
+        if st != air_id {
+            if registry is .Some(reg) {
+                if blast_shape_blocks(reg, st, ray.cell, target, origin.sub(target)) { return false }
+            } else if is_occlusion_blocker(semantics, fluids, st, air_id) { return false }
         }
+        if !ray.advance() { return ray.remaining_steps > 0 }
     }
-    true
 }
 
 /// Vanilla multi-sample ray-cast exposure fraction in `[0.0, 1.0]` for an entity AABB.
@@ -163,9 +227,23 @@ pub fn compute_entity_exposure(
     box: xb_math.Aabb,
     air_id: u32,
 ) -> f32 {
+    exposure_with_shapes(.None, world, semantics, fluids, origin, box, air_id)
+}
+
+pub fn exposure_with_shapes(
+    registry: Option<view xb_data.BlockRegistry>,
+    world: xb_world_core.WorldMap,
+    semantics: xb_blocks.BlockSemanticsTable,
+    fluids: xb_fluids.FluidTable,
+    origin: xb_math.Vec3,
+    box: xb_math.Aabb,
+    air_id: u32,
+) -> f32 {
     let size_x = box.max_x - box.min_x
     let size_y = box.max_y - box.min_y
     let size_z = box.max_z - box.min_z
+    if !std.f64.is_finite(size_x) || !std.f64.is_finite(size_y) || !std.f64.is_finite(size_z)
+        || size_x < 0.0 || size_y < 0.0 || size_z < 0.0 { return 0.0f32 }
     let step_x = if size_x > 0.0 { 1.0 / (size_x * 2.0 + 1.0) } else { 1.0 }
     let step_y = if size_y > 0.0 { 1.0 / (size_y * 2.0 + 1.0) } else { 1.0 }
     let step_z = if size_z > 0.0 { 1.0 / (size_z * 2.0 + 1.0) } else { 1.0 }
@@ -176,16 +254,16 @@ pub fn compute_entity_exposure(
     let total: u32 = 0u32
 
     let fx: f64 = 0.0
-    while fx <= 1.0001 {
+    while fx <= 1.0 {
         let fy: f64 = 0.0
-        while fy <= 1.0001 {
+        while fy <= 1.0 {
             let fz: f64 = 0.0
-            while fz <= 1.0001 {
+            while fz <= 1.0 {
                 let px = xb_math.lerp(fx, box.min_x, box.max_x) + off_x
                 let py = xb_math.lerp(fy, box.min_y, box.max_y)
                 let pz = xb_math.lerp(fz, box.min_z, box.max_z) + off_z
                 let pt = xb_math.Vec3.new(px, py, pz)
-                if ray_unoccluded(world, semantics, fluids, origin, pt, air_id) {
+                if ray_unoccluded(registry, world, semantics, fluids, origin, pt, air_id) {
                     visible += 1u32
                 }
                 total += 1u32
@@ -304,23 +382,15 @@ pub fn resolve_explosion(
             let dist_frac = dist / diameter
             let exposure = compute_entity_exposure(world, semantics, fluids, origin, tgt.aabb, air_id)
             let impact = (1.0f32 - dist_frac.to_f32()) * exposure
-            let raw_damage = if impact > 0.0f32 {
-                explosion_raw_damage(impact, spec.power)
-            } else {
-                0.0f32
-            }
-            let mitigated = if raw_damage > 0.0f32 {
-                mitigate_explosion_damage(raw_damage, tgt.armor)
-            } else {
-                0.0f32
-            }
+            let raw_damage = explosion_raw_damage(impact, spec.power)
+            let mitigated = mitigate_explosion_damage(raw_damage, tgt.armor)
 
             let kdx = center_x - spec.center_x
             let kdy = tgt.eye_y - spec.center_y
             let kdz = center_z - spec.center_z
             let klen = (kdx * kdx + kdy * kdy + kdz * kdz).sqrt()
             let knockback = if klen > 1.0e-5 && impact > 0.0f32 {
-                let kb_scale = impact.to_f64() * (1.0 - xb_math.clamp_f64(tgt.armor.knockback_resistance.to_f64(), 0.0, 1.0))
+                let kb_scale = impact.to_f64() * blast_push_fraction(tgt.armor.knockback_resistance.to_f64())
                 xb_math.Vec3.new((kdx / klen) * kb_scale, (kdy / klen) * kb_scale, (kdz / klen) * kb_scale)
             } else {
                 xb_math.Vec3.ZERO
@@ -380,8 +450,11 @@ pub fn resolve_explosion(
             if rng.next_int_bounded(3) == 0 && world.get_block(bp) == air_id
                 && semantics.meta(world.get_block(bp.offset(0, -1, 0))).occludes
             {
-                let _ = world.set_block(bp, fire_id)
-                fires_placed.push(bp)
+                let base = world.get_block(bp.offset(0, -1, 0))
+                let flame = if semantics.state_name_is(base, "minecraft:soul_sand") || semantics.state_name_is(base, "minecraft:soul_soil") {
+                    semantics.default_state_of("minecraft:soul_fire") ?? fire_id
+                } else { fire_id }
+                if world.set_block_checked(bp, flame) { fires_placed.push(bp) }
             }
         }
     }

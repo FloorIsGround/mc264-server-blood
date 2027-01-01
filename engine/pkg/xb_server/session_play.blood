@@ -10,6 +10,8 @@ priv fn remove_session(
     mut srv: ServerState,
     conn_raw: u64,
 ) needs { xb_net.NetTransport, xb_plugins.HotLoader } {
+    let _ = srv.stage7.pending_packs.remove(conn_raw)
+    let _ = srv.stage7.client_preferences.remove(conn_raw)
     let _ = srv.landings.remove(conn_raw)
     let _ = srv.pending_dig_acks.remove(conn_raw)
     if srv.marrow.enabled && srv.marrow.config_waiting.remove(conn_raw) is .Some(_) {
@@ -319,10 +321,12 @@ priv fn enter_play(
     let login_dim_type_id: u32 = s10_dim_type_id(srv.stage10, pdim)
 
     // 1. Login (Play, ID 51)
+    let levels: Vec<str> = ["minecraft:overworld", "minecraft:the_end", "minecraft:the_nether"]
+    for i in 0..srv.custom_dims.dims.len() { levels.push(srv.custom_dims.dims[i].id.clone()) }
     let login_pkt = xb_proto.Login {
         player_id: s.entity_id,
         hardcore: srv.config.hardcore,
-        levels: ["minecraft:overworld", "minecraft:the_end", "minecraft:the_nether"],
+        levels,
         max_players: srv.config.max_players.to_i32(),
         chunk_radius: vd,
         simulation_distance: sim_d,
@@ -347,6 +351,8 @@ priv fn enter_play(
     if !send_packet_from_writer(mut srv, s.conn_id, xb_proto.PLAY_CB_LOGIN) {
         return false
     }
+
+    if !join_links(mut srv, s.conn_id, .Play) { return false }
 
     // 2. Difficulty, Abilities, HeldSlot, SpawnPosition, WorldBorder, ChunkCacheCenter
     srv.writer.clear()
@@ -1015,7 +1021,7 @@ priv fn apply_streamed_move(
     on_ground: bool,
 ) -> bool needs { xb_net.NetTransport } {
     if srv.config.prevent_unloaded_moves && (x != s.x || z != s.z) {
-        let dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, s.conn_id.raw))
+        let dim = srv.stage9.secondary.viewer_world.lookup(s.conn_id.raw) ?? s8_dim_to_u8(stage10_player_dim(srv.stage10, s.conn_id.raw))
         let target = xb_math.ChunkPos.new(floor_to_i32(x) >> 4, floor_to_i32(z) >> 4)
         if !dim_has_chunk(srv, dim, target) {
             pb_send_corrective_position(mut srv, s.conn_id, s.x, s.y, s.z, s.yaw, s.pitch)
@@ -1030,6 +1036,12 @@ priv fn handle_frame(
     conn_id: xb_net.ConnId,
     payload: [u8],
 ) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    // The outer tick dispatch handles vanilla dimensions and leaves the
+    // active world after every frame. Custom respawns use the stream's code.
+    if srv.active_dim == 0u8 && srv.stage9.secondary.viewer_world.lookup(conn_id.raw) is .Some(code)
+        && code >= CUSTOM_DIM_FIRST_CODE {
+        let _ = dim_enter_code(mut srv, code)
+    }
     srv.rx_packets_total += 1
     srv.rx_window += 1
     extra_touch_player(mut srv, conn_id.raw)
@@ -1045,6 +1057,8 @@ priv fn handle_frame(
         },
     }
     let .Some(pkt_id) = pid_opt else {
+        let _ = srv.stage7.pending_packs.remove(conn_id.raw)
+        let _ = srv.stage7.client_preferences.remove(conn_id.raw)
         xb_net.NetTransport.disconnect(conn_id, "malformed packet id")
         if srv.play_conns.contains(conn_id.raw) {
             srv.sessions.insert(conn_id.raw, move s)
@@ -1321,7 +1335,7 @@ priv fn handle_frame(
                     if !send_packet_from_writer(mut srv, conn_id, xb_proto.CONFIG_CB_CUSTOM_PAYLOAD) {
                         keep_session = false
                     }
-                    if keep_session { keep_session = join_links(mut srv, conn_id) }
+                    if keep_session { keep_session = join_links(mut srv, conn_id, .Configuration) }
                     if keep_session {
                         srv.writer.clear()
                         xb_proto.encode_cb_update_enabled_features(["minecraft:vanilla"], mut srv.writer)
@@ -1391,8 +1405,9 @@ priv fn handle_frame(
                     xb_net.NetTransport.disconnect(conn_id, "finish configuration before marrow gate")
                     keep_session = false
                 } else if s.join_wait == .Finish && r.is_empty() {
-                    if enter_play(mut srv, move s) {
-                        return
+                    if !enter_play(mut srv, move s) {
+                        let _ = srv.stage7.pending_packs.remove(conn_id.raw)
+                        let _ = srv.stage7.client_preferences.remove(conn_id.raw)
                     }
                     return
                 } else {
@@ -1409,12 +1424,7 @@ priv fn handle_frame(
                     },
                 }
                 if info is .Some(ci) {
-                    s.client_view_distance = requested_view_distance(ci)
-                    s.locale = ac_lower(ci.language)
-                    s.allows_listing = ci.allows_listing
-                    s.skin_parts = ci.model_customisation
-                    s.main_hand = ci.main_hand.to_u8()
-                    s.chat.chat_visibility = ci.chat_visibility.to_u8()
+                    apply_client_information(mut srv, mut s, ci)
                 }
                 keep_session = true
             } else if pkt_id == xb_proto.CONFIG_SB_ACCEPT_CODE_OF_CONDUCT {
@@ -1423,6 +1433,8 @@ priv fn handle_frame(
                 } else {
                     join_refuse(mut srv, conn_id, s.phase, JOIN_UNEXPECTED)
                 }
+            } else if pkt_id == 8 { // Configuration custom_click_action
+                keep_session = pe_decode_diagnostic(xb_proto.PLAY_SB_CUSTOM_CLICK_ACTION, mut r) catch { _ => false, }
             } else if pkt_id == xb_proto.CONFIG_SB_RESOURCE_PACK {
                 keep_session = join_pack_response(mut srv, mut s, mut r)
             } else if pkt_id == xb_proto.CONFIG_SB_KEEP_ALIVE {
@@ -1493,16 +1505,7 @@ priv fn handle_frame(
                     },
                 }
                 if ci_opt is .Some(ci) {
-                    sync_appearance(mut srv, mut s, ci.information.main_hand.to_u8(), ci.information.model_customisation)
-                    let before = player_view_distance(srv, s)
-                    s.locale = ac_lower(ci.information.language)
-                    s.allows_listing = ci.information.allows_listing
-                    s.chat.chat_visibility = ci.information.chat_visibility.to_u8()
-                    s.client_view_distance = requested_view_distance(ci.information)
-                    if player_view_distance(srv, s) != before {
-                        srv.pending_view_changes.push(conn_id.raw)
-                    }
-                    flush_player_metadata_if_dirty(mut srv, mut s)
+                    apply_client_information(mut srv, mut s, ci.information)
                 }
                 keep_session = true
             } else if pkt_id == xb_proto.PLAY_SB_CHUNK_BATCH_RECEIVED {
@@ -1813,7 +1816,14 @@ priv fn handle_frame(
                                     } else {
                                         let formatted = format_chat_with_plugins(mut srv, conn_id.raw, sender_name, final_msg)
                                         if formatted is .Some(line) {
-                                            broadcast_system_chat(mut srv, line, .None, false)
+                                            // Plugins can format player messages as system packets.
+                                            // Apply player visibility before choosing the transport.
+                                            let recipients = snapshot_play_conns(srv)
+                                            for cid in recipients {
+                                                if srv.sessions.get_view(cid) is .Some(viewer) && viewer.chat.chat_visibility == CHAT_VISIBILITY_FULL {
+                                                    let _ = send_system_chat(mut srv, xb_net.ConnId { raw: cid }, line, .None, false)
+                                                }
+                                            }
                                             srv.log_line(line)
                                         }
                                     }
@@ -2694,10 +2704,23 @@ priv fn handle_frame(
     if keep_session {
         srv.sessions.insert(conn_id.raw, move s)
     } else {
+        let _ = srv.stage7.pending_packs.remove(conn_id.raw)
+        let _ = srv.stage7.client_preferences.remove(conn_id.raw)
         xb_net.NetTransport.disconnect(conn_id, "session closed")
         if srv.play_conns.contains(conn_id.raw) {
             srv.sessions.insert(conn_id.raw, move s)
             remove_session(mut srv, conn_id.raw)
         }
     }
+}
+
+/// A cold respawn must read saved terrain before generating a replacement column.
+priv fn load_spawn_chunk(mut srv: ServerState, code: u8, cp: xb_math.ChunkPos) needs { std.sys.Fs, xb_net.NetTransport } {
+    if dim_has_chunk(srv, code, cp) { return }
+    if code == 0u8 { ensure_chunk_loaded(mut srv, cp); return }
+    if code >= CUSTOM_DIM_FIRST_CODE && srv.anvil is .Some(store) {
+        let root = store.root_dir.clone()
+        if custom_dim_load_chunk(mut srv, root, code, cp) { return }
+    }
+    dim_ensure_chunk(mut srv, code, cp)
 }

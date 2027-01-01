@@ -27,3 +27,86 @@ priv fn farm_lure(srv: ServerState, s: Session, dim: u8) -> Option<xb_mobs.FarmL
     if food == 0 { return .None }
     .Some(xb_mobs.FarmLure { player: s.entity_id.cast_unsigned(), dim, food, x: s.x, y: s.y, z: s.z })
 }
+
+// Mount temptation differs from feeding. In particular, a horse can eat
+// wheat but follows golden food, and a strider follows a fungus on a stick.
+priv fn mount_lure_item(srv: ServerState, item: xb_menu.ItemStack, tag: str) -> bool {
+    if xb_menu.is_empty(item) { return false }
+    if srv.tags is .Some(tags) && tags.tag_ids("minecraft:item", tag).is_some() {
+        return tags.tag_contains("minecraft:item", tag, item.item_id)
+    }
+    mount_food_default(tag, cf_bare(s8_item_name_for_stack(srv, item)))
+}
+
+priv fn mount_food_default(tag: str, name: str) -> bool {
+    match tag {
+        "minecraft:horse_tempt_items" => name == "golden_carrot" || name == "golden_apple" || name == "enchanted_golden_apple",
+        "minecraft:llama_tempt_items" => name == "hay_block",
+        "minecraft:camel_food" => name == "cactus",
+        "minecraft:strider_food" => name == "warped_fungus",
+        "minecraft:strider_tempt_items" => name == "warped_fungus" || name == "warped_fungus_on_a_stick",
+        "minecraft:happy_ghast_tempt_items" => name == "snowball" || name.ends_with("_harness"),
+        "minecraft:happy_ghast_food" => name == "snowball",
+        "minecraft:nautilus_taming_items" => name == "pufferfish" || name == "pufferfish_bucket",
+        "minecraft:nautilus_food" => name == "cod" || name == "salmon" || name == "pufferfish" || name == "tropical_fish"
+            || name == "cooked_cod" || name == "cooked_salmon" || name == "cod_bucket" || name == "salmon_bucket"
+            || name == "tropical_fish_bucket" || name == "pufferfish_bucket",
+        _ => false,
+    }
+}
+
+priv fn mount_follow_lure(mut srv: ServerState, row: u64, id: u32, kind: xb_mobs.MobKind) {
+    let v = srv.stage8.mobs.hot.view_of()
+    let tag = match kind {
+        .Horse | .Donkey | .Mule => "minecraft:horse_tempt_items",
+        .Llama | .TraderLlama => "minecraft:llama_tempt_items",
+        .Camel => "minecraft:camel_food",
+        .Strider => "minecraft:strider_tempt_items",
+        .HappyGhast => {
+            if v.age_ticks[row] < 0 || !xb_menu.is_empty(menu_mount_equipment_item(srv, id, "body")) {
+                "minecraft:happy_ghast_food"
+            } else { "minecraft:happy_ghast_tempt_items" }
+        },
+        // NautilusAi.getTemptations uses all fish even for wild adults.
+        .Nautilus | .ZombieNautilus => "minecraft:nautilus_food",
+        _ => return,
+    }
+    if v.love_ticks[row] > 0 || v.hurt_time[row] > 0 || v.anger_ticks[row] > 0
+        || srv.stage7.entity_no_ai.contains(id.cast_signed()) || srv.stage8.vehicle_passengers.contains(id)
+        || srv.stage8.mobs.leashed_to.contains(id) { return }
+    let dim = s8_entity_dim_u8(srv, id.cast_signed())
+    let nearest = if kind == .HappyGhast { 256.0 } else { 100.0 }
+    let goal: Option<(f64, f64, f64)> = .None
+    for cid in srv.play_conns.items_view() {
+        let .Some(p) = srv.sessions.get_view(cid) else { continue }
+        if !p.loaded || p.vitals.dead || p.vitals.gamemode == .Spectator || s8_dim_to_u8(stage10_player_dim(srv.stage10, cid)) != dim { continue }
+        let dx = p.x - v.x[row]
+        let dy = p.y - v.y[row]
+        let dz = p.z - v.z[row]
+        let d2 = dx * dx + dy * dy + dz * dz
+        if d2 >= nearest { continue }
+        let slot = xb_menu.selected_slot_index(p.inventory)
+        if (slot >= p.inventory.slots.len() || !mount_lure_item(srv, p.inventory.slots[slot], tag))
+            && (xb_menu.SLOT_OFFHAND >= p.inventory.slots.len() || !mount_lure_item(srv, p.inventory.slots[xb_menu.SLOT_OFFHAND], tag)) { continue }
+        nearest = d2
+        goal = .Some((p.x, p.y, p.z))
+    }
+    let .Some((x, y, z)) = goal else {
+        let _ = srv.stage8.mobs.move_intents.remove(id)
+        return
+    }
+    let _ = srv.stage8.mobs.stroll_targets.remove(id)
+    let _ = srv.stage8.mobs.paths.remove(id)
+    let stop = if kind == .HappyGhast { 49.0 } else { 6.25 }
+    if nearest <= stop {
+        let _ = srv.stage8.mobs.move_intents.remove(id)
+        return
+    }
+    let pace = match kind {
+        .Horse | .Donkey | .Mule | .Llama | .TraderLlama => 1.25,
+        .Strider => 1.4,
+        _ => 1.0,
+    }
+    let speed = srv.stage8.mobs.movement_speed_override.lookup(id) ?? xb_mobs.mob_spec(kind).movement_speed
+    xb_mobs.mob_walk_to(mut srv.stage8.mobs, id, x, y, z, speed * pace)
+}

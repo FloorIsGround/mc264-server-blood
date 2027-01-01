@@ -637,7 +637,18 @@ priv fn dim_stream_player(
     let loaded = 0u64
     let limit = if srv.stage9.async_gen_active {
         chunk_batch_advance_for_tick(mut srv, conn_raw, true)
-        chunk_send_budget(srv, conn_raw)
+        // Custom viewers have an Overworld placeholder in player_dims, so
+        // chunk_send_budget would look for them in the primary streamer.
+        if code >= CUSTOM_DIM_FIRST_CODE {
+            let desired = match srv.stage10.dim_streamer.get_player_view(conn_raw) {
+                .Some(p) => chunk_batch_effective_desired(p.desired_chunks_per_tick).to_u64(),
+                .None => 0u64,
+            }
+            if srv.chunk_batch_pacing.get_view(conn_raw) is .Some(p) {
+                if p.unacked_batches >= p.max_unacked_batches { 0u64 }
+                else { std.num.min(desired, std.num.min(p.batch_quota.to_u64(), chunk_batch_congestion_cap(p.unacked_batches))) }
+            } else { std.num.min(desired, BAM_BURST_COLUMNS) }
+        } else { chunk_send_budget(srv, conn_raw) }
     } else {
         match srv.stage10.dim_streamer.get_player_view(conn_raw) {
             .Some(p) => p.desired_chunks_per_tick.to_u64(),
@@ -666,7 +677,7 @@ priv fn dim_stream_player(
         }
         srv.stage10.dim_streamer.pop_send_batch(conn_raw, 1u64, mut batch)
     }
-    if !batch.is_empty() && dim_enter(mut srv, dim_of_code(code)) {
+    if !batch.is_empty() && dim_enter_code(mut srv, code) {
         let sent_chunks: u64 = 0u64
         if try_flush_pending_chunk_batch_finish(mut srv, conn_id) {
             srv.writer.clear()
@@ -723,7 +734,7 @@ priv fn dim_stream_player(
     loaded
 }
 
-/// Continues every chunk stream in the Nether and the End; generation is limited per tick.
+/// Continues every secondary dimension stream; generation is limited per tick.
 priv fn dim_flush_streams(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTransport } {
     dim_finish_departures(mut srv)
     if srv.stage10.dim_streamer.player_count() == 0u64 {
@@ -733,8 +744,8 @@ priv fn dim_flush_streams(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTr
     let n = srv.play_conns.len()
     for i in 0..n {
         let cid = srv.play_conns.items_view()[i]
-        let code = s8_dim_to_u8(stage10_player_dim(srv.stage10, cid))
-        if code == 0u8 {
+        let code = srv.stage9.secondary.viewer_world.lookup(cid) ?? s8_dim_to_u8(stage10_player_dim(srv.stage10, cid))
+        if code == 0u8 || (code >= CUSTOM_DIM_FIRST_CODE && !custom_dim_code_valid(srv, code)) {
             continue
         }
         let used = dim_stream_player(mut srv, cid, code, budget)
