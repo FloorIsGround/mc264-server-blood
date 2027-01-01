@@ -51,7 +51,7 @@ pub struct S10TrialData {
     pub target_cooldown_length: i32,
     pub required_player_range: i32,
     pub phase: u8,
-    pub detected: Vec<u64>,
+    pub detected: Vec<xb_proto.Uuid>,
     pub current_mobs: Vec<u32>,
     pub total_mobs_spawned: i32,
     pub next_mob_spawns_at: i64,
@@ -512,10 +512,19 @@ priv fn s10_spawn_data_from_nbt(tag: xb_nbt.NbtCompound) -> S10SpawnData {
     S10SpawnData { kind, entity: move entity, extra: move extra }
 }
 
+priv fn trial_limits(cfg: S10TrialConfig, players: u64) -> (i32, i32) {
+    let extra = if players > 0 { (players - 1u64).to_f32() } else { 0.0f32 }
+    (xb_math.floor_f32(cfg.total_mobs + cfg.total_mobs_added_per_player * extra),
+     xb_math.floor_f32(cfg.simultaneous_mobs + cfg.simultaneous_mobs_added_per_player * extra))
+}
+
 priv fn s10_trial_data_default() -> S10TrialData {
+    let ominous = s10_trial_config_default()
+    ominous.loot_tables = [("minecraft:spawners/ominous/trial_chamber/key", 3i32),
+                           ("minecraft:spawners/ominous/trial_chamber/consumables", 7i32)]
     S10TrialData {
         normal: s10_trial_config_default(),
-        ominous_cfg: s10_trial_config_default(),
+        ominous_cfg: move ominous,
         target_cooldown_length: xb_survival.TRIAL_COOLDOWN_TICKS.to_i32(),
         required_player_range: 14i32,
         phase: 1u8,
@@ -804,9 +813,7 @@ priv fn s10_trial_to_be_nbt(srv: ServerState, pos: xb_math.BlockPos, key: S10Dim
     if srv.stage10.trial_data.get_view(key) is .Some(d) {
         let reg = xb_nbt.NbtList.new()
         for i in 0..d.detected.len() {
-            if srv.sessions.get_view(d.detected[i]) is .Some(s) {
-                reg.push(s10_uuid_tag(s.uuid))
-            }
+            reg.push(s10_uuid_tag(d.detected[i]))
         }
         if reg.len() > 0u64 {
             comp.put_list("registered_players", move reg)
@@ -854,6 +861,14 @@ priv fn s10_trial_to_be_nbt(srv: ServerState, pos: xb_math.BlockPos, key: S10Dim
     comp
 }
 
+priv fn trial_register(mut players: Vec<xb_proto.Uuid>, u: xb_proto.Uuid) -> bool {
+    for i in 0..players.len() {
+        if players[i].hi == u.hi && players[i].lo == u.lo { return false }
+    }
+    players.push(u)
+    true
+}
+
 priv fn s10_trial_load_nbt(mut srv: ServerState, pos: xb_math.BlockPos, comp: xb_nbt.NbtCompound) {
     let key = s10_dim_key(srv, pos)
     let d = s10_trial_data_default()
@@ -896,17 +911,7 @@ priv fn s10_trial_load_nbt(mut srv: ServerState, pos: xb_math.BlockPos, comp: xb
             if tv_opt is .Some(tv) {
                 match tv {
                     .IntArray(ua) => {
-                        let u = s10_uuid_from_ints(move ua)
-                        let cids = snapshot_play_conns(srv)
-                        for ci in 0..cids.len() {
-                            let cid = cids[ci]
-                            if srv.sessions.get_view(cid) is .Some(s) {
-                                if s.uuid.hi == u.hi && s.uuid.lo == u.lo {
-                                    d.detected.push(cid)
-                                    break
-                                }
-                            }
-                        }
+                        if ua.len() == 4 { let _ = trial_register(mut d.detected, s10_uuid_from_ints(move ua)) }
                     },
                     _ => {},
                 }
@@ -975,33 +980,20 @@ priv fn s10_trial_can_spawn_in_level(srv: ServerState) -> bool {
     false
 }
 
-priv fn s10_trial_potentials_nonempty(srv: ServerState, key: S10DimKey, ominous: bool) -> bool {
+priv fn s10_trial_potentials_nonempty(srv: ServerState, key: S10DimKey, ominous: bool, d: S10TrialData) -> bool {
     if ominous {
-        if srv.stage10.trial_pots_ominous.get_view(key) is .Some(pots) {
-            if !pots.is_empty() {
-                return true
-            }
-        }
-        if srv.stage10.trial_data.get_view(key) is .Some(d) {
-            return !d.ominous_cfg.spawn_potentials.is_empty()
-        }
-        return false
+        if srv.stage10.trial_pots_ominous.get_view(key) is .Some(pots) && !pots.is_empty() { return true }
+        return !d.ominous_cfg.spawn_potentials.is_empty()
     }
-    if srv.stage10.trial_pots_normal.get_view(key) is .Some(pots) {
-        if !pots.is_empty() {
-            return true
-        }
-    }
-    if srv.stage10.trial_data.get_view(key) is .Some(d) {
-        return !d.normal.spawn_potentials.is_empty()
-    }
-    false
+    if srv.stage10.trial_pots_normal.get_view(key) is .Some(pots) && !pots.is_empty() { return true }
+    !d.normal.spawn_potentials.is_empty()
 }
 
 priv fn s10_trial_draw_pot(
     srv: ServerState,
     key: S10DimKey,
     ominous: bool,
+    d: S10TrialData,
     mut rng: xb_rng.LegacyRandom,
 ) -> (Option<S10SpawnData>, xb_rng.LegacyRandom) {
     let total: i64 = 0i64
@@ -1019,12 +1011,10 @@ priv fn s10_trial_draw_pot(
             }
         }
         if !use_pots {
-            if srv.stage10.trial_data.get_view(key) is .Some(d) {
-                for i in 0..d.ominous_cfg.spawn_potentials.len() {
-                    let w = d.ominous_cfg.spawn_potentials[i].1
-                    if w > 0i32 {
-                        total += w.to_i64()
-                    }
+            for i in 0..d.ominous_cfg.spawn_potentials.len() {
+                let w = d.ominous_cfg.spawn_potentials[i].1
+                if w > 0i32 {
+                    total += w.to_i64()
                 }
             }
         }
@@ -1041,12 +1031,10 @@ priv fn s10_trial_draw_pot(
             }
         }
         if !use_pots {
-            if srv.stage10.trial_data.get_view(key) is .Some(d) {
-                for i in 0..d.normal.spawn_potentials.len() {
-                    let w = d.normal.spawn_potentials[i].1
-                    if w > 0i32 {
-                        total += w.to_i64()
-                    }
+            for i in 0..d.normal.spawn_potentials.len() {
+                let w = d.normal.spawn_potentials[i].1
+                if w > 0i32 {
+                    total += w.to_i64()
                 }
             }
         }
@@ -1073,7 +1061,7 @@ priv fn s10_trial_draw_pot(
                 }
                 rem -= w.to_i64()
             }
-        } else if srv.stage10.trial_data.get_view(key) is .Some(d) {
+        } else {
             let rem = roll
             for i in 0..d.ominous_cfg.spawn_potentials.len() {
                 let w = d.ominous_cfg.spawn_potentials[i].1
@@ -1112,7 +1100,7 @@ priv fn s10_trial_draw_pot(
                 }
                 rem -= w.to_i64()
             }
-        } else if srv.stage10.trial_data.get_view(key) is .Some(d) {
+        } else {
             let rem = roll
             for i in 0..d.normal.spawn_potentials.len() {
                 let w = d.normal.spawn_potentials[i].1
@@ -1144,7 +1132,7 @@ priv fn s10_trial_ensure_spawn(
     mut d: S10TrialData,
 ) -> (bool, bool) {
     if srv.stage10.trial_next_spawn.get_view(key) is .None {
-        let has_pots = s10_trial_potentials_nonempty(srv, key, ominous)
+        let has_pots = s10_trial_potentials_nonempty(srv, key, ominous, d)
         if !has_pots {
             let sd = S10SpawnData {
                 kind: "",
@@ -1156,7 +1144,7 @@ priv fn s10_trial_ensure_spawn(
             d.next_spawn_kind = ""
         } else {
             let rng = srv.stage10.trial_rng
-            let draw = s10_trial_draw_pot(srv, key, ominous, mut rng)
+            let draw = s10_trial_draw_pot(srv, key, ominous, d, mut rng)
             let (pot_opt, rng_after) = draw
             srv.stage10.trial_rng = rng_after
             if pot_opt is .Some(sd) {
@@ -1180,7 +1168,7 @@ priv fn s10_trial_ensure_spawn(
         .Some(sd) => !sd.kind.is_empty(),
         .None => false,
     }
-    let has_mob = has_data || s10_trial_potentials_nonempty(srv, key, ominous)
+    let has_mob = has_data || s10_trial_potentials_nonempty(srv, key, ominous, d)
     (has_data, has_mob)
 }
 
@@ -1734,7 +1722,10 @@ priv fn s10_trial_detect_players(
         s10_trial_set_ominous_block(mut srv, pos, true)
         broadcast_level_event(mut srv, 3020, pos, 1, false, .None)
         let key = s10_dim_key(srv, pos)
-        let ominous_has_pots = s10_trial_potentials_nonempty(srv, key, true)
+        let ominous_has_pots = s10_trial_potentials_nonempty(srv, key, true, d)
+        let _ = srv.stage10.trial_dispensing.remove(key)
+        d.has_ejecting = false
+        d.ejecting_table = ""
         for mi in 0..d.current_mobs.len() {
             let meid = d.current_mobs[mi]
             if srv.stage8.mobs.contains(meid) {
@@ -1795,8 +1786,7 @@ priv fn s10_trial_detect_players(
         let newly = false
         for i in 0..found.len() {
             let cid = found[i]
-            if !d.detected.contains(cid) {
-                d.detected.push(cid)
+            if srv.sessions.get_view(cid) is .Some(player) && trial_register(mut d.detected, player.uuid) {
                 newly = true
             }
         }
@@ -1828,7 +1818,7 @@ priv fn s10_trial_ominous_spawn_pos(
     let r2 = range * range
     let near_players: u64 = 0u64
     for i in 0..d.detected.len() {
-        let cid = d.detected[i]
+        let cid = play_conn_for_uuid(srv, d.detected[i])
         if srv.sessions.get_view(cid) is .Some(s) {
             if s.vitals.dead || s.vitals.gamemode == .Spectator || s.vitals.gamemode == .Creative {
                 continue
@@ -1897,7 +1887,7 @@ priv fn s10_trial_ominous_spawn_pos(
     } else {
         let seen = 0u64
         for i in 0..d.detected.len() {
-            let cid = d.detected[i]
+            let cid = play_conn_for_uuid(srv, d.detected[i])
             if srv.sessions.get_view(cid) is .Some(s) {
                 if s.vitals.dead || s.vitals.gamemode == .Spectator || s.vitals.gamemode == .Creative {
                     continue
@@ -2063,6 +2053,8 @@ priv fn s10_trial_spawn_ominous_item(
     )
 }
 
+// A bare ominous block has no template NBT. Upgrade the stock vault
+// profile before the vault tick can activate it, preserving custom keys.
 priv fn s10_tick_trial_spawners(mut srv: ServerState) needs { xb_net.NetTransport } {
     if srv.stage10.trial_spawners.is_empty() {
         return
@@ -2162,11 +2154,8 @@ priv fn s10_tick_trial_spawners(mut srv: ServerState) needs { xb_net.NetTranspor
                     if !res.1 {
                         next_phase = 0u8
                     } else {
-                        let additional = if d.detected.len() > 0u64 {
-                            d.detected.len().to_i32() - 1i32
-                        } else {
-                            0i32
-                        }
+                        // Java snapshots the participant count before this tick's detection.
+                        let participants = d.detected.len()
                         let became = s10_trial_detect_players(mut srv, pos, mut d, game_time, ominous, 2u8)
                         if became {
                             ominous = true
@@ -2175,14 +2164,12 @@ priv fn s10_tick_trial_spawners(mut srv: ServerState) needs { xb_net.NetTranspor
                         if ominous {
                             s10_trial_spawn_ominous_item(mut srv, pos, key, mut d, game_time)
                         }
-                        let cfg_total = if ominous { d.ominous_cfg.total_mobs } else { d.normal.total_mobs }
-                        let cfg_total_add = if ominous { d.ominous_cfg.total_mobs_added_per_player } else { d.normal.total_mobs_added_per_player }
-                        let cfg_simul = if ominous { d.ominous_cfg.simultaneous_mobs } else { d.normal.simultaneous_mobs }
-                        let cfg_simul_add = if ominous { d.ominous_cfg.simultaneous_mobs_added_per_player } else { d.normal.simultaneous_mobs_added_per_player }
+                        let (target_total, target_simul) = if ominous {
+                            trial_limits(d.ominous_cfg, participants)
+                        } else {
+                            trial_limits(d.normal, participants)
+                        }
                         let cfg_ticks = if ominous { d.ominous_cfg.ticks_between_spawn } else { d.normal.ticks_between_spawn }
-                        let add_f = additional.to_f32()
-                        let target_total = xb_math.floor_f32(cfg_total + cfg_total_add * add_f)
-                        let target_simul = xb_math.floor_f32(cfg_simul + cfg_simul_add * add_f)
                         if d.total_mobs_spawned >= target_total {
                             if d.current_mobs.is_empty() {
                                 d.cooldown_ends_at = game_time + d.target_cooldown_length.to_i64()
@@ -2199,9 +2186,9 @@ priv fn s10_tick_trial_spawners(mut srv: ServerState) needs { xb_net.NetTranspor
                                     d.current_mobs.push(eid)
                                     d.total_mobs_spawned += 1i32
                                     d.next_mob_spawns_at = game_time + cfg_ticks.to_i64()
-                                    if s10_trial_potentials_nonempty(srv, key, ominous) {
+                                    if s10_trial_potentials_nonempty(srv, key, ominous, d) {
                                         let rng = srv.stage10.trial_rng
-                                        let draw = s10_trial_draw_pot(srv, key, ominous, mut rng)
+                                        let draw = s10_trial_draw_pot(srv, key, ominous, d, mut rng)
                                         let (pot_opt, rng_after) = draw
                                         srv.stage10.trial_rng = rng_after
                                         if pot_opt is .Some(sd) {
@@ -2221,111 +2208,86 @@ priv fn s10_tick_trial_spawners(mut srv: ServerState) needs { xb_net.NetTranspor
             3u8 => {
                 let started = d.cooldown_ends_at - d.target_cooldown_length.to_i64()
                 if game_time.to_f32() >= started.to_f32() + 40.0f32 {
-                    let elapsed = if game_time > started { game_time - started } else { 0i64 }
-                    d.next_mob_spawns_at = started + (elapsed / 30i64 + 1i64) * 30i64
                     next_phase = 4u8
                 } else {
                     next_phase = 3u8
                 }
             },
             4u8 => {
-                let need_latch = d.next_mob_spawns_at == 0i64 && d.cooldown_ends_at != 0i64
-                if need_latch {
-                    let started = d.cooldown_ends_at - d.target_cooldown_length.to_i64()
-                    let elapsed = if game_time > started { game_time - started } else { 0i64 }
-                    d.next_mob_spawns_at = started + (elapsed / 30i64 + 1i64) * 30i64
+                // TrialSpawnerStateData uses time since completion, including
+                // across reloads. Missed ejections do not accumulate.
+                let started = d.cooldown_ends_at - d.target_cooldown_length.to_i64()
+                if (game_time - started) % 30i64 != 0i64 {
                     next_phase = 4u8
+                } else if d.detected.is_empty() {
+                    d.has_ejecting = false
+                    d.ejecting_table = ""
+                    d.next_mob_spawns_at = 0i64
+                    next_phase = 5u8
                 } else {
-                    let ready = if d.next_mob_spawns_at != 0i64 {
-                        game_time >= d.next_mob_spawns_at
-                    } else {
-                        let started = d.cooldown_ends_at - d.target_cooldown_length.to_i64()
-                        ((game_time - started).to_f32() % 30.0f32) == 0.0f32
-                    }
-                    if !ready {
-                        next_phase = 4u8
-                    } else if d.detected.is_empty() {
-                        d.has_ejecting = false
-                        d.ejecting_table = ""
-                        d.next_mob_spawns_at = 0i64
-                        next_phase = 5u8
-                    } else {
-                        if d.next_mob_spawns_at != 0i64 {
-                            d.next_mob_spawns_at += 30i64
+                    if !d.has_ejecting {
+                        let total_t: i64 = 0i64
+                        if ominous {
+                            for ti in 0..d.ominous_cfg.loot_tables.len() {
+                                let w = d.ominous_cfg.loot_tables[ti].1
+                                if w > 0i32 {
+                                    total_t += w.to_i64()
+                                }
+                            }
+                        } else {
+                            for ti in 0..d.normal.loot_tables.len() {
+                                let w = d.normal.loot_tables[ti].1
+                                if w > 0i32 {
+                                    total_t += w.to_i64()
+                                }
+                            }
                         }
-                        if !d.has_ejecting {
-                            let total_t: i64 = 0i64
+                        if total_t > 0i64 {
+                            let rng = srv.stage10.trial_rng
+                            let roll = rng.next_int_bounded(total_t.to_i32()).to_i64()
+                            let rem = roll
+                            let picked = ""
                             if ominous {
                                 for ti in 0..d.ominous_cfg.loot_tables.len() {
+                                    let tbl = d.ominous_cfg.loot_tables[ti].0.clone()
                                     let w = d.ominous_cfg.loot_tables[ti].1
-                                    if w > 0i32 {
-                                        total_t += w.to_i64()
+                                    if w <= 0i32 {
+                                        continue
                                     }
+                                    if rem < w.to_i64() {
+                                        picked = tbl
+                                        break
+                                    }
+                                    rem -= w.to_i64()
                                 }
                             } else {
                                 for ti in 0..d.normal.loot_tables.len() {
+                                    let tbl = d.normal.loot_tables[ti].0.clone()
                                     let w = d.normal.loot_tables[ti].1
-                                    if w > 0i32 {
-                                        total_t += w.to_i64()
+                                    if w <= 0i32 {
+                                        continue
                                     }
+                                    if rem < w.to_i64() {
+                                        picked = tbl
+                                        break
+                                    }
+                                    rem -= w.to_i64()
                                 }
                             }
-                            if total_t > 0i64 {
-                                let rng = srv.stage10.trial_rng
-                                let roll = rng.next_int_bounded(total_t.to_i32()).to_i64()
-                                let rem = roll
-                                let picked = ""
-                                if ominous {
-                                    for ti in 0..d.ominous_cfg.loot_tables.len() {
-                                        let tbl = d.ominous_cfg.loot_tables[ti].0.clone()
-                                        let w = d.ominous_cfg.loot_tables[ti].1
-                                        if w <= 0i32 {
-                                            continue
-                                        }
-                                        if rem < w.to_i64() {
-                                            picked = tbl
-                                            break
-                                        }
-                                        rem -= w.to_i64()
-                                    }
-                                } else {
-                                    for ti in 0..d.normal.loot_tables.len() {
-                                        let tbl = d.normal.loot_tables[ti].0.clone()
-                                        let w = d.normal.loot_tables[ti].1
-                                        if w <= 0i32 {
-                                            continue
-                                        }
-                                        if rem < w.to_i64() {
-                                            picked = tbl
-                                            break
-                                        }
-                                        rem -= w.to_i64()
-                                    }
-                                }
-                                srv.stage10.trial_rng = rng
-                                if !picked.is_empty() {
-                                    d.ejecting_table = picked
-                                    d.has_ejecting = true
-                                }
+                            srv.stage10.trial_rng = rng
+                            if !picked.is_empty() {
+                                d.ejecting_table = picked
+                                d.has_ejecting = true
                             }
                         }
-                        if d.has_ejecting {
-                            let table = d.ejecting_table.clone()
-                            s10_trial_eject(mut srv, pos, table)
-                        }
-                        if !d.detected.is_empty() {
-                            let rest: Vec<u64> = Vec.with_capacity(d.detected.len() - 1u64)
-                            for di in 1..d.detected.len() {
-                                rest.push(d.detected[di])
-                            }
-                            d.detected.clear()
-                            for di in 0..rest.len() {
-                                d.detected.push(rest[di])
-                            }
-                            rest.clear()
-                        }
-                        next_phase = 4u8
                     }
+                    if d.has_ejecting {
+                        let table = d.ejecting_table.clone()
+                        s10_trial_eject(mut srv, pos, table)
+                    }
+                    // The reward is ejected into the world, one roll per participant.
+                    let _ = d.detected.pop() catch { NotFound => xb_proto.Uuid.nil() }
+                    next_phase = 4u8
                 }
             },
             5u8 => {
@@ -2364,7 +2326,10 @@ priv fn s10_tick_trial_spawners(mut srv: ServerState) needs { xb_net.NetTranspor
         srv.stage10.trial_spawners[i].mobs_remaining = d.current_mobs.len().to_u32()
         srv.stage10.trial_spawners[i].detected_players.clear()
         for di in 0..d.detected.len() {
-            srv.stage10.trial_spawners[i].detected_players.push(d.detected[di].to_u32())
+            let cid = play_conn_for_uuid(srv, d.detected[di])
+            if cid != 0 && srv.play_conns.contains(cid) {
+                srv.stage10.trial_spawners[i].detected_players.push(cid.to_u32())
+            }
         }
         srv.stage10.trial_spawners[i].state = if d.phase == 0u8 {
             .Inactive

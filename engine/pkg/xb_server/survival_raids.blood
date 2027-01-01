@@ -1,12 +1,14 @@
 /// Stage 10 village raids (bad omen, waves, victory) and End dragon fight.
 namespace xb_server
 
+const MAX_CELEBRATION_TICKS: u64 = 600u64
+
 priv fn s10_prune_finished_raids(mut s10: Stage10State) {
     if s10.raids.is_empty() {
         return
     }
     let any_finished = for i in 0..s10.raids.len() {
-        if s10.raids[i].status != .Ongoing {
+        if s10.raids[i].status == .Stopped {
             break true
         }
     } else {
@@ -24,7 +26,7 @@ priv fn s10_prune_finished_raids(mut s10: Stage10State) {
             NotFound { .. } => .None,
         }
         if r_opt is .Some(r) {
-            if r.status == .Ongoing {
+            if r.status != .Stopped {
                 kept.push(move r)
             }
         } else {
@@ -70,35 +72,59 @@ priv fn s10_tick_bad_omen(mut srv: ServerState) needs { xb_net.NetTransport } {
     }
 }
 
-priv fn s10_raid_mob_kind(kind: xb_survival.RaiderKind) -> xb_mobs.MobKind {
-    match kind {
-        .Pillager => .Pillager,
-        .Vindicator => .Vindicator,
-        .Evoker => .Evoker,
-        .Witch => .Witch,
-        .Ravager => .Ravager,
+// Raid.RaiderType.spawnsPerWaveBeforeBonus, in enum order. A bonus
+// group repeats the last regular column, but rolls extras at its actual index.
+priv fn raid_base_counts(wave: u8) -> [u8; 5] {
+    match wave {
+        1u8 => [0, 0, 4, 0, 0],
+        2u8 => [2, 0, 3, 0, 0],
+        3u8 => [0, 0, 3, 0, 1],
+        4u8 => [1, 0, 4, 3, 0],
+        5u8 => [4, 1, 4, 0, 1],
+        6u8 => [2, 1, 4, 0, 0],
+        7u8 => [5, 2, 2, 1, 2],
+        _ => [0; 5],
     }
+}
+
+priv fn raid_wave_counts(mut rng: xb_rng.XoroshiroRandom, wave: u8, diff: u8) -> [u8; 5] {
+    let last = xb_survival.total_waves_for_difficulty(diff, 1u8)
+    let bonus = wave > last
+    let counts = raid_base_counts(if bonus { last } else { wave })
+    for i in [0u64, 2u64] {
+        let cap = if diff == 1u8 { rng.next_int_bounded(2) } else { diff.to_i32() - 1 }
+        if cap > 0 { counts[i] += rng.next_int_bounded(cap + 1).to_u8() }
+    }
+    if diff > 1u8 && wave > 2u8 && wave != 4u8 { counts[3] += rng.next_int_bounded(2).to_u8() }
+    if diff > 1u8 && bonus { counts[4] += rng.next_int_bounded(2).to_u8() }
+    counts
+}
+
+priv fn raid_spawn_member(mut srv: ServerState, idx: u64, kind: xb_mobs.MobKind, x: f64, y: f64, z: f64) -> u32 needs { xb_net.NetTransport } {
+    s8_sync_next_id_in(mut srv)
+    let eid = srv.stage8.mobs.spawn_mob_persistent(kind, x, y, z)
+    s8_sync_next_id_out(mut srv)
+    srv.stage8.last_sent_pos.insert(eid, (x, y, z))
+    s8_broadcast_mob_add(mut srv, eid, kind, x, y, z, 0.0f32, 0.0f32)
+    srv.stage10.raids[idx].raiders_alive.push(eid)
+    srv.stage10.raids[idx].total_wave_hp += srv.stage8.mobs.hp_of(eid) ?? 0.0f32
+    eid
 }
 
 priv fn s10_raid_spawn_wave(mut srv: ServerState, idx: u64) needs { xb_net.NetTransport } {
     let raid_id = srv.stage10.raids[idx].raid_id
     let wave = srv.stage10.raids[idx].current_wave + 1u8
-    let total = srv.stage10.raids[idx].total_waves
     let diff = srv.stage10.raids[idx].difficulty
-    let omen = srv.stage10.raids[idx].bad_omen_level
     let cx = srv.stage10.raids[idx].center.x
     let cy = srv.stage10.raids[idx].center.y
     let cz = srv.stage10.raids[idx].center.z
-    let base_waves = xb_survival.total_waves_for_difficulty(diff, 1u8)
-    let bonus = omen > 1u8 && wave > base_waves
-    let comp = xb_survival.generate_wave_composition(wave, total, diff, bonus)
+    let counts = raid_wave_counts(mut srv.stage8.rng, wave, diff)
+    let kinds = [xb_mobs.MobKind.Vindicator, .Evoker, .Pillager, .Witch, .Ravager]
     srv.stage10.raids[idx].current_wave = wave
-    let hp_sum: f32 = 0.0f32
-    for ci in 0..comp.len() {
-        let entry = comp[ci]
-        let kind = s10_raid_mob_kind(entry.kind)
-        let unit_hp = xb_survival.raider_max_hp(entry.kind)
-        for _ in 0..entry.count.to_u64() {
+    srv.stage10.raids[idx].total_wave_hp = 0.0f32
+    for ci in 0..5u64 {
+        let kind = kinds[ci]
+        for ordinal in 0..counts[ci].to_u64() {
             let sx: f64 = 0.0
             let sy: f64 = 0.0
             let sz: f64 = 0.0
@@ -130,26 +156,50 @@ priv fn s10_raid_spawn_wave(mut srv: ServerState, idx: u64) needs { xb_net.NetTr
                 sy = cy.to_f64()
                 sz = cz.to_f64() + 0.5
             }
-            s8_sync_next_id_in(mut srv)
-            let eid = srv.stage8.mobs.spawn_mob_persistent(kind, sx, sy, sz)
-            s8_sync_next_id_out(mut srv)
-            srv.stage8.last_sent_pos.insert(eid, (sx, sy, sz))
-            s8_broadcast_mob_add(mut srv, eid, kind, sx, sy, sz, 0.0f32, 0.0f32)
-            srv.stage10.raids[idx].raiders_alive.push(eid)
-            hp_sum += unit_hp
+            let eid = raid_spawn_member(mut srv, idx, kind, sx, sy, sz)
+            if kind == .Ravager && (wave == 5u8 || wave >= 7u8) {
+                let rider = if wave == 5u8 { xb_mobs.MobKind.Pillager } else if ordinal == 0 { xb_mobs.MobKind.Evoker } else { xb_mobs.MobKind.Vindicator }
+                let passenger = raid_spawn_member(mut srv, idx, rider, sx, sy, sz)
+                let _ = s8_mount_entity(mut srv, passenger.cast_signed(), eid.cast_signed())
+            }
         }
     }
-    srv.stage10.raids[idx].total_wave_hp = hp_sum
     srv.stage10.raid_wave_cd.insert(raid_id, 300u32)
-    comp.clear()
+}
+
+// Server raids use four big-endian words per UUID in RaidState's u32 vector.
+priv fn raid_has_hero(words: Vec<u32>, u: xb_proto.Uuid) -> bool {
+    let i = 0u64
+    while i + 4 <= words.len() {
+        if words[i] == (u.hi >> 32).to_u32() && words[i + 1] == u.hi.to_u32()
+            && words[i + 2] == (u.lo >> 32).to_u32() && words[i + 3] == u.lo.to_u32() { return true }
+        i += 4
+    }
+    false
+}
+
+// Record the credited player while the victim is still a member of its wave.
+pub fn raid_credit_kill(mut srv: ServerState, victim: u32, conn: u64) {
+    if srv.stage10.raids.is_empty() { return }
+    let .Some(player) = srv.sessions.get_view(conn) else { return }
+    let u = player.uuid
+    for i in 0..srv.stage10.raids.len() {
+        if srv.stage10.raids[i].status == .Ongoing && srv.stage10.raids[i].raiders_alive.contains(victim) {
+            if !raid_has_hero(srv.stage10.raids[i].hero_players, u) {
+                srv.stage10.raids[i].hero_players.push((u.hi >> 32).to_u32())
+                srv.stage10.raids[i].hero_players.push(u.hi.to_u32())
+                srv.stage10.raids[i].hero_players.push((u.lo >> 32).to_u32())
+                srv.stage10.raids[i].hero_players.push(u.lo.to_u32())
+            }
+            return
+        }
+    }
 }
 
 priv fn s10_raid_victory(mut srv: ServerState, idx: u64) needs { xb_net.NetTransport } {
     let raid_id = srv.stage10.raids[idx].raid_id
     srv.stage10.raids[idx].status = .Victory
-    let cx = srv.stage10.raids[idx].center.x.to_f64() + 0.5
-    let cy = srv.stage10.raids[idx].center.y.to_f64()
-    let cz = srv.stage10.raids[idx].center.z.to_f64() + 0.5
+    srv.stage10.raids[idx].active_ticks = 0u64
     let omen = srv.stage10.raids[idx].bad_omen_level
     let amp: u8 = if omen > 1u8 { omen - 1u8 } else { 0u8 }
     let _ = srv.stage10.raid_pre.remove(raid_id)
@@ -162,22 +212,9 @@ priv fn s10_raid_victory(mut srv: ServerState, idx: u64) needs { xb_net.NetTrans
         if pdim != 0u8 {
             continue
         }
-        let near: bool = match srv.sessions.get_view(cid) {
-            .Some(s) => {
-                if s.vitals.dead || s.vitals.gamemode == .Spectator {
-                    false
-                } else {
-                    let dx = s.x - cx
-                    let dy = s.y - cy
-                    let dz = s.z - cz
-                    dx * dx + dy * dy + dz * dz <= 128.0 * 128.0
-                }
-            },
-            .None => false,
-        }
-        if !near {
-            continue
-        }
+        let .Some(player) = srv.sessions.get_view(cid) else { continue }
+        if player.vitals.dead || player.vitals.gamemode == .Spectator
+            || !raid_has_hero(srv.stage10.raids[idx].hero_players, player.uuid) { continue }
         let s_opt = srv.sessions.remove(cid)
         let .Some(s) = s_opt else { continue }
         let inst = xb_player.EffectInstance.new(.HeroOfTheVillage, amp, 48000i32)
@@ -199,10 +236,33 @@ priv fn s10_tick_raids(mut srv: ServerState) needs { xb_net.NetTransport } {
     }
     let n = srv.stage10.raids.len()
     for i in 0..n {
+        let center = srv.stage10.raids[i].center
+        if !srv.world.contains_chunk(center.chunk_pos()) { continue }
         if srv.stage10.raids[i].status != .Ongoing {
+            srv.stage10.raids[i].active_ticks += 1u64
+            if srv.stage10.raids[i].active_ticks >= MAX_CELEBRATION_TICKS {
+                srv.stage10.raids[i].status = .Stopped
+            }
             continue
         }
         let raid_id = srv.stage10.raids[i].raid_id
+        srv.stage10.raids[i].active_ticks += 1u64
+        if !sp_is_close_to_village(srv, center, 1) {
+            let nearby = raid_center(srv, center)
+            if sp_claim_section_close(nearby, center, 2) && sp_is_close_to_village(srv, nearby, 1) {
+                srv.stage10.raids[i].center = nearby
+            } else {
+                srv.stage10.raids[i].status = if srv.stage10.raids[i].current_wave > 0u8 { xb_survival.RaidStatus.Loss } else { xb_survival.RaidStatus.Stopped }
+            }
+        }
+        if srv.stage10.raids[i].active_ticks >= xb_survival.RAID_TIMEOUT_TICKS { srv.stage10.raids[i].status = .Stopped }
+        if srv.stage10.raids[i].status != .Ongoing {
+            srv.stage10.raids[i].active_ticks = 0u64
+            let _ = srv.stage10.raid_pre.remove(raid_id)
+            let _ = srv.stage10.raid_wave_cd.remove(raid_id)
+            let _ = srv.stage10.raid_post.remove(raid_id)
+            continue
+        }
         // Prune raider ids that are no longer live mobs.
         let any_dead = for ri in 0..srv.stage10.raids[i].raiders_alive.len() {
             if !srv.stage8.mobs.contains(srv.stage10.raids[i].raiders_alive[ri]) {
@@ -217,6 +277,8 @@ priv fn s10_tick_raids(mut srv: ServerState) needs { xb_net.NetTransport } {
                 let reid = srv.stage10.raids[i].raiders_alive[ri]
                 if srv.stage8.mobs.contains(reid) {
                     alive.push(reid)
+                } else if mob_kill_credit(srv, reid) is .Some(conn) {
+                    raid_credit_kill(mut srv, reid, conn)
                 }
             }
             srv.stage10.raids[i].raiders_alive.clear()

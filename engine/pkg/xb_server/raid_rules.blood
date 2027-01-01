@@ -1,10 +1,14 @@
 namespace xb_server
 
 priv fn raid_near(state: Stage10State, pos: xb_math.BlockPos) -> Option<u64> {
+    raid_near_for_view(state, pos, false)
+}
+
+priv fn raid_near_for_view(state: Stage10State, pos: xb_math.BlockPos, include_finished: bool) -> Option<u64> {
     let closest: Option<u64> = .None
     let limit = 96i64 * 96i64
     for i in 0..state.raids.len() {
-        if state.raids[i].status != .Ongoing { continue }
+        if !include_finished && state.raids[i].status != .Ongoing { continue }
         let center = state.raids[i].center
         let dx = center.x.to_i64() - pos.x.to_i64()
         let dy = center.y.to_i64() - pos.y.to_i64()
@@ -44,6 +48,32 @@ priv fn absorb_omen(mut state: Stage10State, at: xb_math.BlockPos, difficulty: u
     true
 }
 
+// Raids.createOrExtendRaid averages occupied village POIs within 64 blocks.
+priv fn raid_center(srv: ServerState, origin: xb_math.BlockPos) -> xb_math.BlockPos {
+    let x = 0i64
+    let y = 0i64
+    let z = 0i64
+    let seen: Vec<i64> = []
+    for eid in srv.stage8.mobs.villagers.keys_view() {
+        if (srv.stage8.entity_dims.lookup(eid.cast_signed()) ?? 0u8) != 0u8 { continue }
+        let .Some(v) = srv.stage8.mobs.villagers.get_view(eid) else { continue }
+        for claim in [v.bed_pos, v.job_site] {
+            let .Some(p) = claim else { continue }
+            let dx = p.x.to_i64() - origin.x.to_i64()
+            let dy = p.y.to_i64() - origin.y.to_i64()
+            let dz = p.z.to_i64() - origin.z.to_i64()
+            if dx*dx + dy*dy + dz*dz > 4096i64 || seen.contains(p.pack_long()) { continue }
+            seen.push(p.pack_long())
+            x += p.x.to_i64()
+            y += p.y.to_i64()
+            z += p.z.to_i64()
+        }
+    }
+    if seen.is_empty() { return origin }
+    let n = seen.len().to_f64()
+    xb_math.BlockPos.new(floor_to_i32(x.to_f64()/n), floor_to_i32(y.to_f64()/n), floor_to_i32(z.to_f64()/n))
+}
+
 // Only the final active tick can start a raid. Milk, death and disconnect
 // can also remove the effect without reaching that tick.
 priv fn tick_raid_effect(mut srv: ServerState, mut s: Session) {
@@ -57,7 +87,8 @@ priv fn tick_raid_effect(mut srv: ServerState, mut s: Session) {
     if !srv.stage7.gamerules.raids || srv.active_dim != 0u8 || srv.difficulty == 0u8 || srv.stage8.difficulty == 0u8 {
         return
     }
-    if absorb_omen(mut srv.stage10, pos, srv.stage8.difficulty, omen.amplifier) {
+    let center = raid_center(srv, pos)
+    if absorb_omen(mut srv.stage10, center, srv.stage8.difficulty, omen.amplifier) {
         award_custom_holder(mut srv, s.name, "minecraft:raid_trigger")
     }
 }
@@ -65,9 +96,13 @@ priv fn tick_raid_effect(mut srv: ServerState, mut s: Session) {
 priv fn raid_view(srv: ServerState, s: Session) -> Option<(u32, f32)> {
     if srv.active_dim != 0u8 || s.vitals.dead || !srv.stage7.gamerules.raids { return .None }
     let pos = xb_math.BlockPos.new(floor_to_i32(s.x), floor_to_i32(s.y), floor_to_i32(s.z))
-    let .Some(i) = raid_near(srv.stage10, pos) else { return .None }
+    let .Some(i) = raid_near_for_view(srv.stage10, pos, true) else { return .None }
     let raids = srv.stage10.raids.view_of()
+    if !srv.world.contains_chunk(raids[i].center.chunk_pos()) { return .None }
     let id = raids[i].raid_id
+    // Negative values cache title changes in the session, never on the wire.
+    if raids[i].status == .Victory { return .Some((id, -1.0f32)) }
+    if raids[i].status == .Loss { return .Some((id, -2.0f32)) }
     if raids[i].raiders_alive.is_empty() {
         let ticks = srv.stage10.raid_pre.lookup(id) ?? 0u32
         if ticks == 0u32 { ticks = srv.stage10.raid_wave_cd.lookup(id) ?? 0u32 }
@@ -89,9 +124,14 @@ priv fn raid_bar_packet(
     srv.writer.clear()
     srv.writer.write_uuid(xb_proto.Uuid.new(0x42414d5241494400u64, id.to_u64()))
     srv.writer.write_varint(action)
-    if action == 0 {
+    if action == 0 || action == 3 {
         let name = xb_nbt.NbtCompound.new()
-        name.put_str("translate", "event.minecraft.raid")
+        if progress < 0.0f32 {
+            let suffix = if progress == -1.0f32 { "event.minecraft.raid.victory" } else { "event.minecraft.raid.defeat" }
+            name.put_str("translate", suffix)
+        } else {
+            name.put_str("translate", "event.minecraft.raid")
+        }
         srv.writer.write_nbt_network(name) catch {
             err => {
                 srv.log_line("Raid bar encoding error ${std.text.show(err)}")
@@ -100,7 +140,7 @@ priv fn raid_bar_packet(
             },
         }
     }
-    if action != 1 { srv.writer.write_f32_be(progress) }
+    if action == 0 || action == 2 { srv.writer.write_f32_be(if progress < 0.0f32 { 0.0f32 } else { progress }) }
     if action == 0 {
         srv.writer.write_varint(2)
         srv.writer.write_varint(2)
@@ -114,6 +154,9 @@ priv fn update_raid_view(mut srv: ServerState, mut s: Session) needs { xb_net.Ne
     if s.raid_bar is .Some((old, previous)) {
         if current is .Some((id, progress)) && id == old {
             if previous != progress {
+                if progress < 0.0f32 || previous < 0.0f32 {
+                    raid_bar_packet(mut srv, s.conn_id, id, 3, progress)
+                }
                 raid_bar_packet(mut srv, s.conn_id, id, 2, progress)
                 s.raid_bar = current
             }

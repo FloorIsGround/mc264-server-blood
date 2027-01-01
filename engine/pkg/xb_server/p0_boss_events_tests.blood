@@ -1,0 +1,315 @@
+namespace xb_server
+
+test "P0 boss_events raid waves and bonuses" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let pos = xb_math.BlockPos.new(0, 64, 0)
+    for diff in 1u8..=3u8 {
+        let last = 1u8 + 2u8 * diff
+        assert absorb_omen(mut srv.stage10, pos, diff, 0u8)
+        assert srv.stage10.raids[0].total_waves == last
+        assert absorb_omen(mut srv.stage10, pos, diff, 255u8)
+        assert srv.stage10.raids[0].total_waves == last + 1u8
+        assert srv.stage10.raids[0].bad_omen_level == 5u8
+        for wave in 1u8..=last + 1u8 {
+            let base = raid_base_counts(if wave > last { last } else { wave })
+            let n = raid_wave_counts(mut srv.stage8.rng, wave, diff)
+            assert n[1] == base[1]
+            assert n[0] >= base[0] && n[0] <= base[0] + 2u8
+            assert n[2] >= base[2] && n[2] <= base[2] + 2u8
+            if wave <= last || diff == 1u8 { assert n[4] == base[4] }
+            if wave == 4u8 || diff == 1u8 { assert n[3] == base[3] }
+        }
+        stop_raids(mut srv.stage10)
+    }
+}
+
+test "P0 boss_events chamber participant scaling and vault UUID cap" {
+    let d = s10_trial_data_default()
+    assert d.target_cooldown_length == 36000
+    assert trial_limits(d.normal, 0) == (6, 2)
+    assert trial_limits(d.normal, 1) == (6, 2)
+    d.ominous_cfg.simultaneous_mobs_added_per_player = 0.5f32
+    assert trial_limits(d.ominous_cfg, 4) == (12, 3)
+    let vault = xb_survival.VaultState.new(xb_math.BlockPos.new(1, 64, 1), true)
+    for i in 0..129u64 {
+        let id = xb_proto.Uuid.new(1, i).to_dashed_str()
+        assert vault.add_rewarded_uuid(id)
+        assert !vault.add_rewarded_uuid(id)
+    }
+    assert vault.rewarded_uuids.len() == 128
+    assert !vault.has_rewarded_uuid(xb_proto.Uuid.new(1, 0).to_dashed_str())
+    assert vault.has_rewarded_uuid(xb_proto.Uuid.new(1, 1).to_dashed_str())
+}
+
+test "P0 boss_events raid center, hero, loss and cancellation" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    srv.difficulty = 2u8
+    srv.stage8.difficulty = 2u8
+    srv.stage7.gamerules.raids = true
+    let v = xb_mobs.VillagerData.new(.Farmer)
+    v.bed_pos = .Some(xb_math.BlockPos.new(-5, 65, 2))
+    v.job_site = .Some(xb_math.BlockPos.new(2, 64, 4))
+    srv.stage8.mobs.villagers.insert(7, move v)
+    let pos = raid_center(srv, xb_math.BlockPos.new(0, 64, 0))
+    assert pos == xb_math.BlockPos.new(-2, 64, 3)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(lay) } {
+        for i in 1u64..=2u64 {
+            let s = Session.new(xb_net.ConnId { raw: i }, "visitor")
+            s.uuid = xb_proto.Uuid.new(123, i)
+            s.entity_id = i.to_i32()
+            s.vitals.gamemode = .Survival
+            srv.sessions.insert(i, move s)
+            let _ = srv.play_conns.insert(i)
+        }
+        assert absorb_omen(mut srv.stage10, pos, 2u8, 3u8)
+        srv.stage10.raids[0].raiders_alive.push(99)
+        raid_credit_kill(mut srv, 98, 2)
+        raid_credit_kill(mut srv, 99, 1)
+        let .Some(relog) = srv.sessions.remove(1) else { assert false; return }
+        let _ = srv.play_conns.remove(1)
+        relog.entity_id = 77
+        relog.conn_id = xb_net.ConnId { raw: 3u64 }
+        srv.sessions.insert(3, move relog)
+        let _ = srv.play_conns.insert(3)
+        s10_raid_victory(mut srv, 0)
+        let .Some(hero) = srv.sessions.get_view(3) else { assert false; return }
+        let .Some(effect) = xb_player.get_effect(hero.vitals.effects, .HeroOfTheVillage) else { assert false; return }
+        assert effect.duration_ticks == 48000 && effect.amplifier == 3u8
+        let .Some(other) = srv.sessions.get_view(2) else { assert false; return }
+        assert !xb_player.has(other.vitals.effects, .HeroOfTheVillage)
+        s10_prune_finished_raids(mut srv.stage10)
+        assert srv.stage10.raids[0].status == .Victory
+        srv.stage10.raids[0].active_ticks = 599
+        srv.world.insert_chunk(xb_world_core.ChunkColumn.empty(pos.chunk_pos(), -64, 24, 0))
+        s10_tick_raids(mut srv)
+        assert srv.stage10.raids.is_empty()
+        let _ = srv.world.chunks.remove(pos.chunk_pos().pack_long())
+        assert absorb_omen(mut srv.stage10, pos, 2u8, 0u8)
+        srv.stage10.raids[0].current_wave = 1u8
+        srv.stage8.mobs.villagers.clear()
+        s10_tick_raids(mut srv)
+        assert srv.stage10.raids[0].status == .Ongoing && srv.stage10.raids[0].active_ticks == 0
+        srv.world.insert_chunk(xb_world_core.ChunkColumn.empty(pos.chunk_pos(), -64, 24, 0))
+        s10_tick_raids(mut srv)
+        assert srv.stage10.raids[0].status == .Loss && srv.stage10.raid_pre.is_empty()
+        srv.stage10.raids[0].active_ticks = 599
+        s10_tick_raids(mut srv)
+        assert srv.stage10.raids.is_empty()
+        for peaceful in [false, true] {
+            assert absorb_omen(mut srv.stage10, pos, 2u8, 0u8)
+            srv.stage7.gamerules.raids = peaceful
+            srv.difficulty = if peaceful { 0u8 } else { 2u8 }
+            s10_tick_raids(mut srv)
+            assert srv.stage10.raids.is_empty()
+        }
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 boss_events Wither rotated T, charge, blast, armor and star" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let sand = data.blocks.default_state_id("minecraft:soul_sand") ?? 0u32
+        let soil = data.blocks.default_state_id("minecraft:soul_soil") ?? 0u32
+        let skull = data.blocks.default_state_id("minecraft:wither_skeleton_skull") ?? 0u32
+        let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        srv.stage8.difficulty = 2u8
+        srv.difficulty = 2u8
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(lay) } {
+            for (dx, dz) in [(1i32, 0i32), (0i32, 1i32)] {
+                let pos = xb_math.BlockPos.new(8 + dx, 66, 8 + dz)
+                let col = xb_world_core.ChunkColumn.empty(pos.chunk_pos(), -64, 24, 0)
+                for side in -1i32..=1i32 {
+                    let _ = col.set_block((8 + side*dx).to_u64(), 66, (8 + side*dz).to_u64(), skull)
+                    let _ = col.set_block((8 + side*dx).to_u64(), 65, (8 + side*dz).to_u64(), sand)
+                }
+                let _ = col.set_block(8, 64, 8, soil)
+                srv.world.insert_chunk(move col)
+                assert wither_pattern(srv, 0, pos).is_some()
+                for side in [-1i32, 1i32] {
+                    let corner = xb_math.BlockPos.new(8 + side*dx, 64, 8 + side*dz)
+                    let _ = srv.world.set_block_checked(corner, sand)
+                    assert !wither_check_spawn(mut srv, 0, pos)
+                    let _ = srv.world.set_block_checked(corner, 0)
+                }
+            }
+            assert wither_check_spawn(mut srv, 0, xb_math.BlockPos.new(8, 66, 9))
+            assert srv.world.get_block(xb_math.BlockPos.new(8, 64, 8)) == 0
+            for z in 7i32..=9i32 {
+                for y in 65i32..=66i32 { assert srv.world.get_block(xb_math.BlockPos.new(8, y, z)) == 0 }
+            }
+            let id = srv.stage8.last_summon_eid.cast_unsigned()
+            assert srv.stage8.mobs.hp_of(id) == .Some(100.0f32)
+            let hit = MobHit { amount: 1000.0f32, kind: .Generic, from_x: 0.0, from_z: 0.0 }
+            assert !hurt_mob(mut srv, id, hit).applied
+            for _ in 0..10u64 { wither_tick(mut srv) }
+            assert srv.stage8.mobs.hp_of(id) == .Some(110.0f32)
+            for _ in 10..219u64 { wither_tick(mut srv) }
+            assert srv.stage8.mobs.wither_invul.lookup(id) == .Some(1u32)
+            let victim = srv.stage8.mobs.spawn_mob_persistent(.Pig, 9.5, 67.0, 8.5)
+            wither_tick(mut srv)
+            assert !srv.stage8.mobs.contains(victim)
+            assert srv.stage8.mobs.wither_invul.lookup(id).is_none()
+            assert srv.stage8.mobs.hp_of(id) == .Some(300.0f32)
+            let .Some(row) = srv.stage8.mobs.row_of(id) else { assert false; return }
+            { let v = srv.stage8.mobs.hot.view_of_mut(); v.hp[row] = 150.0f32 }
+            hit.kind = .Arrow
+            assert !hurt_mob(mut srv, id, hit).applied
+            for _ in 0..20u64 { wither_tick(mut srv) }
+            assert srv.stage8.mobs.hp_of(id) == .Some(151.0f32)
+            assert hurt_mob(mut srv, id, hit).died
+            wither_tick(mut srv)
+            assert srv.stage8.mobs.wither_stars.len() == 1
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "P0 boss_events chamber Trial Omen, reward cadence and vault keys survive reload" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let vault = data.blocks.default_state_id("minecraft:vault") ?? 0u32
+        let trial = data.blocks.default_state_id("minecraft:trial_spawner") ?? 0u32
+        let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        srv.stage7.loot_reg = xb_loot.LootTableRegistry.load_from_vanilla_data(root)
+        srv.difficulty = 2u8
+        srv.stage8.difficulty = 2u8
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(lay) } {
+            let pos = xb_math.BlockPos.new(8, 64, 8)
+            let col = xb_world_core.ChunkColumn.empty(pos.chunk_pos(), -64, 24, 0)
+            let _ = col.set_block(8, 64, 8, trial)
+            srv.world.insert_chunk(move col)
+            let cid = xb_net.ConnId { raw: 1u64 }
+            let uuid = xb_proto.Uuid.new(123, 456)
+            for i in 1u64..=2u64 {
+                let s = Session.new(xb_net.ConnId { raw: i }, "player")
+                s.x = 9.5
+                s.y = 64.0
+                s.z = 8.5
+                s.uuid = if i == 1 { uuid } else { xb_proto.Uuid.new(123, 457) }
+                s.vitals.gamemode = .Survival
+                xb_player.apply(mut s.vitals.effects, xb_player.EffectInstance.new(.TrialOmen, 0u8, 100))
+                srv.sessions.insert(i, move s)
+                let _ = srv.play_conns.insert(i)
+            }
+            let d = s10_trial_data_default()
+            d.total_mobs_spawned = 4
+            d.ominous_cfg.spawn_potentials.push(("minecraft:zombie", 1))
+            d.has_next_spawn = true
+            d.next_spawn_kind = "minecraft:pig"
+            let now = 20i64 - pos.pack_long() % 20i64
+            assert s10_trial_detect_players(mut srv, pos, mut d, now, false, 2)
+            assert s6_prop_bool(srv, srv.world.get_block(pos), "ominous")
+            assert !d.has_next_spawn && d.total_mobs_spawned == 0 && d.detected.len() == 2
+            assert d.ominous_cfg.loot_tables[0].0 == "minecraft:spawners/ominous/trial_chamber/key"
+            let key = s10_dim_key(srv, pos)
+            s10_add_trial_at(mut srv, pos, true)
+            let .Some(relog) = srv.sessions.remove(2) else { assert false; return }
+            let _ = srv.play_conns.remove(2)
+            stage10_on_player_disconnect(mut srv.stage10, 2, relog.entity_id)
+            relog.conn_id = xb_net.ConnId { raw: 3u64 }
+            srv.sessions.insert(3, move relog)
+            let _ = srv.play_conns.insert(3)
+            let _ = s10_trial_detect_players(mut srv, pos, mut d, now + 20, true, 2)
+            assert d.detected.len() == 2
+            let _ = srv.stage10.trial_data.remove(key)
+            let _ = srv.stage10.trial_next_spawn.remove(key)
+            let result = s10_trial_ensure_spawn(mut srv, key, true, mut d)
+            assert result.0 && d.next_spawn_kind == "minecraft:zombie"
+            d.total_mobs_spawned = 8
+            srv.stage10.trial_data.insert(key, move d)
+            s10_sync_trial_block_state(mut srv, pos, "active")
+            for (tick, left) in [(100u64, 2u64), (140, 2), (160, 1), (190, 0), (220, 0)] {
+                srv.tick = tick
+                s10_tick_trial_spawners(mut srv)
+                let .Some(state) = srv.stage10.trial_data.get_view(key) else { assert false; return }
+                assert state.cooldown_ends_at == 36100
+                assert state.detected.len() == left
+            }
+            assert srv.stage10.trial_spawners[0].state == .Cooldown
+            // Exercise the active tick with only the inline configuration available.
+            let active = s10_trial_data_default()
+            active.normal.spawn_potentials.push(("minecraft:zombie", 1))
+            active.ominous_cfg.spawn_potentials.push(("minecraft:zombie", 1))
+            active.detected.push(uuid)
+            let _ = srv.stage10.trial_next_spawn.remove(key)
+            srv.stage10.trial_data.insert(key, move active)
+            s10_sync_trial_block_state(mut srv, pos, "active")
+            for tick in 221u64..241u64 {
+                srv.tick = tick
+                s10_tick_trial_spawners(mut srv)
+                if srv.stage10.trial_data.get_view(key) is .Some(spawned) && !spawned.current_mobs.is_empty() { break }
+            }
+            let .Some(spawned) = srv.stage10.trial_data.get_view(key) else { assert false; return }
+            assert spawned.total_mobs_spawned == 1 && spawned.next_spawn_kind == "minecraft:zombie"
+            for ominous in [false, true] {
+                let p = xb_math.BlockPos.new(if ominous { 6 } else { 5 }, 64, 8)
+                let st = if ominous { s6_state_with_prop(srv, vault, "ominous", "true") ?? vault } else { vault }
+                let _ = srv.world.set_block_checked(p, st)
+                s10_add_vault_at(mut srv, p, ominous)
+                s10_sync_vault_block_state(mut srv, p, "active")
+                let wrong = if ominous { xb_survival.TRIAL_KEY_STANDARD } else { xb_survival.TRIAL_KEY_OMINOUS }
+                let right = if ominous { xb_survival.TRIAL_KEY_OMINOUS } else { xb_survival.TRIAL_KEY_STANDARD }
+                pot_test_player(mut srv, cid, wrong, 2, false)
+                assert s10_try_use_block(mut srv, cid.raw, p)
+                let .Some(before) = srv.sessions.get_view(cid.raw) else { assert false; return }
+                assert before.inventory.slots[36].count == 2
+                pot_test_player(mut srv, cid, right, 2, false)
+                assert s10_try_use_block(mut srv, cid.raw, p)
+                let .Some(after) = srv.sessions.get_view(cid.raw) else { assert false; return }
+                assert after.inventory.slots[36].count == 1
+                let .Some(tag) = s10_block_entity_nbt(srv, p) else { assert false; return }
+                s10_vault_load_nbt(mut srv, p, tag)
+                let .Some(index) = s10_find_vault_index(srv, p) else { assert false; return }
+                assert srv.stage10.vaults[index].has_rewarded_uuid(uuid.to_dashed_str())
+                let .Some(server) = srv.stage10.vault_servers.get_view(s10_dim_key(srv, p)) else { assert false; return }
+                assert !server.items_to_eject.is_empty()
+                s10_sync_vault_block_state(mut srv, p, "active")
+                assert s10_try_use_block(mut srv, cid.raw, p)
+                let .Some(repeat) = srv.sessions.get_view(cid.raw) else { assert false; return }
+                assert repeat.inventory.slots[36].count == 1
+            }
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "P0 boss_events vault NBT deduplicates and retains newest 128 rewards" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let tag = xb_nbt.NbtCompound.new()
+    let data = xb_nbt.NbtCompound.new()
+    let list = xb_nbt.NbtList.new()
+    for i in 1u64..=130u64 { list.push(s10_uuid_tag(xb_proto.Uuid.new(1, i))) }
+    list.push(s10_uuid_tag(xb_proto.Uuid.new(1, 12)))
+    data.put_list("rewarded_players", move list)
+    tag.put_compound("server_data", move data)
+    s10_vault_load_nbt(mut srv, xb_math.BlockPos.new(0, 64, 0), tag)
+    assert srv.stage10.vaults[0].rewarded_uuids.len() == 128
+    assert srv.stage10.vaults[0].rewarded_uuids[0] == xb_proto.Uuid.new(1, 3).to_dashed_str()
+    assert srv.stage10.vaults[0].rewarded_uuids[127] == xb_proto.Uuid.new(1, 130).to_dashed_str()
+}
+
+test "P0 boss_events offline trial registration survives NBT without duplicates" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let pos = xb_math.BlockPos.new(0, 64, 0)
+    let key = s10_dim_key(srv, pos)
+    let tag = xb_nbt.NbtCompound.new()
+    let list = xb_nbt.NbtList.new()
+    for _ in 0..2u64 { list.push(s10_uuid_tag(xb_proto.Uuid.new(123, 456))) }
+    tag.put_list("registered_players", move list)
+    s10_trial_load_nbt(mut srv, pos, tag)
+    let saved = s10_trial_to_be_nbt(srv, pos, key)
+    let .Some(registered) = saved.get_list("registered_players") else { assert false; return }
+    assert registered.len() == 1
+}

@@ -9,7 +9,7 @@ const WITHER_EYE_HEIGHT: f64 = 2.9750001
 const WITHER_HALF_WIDTH: f64 = 0.45
 const WITHER_HEIGHT: f64 = 3.5
 const WITHER_SKULL_HALF: f64 = 0.15625
-const WITHER_BAR_PACKET_ID: i32 = 10
+const WITHER_BAR_PACKET_ID: i32 = xb_proto.PLAY_CB_BOSS_EVENT
 const WITHER_PLAYER_EYE: f64 = 1.62
 const WITHER_BAR_HI: u64 = 0x5749544845520000u64
 const WITHER_BAR_LO: u64 = 0x424F535342415200u64
@@ -1106,7 +1106,7 @@ priv fn wither_tick_one(mut srv: ServerState, ueid: u32) needs { xb_net.NetTrans
         let progress = 1.0f32 - new_count.to_f32() / WITHER_INVUL_TICKS.to_f32()
         if new_count <= 0 {
             let mob_griefing = srv.stage7.gamerules.mob_griefing
-            wither_explode(mut srv, dim, mx, center_y + WITHER_HALF_HEIGHT, mz, WITHER_POWER, mob_griefing,
+            wither_explode(mut srv, dim, mx, my + WITHER_EYE_HEIGHT, mz, WITHER_POWER, mob_griefing,
                 srv.stage7.gamerules.mob_explosion_drop_decay, ueid.cast_signed(), ueid.cast_signed())
             routed_world_event(
                 mut srv,
@@ -1529,57 +1529,55 @@ priv fn wither_is_skull_block(srv: ServerState, dim: u8, x: i32, y: i32, z: i32)
     short == "wither_skeleton_skull" || short == "wither_skeleton_wall_skull"
 }
 
-pub fn wither_can_spawn_base(srv: ServerState, dim: u8, x: i32, y: i32, z: i32) -> bool {
-    if y < -62 {
-        return false
+priv fn wither_base_axis(srv: ServerState, dim: u8, x: i32, y: i32, z: i32, dx: i32, dz: i32) -> bool {
+    if !wither_is_soul_base(srv, dim, x, y - 1, z) || !wither_is_soul_base(srv, dim, x, y, z) { return false }
+    for side in [-1i32, 1i32] {
+        let sx = x + side * dx
+        let sz = z + side * dz
+        if !wither_is_soul_base(srv, dim, sx, y, sz) { return false }
+        let corner = s8_dim_block(srv, dim, xb_math.BlockPos.new(sx, y - 1, sz))
+        let name = with_block_name(srv, corner)
+        if name != "minecraft:air" && name != "minecraft:cave_air" && name != "minecraft:void_air" { return false }
     }
-    if !wither_is_soul_base(srv, dim, x - 1, y, z) { return false }
-    if !wither_is_soul_base(srv, dim, x, y, z) { return false }
-    if !wither_is_soul_base(srv, dim, x + 1, y, z) { return false }
-    if !wither_is_soul_base(srv, dim, x - 1, y - 1, z) { return false }
-    if !wither_is_soul_base(srv, dim, x + 1, y - 1, z) { return false }
-    let c = with_block_name(srv, s8_dim_block(srv, dim, xb_math.BlockPos.new(x, y - 1, z)))
-    let cs = if c.starts_with("minecraft:") { c[10..c.len()].clone() } else { c.clone() }
-    cs == "air"
+    true
+}
+
+pub fn wither_can_spawn_base(srv: ServerState, dim: u8, x: i32, y: i32, z: i32) -> bool {
+    wither_base_axis(srv, dim, x, y, z, 1, 0) || wither_base_axis(srv, dim, x, y, z, 0, 1)
+}
+
+// The last skull placed can be either end of the row.
+priv fn wither_pattern(srv: ServerState, dim: u8, pos: xb_math.BlockPos) -> Option<(i32, i32, i32, i32)> {
+    if !wither_is_skull_block(srv, dim, pos.x, pos.y, pos.z) { return .None }
+    for (dx, dz) in [(1i32, 0i32), (0i32, 1i32)] {
+        for offset in -1i32..=1i32 {
+            let x = pos.x + offset * dx
+            let z = pos.z + offset * dz
+            if wither_base_axis(srv, dim, x, pos.y - 1, z, dx, dz)
+                && wither_is_skull_block(srv, dim, x - dx, pos.y, z - dz)
+                && wither_is_skull_block(srv, dim, x, pos.y, z)
+                && wither_is_skull_block(srv, dim, x + dx, pos.y, z + dz) {
+                return .Some((x, z, dx, dz))
+            }
+        }
+    }
+    .None
 }
 
 pub fn wither_check_spawn(mut srv: ServerState, dim: u8, pos: xb_math.BlockPos) -> bool needs { xb_net.NetTransport } {
-    if srv.stage8.difficulty == 0u8 {
-        return false
-    }
-    let st = s8_dim_block(srv, dim, pos)
-    let name = with_block_name(srv, st)
-    let short = if name.starts_with("minecraft:") { name[10..name.len()].clone() } else { name.clone() }
-    if short != "wither_skeleton_skull" && short != "wither_skeleton_wall_skull" {
-        return false
-    }
-    // pattern: skull at (x,y+1,z) with base around y; try pattern origin below skull.
-    let bx = pos.x
+    if srv.stage8.difficulty == 0u8 || srv.difficulty == 0u8 { return false }
+    let .Some((bx, bz, dx, dz)) = wither_pattern(srv, dim, pos) else { return false }
     let by = pos.y - 1
-    let bz = pos.z
-    if !wither_is_skull_block(srv, dim, bx - 1, pos.y, bz) { return false }
-    if !wither_is_skull_block(srv, dim, bx, pos.y, bz) { return false }
-    if !wither_is_skull_block(srv, dim, bx + 1, pos.y, bz) { return false }
-    if !wither_is_soul_base(srv, dim, bx - 1, by, bz) { return false }
-    if !wither_is_soul_base(srv, dim, bx, by, bz) { return false }
-    if !wither_is_soul_base(srv, dim, bx + 1, by, bz) { return false }
-    if !wither_is_soul_base(srv, dim, bx - 1, by - 1, bz) { return false }
-    if !wither_is_soul_base(srv, dim, bx + 1, by - 1, bz) { return false }
-    let b1 = with_block_name(srv, s8_dim_block(srv, dim, xb_math.BlockPos.new(bx, by - 1, bz)))
-    let b1s = if b1.starts_with("minecraft:") { b1[10..b1.len()].clone() } else { b1.clone() }
-    if b1s != "air" {
-        return false
-    }
-    // Clear pattern blocks and spawn an invulnerable wither at the bottom sand +0.5/+0.55.
     let spawn_x = bx.to_f64() + 0.5
     let spawn_y = (by - 1).to_f64() + 0.55
     let spawn_z = bz.to_f64() + 0.5
-    // Pattern cells: 3 skulls, 5 base blocks, 1 air beneath.
-    for dx in -1i32..=1i32 {
-        let _ = smp_set_block_dim(mut srv, dim, xb_math.BlockPos.new(bx + dx, pos.y, bz), 0u32)
-        let _ = smp_set_block_dim(mut srv, dim, xb_math.BlockPos.new(bx + dx, by, bz), 0u32)
-        let _ = smp_set_block_dim(mut srv, dim, xb_math.BlockPos.new(bx + dx, by - 1, bz), 0u32)
+    for side in -1i32..=1i32 {
+        let x = bx + side * dx
+        let z = bz + side * dz
+        let _ = smp_set_block_dim(mut srv, dim, xb_math.BlockPos.new(x, pos.y, z), 0u32)
+        let _ = smp_set_block_dim(mut srv, dim, xb_math.BlockPos.new(x, by, z), 0u32)
     }
+    let _ = smp_set_block_dim(mut srv, dim, xb_math.BlockPos.new(bx, by - 1, bz), 0u32)
     let eid = summon_mob(mut srv, "minecraft:wither", spawn_x, spawn_y, spawn_z)
     if eid is .Err(_) {
         return false
