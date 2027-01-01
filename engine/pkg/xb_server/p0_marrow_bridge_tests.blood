@@ -1229,3 +1229,311 @@ test "P0 marrow exec command suppresses nested CommandExec event" {
     std.sync.Shared.release_mutex(move hub)
 }
 
+
+test "Wave 15B marrow sync helpers world block player entity and command table" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        p0m_insert_ow_chunk(mut srv)
+        p0m_insert_nether_chunk(mut srv)
+
+        // Dimension flags match ServerPolicyCodec bit assignments and telemetry.
+        assert xb_server.marrow_sync_dimension_flags(srv, 0i32) == 0x5u32
+        assert xb_server.marrow_sync_dimension_flags(srv, -1i32) == 0xBu32
+        assert xb_server.marrow_sync_dimension_flags(srv, 1i32) == 0x9u32
+        assert srv.marrow_sync_dimension_flags(99i32) == 0u32
+        let flag_ty = CustomDimTypeSpec {
+            id: "mypack:flag_type".clone(),
+            min_y: -64i32,
+            height: 384i32,
+            logical_height: 384i32,
+            coordinate_scale: 1.0f64,
+            has_skylight: true,
+            has_ceiling: true,
+            ultrawarm: false,
+            natural: true,
+            has_raids: true,
+            piglin_safe: false,
+            bed_works: true,
+            respawn_anchor_works: false,
+            fixed_time: .Some(6000i64),
+            ambient_light: 0.0f32,
+            infiniburn: "#minecraft:infiniburn_overworld".clone(),
+            raw_nbt_json: "{}".clone(),
+        }
+        assert srv.custom_dims.register_dimension_type(flag_ty).is_ok()
+        let .Ok(flag_code) = srv.custom_dims.register_dimension(
+            "mypack:flag_dim",
+            "mypack:flag_type",
+            "flat",
+            7i64,
+        ) else {
+            assert false
+            return
+        }
+        assert xb_server.marrow_sync_dimension_flags(srv, flag_code.to_i32()) == 0xFu32
+        srv.stage7.weather.rain_time = 11i32
+        srv.stage7.weather.thunder_time = 22i32
+        srv.stage7.weather.clear_time = 33i32
+        match xb_server.marrow_sync_world_telemetry(srv, -1i32) {
+            .Some(t) => {
+                assert t.0 == 11i32 && t.1 == 22i32 && t.2 == 33i32
+                assert t.3 >= 0i64 && t.4 == "minecraft:the_nether"
+            },
+            .None => assert false,
+        }
+        assert xb_server.marrow_sync_world_telemetry(srv, 77i32) is .None
+
+        // Container info, slot, block entity NBT and chunk block entity page.
+        let cp = xb_math.BlockPos.new(3, 64, 4)
+        let chest = xb_block_entities.ContainerBe.new()
+        chest.extra.put_str("LootTable", "minecraft:chests/simple_dungeon")
+        let .Some(diamond) = new_item_stack_by_name(srv, "minecraft:diamond", 5u8) else {
+            assert false
+            return
+        }
+        chest.slots[0] = move diamond
+        srv.stage6.block_entities.insert(cp, xb_block_entities.BlockEntity.Chest(move chest))
+        match xb_server.marrow_sync_container_info(srv, 0i32, 3, 64, 4) {
+            .Some(info) => {
+                assert info.0 == 27u32 && (info.1 & 1u32) != 0u32
+                assert info.2 == "minecraft:chests/simple_dungeon"
+            },
+            .None => assert false,
+        }
+        let slot0 = xb_server.marrow_sync_container_slot(srv, 0i32, 3, 64, 4, 0u16)
+        assert slot0.0 == std.hash.xxh64("minecraft:diamond", 0u64)
+        assert slot0.1 == 5i32
+        let page = xb_server.marrow_sync_block_entities_in_chunk(srv, 0i32, 0, 0, 0u32, 16u32)
+        assert page.len() == 1u64 && page[0].0 == 3 && page[0].1 == 64 && page[0].2 == 4
+        let nbt_opt = xb_server.marrow_sync_be_nbt_get(srv, 0i32, 3, 64, 4)
+        assert nbt_opt is .Some(_)
+        if nbt_opt is .Some(text) {
+            assert text.contains("minecraft:chest")
+            assert xb_server.marrow_sync_be_nbt_set(
+                mut srv,
+                0i32,
+                3,
+                64,
+                4,
+                "{id:\"minecraft:chest\",LootTable:\"minecraft:chests/abandoned_mineshaft\"}",
+            )
+            match xb_server.marrow_sync_container_info(srv, 0i32, 3, 64, 4) {
+                .Some(info) => assert info.2 == "minecraft:chests/abandoned_mineshaft",
+                .None => assert false,
+            }
+        }
+        assert !xb_server.marrow_sync_be_nbt_set(mut srv, 0i32, 3, 64, 4, "{bad")
+
+        // Chunk tickets.
+        assert xb_server.marrow_sync_chunk_ticket(mut srv, 0i32, 2, -3, 1u8, 100u32)
+        assert srv.stage7.forced_chunks.get_view(0i64) is .Some(fc) && fc.contains(xb_math.ChunkPos.new(2, -3).pack_long())
+        assert !xb_server.marrow_sync_chunk_ticket(mut srv, 0i32, 2_000_000, 0, 0u8, 100u32)
+        assert xb_server.marrow_sync_chunk_ticket(mut srv, 0i32, 2, -3, 1u8, 0u32)
+        let fc_before: u64 = 0u64
+        let fkeys = srv.stage7.forced_chunks.keys_view()
+        for i in 0..fkeys.len() {
+            if srv.stage7.forced_chunks.get_view(fkeys[i]) is .Some(fs) {
+                fc_before += fs.len()
+            }
+        }
+        assert !xb_server.marrow_sync_chunk_ticket(mut srv, 0i32, 0, 0, 16u8, 100u32)
+        let fc_after: u64 = 0u64
+        let fkeys2 = srv.stage7.forced_chunks.keys_view()
+        for i in 0..fkeys2.len() {
+            if srv.stage7.forced_chunks.get_view(fkeys2[i]) is .Some(fs) {
+                fc_after += fs.len()
+            }
+        }
+        assert fc_after == fc_before
+
+        // Player helpers.
+        let alice = join_offline_player(mut srv, hub, "Alice")
+        let _ = drain_s2c(hub, alice)
+        let eid: u32 = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => s.entity_id.cast_unsigned(),
+            .None => {
+                assert false
+                0u32
+            },
+        }
+        assert eid != 0u32
+        assert xb_server.marrow_sync_player_set_gamemode(mut srv, eid, 1u8)
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert s.vitals.gamemode == xb_player.GameMode.Creative
+        } else {
+            assert false
+        }
+        assert !xb_server.marrow_sync_player_set_gamemode(mut srv, eid, 4u8)
+        let diamond_hash = std.hash.xxh64("minecraft:diamond", 0u64)
+        assert xb_server.marrow_sync_player_give(mut srv, eid, diamond_hash, 7i32)
+        let xp = xb_server.marrow_sync_player_add_xp(mut srv, eid, 50i32, false)
+        assert xp >= 50i32
+        let lvl_before: i32 = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => s.xp_level,
+            .None => -1i32,
+        }
+        let lvl = xb_server.marrow_sync_player_add_xp(mut srv, eid, 2i32, true)
+        assert lvl == lvl_before + 2i32
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            assert s.score == 50i32
+        } else {
+            assert false
+        }
+        assert xb_server.marrow_sync_player_score(srv, eid) == 50i32
+        assert xb_server.marrow_sync_player_toss(mut srv, eid, diamond_hash, 3i32)
+        assert srv.ground_stacks.len() >= 1u64
+        assert xb_server.marrow_sync_player_respawn_set(mut srv, eid, .Some((0i32, 4, 70, 8, 90.0f32, 1u8)))
+        match xb_server.marrow_sync_player_respawn_get(srv, eid) {
+            .Some(r) => assert r.0 == 0i32 && r.1 == 4 && r.2 == 70 && r.3 == 8 && r.4 == 90.0f32 && r.5 == 1u8,
+            .None => assert false,
+        }
+        assert xb_server.marrow_sync_player_respawn_set(mut srv, eid, .None)
+        assert xb_server.marrow_sync_player_respawn_get(srv, eid) is .None
+
+        // Mob entity helpers.
+        let mob_res = summon_mob_raw(mut srv, "minecraft:pig", 2.5, 64.0, 2.5)
+        let mob_eid: u32 = match mob_res {
+            .Ok(pair) => pair.1,
+            .Err(_) => {
+                assert false
+                0u32
+            },
+        }
+        assert mob_eid != 0u32
+        assert xb_server.marrow_sync_entity_eye_height(srv, mob_eid.to_u64()) is .Some(_)
+        assert xb_server.marrow_sync_entity_max_health(srv, mob_eid.to_u64()) is .Some(_)
+        assert xb_server.marrow_sync_entity_pose(srv, mob_eid.to_u64()) is .Some(_)
+        assert xb_server.marrow_sync_entity_fire_ticks(srv, mob_eid.to_u64()) == 0i32
+        assert xb_server.marrow_sync_entity_frozen_ticks(srv, mob_eid.to_u64()) == 0i32
+        assert xb_server.marrow_sync_entity_set_frozen_ticks(mut srv, mob_eid.to_u64(), 40i32)
+        assert xb_server.marrow_sync_entity_frozen_ticks(srv, mob_eid.to_u64()) == 40i32
+        assert xb_server.marrow_sync_entity_set_custom_name(mut srv, mob_eid.to_u64(), "Bacon", true)
+        if xb_server.marrow_sync_entity_save_nbt(srv, mob_eid.to_u64()) is .Some(snbt) {
+            assert snbt.contains("Bacon")
+        } else {
+            assert false
+        }
+        assert xb_server.marrow_sync_entity_teleport(
+            mut srv,
+            mob_eid.to_u64(),
+            0i32,
+            6.5,
+            65.0,
+            7.5,
+            45.0f32,
+            0.0f32,
+        ) == mob_eid.to_u64()
+        assert xb_server.marrow_sync_entity_teleport(
+            mut srv,
+            mob_eid.to_u64(),
+            0i32,
+            6.5,
+            -100.0,
+            7.5,
+            0.0f32,
+            0.0f32,
+        ) == 0u64
+        assert xb_server.marrow_sync_entity_teleport(
+            mut srv,
+            mob_eid.to_u64(),
+            1i32,
+            6.5,
+            64.0,
+            7.5,
+            0.0f32,
+            0.0f32,
+        ) == 0u64
+        assert xb_server.marrow_sync_entity_teleport(
+            mut srv,
+            mob_eid.to_u64(),
+            -1i32,
+            6.5,
+            64.0,
+            7.5,
+            0.0f32,
+            0.0f32,
+        ) == mob_eid.to_u64()
+
+        // CommandResults table.
+        let owner: u64 = (1u64 << 16u64) | 3u64
+        let cid_res = xb_server.marrow_sync_exec_cmd_reserve(mut srv, owner)
+        assert cid_res != 0u64
+        let taken = xb_server.marrow_sync_exec_cmd_take(mut srv, owner, cid_res)
+        assert taken.0 == 1u32
+        assert xb_server.marrow_sync_exec_cmd_release(mut srv, owner, cid_res)
+        let taken2 = xb_server.marrow_sync_exec_cmd_take(mut srv, owner, cid_res)
+        assert taken2.0 == 0u32
+        let cid_res2 = xb_server.marrow_sync_exec_cmd_reserve(mut srv, owner)
+        assert cid_res2 != 0u64
+        assert xb_server.marrow_sync_exec_cmd_clear_slot(mut srv, 2u32)
+        assert xb_server.marrow_sync_exec_cmd_take(mut srv, owner, cid_res2).0 == 0u32
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 marrow player toss removes and drops only held count" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 1u8
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let alice = join_offline_player(mut srv, hub, "TossAlice")
+        let _ = drain_s2c(hub, alice)
+        let eid: u32 = match srv.sessions.get_view(alice.raw) {
+            .Some(s) => s.entity_id.cast_unsigned(),
+            .None => {
+                assert false
+                0u32
+            },
+        }
+        let .Some(probe) = new_item_stack_by_name(srv, "minecraft:diamond", 3u8) else {
+            assert false
+            return
+        }
+        let diamond_id = probe.item_id
+        let diamond_hash = std.hash.xxh64("minecraft:diamond", 0u64)
+        assert xb_server.marrow_sync_player_give(mut srv, eid, diamond_hash, 3i32)
+        // Tossing 10 while holding 3 removes 3 and drops exactly 3.
+        assert xb_server.marrow_sync_player_toss(mut srv, eid, diamond_hash, 10i32)
+        let held_after: i32 = 0i32
+        if srv.sessions.get_view(alice.raw) is .Some(s) {
+            for i in 0..s.inventory.slots.len() {
+                let st = s.inventory.slots[i]
+                if !xb_menu.is_empty(st) && st.item_id == diamond_id {
+                    held_after += st.count.to_i32()
+                }
+            }
+        } else {
+            assert false
+        }
+        assert held_after == 0i32
+        let dropped_first: i32 = 0i32
+        for stack in srv.ground_stacks.values_view() {
+            if stack.item_id == diamond_id {
+                dropped_first += stack.count.to_i32()
+            }
+        }
+        assert dropped_first == 3i32
+        let stacks_after_first = srv.ground_stacks.len()
+        // Tossing with nothing held fails and drops nothing.
+        assert !xb_server.marrow_sync_player_toss(mut srv, eid, diamond_hash, 10i32)
+        let dropped_second: i32 = 0i32
+        for stack in srv.ground_stacks.values_view() {
+            if stack.item_id == diamond_id {
+                dropped_second += stack.count.to_i32()
+            }
+        }
+        assert dropped_second == 3i32
+        assert srv.ground_stacks.len() == stacks_after_first
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}

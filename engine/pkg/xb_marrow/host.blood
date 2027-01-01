@@ -23,6 +23,14 @@ pub extern service MarrowDl {
     fn atomic_load_u64(addr: u64) -> u64 = "xb_marrow_atomic_load_u64";
     fn atomic_store_u64(addr: u64, val: u64) -> i32 = "xb_marrow_atomic_store_u64";
     fn last_error(mut out: [u8]) -> u64 = "xb_marrow_last_error";
+    fn sync_cb_addr() -> u64 = "xb_marrow_sync_cb_addr";
+    fn set_sync_resp(data: [u8]) -> i32 = "xb_marrow_set_sync_resp";
+    fn test_invoke_sync_cb(op: u32, input: [u8], mut out: [u8]) -> i32 = "xb_marrow_test_invoke_sync_cb";
+    fn set_active_sync_hook(fn_ptr: u64, ctx: u64) -> i32 = "xb_marrow_set_active_sync_hook";
+    fn active_sync_hook_fn() -> u64 = "xb_marrow_active_sync_hook_fn";
+    fn active_sync_hook_ctx() -> u64 = "xb_marrow_active_sync_hook_ctx";
+    fn test_sync_echo_addr() -> u64 = "xb_marrow_test_sync_echo_addr";
+    fn test_sync_reenter_addr() -> u64 = "xb_marrow_test_sync_reenter_addr";
 }
 
 // ---------------------------------------------------------------------------
@@ -895,14 +903,62 @@ pub fn MarrowHost.push_c2s_payload(
 }
 
 // ---------------------------------------------------------------------------
+// Host sync / world config publication (HostCoreRuntime.java)
+// ---------------------------------------------------------------------------
+
+priv fn host_config_flags() -> u64 {
+    (HOST_FLAG_HEADLESS | HOST_FLAG_SERVER).to_u64()
+}
+
+/// Publishes (or clears) `marrow.host_sync_call` with the unsigned decimal
+/// C-ABI address of the native SyncOp callback (`""` when disabled).
+pub fn MarrowHost.publish_sync_call(mut h: MarrowHost, enabled: bool) -> i32 needs { MarrowDl } {
+    if h.handle == 0u64 {
+        return -1i32
+    }
+    let key: [u8] = CFG_HOST_SYNC_CALL
+    if enabled {
+        let addr: u64 = MarrowDl.sync_cb_addr()
+        let text: str = format_sync_u64_decimal(addr)
+        let val: [u8] = text
+        return MarrowDl.set_config(h.handle, host_config_flags(), key, val)
+    }
+    let empty: [u8] = ""
+    MarrowDl.set_config(h.handle, host_config_flags(), key, empty)
+}
+
+/// Publishes `marrow.world_seed` as an unsigned decimal (`Long.toUnsignedString`).
+pub fn MarrowHost.publish_world_seed(mut h: MarrowHost, seed: i64) -> i32 needs { MarrowDl } {
+    if h.handle == 0u64 {
+        return -1i32
+    }
+    let key: [u8] = CFG_WORLD_SEED
+    let text: str = format_sync_u64_decimal(seed.to_u64())
+    let val: [u8] = text
+    MarrowDl.set_config(h.handle, host_config_flags(), key, val)
+}
+
+/// Publishes `marrow.host_svc_caps_mask` as an unsigned decimal.
+pub fn MarrowHost.publish_svc_caps_mask(mut h: MarrowHost, mask: u64) -> i32 needs { MarrowDl } {
+    if h.handle == 0u64 {
+        return -1i32
+    }
+    let key: [u8] = CFG_HOST_SVC_CAPS_MASK
+    let text: str = format_sync_u64_decimal(mask)
+    let val: [u8] = text
+    MarrowDl.set_config(h.handle, host_config_flags(), key, val)
+}
+
+// ---------------------------------------------------------------------------
 // Shutdown
 // ---------------------------------------------------------------------------
 
 /// Dispatches `HOOK_WORLD_SAVE` + `HOOK_SHUTDOWN` (draining any final
-/// CmdRing/S2C frames they emit), closes the runtime (calling
-/// `marrow_shutdown`), and frees the off-heap arena. Idempotent.
+/// CmdRing/S2C frames they emit), clears `CFG_HOST_SYNC_CALL`, closes the
+/// runtime (calling `marrow_shutdown`), and frees the off-heap arena. Idempotent.
 pub fn MarrowHost.shutdown(mut h: MarrowHost) needs { MarrowDl } {
     if h.handle == 0u64 || !h.initialized {
+        clear_sync_handler()
         if h.arena_base != 0u64 {
             MarrowDl.free_arena(h.arena_base)
             h.arena_base = 0u64
@@ -918,5 +974,12 @@ pub fn MarrowHost.shutdown(mut h: MarrowHost) needs { MarrowDl } {
     let _ = h.dispatch_hook(HOOK_SHUTDOWN)
     drain_cmd_ring(mut h, mut final_cmds)
     drain_s2c_ring(mut h, mut final_cmds)
+    // Keep the sync handler armed through HOOK_WORLD_SAVE / HOOK_SHUTDOWN so
+    // final mod hooks can still call back into the live server; disarm and
+    // clear the published callback address only immediately before shutdown.
+    clear_sync_handler()
+    let clear_key: [u8] = CFG_HOST_SYNC_CALL
+    let clear_val: [u8] = ""
+    let _ = MarrowDl.set_config(h.handle, host_config_flags(), clear_key, clear_val)
     release_host(mut h)
 }

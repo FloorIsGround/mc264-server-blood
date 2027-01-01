@@ -1,0 +1,1477 @@
+/// Marrow `0.3.29` `CFG_HOST_SYNC_CALL` (`marrow.host_sync_call`) native
+/// callback bridge and strict typed server `SyncOp` binary codecs.
+///
+/// Opcode numbers, byte offsets, endianness, and request/response sizes are
+/// verified against the Marrow `0.3.29` host codecs:
+///   - `PlayerOpsCodec.java` (1..49)
+///   - `HostCallCodec.java` (100..199)
+///   - `CombatEntityCodec.java` (500..599)
+///   - `ServerPolicyCodec.java` (900..999)
+///   - `CommandResults.java` (800..804)
+namespace xb_marrow
+
+// ---------------------------------------------------------------------------
+// Host configuration keys and limits (HostCoreRuntime.java)
+// ---------------------------------------------------------------------------
+
+/// Host config key publishing the unsigned decimal C-ABI address of the
+/// synchronous host-sync callback (`marrow.host_sync_call`).
+pub const CFG_HOST_SYNC_CALL: str = "marrow.host_sync_call"
+/// Host config key advertising the active `SVC_BIT_*` capability mask.
+pub const CFG_HOST_SVC_CAPS_MASK: str = "marrow.host_svc_caps_mask"
+/// Host config key publishing the server world seed as unsigned decimal.
+pub const CFG_WORLD_SEED: str = "marrow.world_seed"
+/// Maximum request or response byte length accepted by the native upcall
+/// (`FfmNativeBackend.SYNC_MAX_BYTES`).
+pub const SYNC_MAX_BYTES: u64 = 1_048_576u64
+/// Maximum supported mod slot count (`ServerPolicyCodec.MAX_MOD_SLOTS`).
+pub const SYNC_MAX_MOD_SLOTS: u32 = 1024u32
+
+/// Formats `v` as an unsigned decimal string, matching Java
+/// `Long.toUnsignedString` / `Integer.toUnsignedString`.
+pub fn format_sync_u64_decimal(v: u64) -> str {
+    if v == 0u64 {
+        return "0"
+    }
+    let buf: [u8; 20] = [0u8; 20]
+    let n: u64 = 0u64
+    let x: u64 = v
+    while x > 0u64 {
+        buf[19u64 - n] = 48u8 + (x % 10u64).to_u8()
+        n += 1u64
+        x = x / 10u64
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push_byte(buf[20u64 - n + i])
+        i += 1u64
+    }
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// Canonical server SyncOp opcode IDs
+// ---------------------------------------------------------------------------
+
+// PlayerOpsCodec (1..49)
+pub const SYNC_OP_XP_ORB_GET: u32 = 3u32
+pub const SYNC_OP_XP_ORB_SET: u32 = 4u32
+pub const SYNC_OP_ENTITY_DATA_GET: u32 = 5u32
+pub const SYNC_OP_ENTITY_DATA_SET: u32 = 6u32
+pub const SYNC_OP_ENTITY_DETAILS: u32 = 7u32
+pub const SYNC_OP_ENTITY_EFFECTS: u32 = 8u32
+pub const SYNC_OP_ENTITY_DISPLAY_NAME: u32 = 9u32
+pub const SYNC_OP_PLAYER_SET_GAME_MODE: u32 = 33u32
+pub const SYNC_OP_ENTITY_EYE_HEIGHT: u32 = 34u32
+pub const SYNC_OP_PLAYER_RESPAWN: u32 = 36u32
+pub const SYNC_OP_ENTITY_POSE_INFO: u32 = 44u32
+pub const SYNC_OP_PLAYER_SAVE: u32 = 48u32
+
+// HostCallCodec (100..199)
+pub const HC_CONTAINER_INFO: u32 = 105u32
+pub const HC_CONTAINER_SLOT_GET: u32 = 106u32
+pub const HC_REDSTONE_SIGNAL: u32 = 110u32
+pub const HC_BLOCK_ENTITY_NBT_GET: u32 = 123u32
+pub const HC_BLOCK_ENTITY_NBT_SET: u32 = 124u32
+pub const HC_ENTITY_TELEPORT: u32 = 140u32
+pub const HC_COMPARATOR_SIGNAL: u32 = 143u32
+pub const HC_WORLD_TELEMETRY: u32 = 157u32
+pub const HC_BLOCK_ENTITIES: u32 = 169u32
+pub const HC_CHUNK_TICKET: u32 = 173u32
+pub const HC_PLAYER_GIVE: u32 = 193u32
+
+// CombatEntityCodec (500..599)
+pub const SYNC_OP_ENTITY_SAVE_NBT: u32 = 511u32
+pub const SYNC_OP_ENTITY_SET_FLAGS: u32 = 513u32
+pub const SYNC_OP_ENTITY_SET_CUSTOM_NAME: u32 = 528u32
+pub const SYNC_OP_PLAYER_ADD_XP_EX: u32 = 536u32
+pub const SYNC_OP_ENTITY_MAX_HEALTH: u32 = 546u32
+pub const SYNC_OP_PLAYER_SCORE: u32 = 547u32
+pub const SYNC_OP_ENTITY_FROZEN_TICKS: u32 = 560u32
+pub const SYNC_OP_ENTITY_SET_FROZEN_TICKS: u32 = 561u32
+pub const SYNC_OP_ENTITY_FIRE_TICKS: u32 = 563u32
+
+// CommandResults (800..804)
+pub const SYNC_OP_EXEC_CMD_RESERVE: u32 = 800u32
+pub const SYNC_OP_EXEC_CMD_RELEASE: u32 = 801u32
+pub const SYNC_OP_EXEC_CMD_TAKE: u32 = 802u32
+pub const SYNC_OP_EXEC_CMD_CLEAR_SLOT: u32 = 803u32
+pub const SYNC_OP_EXEC_CMD_CLEAR_ALL: u32 = 804u32
+
+// ServerPolicyCodec (900..999)
+pub const SYNC_OP_CHUNK_TICKET_TICKING: u32 = 904u32
+pub const SYNC_OP_PLAYER_SET_FOOD_MAX: u32 = 913u32
+pub const SYNC_OP_PLAYER_SET_RESPAWN: u32 = 917u32
+pub const SYNC_OP_DIMENSION_FLAGS: u32 = 931u32
+pub const SYNC_OP_PLAYER_TOSS: u32 = 981u32
+
+// ---------------------------------------------------------------------------
+// Public wire constants / bounds
+// ---------------------------------------------------------------------------
+
+pub const BE_NBT_MAX_BYTES: u64 = 2_097_152u64
+pub const BE_NBT_SYNC_CHUNK_BYTES: u64 = 262_144u64
+pub const BE_NBT_INCLUDE_COMPONENTS: u32 = 1u32 << 0u32
+pub const BE_NBT_ALLOW_OPERATOR: u32 = 1u32 << 1u32
+pub const BE_NBT_CLIENT_VIEW: u32 = 1u32 << 2u32
+pub const BE_NBT_FLAGS_MASK: u32 = BE_NBT_INCLUDE_COMPONENTS | BE_NBT_ALLOW_OPERATOR
+
+pub const CONTAINER_INFO_REQ_BYTES: u64 = 20u64
+pub const CONTAINER_INFO_HDR_BYTES: u64 = 16u64
+pub const CONTAINER_INFO_MAX_TEXT_BYTES: u64 = 2048u64
+pub const CONTAINER_SLOT_GET_REQ_BYTES: u64 = 18u64
+pub const STACK_HANDLE_BYTES: u64 = 24u64
+pub const REDSTONE_SIGNAL_REQ_BYTES: u64 = 17u64
+pub const COMPARATOR_SIGNAL_REQ_BYTES: u64 = 17u64
+pub const BLOCK_ENTITY_NBT_GET_REQ_BYTES: u64 = 40u64
+pub const BLOCK_ENTITY_NBT_SET_HDR_BYTES: u64 = 28u64
+pub const ENTITY_TELEPORT_REQ_BYTES: u64 = 48u64
+pub const ENTITY_TELEPORT_FLAGS_MASK: u32 = 1u32 << 0u32
+pub const WORLD_TELEMETRY_REQ_BYTES: u64 = 4u64
+pub const WORLD_TELEMETRY_HDR_BYTES: u64 = 28u64
+pub const WORLD_TELEMETRY_NAME_MAX_BYTES: u64 = 256u64
+pub const BLOCK_ENTITIES_REQ_BYTES: u64 = 20u64
+pub const BLOCK_ENTITIES_MAX_BATCH: u64 = 16_384u64
+pub const BLOCK_ENTITY_POS_BYTES: u64 = 16u64
+pub const CHUNK_TICKET_REQ_BYTES: u64 = 24u64
+pub const CHUNK_TICKET_MAX_COORD: i32 = 1_875_000i32
+pub const CHUNK_TICKET_MAX_RADIUS: u8 = 4u8
+pub const CHUNK_TICKET_MAX_TICKS: u32 = 1_200u32
+pub const CHUNK_TICKET_TICKING_MAX_RADIUS: u8 = 16u8
+pub const CHUNK_TICKET_TICKING_MAX_TICKS: u32 = 72_000u32
+pub const PLAYER_GIVE_REQ_BYTES: u64 = 20u64
+pub const PLAYER_GIVE_MAX_COUNT: u32 = 9_900u32
+pub const PLAYER_TOSS_REQ_BYTES: u64 = 20u64
+pub const PLAYER_TOSS_MAX_COUNT: u32 = 99u32
+pub const META_ID_INVALID: u32 = 0xFFFF_FFFFu32
+
+pub const XP_ORB_SET_VALUE: u32 = 1u32 << 0u32
+pub const XP_ORB_SET_COUNT: u32 = 1u32 << 1u32
+pub const XP_ORB_SET_AGE: u32 = 1u32 << 2u32
+pub const XP_ORB_SET_MASK: u32 = XP_ORB_SET_VALUE | XP_ORB_SET_COUNT | XP_ORB_SET_AGE
+pub const ENTITY_DATA_MOD_ID_MAX_BYTES: u64 = 128u64
+pub const ENTITY_DATA_MAX_BYTES: u64 = 61_440u64
+pub const ENTITY_DATA_GET_HDR_BYTES: u64 = 12u64
+pub const ENTITY_DATA_SET_HDR_BYTES: u64 = 16u64
+pub const ENTITY_DETAILS_WIRE_BYTES: u64 = 72u64
+pub const ENTITY_DETAILS_V2_WIRE_BYTES: u64 = 104u64
+pub const ENTITY_MAX_EFFECTS: u64 = 64u64
+pub const ENTITY_EFFECT_BYTES: u64 = 20u64
+pub const ENTITY_DISPLAY_NAME_MAX_BYTES: u64 = 512u64
+pub const PLAYER_SET_GAME_MODE_REQ_BYTES: u64 = 5u64
+pub const PLAYER_RESPAWN_REQ_BYTES: u64 = 4u64
+pub const PLAYER_RESPAWN_WIRE_BYTES: u64 = 25u64
+pub const PLAYER_SAVE_REQ_BYTES: u64 = 4u64
+pub const ENTITY_SAVE_NBT_REQ_BYTES: u64 = 16u64
+pub const ENTITY_SAVE_SNBT_MAX_BYTES: u64 = 65_536u64
+pub const ENTITY_SAVE_FLAGS_MASK: u32 = (1u32 << 5u32) - 1u32
+pub const ENTITY_SET_FLAGS_REQ_BYTES: u64 = 20u64
+pub const ENT_CTRL_FLAGS_MASK: u32 = (1u32 << 6u32) - 1u32
+pub const ENTITY_SET_CUSTOM_NAME_HDR_BYTES: u64 = 16u64
+pub const ENTITY_NAME_FLAG_NONE: u32 = 0u32
+pub const ENTITY_NAME_FLAG_JSON: u32 = 1u32 << 0u32
+pub const ENTITY_NAME_FLAGS_MASK: u32 = ENTITY_NAME_FLAG_JSON
+pub const ENTITY_NAME_MAX_BYTES: u64 = 512u64
+pub const ENTITY_NAME_JSON_MAX_BYTES: u64 = 2048u64
+pub const PLAYER_ADD_XP_EX_REQ_BYTES: u64 = 12u64
+pub const XP_KEEP_SCORE: u32 = 1u32 << 0u32
+pub const XP_FLAGS_MASK: u32 = XP_KEEP_SCORE
+pub const ENTITY_SET_FROZEN_TICKS_REQ_BYTES: u64 = 12u64
+pub const ENTITY_FROZEN_TICKS_MAX: i32 = 1200i32
+pub const PLAYER_SET_FOOD_MAX_REQ_BYTES: u64 = 12u64
+pub const PLAYER_FOOD_MAX_MIN: i32 = 1i32
+pub const PLAYER_FOOD_MAX_LIMIT: i32 = 10_000i32
+pub const PLAYER_SET_RESPAWN_CLEAR_REQ_BYTES: u64 = 5u64
+pub const PLAYER_SET_RESPAWN_SET_REQ_BYTES: u64 = 30u64
+pub const DIM_FLAG_LOADED: u32 = 1u32 << 0u32
+pub const DIM_FLAG_HAS_CEILING: u32 = 1u32 << 1u32
+pub const DIM_FLAG_HAS_SKY_LIGHT: u32 = 1u32 << 2u32
+pub const DIM_FLAG_HAS_FIXED_TIME: u32 = 1u32 << 3u32
+pub const CMD_RESULT_WIRE_BYTES: u64 = 12u64
+
+// ---------------------------------------------------------------------------
+// Typed request / response records
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+pub enum SyncOpError {
+    BadLength { op: u32, expected: u64, got: u64 }
+    BadValue { op: u32 }
+    Unsupported { op: u32 }
+}
+
+/// `PlayerRespawn` wire record (25 bytes LE), shared by op 36 and op 917.
+@derive(Copy)
+pub struct PlayerRespawnData {
+    pub dim: i32
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub yaw: f32
+    pub pitch: f32
+    pub forced: bool
+}
+
+/// `StackHandle` wire record (24 bytes LE).
+@derive(Copy, Eq)
+pub struct StackHandleData {
+    pub key: u64
+    pub amount: i64
+    pub aux_val: u64
+}
+
+/// One `BlockEntityPos` response record (16 bytes LE).
+@derive(Copy, Eq)
+pub struct BlockEntityPos {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub state_id: u32
+}
+
+/// `ExperienceOrb` snapshot (17-byte present response payload).
+@derive(Copy, Eq)
+pub struct XpOrbInfo {
+    pub value: i32
+    pub count: i32
+    pub age: i32
+    pub health: i32
+}
+
+/// One active `LivingEntity` status effect (20 bytes LE).
+@derive(Copy, Eq)
+pub struct EntityEffectData {
+    pub effect_hash: u64
+    pub amplifier: i32
+    pub duration_ticks: i32
+    pub flags: u32
+}
+
+/// Extended `EntityDetails` snapshot (72-byte v1 / 104-byte v2 payload).
+@derive(Copy)
+pub struct EntityDetailsData {
+    pub flags: u32
+    pub health: f32
+    pub max_health: f32
+    pub absorption: f32
+    pub armor: u32
+    pub age: i32
+    pub no_action_time: i32
+    pub revenge_timer: i32
+    pub move_speed: f32
+    pub attr_speed: f64
+    pub jump_strength: f64
+    pub owner_uuid_hi: u64
+    pub owner_uuid_lo: u64
+    pub collar_color: u8
+    pub item_rotation: u8
+    pub cube_size: u8
+    pub type_hash: u64
+    pub pos_x: f64
+    pub pos_y: f64
+    pub pos_z: f64
+}
+
+/// Returns a zeroed `EntityDetailsData` with the `0xFF` sentinels.
+pub fn entity_details_empty() -> EntityDetailsData {
+    EntityDetailsData {
+        flags: 0u32,
+        health: 0.0f32,
+        max_health: 0.0f32,
+        absorption: 0.0f32,
+        armor: 0u32,
+        age: 0i32,
+        no_action_time: 0i32,
+        revenge_timer: 0i32,
+        move_speed: 0.0f32,
+        attr_speed: 0.0f64,
+        jump_strength: 0.0f64,
+        owner_uuid_hi: 0u64,
+        owner_uuid_lo: 0u64,
+        collar_color: 0xFFu8,
+        item_rotation: 0xFFu8,
+        cube_size: 0u8,
+        type_hash: 0u64,
+        pos_x: 0.0f64,
+        pos_y: 0.0f64,
+        pos_z: 0.0f64,
+    }
+}
+
+pub struct WorldTelemetryResp {
+    pub rain_time: i32
+    pub thunder_time: i32
+    pub clear_weather_time: i32
+    pub avg_tick_time_ns: i64
+    pub name_len: u32
+    pub name: Vec<u8>
+}
+
+pub struct ContainerInfoResp {
+    pub slot_count: u32
+    pub flags: u32
+    pub loot_table_len: u32
+    pub loot_table: Vec<u8>
+}
+
+/// Decoded server-side `SyncOp` request variants.
+pub enum SyncReq {
+    ContainerInfo { dim: i32, x: i32, y: i32, z: i32, player_id: u32 }
+    ContainerSlotGet { dim: i32, x: i32, y: i32, z: i32, slot: u16 }
+    RedstoneSignal { dim: i32, x: i32, y: i32, z: i32, face: u8 }
+    ComparatorSignal { dim: i32, x: i32, y: i32, z: i32, face: u8 }
+    BlockEntityNbtGet { dim: i32, x: i32, y: i32, z: i32, flags: u32, offset: u32, want: u32, gen: u64 }
+    BlockEntityNbtSet { dim: i32, x: i32, y: i32, z: i32, flags: u32, offset: u32, total: u32, data: Vec<u8> }
+    EntityTeleport { entity: u64, dim: i32, flags: u32, x: f64, y: f64, z: f64, yaw: f32, pitch: f32 }
+    WorldTelemetry { dim: i32 }
+    BlockEntities { dim: i32, cx: i32, cz: i32, offset: u32, max_out: u32 }
+    ChunkTicket { slot: u32, dim: i32, cx: i32, cz: i32, radius: u8, ticks: u32 }
+    PlayerGive { player_id: u32, count: u32, item_hash: u64, meta_id: u32 }
+    PlayerToss { player_id: u32, count: u32, item_hash: u64, meta_id: u32 }
+    XpOrbGet { entity: u64 }
+    XpOrbSet { entity: u64, value: i32, count: i32, age: i32, mask: u32 }
+    EntityDataGet { entity: u64, mod_id: Vec<u8> }
+    EntityDataSet { entity: u64, mod_id: Vec<u8>, data: Vec<u8> }
+    EntityDetails { entity: u64 }
+    EntityEffects { entity: u64, max_count: u32 }
+    EntityDisplayName { entity: u64 }
+    PlayerSetGameMode { mc_id: u32, mode: u8 }
+    EntityEyeHeight { entity: u64 }
+    PlayerRespawn { mc_id: u32 }
+    EntityPoseInfo { entity: u64 }
+    PlayerSave { mc_id: u32 }
+    EntitySaveNbt { entity: u64, flags: u32, want: u32 }
+    EntitySetFlags { slot: u32, entity: u64, set_mask: u32, clear_mask: u32 }
+    EntitySetCustomName { entity: u64, flags: u32, name: Vec<u8> }
+    PlayerAddXpEx { player_id: u32, delta_points: i32, flags: u32 }
+    EntityMaxHealth { entity: u64 }
+    PlayerScore { player_id: u32 }
+    EntityFrozenTicks { entity: u64 }
+    EntitySetFrozenTicks { entity: u64, ticks: i32 }
+    EntityFireTicks { entity: u64 }
+    PlayerSetFoodMax { slot: u32, player_id: u32, max: i32 }
+    PlayerSetRespawn { mc_id: u32, respawn: Option<PlayerRespawnData> }
+    DimensionFlags { dim: i32 }
+    ExecCmdReserve { owner: u64 }
+    ExecCmdRelease { owner: u64, id: u64 }
+    ExecCmdTake { owner: u64, id: u64 }
+    ExecCmdClearSlot { slot: u32 }
+    ExecCmdClearAll
+}
+
+/// Typed response variants accepted by `encode_sync_resp`.
+pub enum SyncResp {
+    Ok { ok: bool }
+    Empty
+    Int { value: i32 }
+    EntityTeleport { entity: u64 }
+    EntityMaxHealth { present: bool, value: f32 }
+    EntityEyeHeight { present: bool, value: f32 }
+    EntityPoseInfo { present: bool, pose_id: u8, flags: u32 }
+    PlayerRespawn { respawn: Option<PlayerRespawnData> }
+    WorldTelemetry { telemetry: Option<WorldTelemetryResp> }
+    ContainerInfo { info: Option<ContainerInfoResp> }
+    StackHandle { handle: StackHandleData }
+    RedstoneSignal { weak: u8, strong: u8 }
+    ComparatorSignal { signal: u8 }
+    BlockEntityNbtGet { total: i64, gen: u64, data: Vec<u8> }
+    BlockEntities { entries: Vec<BlockEntityPos> }
+    XpOrbGet { info: Option<XpOrbInfo> }
+    EntityDataGet { total: i64, data: Vec<u8> }
+    EntityDetails { present: bool, v2: bool, details: EntityDetailsData }
+    EntityEffects { effects: Vec<EntityEffectData> }
+    EntityDisplayName { total_len: i64, data: Vec<u8> }
+    EntitySaveNbt { total_len: i64, data: Vec<u8> }
+    DimensionFlags { flags: u32 }
+    CommandReserve { id: u64 }
+    CommandTake { status: u32, value: i32, successes: u32 }
+}
+
+// ---------------------------------------------------------------------------
+// Scoped handler hook (matches xb_native_host/dispatch.blood box pattern)
+// ---------------------------------------------------------------------------
+
+/// Installs the scoped thread-local active handler function pointer + context.
+///
+/// `handler_fn` must point to a C-ABI function
+/// `int32_t handler(uint64_t ctx, int32_t op, const uint8_t *req, size_t req_len)`.
+/// `marrow_dl.c` invokes this function pointer directly from
+/// `xb_marrow_host_sync_cb` on the same thread.  The handler decodes with
+/// `decode_sync_req`, writes its response with `MarrowDl.set_sync_resp(bytes)`
+/// and returns `0` (or `-1` to fail closed).
+/// Example integration:
+/// ```text
+/// @c_fn("bam_marrow_sync_c")
+/// pub fn bam_marrow_sync_c(ctx: u64, op: i32, req: [u8]) -> i32 { ... }
+/// priv shareable extern service BamSyncSym {
+///     @c_symbol("bam_marrow_sync_c")
+///     fn entry() -> std.ffi.CFn<u64>
+/// }
+/// let fp: u64 = std.ffi.CFn.raw(BamSyncSym.entry())
+/// install_sync_handler(fp, server_ctx)   // clear_sync_handler() after dispatch/tick
+/// ```
+/// Returns `false` when `handler_fn == 0`, a handler is already armed on this
+/// thread, or the C slot rejects the registration.
+pub fn install_sync_handler(handler_fn: u64, ctx: u64) -> bool needs { MarrowDl } {
+    if handler_fn == 0u64 {
+        return false
+    }
+    MarrowDl.set_active_sync_hook(handler_fn, ctx) == 0i32
+}
+
+/// Clears the scoped thread-local active handler slot on this thread.
+pub fn clear_sync_handler() needs { MarrowDl } {
+    let _ = MarrowDl.set_active_sync_hook(0u64, 0u64)
+}
+
+// ---------------------------------------------------------------------------
+// Decode helpers
+// ---------------------------------------------------------------------------
+
+priv fn sync_exact(op: u32, got: u64, expected: u64) -> Result<(), SyncOpError> {
+    if got != expected {
+        return .Err(.BadLength { op: op, expected: expected, got: got })
+    }
+    .Ok(())
+}
+
+priv fn sync_copy(src: [u8], from: u64, len: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(len)
+    let i: u64 = 0u64
+    while i < len {
+        out.push(src[from + i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn sync_bytes_valid_text(raw: [u8]) -> bool {
+    if !std.bytes.is_valid_utf8(raw) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < raw.len() {
+        if raw[i] == 0u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn sync_parse_respawn(src: [u8]) -> Option<PlayerRespawnData> {
+    if src.len() != PLAYER_RESPAWN_WIRE_BYTES {
+        return .None
+    }
+    let forced_raw: u8 = src[24u64]
+    if forced_raw > 1u8 {
+        return .None
+    }
+    let yaw: f32 = get_f32_le(src, 16u64)
+    let pitch: f32 = get_f32_le(src, 20u64)
+    if !std.f32.is_finite(yaw) || !std.f32.is_finite(pitch) {
+        return .None
+    }
+    .Some(PlayerRespawnData {
+        dim: get_i32_le(src, 0u64),
+        x: get_i32_le(src, 4u64),
+        y: get_i32_le(src, 8u64),
+        z: get_i32_le(src, 12u64),
+        yaw: yaw,
+        pitch: pitch,
+        forced: forced_raw == 1u8,
+    })
+}
+
+priv fn sync_be_nbt_read_flags_valid(flags: u32) -> bool {
+    flags == BE_NBT_CLIENT_VIEW || (flags & (~BE_NBT_FLAGS_MASK)) == 0u32
+}
+
+priv fn sync_be_nbt_write_flags_valid(flags: u32) -> bool {
+    (flags & (~BE_NBT_FLAGS_MASK)) == 0u32
+}
+
+/// Decodes and strictly validates one `CFG_HOST_SYNC_CALL` request.
+pub fn decode_sync_req(op: u32, req: [u8]) -> Result<SyncReq, SyncOpError> {
+    if op == HC_CONTAINER_INFO {
+        sync_exact(op, req.len(), CONTAINER_INFO_REQ_BYTES)?
+        return .Ok(.ContainerInfo {
+            dim: get_i32_le(req, 0u64),
+            x: get_i32_le(req, 4u64),
+            y: get_i32_le(req, 8u64),
+            z: get_i32_le(req, 12u64),
+            player_id: get_u32_le(req, 16u64),
+        })
+    }
+    if op == HC_CONTAINER_SLOT_GET {
+        sync_exact(op, req.len(), CONTAINER_SLOT_GET_REQ_BYTES)?
+        return .Ok(.ContainerSlotGet {
+            dim: get_i32_le(req, 0u64),
+            x: get_i32_le(req, 4u64),
+            y: get_i32_le(req, 8u64),
+            z: get_i32_le(req, 12u64),
+            slot: get_u16_le(req, 16u64),
+        })
+    }
+    if op == HC_REDSTONE_SIGNAL || op == HC_COMPARATOR_SIGNAL {
+        sync_exact(op, req.len(), REDSTONE_SIGNAL_REQ_BYTES)?
+        let face: u8 = req[16u64]
+        // `prim.FACE_NONE` (255) is valid for unsided reads.
+        if face > 5u8 && face != 255u8 {
+            return .Err(.BadValue { op: op })
+        }
+        if op == HC_REDSTONE_SIGNAL {
+            return .Ok(.RedstoneSignal {
+                dim: get_i32_le(req, 0u64),
+                x: get_i32_le(req, 4u64),
+                y: get_i32_le(req, 8u64),
+                z: get_i32_le(req, 12u64),
+                face: face,
+            })
+        }
+        return .Ok(.ComparatorSignal {
+            dim: get_i32_le(req, 0u64),
+            x: get_i32_le(req, 4u64),
+            y: get_i32_le(req, 8u64),
+            z: get_i32_le(req, 12u64),
+            face: face,
+        })
+    }
+    if op == HC_BLOCK_ENTITY_NBT_GET {
+        sync_exact(op, req.len(), BLOCK_ENTITY_NBT_GET_REQ_BYTES)?
+        let flags: u32 = get_u32_le(req, 16u64)
+        let offset: u32 = get_u32_le(req, 20u64)
+        let want: u32 = get_u32_le(req, 24u64)
+        if !sync_be_nbt_read_flags_valid(flags)
+            || want.to_u64() > BE_NBT_SYNC_CHUNK_BYTES
+            || get_u32_le(req, 28u64) != 0u32 {
+            return .Err(.BadValue { op: op })
+        }
+        return .Ok(.BlockEntityNbtGet {
+            dim: get_i32_le(req, 0u64),
+            x: get_i32_le(req, 4u64),
+            y: get_i32_le(req, 8u64),
+            z: get_i32_le(req, 12u64),
+            flags: flags,
+            offset: offset,
+            want: want,
+            gen: get_u64_le(req, 32u64),
+        })
+    }
+    if op == HC_BLOCK_ENTITY_NBT_SET {
+        if req.len() < BLOCK_ENTITY_NBT_SET_HDR_BYTES || req.len() > BLOCK_ENTITY_NBT_SET_HDR_BYTES + BE_NBT_SYNC_CHUNK_BYTES {
+            return .Err(.BadLength { op: op, expected: BLOCK_ENTITY_NBT_SET_HDR_BYTES, got: req.len() })
+        }
+        let flags: u32 = get_u32_le(req, 16u64)
+        let offset: u32 = get_u32_le(req, 20u64)
+        let total: u32 = get_u32_le(req, 24u64)
+        let data_len: u64 = req.len() - BLOCK_ENTITY_NBT_SET_HDR_BYTES
+        if !sync_be_nbt_write_flags_valid(flags)
+            || total == 0u32
+            || total.to_u64() > BE_NBT_MAX_BYTES
+            || offset.to_u64() > total.to_u64()
+            || data_len == 0u64
+            || data_len > total.to_u64() - offset.to_u64() {
+            return .Err(.BadValue { op: op })
+        }
+        return .Ok(.BlockEntityNbtSet {
+            dim: get_i32_le(req, 0u64),
+            x: get_i32_le(req, 4u64),
+            y: get_i32_le(req, 8u64),
+            z: get_i32_le(req, 12u64),
+            flags: flags,
+            offset: offset,
+            total: total,
+            data: sync_copy(req, BLOCK_ENTITY_NBT_SET_HDR_BYTES, data_len),
+        })
+    }
+    if op == HC_ENTITY_TELEPORT {
+        sync_exact(op, req.len(), ENTITY_TELEPORT_REQ_BYTES)?
+        let entity: u64 = get_u64_le(req, 0u64)
+        let flags: u32 = get_u32_le(req, 12u64)
+        let x: f64 = get_f64_le(req, 16u64)
+        let y: f64 = get_f64_le(req, 24u64)
+        let z: f64 = get_f64_le(req, 32u64)
+        let yaw: f32 = get_f32_le(req, 40u64)
+        let pitch: f32 = get_f32_le(req, 44u64)
+        if entity == 0u64
+            || (flags & (~ENTITY_TELEPORT_FLAGS_MASK)) != 0u32
+            || !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(z)
+            || !std.f32.is_finite(yaw) || !std.f32.is_finite(pitch) {
+            return .Err(.BadValue { op: op })
+        }
+        return .Ok(.EntityTeleport {
+            entity: entity,
+            dim: get_i32_le(req, 8u64),
+            flags: flags,
+            x: x,
+            y: y,
+            z: z,
+            yaw: yaw,
+            pitch: pitch,
+        })
+    }
+    if op == HC_WORLD_TELEMETRY {
+        sync_exact(op, req.len(), WORLD_TELEMETRY_REQ_BYTES)?
+        return .Ok(.WorldTelemetry { dim: get_i32_le(req, 0u64) })
+    }
+    if op == HC_BLOCK_ENTITIES {
+        sync_exact(op, req.len(), BLOCK_ENTITIES_REQ_BYTES)?
+        let max_out: u32 = get_u32_le(req, 16u64)
+        if max_out.to_u64() > BLOCK_ENTITIES_MAX_BATCH {
+            return .Err(.BadValue { op: op })
+        }
+        return .Ok(.BlockEntities {
+            dim: get_i32_le(req, 0u64),
+            cx: get_i32_le(req, 4u64),
+            cz: get_i32_le(req, 8u64),
+            offset: get_u32_le(req, 12u64),
+            max_out: max_out,
+        })
+    }
+    if op == HC_CHUNK_TICKET || op == SYNC_OP_CHUNK_TICKET_TICKING {
+        sync_exact(op, req.len(), CHUNK_TICKET_REQ_BYTES)?
+        if req[17u64] != 0u8 || req[18u64] != 0u8 || req[19u64] != 0u8 {
+            return .Err(.BadValue { op: op })
+        }
+        let slot: u32 = get_u32_le(req, 0u64)
+        let cx: i32 = get_i32_le(req, 8u64)
+        let cz: i32 = get_i32_le(req, 12u64)
+        let radius: u8 = req[16u64]
+        let ticks: u32 = get_u32_le(req, 20u64)
+        let max_radius: u8 = if op == HC_CHUNK_TICKET { CHUNK_TICKET_MAX_RADIUS } else { CHUNK_TICKET_TICKING_MAX_RADIUS }
+        let max_ticks: u32 = if op == HC_CHUNK_TICKET { CHUNK_TICKET_MAX_TICKS } else { CHUNK_TICKET_TICKING_MAX_TICKS }
+        if slot >= SYNC_MAX_MOD_SLOTS
+            || cx < -CHUNK_TICKET_MAX_COORD || cx > CHUNK_TICKET_MAX_COORD
+            || cz < -CHUNK_TICKET_MAX_COORD || cz > CHUNK_TICKET_MAX_COORD
+            || radius > max_radius
+            || ticks > max_ticks {
+            return .Err(.BadValue { op: op })
+        }
+        return .Ok(.ChunkTicket {
+            slot: slot,
+            dim: get_i32_le(req, 4u64),
+            cx: cx,
+            cz: cz,
+            radius: radius,
+            ticks: ticks,
+        })
+    }
+    if op == HC_PLAYER_GIVE || op == SYNC_OP_PLAYER_TOSS {
+        sync_exact(op, req.len(), PLAYER_GIVE_REQ_BYTES)?
+        let player_id: u32 = get_u32_le(req, 0u64)
+        let count: u32 = get_u32_le(req, 4u64)
+        let item_hash: u64 = get_u64_le(req, 8u64)
+        let meta_id: u32 = get_u32_le(req, 16u64)
+        let max_count: u32 = if op == HC_PLAYER_GIVE { PLAYER_GIVE_MAX_COUNT } else { PLAYER_TOSS_MAX_COUNT }
+        if player_id == 0u32 || count == 0u32 || count > max_count
+            || item_hash == 0u64 || meta_id == META_ID_INVALID {
+            return .Err(.BadValue { op: op })
+        }
+        if op == HC_PLAYER_GIVE {
+            return .Ok(.PlayerGive {
+                player_id: player_id,
+                count: count,
+                item_hash: item_hash,
+                meta_id: meta_id,
+            })
+        }
+        return .Ok(.PlayerToss {
+            player_id: player_id,
+            count: count,
+            item_hash: item_hash,
+            meta_id: meta_id,
+        })
+    }
+    if op == SYNC_OP_XP_ORB_GET {
+        sync_exact(op, req.len(), 8u64)?
+        let entity: u64 = get_u64_le(req, 0u64)
+        if entity == 0u64 {
+            return .Err(.BadValue { op: op })
+        }
+        return .Ok(.XpOrbGet { entity: entity })
+    }
+    if op == SYNC_OP_XP_ORB_SET {
+        sync_exact(op, req.len(), 24u64)?
+        let entity: u64 = get_u64_le(req, 0u64)
+        let value: i32 = get_i32_le(req, 8u64)
+        let count: i32 = get_i32_le(req, 12u64)
+        let age: i32 = get_i32_le(req, 16u64)
+        let mask: u32 = get_u32_le(req, 20u64)
+        if entity == 0u64 || mask == 0u32 || (mask & (~XP_ORB_SET_MASK)) != 0u32 {
+            return .Err(.BadValue { op: op })
+        }
+        if (mask & XP_ORB_SET_VALUE) != 0u32 && value < 0i32 {
+            return .Err(.BadValue { op: op })
+        }
+        if (mask & XP_ORB_SET_COUNT) != 0u32 && count < 1i32 {
+            return .Err(.BadValue { op: op })
+        }
+        if (mask & XP_ORB_SET_AGE) != 0u32 && (age < 0i32 || age > 32767i32) {
+            return .Err(.BadValue { op: op })
+        }
+        return .Ok(.XpOrbSet {
+            entity: entity,
+            value: value,
+            count: count,
+            age: age,
+            mask: mask,
+        })
+    }
+    if op == SYNC_OP_ENTITY_DATA_GET {
+        if req.len() < ENTITY_DATA_GET_HDR_BYTES {
+            return .Err(.BadLength { op: op, expected: ENTITY_DATA_GET_HDR_BYTES, got: req.len() })
+        }
+        let entity: u64 = get_u64_le(req, 0u64)
+        let mod_len: u64 = get_u16_le(req, 8u64).to_u64()
+        if entity == 0u64 || get_u16_le(req, 10u64) != 0u16
+            || mod_len == 0u64 || mod_len > ENTITY_DATA_MOD_ID_MAX_BYTES
+            || req.len() != ENTITY_DATA_GET_HDR_BYTES + mod_len {
+            return .Err(.BadValue { op: op })
+        }
+        return .Ok(.EntityDataGet {
+            entity: entity,
+            mod_id: sync_copy(req, ENTITY_DATA_GET_HDR_BYTES, mod_len),
+        })
+    }
+    if op == SYNC_OP_ENTITY_DATA_SET {
+        if req.len() < ENTITY_DATA_SET_HDR_BYTES {
+            return .Err(.BadLength { op: op, expected: ENTITY_DATA_SET_HDR_BYTES, got: req.len() })
+        }
+        let entity: u64 = get_u64_le(req, 0u64)
+        let mod_len: u64 = get_u16_le(req, 8u64).to_u64()
+        let data_len: u64 = get_u32_le(req, 12u64).to_u64()
+        if entity == 0u64 || get_u16_le(req, 10u64) != 0u16
+            || mod_len == 0u64 || mod_len > ENTITY_DATA_MOD_ID_MAX_BYTES
+            || data_len > ENTITY_DATA_MAX_BYTES
+            || req.len() != ENTITY_DATA_SET_HDR_BYTES + mod_len + data_len {
+            return .Err(.BadValue { op: op })
+        }
+        let mod_off: u64 = ENTITY_DATA_SET_HDR_BYTES
+        let data_off: u64 = mod_off + mod_len
+        return .Ok(.EntityDataSet {
+            entity: entity,
+            mod_id: sync_copy(req, mod_off, mod_len),
+            data: sync_copy(req, data_off, data_len),
+        })
+    }
+    if op == SYNC_OP_ENTITY_DETAILS || op == SYNC_OP_ENTITY_EYE_HEIGHT
+        || op == SYNC_OP_ENTITY_POSE_INFO || op == SYNC_OP_ENTITY_MAX_HEALTH
+        || op == SYNC_OP_ENTITY_FROZEN_TICKS || op == SYNC_OP_ENTITY_FIRE_TICKS
+        || op == SYNC_OP_ENTITY_DISPLAY_NAME {
+        sync_exact(op, req.len(), 8u64)?
+        let entity: u64 = get_u64_le(req, 0u64)
+        if entity == 0u64 {
+            return .Err(.BadValue { op: op })
+        }
+        if op == SYNC_OP_ENTITY_DETAILS { return .Ok(.EntityDetails { entity: entity }) }
+        if op == SYNC_OP_ENTITY_EYE_HEIGHT { return .Ok(.EntityEyeHeight { entity: entity }) }
+        if op == SYNC_OP_ENTITY_POSE_INFO { return .Ok(.EntityPoseInfo { entity: entity }) }
+        if op == SYNC_OP_ENTITY_MAX_HEALTH { return .Ok(.EntityMaxHealth { entity: entity }) }
+        if op == SYNC_OP_ENTITY_FROZEN_TICKS { return .Ok(.EntityFrozenTicks { entity: entity }) }
+        if op == SYNC_OP_ENTITY_FIRE_TICKS { return .Ok(.EntityFireTicks { entity: entity }) }
+        return .Ok(.EntityDisplayName { entity: entity })
+    }
+    if op == SYNC_OP_ENTITY_EFFECTS {
+        sync_exact(op, req.len(), 12u64)?
+        let entity: u64 = get_u64_le(req, 0u64)
+        let max_count: u32 = get_u32_le(req, 8u64)
+        if entity == 0u64 || max_count == 0u32 || max_count.to_u64() > ENTITY_MAX_EFFECTS {
+            return .Err(.BadValue { op: op })
+        }
+        return .Ok(.EntityEffects { entity: entity, max_count: max_count })
+    }
+    if op == SYNC_OP_PLAYER_SET_GAME_MODE {
+        sync_exact(op, req.len(), PLAYER_SET_GAME_MODE_REQ_BYTES)?
+        let mc_id: u32 = get_u32_le(req, 0u64)
+        let mode: u8 = req[4u64]
+        if mc_id == 0u32 || mode > 3u8 {
+            return .Err(.BadValue { op: op })
+        }
+        return .Ok(.PlayerSetGameMode { mc_id: mc_id, mode: mode })
+    }
+    if op == SYNC_OP_PLAYER_RESPAWN || op == SYNC_OP_PLAYER_SAVE {
+        sync_exact(op, req.len(), 4u64)?
+        let mc_id: u32 = get_u32_le(req, 0u64)
+        if mc_id == 0u32 {
+            return .Err(.BadValue { op: op })
+        }
+        if op == SYNC_OP_PLAYER_RESPAWN {
+            return .Ok(.PlayerRespawn { mc_id: mc_id })
+        }
+        return .Ok(.PlayerSave { mc_id: mc_id })
+    }
+    if op == SYNC_OP_ENTITY_SAVE_NBT {
+        sync_exact(op, req.len(), ENTITY_SAVE_NBT_REQ_BYTES)?
+        let entity: u64 = get_u64_le(req, 0u64)
+        let flags: u32 = get_u32_le(req, 8u64)
+        let want: u32 = get_u32_le(req, 12u64)
+        if entity == 0u64 || (flags & (~ENTITY_SAVE_FLAGS_MASK)) != 0u32
+            || want.to_u64() > ENTITY_SAVE_SNBT_MAX_BYTES {
+            return .Err(.BadValue { op: op })
+        }
+        return .Ok(.EntitySaveNbt { entity: entity, flags: flags, want: want })
+    }
+    if op == SYNC_OP_ENTITY_SET_FLAGS {
+        sync_exact(op, req.len(), ENTITY_SET_FLAGS_REQ_BYTES)?
+        let slot: u32 = get_u32_le(req, 0u64)
+        let entity: u64 = get_u64_le(req, 4u64)
+        let set_mask: u32 = get_u32_le(req, 12u64)
+        let clear_mask: u32 = get_u32_le(req, 16u64)
+        if slot >= SYNC_MAX_MOD_SLOTS || entity == 0u64
+            || (set_mask & (~ENT_CTRL_FLAGS_MASK)) != 0u32
+            || (clear_mask & (~ENT_CTRL_FLAGS_MASK)) != 0u32
+            || (set_mask & clear_mask) != 0u32 {
+            return .Err(.BadValue { op: op })
+        }
+        return .Ok(.EntitySetFlags {
+            slot: slot,
+            entity: entity,
+            set_mask: set_mask,
+            clear_mask: clear_mask,
+        })
+    }
+    if op == SYNC_OP_ENTITY_SET_CUSTOM_NAME {
+        if req.len() < ENTITY_SET_CUSTOM_NAME_HDR_BYTES {
+            return .Err(.BadLength { op: op, expected: ENTITY_SET_CUSTOM_NAME_HDR_BYTES, got: req.len() })
+        }
+        let entity: u64 = get_u64_le(req, 0u64)
+        let flags: u32 = get_u32_le(req, 8u64)
+        let name_len: u64 = get_u32_le(req, 12u64).to_u64()
+        let max_len: u64 = if (flags & ENTITY_NAME_FLAG_JSON) != 0u32 { ENTITY_NAME_JSON_MAX_BYTES } else { ENTITY_NAME_MAX_BYTES }
+        if entity == 0u64 || (flags & (~ENTITY_NAME_FLAGS_MASK)) != 0u32
+            || name_len > max_len || req.len() != ENTITY_SET_CUSTOM_NAME_HDR_BYTES + name_len {
+            return .Err(.BadValue { op: op })
+        }
+        let name = sync_copy(req, ENTITY_SET_CUSTOM_NAME_HDR_BYTES, name_len)
+        if !sync_bytes_valid_text(name.view_of()) {
+            return .Err(.BadValue { op: op })
+        }
+        return .Ok(.EntitySetCustomName { entity: entity, flags: flags, name: name })
+    }
+    if op == SYNC_OP_PLAYER_ADD_XP_EX {
+        sync_exact(op, req.len(), PLAYER_ADD_XP_EX_REQ_BYTES)?
+        let player_id: u32 = get_u32_le(req, 0u64)
+        let delta_points: i32 = get_i32_le(req, 4u64)
+        let flags: u32 = get_u32_le(req, 8u64)
+        if player_id == 0u32 || (flags & (~XP_FLAGS_MASK)) != 0u32 {
+            return .Err(.BadValue { op: op })
+        }
+        return .Ok(.PlayerAddXpEx {
+            player_id: player_id,
+            delta_points: delta_points,
+            flags: flags,
+        })
+    }
+    if op == SYNC_OP_PLAYER_SCORE {
+        sync_exact(op, req.len(), 4u64)?
+        let player_id: u32 = get_u32_le(req, 0u64)
+        if player_id == 0u32 {
+            return .Err(.BadValue { op: op })
+        }
+        return .Ok(.PlayerScore { player_id: player_id })
+    }
+    if op == SYNC_OP_ENTITY_SET_FROZEN_TICKS {
+        sync_exact(op, req.len(), ENTITY_SET_FROZEN_TICKS_REQ_BYTES)?
+        let entity: u64 = get_u64_le(req, 0u64)
+        let ticks: i32 = get_i32_le(req, 8u64)
+        if entity == 0u64 || ticks < 0i32 || ticks > ENTITY_FROZEN_TICKS_MAX {
+            return .Err(.BadValue { op: op })
+        }
+        return .Ok(.EntitySetFrozenTicks { entity: entity, ticks: ticks })
+    }
+    if op == SYNC_OP_PLAYER_SET_FOOD_MAX {
+        sync_exact(op, req.len(), PLAYER_SET_FOOD_MAX_REQ_BYTES)?
+        let slot: u32 = get_u32_le(req, 0u64)
+        let player_id: u32 = get_u32_le(req, 4u64)
+        let max: i32 = get_i32_le(req, 8u64)
+        if slot >= SYNC_MAX_MOD_SLOTS || player_id == 0u32
+            || max < PLAYER_FOOD_MAX_MIN || max > PLAYER_FOOD_MAX_LIMIT {
+            return .Err(.BadValue { op: op })
+        }
+        return .Ok(.PlayerSetFoodMax { slot: slot, player_id: player_id, max: max })
+    }
+    if op == SYNC_OP_PLAYER_SET_RESPAWN {
+        if req.len() != PLAYER_SET_RESPAWN_CLEAR_REQ_BYTES && req.len() != PLAYER_SET_RESPAWN_SET_REQ_BYTES {
+            return .Err(.BadLength { op: op, expected: PLAYER_SET_RESPAWN_CLEAR_REQ_BYTES, got: req.len() })
+        }
+        let mc_id: u32 = get_u32_le(req, 0u64)
+        let present: u8 = req[4u64]
+        if mc_id == 0u32 {
+            return .Err(.BadValue { op: op })
+        }
+        if present == 0u8 {
+            sync_exact(op, req.len(), PLAYER_SET_RESPAWN_CLEAR_REQ_BYTES)?
+            return .Ok(.PlayerSetRespawn { mc_id: mc_id, respawn: .None })
+        }
+        if present != 1u8 {
+            return .Err(.BadValue { op: op })
+        }
+        sync_exact(op, req.len(), PLAYER_SET_RESPAWN_SET_REQ_BYTES)?
+        let .Some(r) = sync_parse_respawn(req[5u64..30u64]) else {
+            return .Err(.BadValue { op: op })
+        }
+        return .Ok(.PlayerSetRespawn { mc_id: mc_id, respawn: .Some(r) })
+    }
+    if op == SYNC_OP_DIMENSION_FLAGS {
+        sync_exact(op, req.len(), 4u64)?
+        return .Ok(.DimensionFlags { dim: get_i32_le(req, 0u64) })
+    }
+    if op == SYNC_OP_EXEC_CMD_RESERVE {
+        sync_exact(op, req.len(), 8u64)?
+        return .Ok(.ExecCmdReserve { owner: get_u64_le(req, 0u64) })
+    }
+    if op == SYNC_OP_EXEC_CMD_RELEASE || op == SYNC_OP_EXEC_CMD_TAKE {
+        sync_exact(op, req.len(), 16u64)?
+        let owner: u64 = get_u64_le(req, 0u64)
+        let id: u64 = get_u64_le(req, 8u64)
+        if op == SYNC_OP_EXEC_CMD_RELEASE {
+            return .Ok(.ExecCmdRelease { owner: owner, id: id })
+        }
+        return .Ok(.ExecCmdTake { owner: owner, id: id })
+    }
+    if op == SYNC_OP_EXEC_CMD_CLEAR_SLOT {
+        sync_exact(op, req.len(), 4u64)?
+        let slot: u32 = get_u32_le(req, 0u64)
+        if slot >= SYNC_MAX_MOD_SLOTS {
+            return .Err(.BadValue { op: op })
+        }
+        return .Ok(.ExecCmdClearSlot { slot: slot })
+    }
+    if op == SYNC_OP_EXEC_CMD_CLEAR_ALL {
+        sync_exact(op, req.len(), 0u64)?
+        return .Ok(.ExecCmdClearAll)
+    }
+    .Err(.Unsupported { op: op })
+}
+
+// ---------------------------------------------------------------------------
+// Response encode helpers
+// ---------------------------------------------------------------------------
+
+priv fn sync_supports_op(op: u32) -> bool {
+    op == HC_CONTAINER_INFO
+        || op == HC_CONTAINER_SLOT_GET
+        || op == HC_REDSTONE_SIGNAL
+        || op == HC_BLOCK_ENTITY_NBT_GET
+        || op == HC_BLOCK_ENTITY_NBT_SET
+        || op == HC_ENTITY_TELEPORT
+        || op == HC_COMPARATOR_SIGNAL
+        || op == HC_WORLD_TELEMETRY
+        || op == HC_BLOCK_ENTITIES
+        || op == HC_CHUNK_TICKET
+        || op == HC_PLAYER_GIVE
+        || op == SYNC_OP_XP_ORB_GET
+        || op == SYNC_OP_XP_ORB_SET
+        || op == SYNC_OP_ENTITY_DATA_GET
+        || op == SYNC_OP_ENTITY_DATA_SET
+        || op == SYNC_OP_ENTITY_DETAILS
+        || op == SYNC_OP_ENTITY_EFFECTS
+        || op == SYNC_OP_ENTITY_DISPLAY_NAME
+        || op == SYNC_OP_PLAYER_SET_GAME_MODE
+        || op == SYNC_OP_ENTITY_EYE_HEIGHT
+        || op == SYNC_OP_PLAYER_RESPAWN
+        || op == SYNC_OP_ENTITY_POSE_INFO
+        || op == SYNC_OP_PLAYER_SAVE
+        || op == SYNC_OP_ENTITY_SAVE_NBT
+        || op == SYNC_OP_ENTITY_SET_FLAGS
+        || op == SYNC_OP_ENTITY_SET_CUSTOM_NAME
+        || op == SYNC_OP_PLAYER_ADD_XP_EX
+        || op == SYNC_OP_ENTITY_MAX_HEALTH
+        || op == SYNC_OP_PLAYER_SCORE
+        || op == SYNC_OP_ENTITY_FROZEN_TICKS
+        || op == SYNC_OP_ENTITY_SET_FROZEN_TICKS
+        || op == SYNC_OP_ENTITY_FIRE_TICKS
+        || op == SYNC_OP_CHUNK_TICKET_TICKING
+        || op == SYNC_OP_PLAYER_SET_FOOD_MAX
+        || op == SYNC_OP_PLAYER_SET_RESPAWN
+        || op == SYNC_OP_DIMENSION_FLAGS
+        || op == SYNC_OP_PLAYER_TOSS
+        || op == SYNC_OP_EXEC_CMD_RESERVE
+        || op == SYNC_OP_EXEC_CMD_RELEASE
+        || op == SYNC_OP_EXEC_CMD_TAKE
+        || op == SYNC_OP_EXEC_CMD_CLEAR_SLOT
+        || op == SYNC_OP_EXEC_CMD_CLEAR_ALL
+}
+
+/// Returns `true` when `op` has a typed decoder/encoder in this module.
+pub fn sync_op_is_supported(op: u32) -> bool {
+    sync_supports_op(op)
+}
+
+priv fn sync_resp_wrong_op(op: u32) -> Result<Vec<u8>, SyncOpError> {
+    if !sync_supports_op(op) {
+        return .Err(.Unsupported { op: op })
+    }
+    .Err(.BadValue { op: op })
+}
+
+priv fn sync_resp_ok_op(op: u32) -> bool {
+    op == HC_BLOCK_ENTITY_NBT_SET
+        || op == HC_CHUNK_TICKET
+        || op == HC_PLAYER_GIVE
+        || op == SYNC_OP_XP_ORB_SET
+        || op == SYNC_OP_ENTITY_DATA_SET
+        || op == SYNC_OP_PLAYER_SET_GAME_MODE
+        || op == SYNC_OP_PLAYER_SAVE
+        || op == SYNC_OP_ENTITY_SET_FLAGS
+        || op == SYNC_OP_ENTITY_SET_CUSTOM_NAME
+        || op == SYNC_OP_ENTITY_SET_FROZEN_TICKS
+        || op == SYNC_OP_CHUNK_TICKET_TICKING
+        || op == SYNC_OP_PLAYER_SET_FOOD_MAX
+        || op == SYNC_OP_PLAYER_SET_RESPAWN
+        || op == SYNC_OP_PLAYER_TOSS
+}
+
+priv fn sync_resp_int_op(op: u32) -> bool {
+    op == SYNC_OP_PLAYER_ADD_XP_EX
+        || op == SYNC_OP_PLAYER_SCORE
+        || op == SYNC_OP_ENTITY_FROZEN_TICKS
+        || op == SYNC_OP_ENTITY_FIRE_TICKS
+}
+
+priv fn sync_resp_empty_op(op: u32) -> bool {
+    op == SYNC_OP_EXEC_CMD_RELEASE
+        || op == SYNC_OP_EXEC_CMD_CLEAR_SLOT
+        || op == SYNC_OP_EXEC_CMD_CLEAR_ALL
+}
+
+priv fn sync_encode_stack_handle(h: StackHandleData, mut out: [u8]) {
+    put_u64_le(mut out, 0u64, h.key)
+    put_i64_le(mut out, 8u64, h.amount)
+    put_u64_le(mut out, 16u64, h.aux_val)
+}
+
+priv fn sync_encode_respawn(r: PlayerRespawnData, mut out: [u8]) -> bool {
+    if out.len() < PLAYER_RESPAWN_WIRE_BYTES
+        || !std.f32.is_finite(r.yaw) || !std.f32.is_finite(r.pitch) {
+        return false
+    }
+    put_i32_le(mut out, 0u64, r.dim)
+    put_i32_le(mut out, 4u64, r.x)
+    put_i32_le(mut out, 8u64, r.y)
+    put_i32_le(mut out, 12u64, r.z)
+    put_f32_le(mut out, 16u64, r.yaw)
+    put_f32_le(mut out, 20u64, r.pitch)
+    out[24u64] = if r.forced { 1u8 } else { 0u8 }
+    true
+}
+
+priv fn sync_encode_entity_details(d: EntityDetailsData, v2: bool, mut out: [u8]) -> bool {
+    let need: u64 = if v2 { ENTITY_DETAILS_V2_WIRE_BYTES } else { ENTITY_DETAILS_WIRE_BYTES }
+    if out.len() < need
+        || !std.f32.is_finite(d.health) || !std.f32.is_finite(d.max_health)
+        || !std.f32.is_finite(d.absorption) || !std.f32.is_finite(d.move_speed)
+        || !std.f64.is_finite(d.attr_speed) || !std.f64.is_finite(d.jump_strength)
+        || !std.f64.is_finite(d.pos_x) || !std.f64.is_finite(d.pos_y) || !std.f64.is_finite(d.pos_z) {
+        return false
+    }
+    put_u32_le(mut out, 0u64, d.flags)
+    put_f32_le(mut out, 4u64, d.max_health)
+    put_f32_le(mut out, 8u64, d.absorption)
+    put_u32_le(mut out, 12u64, d.armor)
+    put_i32_le(mut out, 16u64, d.age)
+    put_i32_le(mut out, 20u64, d.no_action_time)
+    put_i32_le(mut out, 24u64, d.revenge_timer)
+    put_f32_le(mut out, 28u64, d.move_speed)
+    put_f64_le(mut out, 32u64, d.attr_speed)
+    put_f64_le(mut out, 40u64, d.jump_strength)
+    put_u64_le(mut out, 48u64, d.owner_uuid_hi)
+    put_u64_le(mut out, 56u64, d.owner_uuid_lo)
+    out[64u64] = d.collar_color
+    out[65u64] = d.item_rotation
+    out[66u64] = d.cube_size
+    out[67u64] = 0u8
+    put_f32_le(mut out, 68u64, d.health)
+    if v2 {
+        put_u64_le(mut out, 72u64, d.type_hash)
+        put_f64_le(mut out, 80u64, d.pos_x)
+        put_f64_le(mut out, 88u64, d.pos_y)
+        put_f64_le(mut out, 96u64, d.pos_z)
+    }
+    true
+}
+
+/// Encodes one typed response for `op`, rejecting unsupported ops and
+/// mismatched response variants with `.Unsupported { op }` / `.BadValue { op }`.
+pub fn encode_sync_resp(op: u32, resp: SyncResp) -> Result<Vec<u8>, SyncOpError> {
+    if !sync_supports_op(op) {
+        return .Err(.Unsupported { op: op })
+    }
+    match resp {
+        .Ok { ok } => {
+            if !sync_resp_ok_op(op) {
+                return sync_resp_wrong_op(op)
+            }
+            let out: Vec<u8> = Vec.filled<u8>(1u64, 0u8)
+            out[0u64] = if ok { 1u8 } else { 0u8 }
+            .Ok(out)
+        },
+        .Empty => {
+            if !sync_resp_empty_op(op) {
+                return sync_resp_wrong_op(op)
+            }
+            .Ok(Vec.new<u8>())
+        },
+        .Int { value } => {
+            if !sync_resp_int_op(op) {
+                return sync_resp_wrong_op(op)
+            }
+            let out: Vec<u8> = Vec.filled<u8>(4u64, 0u8)
+            put_i32_le(mut out.view_of_mut(), 0u64, value)
+            .Ok(out)
+        },
+        .EntityTeleport { entity } => {
+            if op != HC_ENTITY_TELEPORT {
+                return sync_resp_wrong_op(op)
+            }
+            let out: Vec<u8> = Vec.filled<u8>(8u64, 0u8)
+            put_u64_le(mut out.view_of_mut(), 0u64, entity)
+            .Ok(out)
+        },
+        .EntityMaxHealth { present, value } => {
+            if op != SYNC_OP_ENTITY_MAX_HEALTH {
+                return sync_resp_wrong_op(op)
+            }
+            if !present {
+                return .Ok(Vec.filled<u8>(1u64, 0u8))
+            }
+            if !std.f32.is_finite(value) || value < 0.0f32 {
+                return sync_resp_wrong_op(op)
+            }
+            let out: Vec<u8> = Vec.filled<u8>(5u64, 0u8)
+            out[0u64] = 1u8
+            put_f32_le(mut out.view_of_mut(), 1u64, value)
+            .Ok(out)
+        },
+        .EntityEyeHeight { present, value } => {
+            if op != SYNC_OP_ENTITY_EYE_HEIGHT {
+                return sync_resp_wrong_op(op)
+            }
+            if !present {
+                return .Ok(Vec.filled<u8>(1u64, 0u8))
+            }
+            if !std.f32.is_finite(value) || value < 0.0f32 {
+                return sync_resp_wrong_op(op)
+            }
+            let out: Vec<u8> = Vec.filled<u8>(5u64, 0u8)
+            out[0u64] = 1u8
+            put_f32_le(mut out.view_of_mut(), 1u64, value)
+            .Ok(out)
+        },
+        .EntityPoseInfo { present, pose_id, flags } => {
+            if op != SYNC_OP_ENTITY_POSE_INFO {
+                return sync_resp_wrong_op(op)
+            }
+            if !present {
+                return .Ok(Vec.filled<u8>(1u64, 0u8))
+            }
+            let out: Vec<u8> = Vec.filled<u8>(6u64, 0u8)
+            out[0u64] = 1u8
+            out[1u64] = pose_id
+            put_u32_le(mut out.view_of_mut(), 2u64, flags)
+            .Ok(out)
+        },
+        .PlayerRespawn { respawn } => {
+            if op != SYNC_OP_PLAYER_RESPAWN {
+                return sync_resp_wrong_op(op)
+            }
+            let .Some(r) = respawn else {
+                return .Ok(Vec.new<u8>())
+            }
+            let out: Vec<u8> = Vec.filled<u8>(PLAYER_RESPAWN_WIRE_BYTES, 0u8)
+            if !sync_encode_respawn(r, mut out.view_of_mut()) {
+                return sync_resp_wrong_op(op)
+            }
+            .Ok(out)
+        },
+        .WorldTelemetry { telemetry } => {
+            if op != HC_WORLD_TELEMETRY {
+                return sync_resp_wrong_op(op)
+            }
+            let .Some(telemetry) = telemetry else {
+                return .Ok(Vec.filled<u8>(WORLD_TELEMETRY_HDR_BYTES, 0u8))
+            }
+            let n: u64 = telemetry.name.len()
+            if n > WORLD_TELEMETRY_NAME_MAX_BYTES
+                || telemetry.name_len.to_u64() > WORLD_TELEMETRY_NAME_MAX_BYTES
+                || n > telemetry.name_len.to_u64() {
+                return sync_resp_wrong_op(op)
+            }
+            let out: Vec<u8> = Vec.filled<u8>(WORLD_TELEMETRY_HDR_BYTES + n, 0u8)
+            out[0u64] = 1u8
+            out[1u64] = 0u8
+            put_u16_le(mut out.view_of_mut(), 2u64, n.to_u16())
+            put_i32_le(mut out.view_of_mut(), 4u64, telemetry.rain_time)
+            put_i32_le(mut out.view_of_mut(), 8u64, telemetry.thunder_time)
+            put_i32_le(mut out.view_of_mut(), 12u64, telemetry.clear_weather_time)
+            put_i64_le(mut out.view_of_mut(), 16u64, telemetry.avg_tick_time_ns)
+            put_u32_le(mut out.view_of_mut(), 24u64, telemetry.name_len)
+            let i: u64 = 0u64
+            while i < n {
+                out[WORLD_TELEMETRY_HDR_BYTES + i] = telemetry.name[i]
+                i += 1u64
+            }
+            .Ok(out)
+        },
+        .ContainerInfo { info } => {
+            if op != HC_CONTAINER_INFO {
+                return sync_resp_wrong_op(op)
+            }
+            let .Some(info) = info else {
+                return .Ok(Vec.filled<u8>(1u64, 0u8))
+            }
+            let raw_n: u64 = info.loot_table.len()
+            let n: u64 = if raw_n > CONTAINER_INFO_MAX_TEXT_BYTES {
+                CONTAINER_INFO_MAX_TEXT_BYTES
+            } else {
+                raw_n
+            }
+            if n > info.loot_table_len.to_u64() {
+                return sync_resp_wrong_op(op)
+            }
+            let out: Vec<u8> = Vec.filled<u8>(CONTAINER_INFO_HDR_BYTES + n, 0u8)
+            out[0u64] = 1u8
+            put_u32_le(mut out.view_of_mut(), 4u64, info.slot_count)
+            put_u32_le(mut out.view_of_mut(), 8u64, info.flags)
+            put_u32_le(mut out.view_of_mut(), 12u64, info.loot_table_len)
+            let i: u64 = 0u64
+            while i < n {
+                out[CONTAINER_INFO_HDR_BYTES + i] = info.loot_table[i]
+                i += 1u64
+            }
+            .Ok(out)
+        },
+        .StackHandle { handle } => {
+            if op != HC_CONTAINER_SLOT_GET {
+                return sync_resp_wrong_op(op)
+            }
+            let out: Vec<u8> = Vec.filled<u8>(STACK_HANDLE_BYTES, 0u8)
+            sync_encode_stack_handle(handle, mut out.view_of_mut())
+            .Ok(out)
+        },
+        .RedstoneSignal { weak, strong } => {
+            if op != HC_REDSTONE_SIGNAL {
+                return sync_resp_wrong_op(op)
+            }
+            if weak > 15u8 || strong > 15u8 {
+                return sync_resp_wrong_op(op)
+            }
+            let out: Vec<u8> = Vec.filled<u8>(2u64, 0u8)
+            out[0u64] = weak
+            out[1u64] = strong
+            .Ok(out)
+        },
+        .ComparatorSignal { signal } => {
+            if op != HC_COMPARATOR_SIGNAL {
+                return sync_resp_wrong_op(op)
+            }
+            if signal > 15u8 {
+                return sync_resp_wrong_op(op)
+            }
+            let out: Vec<u8> = Vec.filled<u8>(1u64, 0u8)
+            out[0u64] = signal
+            .Ok(out)
+        },
+        .BlockEntityNbtGet { total, gen, data } => {
+            if op != HC_BLOCK_ENTITY_NBT_GET {
+                return sync_resp_wrong_op(op)
+            }
+            let n: u64 = data.len()
+            if total < 0i64 {
+                if n != 0u64 {
+                    return sync_resp_wrong_op(op)
+                }
+            } else if total.to_u64() > BE_NBT_MAX_BYTES
+                || n > BE_NBT_SYNC_CHUNK_BYTES
+                || n > total.to_u64() {
+                return sync_resp_wrong_op(op)
+            }
+            let out: Vec<u8> = Vec.filled<u8>(16u64 + n, 0u8)
+            put_i64_le(mut out.view_of_mut(), 0u64, total)
+            put_u64_le(mut out.view_of_mut(), 8u64, gen)
+            let i: u64 = 0u64
+            while i < n {
+                out[16u64 + i] = data[i]
+                i += 1u64
+            }
+            .Ok(out)
+        },
+        .BlockEntities { entries } => {
+            if op != HC_BLOCK_ENTITIES {
+                return sync_resp_wrong_op(op)
+            }
+            let n: u64 = entries.len()
+            if n > BLOCK_ENTITIES_MAX_BATCH {
+                return sync_resp_wrong_op(op)
+            }
+            let out: Vec<u8> = Vec.filled<u8>(4u64 + n * BLOCK_ENTITY_POS_BYTES, 0u8)
+            put_u32_le(mut out.view_of_mut(), 0u64, n.to_u32())
+            let i: u64 = 0u64
+            while i < n {
+                let at: u64 = 4u64 + i * BLOCK_ENTITY_POS_BYTES
+                put_i32_le(mut out.view_of_mut(), at, entries[i].x)
+                put_i32_le(mut out.view_of_mut(), at + 4u64, entries[i].y)
+                put_i32_le(mut out.view_of_mut(), at + 8u64, entries[i].z)
+                put_u32_le(mut out.view_of_mut(), at + 12u64, entries[i].state_id)
+                i += 1u64
+            }
+            .Ok(out)
+        },
+        .XpOrbGet { info } => {
+            if op != SYNC_OP_XP_ORB_GET {
+                return sync_resp_wrong_op(op)
+            }
+            let .Some(v) = info else {
+                return .Ok(Vec.filled<u8>(1u64, 0u8))
+            }
+            let out: Vec<u8> = Vec.filled<u8>(17u64, 0u8)
+            out[0u64] = 1u8
+            put_i32_le(mut out.view_of_mut(), 1u64, v.value)
+            put_i32_le(mut out.view_of_mut(), 5u64, v.count)
+            put_i32_le(mut out.view_of_mut(), 9u64, v.age)
+            put_i32_le(mut out.view_of_mut(), 13u64, v.health)
+            .Ok(out)
+        },
+        .EntityDataGet { total, data } => {
+            if op != SYNC_OP_ENTITY_DATA_GET {
+                return sync_resp_wrong_op(op)
+            }
+            let n: u64 = data.len()
+            if total < 0i64 {
+                if n != 0u64 {
+                    return sync_resp_wrong_op(op)
+                }
+            } else if total.to_u64() > ENTITY_DATA_MAX_BYTES
+                || n > ENTITY_DATA_MAX_BYTES
+                || n > total.to_u64() {
+                return sync_resp_wrong_op(op)
+            }
+            let out: Vec<u8> = Vec.filled<u8>(ENTITY_DATA_GET_HDR_BYTES + n, 0u8)
+            put_i64_le(mut out.view_of_mut(), 0u64, total)
+            put_u32_le(mut out.view_of_mut(), 8u64, n.to_u32())
+            let i: u64 = 0u64
+            while i < n {
+                out[ENTITY_DATA_GET_HDR_BYTES + i] = data[i]
+                i += 1u64
+            }
+            .Ok(out)
+        },
+        .EntityDetails { present, v2, details } => {
+            if op != SYNC_OP_ENTITY_DETAILS {
+                return sync_resp_wrong_op(op)
+            }
+            if !present {
+                return .Ok(Vec.filled<u8>(1u64, 0u8))
+            }
+            let payload_len: u64 = if v2 { ENTITY_DETAILS_V2_WIRE_BYTES } else { ENTITY_DETAILS_WIRE_BYTES }
+            let payload: Vec<u8> = Vec.filled<u8>(payload_len, 0u8)
+            if !sync_encode_entity_details(details, v2, mut payload.view_of_mut()) {
+                return sync_resp_wrong_op(op)
+            }
+            let out: Vec<u8> = Vec.filled<u8>(1u64 + payload_len, 0u8)
+            out[0u64] = 1u8
+            let i: u64 = 0u64
+            while i < payload_len {
+                out[1u64 + i] = payload[i]
+                i += 1u64
+            }
+            .Ok(out)
+        },
+        .EntityEffects { effects } => {
+            if op != SYNC_OP_ENTITY_EFFECTS {
+                return sync_resp_wrong_op(op)
+            }
+            let n: u64 = effects.len()
+            if n > ENTITY_MAX_EFFECTS {
+                return sync_resp_wrong_op(op)
+            }
+            let out: Vec<u8> = Vec.filled<u8>(4u64 + n * ENTITY_EFFECT_BYTES, 0u8)
+            put_u32_le(mut out.view_of_mut(), 0u64, n.to_u32())
+            let i: u64 = 0u64
+            while i < n {
+                let at: u64 = 4u64 + i * ENTITY_EFFECT_BYTES
+                put_u64_le(mut out.view_of_mut(), at, effects[i].effect_hash)
+                put_i32_le(mut out.view_of_mut(), at + 8u64, effects[i].amplifier)
+                put_i32_le(mut out.view_of_mut(), at + 12u64, effects[i].duration_ticks)
+                put_u32_le(mut out.view_of_mut(), at + 16u64, effects[i].flags)
+                i += 1u64
+            }
+            .Ok(out)
+        },
+        .EntityDisplayName { total_len, data } => {
+            if op != SYNC_OP_ENTITY_DISPLAY_NAME {
+                return sync_resp_wrong_op(op)
+            }
+            let n: u64 = data.len()
+            if total_len < 0i64 {
+                if n != 0u64 {
+                    return sync_resp_wrong_op(op)
+                }
+            } else if total_len.to_u64() > ENTITY_DISPLAY_NAME_MAX_BYTES
+                || n > ENTITY_DISPLAY_NAME_MAX_BYTES
+                || n > total_len.to_u64() {
+                return sync_resp_wrong_op(op)
+            }
+            let out: Vec<u8> = Vec.filled<u8>(12u64 + n, 0u8)
+            put_i64_le(mut out.view_of_mut(), 0u64, total_len)
+            put_u32_le(mut out.view_of_mut(), 8u64, n.to_u32())
+            let i: u64 = 0u64
+            while i < n {
+                out[12u64 + i] = data[i]
+                i += 1u64
+            }
+            .Ok(out)
+        },
+        .EntitySaveNbt { total_len, data } => {
+            if op != SYNC_OP_ENTITY_SAVE_NBT {
+                return sync_resp_wrong_op(op)
+            }
+            let n: u64 = data.len()
+            if total_len < 0i64 {
+                if n != 0u64 {
+                    return sync_resp_wrong_op(op)
+                }
+            } else if total_len.to_u64() > ENTITY_SAVE_SNBT_MAX_BYTES
+                || n > ENTITY_SAVE_SNBT_MAX_BYTES
+                || n > total_len.to_u64() {
+                return sync_resp_wrong_op(op)
+            }
+            let out: Vec<u8> = Vec.filled<u8>(8u64 + n, 0u8)
+            put_i64_le(mut out.view_of_mut(), 0u64, total_len)
+            let i: u64 = 0u64
+            while i < n {
+                out[8u64 + i] = data[i]
+                i += 1u64
+            }
+            .Ok(out)
+        },
+        .DimensionFlags { flags } => {
+            if op != SYNC_OP_DIMENSION_FLAGS {
+                return sync_resp_wrong_op(op)
+            }
+            let out: Vec<u8> = Vec.filled<u8>(4u64, 0u8)
+            put_u32_le(mut out.view_of_mut(), 0u64, flags)
+            .Ok(out)
+        },
+        .CommandReserve { id } => {
+            if op != SYNC_OP_EXEC_CMD_RESERVE {
+                return sync_resp_wrong_op(op)
+            }
+            let out: Vec<u8> = Vec.filled<u8>(8u64, 0u8)
+            put_u64_le(mut out.view_of_mut(), 0u64, id)
+            .Ok(out)
+        },
+        .CommandTake { status, value, successes } => {
+            if op != SYNC_OP_EXEC_CMD_TAKE {
+                return sync_resp_wrong_op(op)
+            }
+            let out: Vec<u8> = Vec.filled<u8>(CMD_RESULT_WIRE_BYTES, 0u8)
+            put_u32_le(mut out.view_of_mut(), 0u64, status)
+            put_i32_le(mut out.view_of_mut(), 4u64, value)
+            put_u32_le(mut out.view_of_mut(), 8u64, successes)
+            .Ok(out)
+        },
+    }
+}

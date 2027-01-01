@@ -124,6 +124,13 @@ pub struct MarrowBridgeState {
     /// True while a Marrow `CMD_EXEC` is running, suppressing `CommandExec`
     /// re-emission into the Marrow inbound event queue.
     pub in_mod_command: bool = false,
+    /// Wave 15B `CommandResults` request table: reserved id -> owner token.
+    pub cmd_reserved: Map<u64, u64> = Map.new(),
+    /// Wave 15B `CommandResults` next request id (never zero).
+    pub cmd_next_id: u64 = 1u64,
+    /// Host-owned boxed `LiveNetBridge` handle used to reconstruct the live
+    /// `NetTransport` layer inside C sync callbacks (0 when unavailable).
+    pub sync_bridge_box: u64 = 0u64,
 }
 
 pub fn MarrowBridgeState.disabled() -> MarrowBridgeState {
@@ -143,6 +150,9 @@ pub fn MarrowBridgeState.disabled() -> MarrowBridgeState {
         play_msg_counts: Map.new(),
         next_nonce: 1u32,
         in_mod_command: false,
+        cmd_reserved: Map.new(),
+        cmd_next_id: 1u64,
+        sync_bridge_box: 0u64,
     }
 }
 
@@ -1325,4 +1335,1568 @@ pub fn ServerState.marrow_exec_spawn_xp_orbs(
     spawn_xp_orbs(mut srv, x, y, z, capped)
     srv.stage8.pending_dim = prev
     true
+}
+
+// ---------------------------------------------------------------------------
+// Wave 15B: pure-Blood server-side Marrow SyncOp helpers
+// ---------------------------------------------------------------------------
+
+priv const MARROW_SYNC_MAX_CHUNK_TICKET_RADIUS: u8 = 16u8
+priv const MARROW_SYNC_MAX_CHUNK_TICKET_TICKS: u32 = 72_000u32
+priv const MARROW_SYNC_MAX_CHUNK_TICKET_COORD: i32 = 1_875_000i32
+priv const MARROW_SYNC_BE_NBT_MAX_BYTES: u64 = 262_144u64
+priv const MARROW_SYNC_CMD_RESULTS_MAX_ENTRIES: u64 = 1024u64
+priv const MARROW_SYNC_CMD_STATUS_MISSING: u32 = 0u32
+priv const MARROW_SYNC_CMD_STATUS_PENDING: u32 = 1u32
+
+/// Resolves a Marrow dimension code (`0` overworld, `-1` nether, `1` end,
+/// `3..=254` custom dimension code) into the internal active-dimension code.
+pub fn marrow_sync_dim_code(srv: ServerState, dim: i32) -> Option<u8> {
+    if dim == 0i32 {
+        return .Some(0u8)
+    }
+    if dim == -1i32 {
+        return .Some(1u8)
+    }
+    if dim == 1i32 {
+        return .Some(2u8)
+    }
+    if dim >= CUSTOM_DIM_FIRST_CODE.to_i32() && dim <= CUSTOM_DIM_MAX_CODE.to_i32() {
+        let code = dim.to_u8()
+        if custom_dim_code_valid(srv, code) {
+            return .Some(code)
+        }
+    }
+    .None
+}
+
+fn marrow_sync_dim_kind(dim: i32) -> Option<xb_survival.SurvivalDim> {
+    if dim == 0i32 {
+        .Some(.Overworld)
+    } else if dim == -1i32 {
+        .Some(.Nether)
+    } else if dim == 1i32 {
+        .Some(.TheEnd)
+    } else {
+        .None
+    }
+}
+
+fn marrow_sync_dim_name(srv: ServerState, code: u8) -> str {
+    if code == 0u8 {
+        return "minecraft:overworld".clone()
+    }
+    if code == 1u8 {
+        return "minecraft:the_nether".clone()
+    }
+    if code == 2u8 {
+        return "minecraft:the_end".clone()
+    }
+    match srv.custom_dims.dim_name(code) {
+        .Some(name) => name,
+        .None => "",
+    }
+}
+
+priv fn marrow_sync_stage6_view(srv: ServerState, code: u8) -> Option<view Stage6State> {
+    if code == srv.active_dim {
+        return .Some(srv.stage6)
+    }
+    if code == 1u8 {
+        if srv.stage10.nether_blocks is .Some(st) {
+            return .Some(st)
+        }
+        return .None
+    }
+    if code == 2u8 {
+        if srv.stage10.end_blocks is .Some(st) {
+            return .Some(st)
+        }
+        return .None
+    }
+    if code >= CUSTOM_DIM_FIRST_CODE {
+        let idx = (code - CUSTOM_DIM_FIRST_CODE).to_u64()
+        if idx < srv.custom_dims.dims.len() && srv.custom_dims.dims[idx].code == code {
+            if srv.custom_dims.dims[idx].blocks is .Some(st) {
+                return .Some(st)
+            }
+        }
+    }
+    .None
+}
+
+priv fn marrow_sync_be_view(
+    srv: ServerState,
+    code: u8,
+    pos: xb_math.BlockPos,
+) -> Option<view xb_block_entities.BlockEntity> {
+    let .Some(st) = marrow_sync_stage6_view(srv, code) else { return .None }
+    st.block_entities.get_view(pos)
+}
+
+fn marrow_sync_item_hash(srv: ServerState, item_id: u32) -> u64 {
+    if item_id == 0u32 {
+        return 0u64
+    }
+    let name = item_name_by_id(srv, item_id)
+    if name.is_empty() {
+        return 0u64
+    }
+    std.hash.xxh64(name, 0u64)
+}
+
+fn marrow_sync_resolve_item_hash(srv: ServerState, item_hash: u64) -> Option<u32> {
+    if item_hash == 0u64 {
+        return .None
+    }
+    if srv.item_registry is .Some(reg) {
+        for i in 0..reg.items.len() {
+            let rec = reg.items[i]
+            if std.hash.xxh64(rec.name, 0u64) == item_hash {
+                return .Some(rec.id)
+            }
+        }
+        return .None
+    }
+    let id: u32 = 1u32
+    while id < 512u32 {
+        let name = item_name_by_id(srv, id)
+        if !name.is_empty() && std.hash.xxh64(name, 0u64) == item_hash {
+            return .Some(id)
+        }
+        id += 1u32
+    }
+    .None
+}
+
+/// MC 26.4.1 `ServerPolicyCodec` dimension flags: bit 0 `DIM_FLAG_LOADED`,
+/// bit 1 `DIM_FLAG_HAS_CEILING`, bit 2 `DIM_FLAG_HAS_SKY_LIGHT`, bit 3
+/// `DIM_FLAG_HAS_FIXED_TIME`. Overworld=`LOADED|HAS_SKY_LIGHT` (`0x5`),
+/// Nether=`LOADED|HAS_CEILING|HAS_FIXED_TIME` (`0xB`),
+/// End=`LOADED|HAS_FIXED_TIME` (`0x9`); custom dimensions derive from
+/// `CustomDimRegistry`; unknown dimensions return `0`.
+pub fn marrow_sync_dimension_flags(srv: ServerState, dim: i32) -> u32 {
+    let .Some(code) = marrow_sync_dim_code(srv, dim) else { return 0u32 }
+    let loaded: u32 = 1u32 << 0u32
+    let has_ceiling: u32 = 1u32 << 1u32
+    let has_sky_light: u32 = 1u32 << 2u32
+    let has_fixed_time: u32 = 1u32 << 3u32
+    if code == 0u8 {
+        return loaded | has_sky_light
+    }
+    if code == 1u8 {
+        return loaded | has_ceiling | has_fixed_time
+    }
+    if code == 2u8 {
+        return loaded | has_fixed_time
+    }
+    let idx = (code - CUSTOM_DIM_FIRST_CODE).to_u64()
+    if idx >= srv.custom_dims.dims.len() || srv.custom_dims.dims[idx].code != code {
+        return 0u32
+    }
+    let spec = srv.custom_dims.dims[idx].dim_type
+    let flags: u32 = loaded
+    if spec.has_ceiling { flags = flags | has_ceiling }
+    if spec.has_skylight { flags = flags | has_sky_light }
+    if spec.fixed_time.is_some() { flags = flags | has_fixed_time }
+    flags
+}
+
+/// Weather telemetry for a dimension. `.None` for an unknown/unloaded dim.
+pub fn marrow_sync_world_telemetry(
+    srv: ServerState,
+    dim: i32,
+) -> Option<(i32, i32, i32, i64, str)> {
+    let .Some(code) = marrow_sync_dim_code(srv, dim) else { return .None }
+    let name = marrow_sync_dim_name(srv, code)
+    if name.is_empty() {
+        return .None
+    }
+    let w = srv.stage7.weather
+    let mspt = srv.mspt_last_ms
+    let avg_ns: i64 = if std.f64.is_finite(mspt) && mspt > 0.0f64 {
+        (mspt * 1_000_000.0f64).to_i64()
+    } else {
+        0i64
+    }
+    .Some((w.rain_time, w.thunder_time, w.clear_time, avg_ns, name))
+}
+
+priv fn marrow_sync_direct_signal_from(
+    eng: xb_redstone.RedstoneEngine,
+    world: xb_world_core.WorldMap,
+    src_pos: xb_math.BlockPos,
+    toward_dir: xb_math.Direction,
+) -> u8 {
+    let info = eng.table.info(world.get_block(src_pos))
+    match info.kind {
+        .RedstoneWire => {
+            if info.power != 0u8 && xb_redstone.signal_toward(eng, world, src_pos, toward_dir) > 0u8 {
+                info.power
+            } else {
+                0u8
+            }
+        },
+        .RedstoneTorch => if info.lit && toward_dir == xb_math.Direction.Up { 15u8 } else { 0u8 },
+        .RedstoneWallTorch => if info.lit && toward_dir == xb_math.Direction.Up { 15u8 } else { 0u8 },
+        .Lever => if info.lit { 15u8 } else { 0u8 },
+        .StoneButton => if info.lit { 15u8 } else { 0u8 },
+        .OakButton => if info.lit { 15u8 } else { 0u8 },
+        .StonePressurePlate => if info.lit && toward_dir == xb_math.Direction.Down { 15u8 } else { 0u8 },
+        .WeightedPressurePlateLight | .WeightedPressurePlateHeavy => {
+            if toward_dir == xb_math.Direction.Down { info.power } else { 0u8 }
+        },
+        .Repeater => if info.lit && toward_dir == info.facing.opposite() { 15u8 } else { 0u8 },
+        .Comparator => {
+            if toward_dir == info.facing.opposite() { eng.comparator_output_at(src_pos) } else { 0u8 }
+        },
+        .Observer => if info.lit && toward_dir == info.facing.opposite() { 15u8 } else { 0u8 },
+        _ => 0u8,
+    }
+}
+
+priv fn marrow_sync_redstone_signal_in_active(
+    srv: ServerState,
+    pos: xb_math.BlockPos,
+    face: u8,
+) -> (u8, u8) {
+    let eng = srv.stage6.redstone
+    let world = srv.world
+    if face == 255u8 {
+        let weak = xb_redstone.best_neighbor_signal(eng, world, pos)
+        let strong = xb_redstone.best_direct_signal_at(eng, world, pos)
+        return (weak, strong)
+    }
+    let .Some(d) = xb_math.Direction.from_index(face) else { return (0u8, 0u8) }
+    let n_pos = pos.offset_dir(d, 1)
+    let weak = xb_redstone.signal_toward(eng, world, n_pos, d.opposite())
+    let strong = marrow_sync_direct_signal_from(eng, world, n_pos, d.opposite())
+    (weak, strong)
+}
+
+/// Weak/strong redstone power received at a position (`0..=15` each).
+pub fn marrow_sync_redstone_signal(
+    mut srv: ServerState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+) -> (u8, u8) {
+    let .Some(code) = marrow_sync_dim_code(srv, dim) else { return (0u8, 0u8) }
+    let pos = xb_math.BlockPos.new(x, y, z)
+    if face != 255u8 && xb_math.Direction.from_index(face) is .None {
+        return (0u8, 0u8)
+    }
+    if code == srv.active_dim {
+        if !dim_has_chunk(srv, code, pos.chunk_pos()) {
+            return (0u8, 0u8)
+        }
+        return marrow_sync_redstone_signal_in_active(srv, pos, face)
+    }
+    // Cross-dimension reads swap the target dimension into the active world +
+    // stage6 state, query with live redstone semantics, then restore.
+    let resume = dim_suspend(mut srv)
+    let entered = if code == 0u8 {
+        true
+    } else {
+        dim_enter_code(mut srv, code)
+    }
+    let out: (u8, u8) = if entered {
+        if dim_has_chunk(srv, code, pos.chunk_pos()) {
+            marrow_sync_redstone_signal_in_active(srv, pos, face)
+        } else {
+            (0u8, 0u8)
+        }
+    } else {
+        (0u8, 0u8)
+    }
+    if entered && code != 0u8 {
+        dim_leave(mut srv)
+    }
+    dim_resume(mut srv, resume)
+    out
+}
+
+/// Comparator analog output at a position (`0..=15`).
+pub fn marrow_sync_comparator_signal(
+    srv: ServerState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> u8 {
+    let .Some(code) = marrow_sync_dim_code(srv, dim) else { return 0u8 }
+    let pos = xb_math.BlockPos.new(x, y, z)
+    if !dim_has_chunk(srv, code, pos.chunk_pos()) {
+        return 0u8
+    }
+    if code == srv.active_dim {
+        let sig = s6_analog_signal_at(srv, pos)
+        return if sig > 15u8 { 15u8 } else { sig }
+    }
+    let out: u8 = 0u8
+    // Stored secondary/custom dimensions: use block entity comparator output
+    // against the active stage6 semantics as a bounded approximation.
+    let .Some(st) = marrow_sync_stage6_view(srv, code) else { return 0u8 }
+    if st.block_entities.get_view(pos) is .Some(be) {
+        let sig = be.comparator_signal()
+        return if sig > 15u8 { 15u8 } else { sig }
+    }
+    out
+}
+
+/// Returns one sorted page of block entities in a chunk: `(x, y, z, state_id)`.
+pub fn marrow_sync_block_entities_in_chunk(
+    srv: ServerState,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    offset: u32,
+    max_out: u32,
+) -> Vec<(i32, i32, i32, u32)> {
+    let result: Vec<(i32, i32, i32, u32)> = Vec.new()
+    if cx < -0x0800_0000 || cx > 0x07FF_FFFF || cz < -0x0800_0000 || cz > 0x07FF_FFFF {
+        return result
+    }
+    if max_out == 0u32 {
+        return result
+    }
+    let .Some(code) = marrow_sync_dim_code(srv, dim) else { return result }
+    let cpos = xb_math.ChunkPos.new(cx, cz)
+    if !dim_has_chunk(srv, code, cpos) {
+        return result
+    }
+    let .Some(st) = marrow_sync_stage6_view(srv, code) else { return result }
+    let .Some(keys) = st.block_entities.by_chunk.get_view(cpos.pack_long()) else { return result }
+    let entries: Vec<(i32, i32, i32, u32)> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        let pos = xb_math.BlockPos.unpack_long(keys[i])
+        if pos.chunk_pos() != cpos {
+            continue
+        }
+        let state_id = dim_get_block(srv, code, pos)
+        entries.push((pos.x, pos.y, pos.z, state_id))
+    }
+    // Deterministic ascending (y, z, x) order.
+    let n = entries.len()
+    for i in 1..n {
+        let cur = entries[i]
+        let mut_j = i
+        while mut_j > 0u64 {
+            let prev = entries[mut_j - 1u64]
+            let greater = prev.1 > cur.1
+                || (prev.1 == cur.1 && prev.2 > cur.2)
+                || (prev.1 == cur.1 && prev.2 == cur.2 && prev.0 > cur.0)
+            if !greater {
+                break
+            }
+            entries[mut_j] = prev
+            mut_j -= 1u64
+        }
+        entries[mut_j] = cur
+    }
+    let off = offset.to_u64()
+    if off >= n {
+        return result
+    }
+    let limit = std.num.min(max_out.to_u64(), 16_384u64)
+    let count = std.num.min(limit, n - off)
+    for i in 0..count {
+        result.push(entries[off + i])
+    }
+    result
+}
+
+/// SNBT serialization of the block entity at `(dim, x, y, z)`.
+pub fn marrow_sync_be_nbt_get(
+    srv: ServerState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> Option<str> {
+    let .Some(code) = marrow_sync_dim_code(srv, dim) else { return .None }
+    let pos = xb_math.BlockPos.new(x, y, z)
+    if !dim_has_chunk(srv, code, pos.chunk_pos()) {
+        return .None
+    }
+    let items = items_reg_view(srv)
+    if marrow_sync_be_view(srv, code, pos) is .Some(be) {
+        let comp = xb_block_entities.encode_block_entity_nbt(pos, be, items)
+        return .Some(xb_nbt.to_snbt_sorted(.Compound(comp)))
+    }
+    if code == srv.active_dim {
+        if s10_block_entity_nbt(srv, pos) is .Some(comp) {
+            return .Some(xb_nbt.to_snbt_sorted(.Compound(comp)))
+        }
+    }
+    .None
+}
+
+priv fn marrow_sync_be_nbt_set_active_compound(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    comp_in: xb_nbt.NbtCompound,
+) -> bool {
+    if !srv.world.contains_chunk(pos.chunk_pos()) {
+        return false
+    }
+    let comp = comp_in
+    if !comp.contains("id") {
+        if srv.stage6.block_entities.get_view(pos) is .Some(existing) {
+            comp.put_str("id", existing.registry_name())
+        } else {
+            return false
+        }
+    }
+    comp.put_int("x", pos.x)
+    comp.put_int("y", pos.y)
+    comp.put_int("z", pos.z)
+    let items = items_reg_view(srv)
+    let .Some((decoded_pos, be)) = xb_block_entities.decode_block_entity_nbt(comp, items) else {
+        return false
+    }
+    srv.stage6.block_entities.insert(decoded_pos, move be)
+    srv.stage6.block_entities.touch()
+    true
+}
+
+priv fn marrow_sync_be_nbt_set_active(
+    mut srv: ServerState,
+    pos: xb_math.BlockPos,
+    snbt: str,
+) -> bool {
+    if snbt.len() > MARROW_SYNC_BE_NBT_MAX_BYTES {
+        return false
+    }
+    if !srv.world.contains_chunk(pos.chunk_pos()) {
+        return false
+    }
+    let parsed_opt: Option<xb_nbt.NbtCompound> = try {
+        .Some(xb_nbt.parse_snbt_compound(snbt)?)
+    } catch {
+        err => {
+            let _ = err
+            .None
+        },
+    }
+    let .Some(parsed) = parsed_opt else { return false }
+    let comp = xb_nbt.clone_compound(parsed)
+    marrow_sync_be_nbt_set_active_compound(mut srv, pos, comp)
+}
+
+/// Parses SNBT and replaces the block entity at `(dim, x, y, z)`.
+pub fn marrow_sync_be_nbt_set(
+    mut srv: ServerState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    snbt: str,
+) -> bool {
+    let .Some(code) = marrow_sync_dim_code(srv, dim) else { return false }
+    let pos = xb_math.BlockPos.new(x, y, z)
+    if code == srv.active_dim {
+        return marrow_sync_be_nbt_set_active(mut srv, pos, snbt)
+    }
+    let resume = dim_suspend(mut srv)
+    let entered = if code == 0u8 {
+        true
+    } else {
+        dim_enter_code(mut srv, code)
+    }
+    let ok = if entered {
+        marrow_sync_be_nbt_set_active(mut srv, pos, snbt)
+    } else {
+        false
+    }
+    if entered && code != 0u8 {
+        dim_leave(mut srv)
+    }
+    dim_resume(mut srv, resume)
+    ok
+}
+
+/// Replaces the block entity at `(dim, x, y, z)` directly from a decoded
+/// binary-NBT compound (no SNBT serialization/parse round-trip).
+pub fn marrow_sync_be_nbt_set_compound(
+    mut srv: ServerState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    comp: xb_nbt.NbtCompound,
+) -> bool {
+    let .Some(code) = marrow_sync_dim_code(srv, dim) else { return false }
+    let pos = xb_math.BlockPos.new(x, y, z)
+    if code == srv.active_dim {
+        return marrow_sync_be_nbt_set_active_compound(mut srv, pos, comp)
+    }
+    let resume = dim_suspend(mut srv)
+    let entered = if code == 0u8 {
+        true
+    } else {
+        dim_enter_code(mut srv, code)
+    }
+    let ok = if entered {
+        marrow_sync_be_nbt_set_active_compound(mut srv, pos, comp)
+    } else {
+        false
+    }
+    if entered && code != 0u8 {
+        dim_leave(mut srv)
+    }
+    dim_resume(mut srv, resume)
+    ok
+}
+
+priv fn marrow_sync_be_slot_count(be: view xb_block_entities.BlockEntity) -> Option<u32> {
+    match be {
+        .Chest(c) => .Some(c.slots.len().to_u32()),
+        .Barrel(c) => .Some(c.slots.len().to_u32()),
+        .ShulkerBox(c) => .Some(c.slots.len().to_u32()),
+        .Hopper(h) => .Some(h.slots.len().to_u32()),
+        .Furnace(_) => .Some(3u32),
+        .Campfire(c) => .Some(c.items.len().to_u32()),
+        .Jukebox(_) => .Some(1u32),
+        .BrewingStand(s) => .Some(s.bottles.len().to_u32() + 2u32),
+        .Dispenser(d) => .Some(d.slots.len().to_u32()),
+        .Dropper(d) => .Some(d.slots.len().to_u32()),
+        .Crafter(c) => .Some(c.slots.len().to_u32()),
+        .DecoratedPot(_) => .Some(1u32),
+        .Lectern(_) => .Some(1u32),
+        .ChiseledBookshelf(b) => .Some(b.slots.len().to_u32()),
+        _ => .None,
+    }
+}
+
+priv fn marrow_sync_be_loot_table(be: view xb_block_entities.BlockEntity) -> str {
+    let extra = match be {
+        .Chest(c) => c.extra,
+        .Barrel(c) => c.extra,
+        .ShulkerBox(c) => c.extra,
+        .Hopper(h) => h.extra,
+        .Furnace(f) => f.extra,
+        .Campfire(c) => c.extra,
+        .Spawner(s) => s.extra,
+        .Sign(s) => s.extra,
+        .Beacon(b) => b.extra,
+        .Conduit(c) => c.extra,
+        .Jukebox(j) => j.extra,
+        .BrewingStand(s) => s.extra,
+        .Dispenser(d) => d.extra,
+        .Dropper(d) => d.extra,
+        .Crafter(c) => c.extra,
+        .DecoratedPot(p) => p.extra,
+        .Lectern(l) => l.extra,
+        .ChiseledBookshelf(b) => b.extra,
+        .Beehive(h) => h.extra,
+        .Banner(b) => b.extra,
+        .CommandBlock(c) => c.extra,
+        .StructureBlock(s) => s.extra,
+        .Jigsaw(j) => j.extra,
+        .TestBlock(t) => t.extra,
+        .TestInstanceBlock(t) => t.extra,
+    }
+    extra.get_str("LootTable") ?? ""
+}
+
+/// Container summary `(slot_count, flags, loot_table)` for a live block entity.
+pub fn marrow_sync_container_info(
+    srv: ServerState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> Option<(u32, u32, str)> {
+    let .Some(code) = marrow_sync_dim_code(srv, dim) else { return .None }
+    let pos = xb_math.BlockPos.new(x, y, z)
+    if !dim_has_chunk(srv, code, pos.chunk_pos()) {
+        return .None
+    }
+    let .Some(be) = marrow_sync_be_view(srv, code, pos) else { return .None }
+    let .Some(slot_count) = marrow_sync_be_slot_count(be) else { return .None }
+    let loot = marrow_sync_be_loot_table(be)
+    let locked = match be {
+        .Chest(c) => !c.lock.is_empty(),
+        .Barrel(c) => !c.lock.is_empty(),
+        .ShulkerBox(c) => !c.lock.is_empty(),
+        .Hopper(h) => !h.lock.is_empty(),
+        .Furnace(f) => !f.lock.is_empty(),
+        .Dispenser(d) => !d.lock.is_empty(),
+        .Dropper(d) => !d.lock.is_empty(),
+        .Crafter(c) => !c.lock.is_empty(),
+        _ => false,
+    }
+    let flags: u32 = 4u32 // CONTAINER_FLAG_CAN_OPEN
+    if !loot.is_empty() { flags = flags | (1u32 << 0u32) }
+    if locked { flags = flags | (1u32 << 1u32) }
+    if code == srv.active_dim {
+        if srv.stage6.lid_counts.lookup(pos.pack_long()) is .Some(n) {
+            if n > 0u32 { flags = flags | (1u32 << 5u32) }
+        }
+    }
+    match be {
+        .Chest(_) => {
+            let state = dim_get_block(srv, code, pos)
+            let bname = s6_block_name_for_state(srv, state)
+            if bname == "minecraft:chest" || bname == "minecraft:trapped_chest" {
+                if s6_prop_value(srv, state, "type") is .Some(t) {
+                    if t == "left" || t == "right" {
+                        flags = flags | (1u32 << 3u32)
+                    }
+                }
+            }
+        },
+        .Hopper(_) | .Furnace(_) | .Dispenser(_) | .Dropper(_) => {
+            flags = flags | (1u32 << 4u32)
+        },
+        _ => {},
+    }
+    .Some((slot_count, flags, loot))
+}
+
+priv fn marrow_sync_be_slot_stack(
+    be: view xb_block_entities.BlockEntity,
+    slot: u16,
+) -> Option<xb_menu.ItemStack> {
+    let s = slot.to_u64()
+    match be {
+        .Chest(c) => if s < c.slots.len() { .Some(xb_menu.clone_stack(c.slots[s])) } else { .None },
+        .Barrel(c) => if s < c.slots.len() { .Some(xb_menu.clone_stack(c.slots[s])) } else { .None },
+        .ShulkerBox(c) => if s < c.slots.len() { .Some(xb_menu.clone_stack(c.slots[s])) } else { .None },
+        .Hopper(h) => if s < h.slots.len() { .Some(xb_menu.clone_stack(h.slots[s])) } else { .None },
+        .Furnace(f) => {
+            if s == 0u64 { .Some(xb_menu.clone_stack(f.input)) }
+            else if s == 1u64 { .Some(xb_menu.clone_stack(f.fuel)) }
+            else if s == 2u64 { .Some(xb_menu.clone_stack(f.output)) }
+            else { .None }
+        },
+        .Campfire(c) => if s < c.items.len() { .Some(xb_menu.clone_stack(c.items[s])) } else { .None },
+        .Jukebox(j) => if s == 0u64 { .Some(xb_menu.clone_stack(j.record_item)) } else { .None },
+        .BrewingStand(b) => {
+            if s < b.bottles.len() { .Some(xb_menu.clone_stack(b.bottles[s])) }
+            else if s == b.bottles.len() { .Some(xb_menu.clone_stack(b.ingredient)) }
+            else if s == b.bottles.len() + 1u64 { .Some(xb_menu.clone_stack(b.blaze_powder)) }
+            else { .None }
+        },
+        .Dispenser(d) => if s < d.slots.len() { .Some(xb_menu.clone_stack(d.slots[s])) } else { .None },
+        .Dropper(d) => if s < d.slots.len() { .Some(xb_menu.clone_stack(d.slots[s])) } else { .None },
+        .Crafter(c) => if s < c.slots.len() { .Some(xb_menu.clone_stack(c.slots[s])) } else { .None },
+        .DecoratedPot(p) => if s == 0u64 { .Some(xb_menu.clone_stack(p.item)) } else { .None },
+        .Lectern(l) => if s == 0u64 { .Some(xb_menu.clone_stack(l.book)) } else { .None },
+        .ChiseledBookshelf(b) => if s < b.slots.len() { .Some(xb_menu.clone_stack(b.slots[s])) } else { .None },
+        _ => .None,
+    }
+}
+
+/// One container slot as `(item_hash, count, meta_id)`; empty slots are all zero.
+pub fn marrow_sync_container_slot(
+    srv: ServerState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    slot: u16,
+) -> (u64, i32, u32) {
+    let .Some(code) = marrow_sync_dim_code(srv, dim) else { return (0u64, 0i32, 0u32) }
+    let pos = xb_math.BlockPos.new(x, y, z)
+    if !dim_has_chunk(srv, code, pos.chunk_pos()) {
+        return (0u64, 0i32, 0u32)
+    }
+    let .Some(be) = marrow_sync_be_view(srv, code, pos) else { return (0u64, 0i32, 0u32) }
+    let .Some(stack) = marrow_sync_be_slot_stack(be, slot) else { return (0u64, 0i32, 0u32) }
+    if xb_menu.is_empty(stack) {
+        return (0u64, 0i32, 0u32)
+    }
+    let hash = marrow_sync_item_hash(srv, stack.item_id)
+    (hash, stack.count.to_i32(), 0u32)
+}
+
+/// Acquire/extend (`ticks > 0`) or release (`ticks == 0`) forced chunk tickets
+/// for a square radius around `(cx, cz)`, with Marrow bounds.
+pub fn marrow_sync_chunk_ticket(
+    mut srv: ServerState,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    radius: u8,
+    ticks: u32,
+) -> bool {
+    let .Some(code) = marrow_sync_dim_code(srv, dim) else { return false }
+    if cx < -MARROW_SYNC_MAX_CHUNK_TICKET_COORD || cx > MARROW_SYNC_MAX_CHUNK_TICKET_COORD
+        || cz < -MARROW_SYNC_MAX_CHUNK_TICKET_COORD || cz > MARROW_SYNC_MAX_CHUNK_TICKET_COORD
+        || radius > MARROW_SYNC_MAX_CHUNK_TICKET_RADIUS
+        || ticks > MARROW_SYNC_MAX_CHUNK_TICKET_TICKS {
+        return false
+    }
+    let r = radius.to_i32()
+    // Validate the whole box before mutating any chunk so an invalid edge
+    // never leaves a partial ticket set behind.
+    for dx in -r..=r {
+        let tx = cx + dx
+        if tx < -MARROW_MAX_FORCED_COORD || tx > MARROW_MAX_FORCED_COORD {
+            return false
+        }
+        for dz in -r..=r {
+            let tz = cz + dz
+            if tz < -MARROW_MAX_FORCED_COORD || tz > MARROW_MAX_FORCED_COORD {
+                return false
+            }
+        }
+    }
+    let hold = ticks > 0u32
+    let target_key = code.to_i64()
+    if hold {
+        let total: u64 = 0u64
+        let mkeys = srv.stage7.forced_chunks.keys_view()
+        for i in 0..mkeys.len() {
+            if srv.stage7.forced_chunks.get_view(mkeys[i]) is .Some(other) {
+                total += other.len()
+            }
+        }
+        let adding: u64 = 0u64
+        let target_opt = srv.stage7.forced_chunks.get_view(target_key)
+        for dx in -r..=r {
+            for dz in -r..=r {
+                let key = xb_math.ChunkPos.new(cx + dx, cz + dz).pack_long()
+                let present = match target_opt {
+                    .Some(set) => set.contains(key),
+                    .None => false,
+                }
+                if !present {
+                    adding += 1u64
+                }
+            }
+        }
+        if total + adding > MARROW_MAX_FORCED_CHUNKS {
+            return false
+        }
+    }
+    let ok = true
+    for dx in -r..=r {
+        for dz in -r..=r {
+            let tx = cx + dx
+            let tz = cz + dz
+            if code <= 2u8 {
+                let dim_arg = if code == 0u8 { 0i32 } else if code == 1u8 { -1i32 } else { 1i32 }
+                if !srv.marrow_exec_chunk_force(dim_arg, tx, tz, hold) {
+                    ok = false
+                }
+            } else {
+                let cp = xb_math.ChunkPos.new(tx, tz)
+                let key = cp.pack_long()
+                let set = match srv.stage7.forced_chunks.remove(target_key) {
+                    .Some(v) => v,
+                    .None => Set.new(),
+                }
+                if hold {
+                    let _ = set.insert(key)
+                } else {
+                    let _ = set.remove(key)
+                }
+                srv.stage7.forced_chunks.insert(target_key, move set)
+            }
+        }
+    }
+    ok
+}
+
+priv fn marrow_sync_survival_dim_to_i32(dim: xb_survival.SurvivalDim) -> i32 {
+    match dim {
+        .Overworld => 0i32,
+        .Nether => -1i32,
+        .TheEnd => 1i32,
+    }
+}
+
+/// Sets an online player's game mode (`0..=3`) and sends the vanilla packets.
+pub fn marrow_sync_player_set_gamemode(
+    mut srv: ServerState,
+    player_eid: u32,
+    mode: u8,
+) -> bool needs { xb_net.NetTransport } {
+    let .Some(gm) = xb_player.GameMode.from_wire_u8(mode) else { return false }
+    let .Some(cid) = marrow_find_online_conn(srv, player_eid) else { return false }
+    let .Some(s) = srv.sessions.remove(cid) else { return false }
+    change_player_mode(mut s, gm)
+    let conn_id = s.conn_id
+    let _ = send_player_abilities(mut srv, s)
+    broadcast_game_mode(mut srv, s)
+    srv.writer.clear()
+    xb_proto.GameEvent { event: 3u8, param: gm.to_wire_u8().to_f32() }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_GAME_EVENT)
+    sync_session_to_entity_table(mut srv, s)
+    flush_player_metadata_if_dirty(mut srv, mut s)
+    srv.sessions.insert(cid, move s)
+    true
+}
+
+/// Gives `count` items identified by Marrow `item_hash` to an online player,
+/// dropping any overflow at the player with server drop semantics.
+pub fn marrow_sync_player_give(
+    mut srv: ServerState,
+    player_eid: u32,
+    item_hash: u64,
+    count: i32,
+) -> bool needs { xb_net.NetTransport } {
+    if count <= 0i32 {
+        return false
+    }
+    let .Some(item_id) = marrow_sync_resolve_item_hash(srv, item_hash) else { return false }
+    let .Some(cid) = marrow_find_online_conn(srv, player_eid) else { return false }
+    let .Some(s) = srv.sessions.remove(cid) else { return false }
+    let name = item_name_by_id(srv, item_id)
+    let cap_i: i32 = item_max_stack(srv, item_id, name).to_i32()
+    let cap: i32 = if cap_i < 1i32 { 1i32 } else if cap_i > 99i32 { 99i32 } else { cap_i }
+    let remaining = count
+    while remaining > 0i32 {
+        let take_i = std.num.min(remaining, cap)
+        let take = take_i.to_u8()
+        let stack = xb_menu.ItemStack.new(item_id, take, cap.to_u8())
+        let overflow = xb_menu.give_item(mut s.inventory, move stack)
+        if !xb_menu.is_empty(overflow) {
+            wi_spawn_drop_from_player(mut srv, s, move overflow)
+        }
+        remaining -= take_i
+    }
+    srv.stage6.block_entities.touch()
+    let conn_id = s.conn_id
+    let _ = send_rich_container_content(mut srv, conn_id, s.inventory)
+    sync_session_to_entity_table(mut srv, s)
+    flush_player_metadata_if_dirty(mut srv, mut s)
+    srv.sessions.insert(cid, move s)
+    true
+}
+
+/// Removes up to `count` matching items from an online player's inventory and
+/// drops them with the server's normal throw/drop semantics.
+pub fn marrow_sync_player_toss(
+    mut srv: ServerState,
+    player_eid: u32,
+    item_hash: u64,
+    count: i32,
+) -> bool needs { xb_net.NetTransport } {
+    if count <= 0i32 {
+        return false
+    }
+    let .Some(item_id) = marrow_sync_resolve_item_hash(srv, item_hash) else { return false }
+    let .Some(cid) = marrow_find_online_conn(srv, player_eid) else { return false }
+    let .Some(s) = srv.sessions.remove(cid) else { return false }
+    let remaining = count
+    for i in 0..s.inventory.slots.len() {
+        if remaining <= 0i32 {
+            break
+        }
+        let st = s.inventory.slots[i]
+        if xb_menu.is_empty(st) || st.item_id != item_id {
+            continue
+        }
+        let take_i = std.num.min(remaining, st.count.to_i32())
+        let take = take_i.to_u8()
+        s.inventory.slots[i].count -= take
+        if s.inventory.slots[i].count == 0u8 {
+            s.inventory.slots[i] = xb_menu.ItemStack.empty()
+        }
+        remaining -= take_i
+    }
+    let removed = count - remaining
+    if removed <= 0i32 {
+        srv.sessions.insert(cid, move s)
+        return false
+    }
+    let cap_i: i32 = item_max_stack(srv, item_id, item_name_by_id(srv, item_id)).to_i32()
+    let cap: i32 = if cap_i < 1i32 { 1i32 } else if cap_i > 99i32 { 99i32 } else { cap_i }
+    let left = removed
+    while left > 0i32 {
+        let take_i = std.num.min(left, cap)
+        let stack = xb_menu.ItemStack.new(item_id, take_i.to_u8(), cap.to_u8())
+        wi_spawn_drop_from_player(mut srv, s, move stack)
+        left -= take_i
+    }
+    let conn_id = s.conn_id
+    let _ = send_rich_container_content(mut srv, conn_id, s.inventory)
+    sync_session_to_entity_table(mut srv, s)
+    flush_player_metadata_if_dirty(mut srv, mut s)
+    srv.sessions.insert(cid, move s)
+    true
+}
+
+/// Adds raw XP points (`levels == false`) or XP levels (`levels == true`) to an
+/// online player and returns the resulting total XP / level respectively.
+pub fn marrow_sync_player_add_xp(
+    mut srv: ServerState,
+    player_eid: u32,
+    delta: i32,
+    levels: bool,
+) -> i32 needs { xb_net.NetTransport } {
+    let .Some(cid) = marrow_find_online_conn(srv, player_eid) else { return -1i32 }
+    let .Some(s) = srv.sessions.remove(cid) else { return -1i32 }
+    if levels {
+        give_xp_levels(mut srv, mut s, delta)
+    } else {
+        give_xp_points(mut srv, mut s, delta)
+    }
+    let _ = send_set_experience(mut srv, s.conn_id, s.xp_progress, s.xp_level, s.xp_total)
+    sync_session_to_entity_table(mut srv, s)
+    flush_player_metadata_if_dirty(mut srv, mut s)
+    let out = if levels { s.xp_level } else { s.xp_total }
+    srv.sessions.insert(cid, move s)
+    out
+}
+
+/// Reads an online player's score field.
+pub fn marrow_sync_player_score(srv: ServerState, player_eid: u32) -> i32 {
+    let .Some(cid) = marrow_find_online_conn(srv, player_eid) else { return 0i32 }
+    match srv.sessions.get_view(cid) {
+        .Some(s) => s.score,
+        .None => 0i32,
+    }
+}
+
+/// Reads an online player's respawn point: `(dim, x, y, z, yaw, forced)`.
+pub fn marrow_sync_player_respawn_get(
+    srv: ServerState,
+    player_eid: u32,
+) -> Option<(i32, i32, i32, i32, f32, u8)> {
+    let .Some(cid) = marrow_find_online_conn(srv, player_eid) else { return .None }
+    let .Some(rp) = srv.stage7.respawn_points.lookup(cid) else { return .None }
+    let (dim, x, y, z, yaw) = rp
+    let forced: u8 = if srv.stage7.respawn_forced.contains(cid) { 1u8 } else { 0u8 }
+    .Some((marrow_sync_survival_dim_to_i32(dim), x, y, z, yaw, forced))
+}
+
+/// Sets or clears an online player's respawn point (`(dim, x, y, z, yaw, forced)`).
+pub fn marrow_sync_player_respawn_set(
+    mut srv: ServerState,
+    player_eid: u32,
+    respawn: Option<(i32, i32, i32, i32, f32, u8)>,
+) -> bool {
+    let .Some(cid) = marrow_find_online_conn(srv, player_eid) else { return false }
+    match respawn {
+        .None => {
+            let _ = srv.stage7.respawn_points.remove(cid)
+            let _ = srv.stage7.respawn_forced.remove(cid)
+            true
+        },
+        .Some(r) => {
+            let (rdim, rx, ry, rz, ryaw, rforced) = r
+            if rforced > 1u8 || !std.f32.is_finite(ryaw) {
+                return false
+            }
+            let .Some(kind) = marrow_sync_dim_kind(rdim) else { return false }
+            srv.stage7.respawn_points.insert(cid, (kind, rx, ry, rz, ryaw))
+            if rforced == 1u8 {
+                let _ = srv.stage7.respawn_forced.insert(cid)
+            } else {
+                let _ = srv.stage7.respawn_forced.remove(cid)
+            }
+            true
+        },
+    }
+}
+
+priv fn marrow_sync_entity_i32(eid: u64) -> Option<i32> {
+    if eid == 0u64 || eid > 0x7FFF_FFFFu64 {
+        return .None
+    }
+    .Some(eid.to_i32())
+}
+
+priv fn marrow_sync_player_session_for_eid(srv: ServerState, eid: i32) -> Option<u64> {
+    let .Some(cid) = find_conn_by_entity_id(srv, eid) else { return .None }
+    if srv.sessions.get_view(cid) is .Some(s) {
+        if s.entity_id == eid {
+            return .Some(cid)
+        }
+    }
+    .None
+}
+
+/// Eye height of a live player or mob entity in blocks.
+pub fn marrow_sync_entity_eye_height(srv: ServerState, eid: u64) -> Option<f32> {
+    let .Some(e) = marrow_sync_entity_i32(eid) else { return .None }
+    if marrow_sync_player_session_for_eid(srv, e) is .Some(cid) {
+        if srv.sessions.get_view(cid) is .Some(s) {
+            return .Some(s8_orb_player_eye_height(s).to_f32())
+        }
+    }
+    let ueid = eid.to_u32()
+    if srv.stage8.mobs.kind_of(ueid) is .Some(kind) {
+        return .Some(xb_mobs.mob_eye_height(kind).to_f32())
+    }
+    .None
+}
+
+/// Maximum health of a live player or mob entity.
+pub fn marrow_sync_entity_max_health(srv: ServerState, eid: u64) -> Option<f32> {
+    let .Some(e) = marrow_sync_entity_i32(eid) else { return .None }
+    if marrow_sync_player_session_for_eid(srv, e) is .Some(cid) {
+        if srv.sessions.get_view(cid) is .Some(s) {
+            return .Some(s.vitals.max_health)
+        }
+    }
+    let ueid = eid.to_u32()
+    let .Some(row) = srv.stage8.mobs.row_of(ueid) else { return .None }
+    if row < srv.stage8.mobs.hot.len() {
+        return .Some(srv.stage8.mobs.hot.view_of().max_hp[row])
+    }
+    .None
+}
+
+/// Synced pose `(pose_id, posture_flags)` for a live player or mob.
+pub fn marrow_sync_entity_pose(srv: ServerState, eid: u64) -> Option<(u8, u32)> {
+    let .Some(e) = marrow_sync_entity_i32(eid) else { return .None }
+    if marrow_sync_player_session_for_eid(srv, e) is .Some(cid) {
+        if srv.sessions.get_view(cid) is .Some(s) {
+            let p = compute_session_pose(s)
+            let pid: u8 = if p < 0 || p > 255 { 0u8 } else { p.to_u8() }
+            let flags: u32 = 0u32
+            if s.inventory.sleeping { flags = flags | (1u32 << 1u32) }
+            return .Some((pid, flags))
+        }
+    }
+    let ueid = eid.to_u32()
+    if srv.stage8.mobs.contains(ueid) {
+        return .Some((0u8, 0u32))
+    }
+    .None
+}
+
+/// Remaining fire ticks (`-1` when entity is absent).
+pub fn marrow_sync_entity_fire_ticks(srv: ServerState, eid: u64) -> i32 {
+    let .Some(e) = marrow_sync_entity_i32(eid) else { return -1i32 }
+    if marrow_sync_player_session_for_eid(srv, e) is .Some(cid) {
+        if srv.sessions.get_view(cid) is .Some(s) {
+            return if s.vitals.fire_ticks > 0 { s.vitals.fire_ticks } else { 0 }
+        }
+    }
+    let ueid = eid.to_u32()
+    if srv.stage8.mobs.contains(ueid) {
+        return srv.stage8.mobs.fire_ticks_of(ueid)
+    }
+    -1i32
+}
+
+/// Remaining frozen ticks (`-1` when entity is absent).
+pub fn marrow_sync_entity_frozen_ticks(srv: ServerState, eid: u64) -> i32 {
+    let .Some(e) = marrow_sync_entity_i32(eid) else { return -1i32 }
+    if marrow_sync_player_session_for_eid(srv, e) is .Some(cid) {
+        if srv.sessions.get_view(cid) is .Some(s) {
+            return s.ticks_frozen.to_i32()
+        }
+    }
+    let ueid = eid.to_u32()
+    if srv.stage8.mobs.contains(ueid) {
+        let t = srv.stage8.mob_freeze_ticks.lookup(ueid) ?? srv.stage8.mob_ticks_frozen.lookup(ueid) ?? 0u16
+        return t.to_i32()
+    }
+    -1i32
+}
+
+/// Sets frozen ticks (`0..=1200`) on a live player or mob.
+pub fn marrow_sync_entity_set_frozen_ticks(
+    mut srv: ServerState,
+    eid: u64,
+    ticks: i32,
+) -> bool {
+    if ticks < 0i32 || ticks > 1200i32 {
+        return false
+    }
+    let .Some(e) = marrow_sync_entity_i32(eid) else { return false }
+    let .Some(cid) = marrow_sync_player_session_for_eid(srv, e) else {
+        let ueid = eid.to_u32()
+        if srv.stage8.mobs.contains(ueid) {
+            srv.stage8.mob_freeze_ticks.insert(ueid, ticks.to_u16())
+            srv.stage8.mob_ticks_frozen.insert(ueid, ticks.to_u16())
+            return true
+        }
+        return false
+    }
+    let .Some(s) = srv.sessions.remove(cid) else { return false }
+    s.ticks_frozen = ticks.to_u16()
+    sync_session_to_entity_table(mut srv, s)
+    srv.sessions.insert(cid, move s)
+    true
+}
+
+/// Sets or clears the custom name (and visibility) of a live non-player entity.
+pub fn marrow_sync_entity_set_custom_name(
+    mut srv: ServerState,
+    eid: u64,
+    name: str,
+    visible: bool,
+) -> bool {
+    if name.len() > 512u64 {
+        return false
+    }
+    let raw: [u8] = name
+    for i in 0..raw.len() {
+        if raw[i] == 0u8 {
+            return false
+        }
+    }
+    let .Some(e) = marrow_sync_entity_i32(eid) else { return false }
+    if marrow_sync_player_session_for_eid(srv, e).is_some() {
+        return false
+    }
+    let ueid = eid.to_u32()
+    if srv.stage8.mobs.contains(ueid) {
+        let comp = match srv.stage8.mob_nbt_extra.remove(ueid) {
+            .Some(c) => c,
+            .None => xb_nbt.NbtCompound.new(),
+        }
+        if name.is_empty() {
+            let _ = comp.remove("CustomName")
+            let _ = comp.remove("CustomNameVisible")
+        } else {
+            comp.put_str("CustomName", name.clone())
+            comp.put_bool("CustomNameVisible", visible)
+        }
+        if !comp.is_empty() {
+            srv.stage8.mob_nbt_extra.insert(ueid, move comp)
+        }
+        return true
+    }
+    for i in 0..srv.stage8.extras.len() {
+        if srv.stage8.extras[i].entity_id == e && srv.stage8.extras[i].alive {
+            let comp = match srv.stage7.extra_summon_nbt.remove(ueid) {
+                .Some(c) => c,
+                .None => xb_nbt.NbtCompound.new(),
+            }
+            if name.is_empty() {
+                let _ = comp.remove("CustomName")
+                let _ = comp.remove("CustomNameVisible")
+            } else {
+                comp.put_str("CustomName", name.clone())
+                comp.put_bool("CustomNameVisible", visible)
+            }
+            srv.stage7.extra_summon_nbt.insert(ueid, move comp)
+            return true
+        }
+    }
+    false
+}
+
+/// Teleports a live entity; online players reuse `ServerState.marrow_exec_teleport`,
+/// while non-player mobs are moved within their owning dimension. Returns the
+/// resulting entity id, or `0` on failure.
+pub fn marrow_sync_entity_teleport(
+    mut srv: ServerState,
+    eid: u64,
+    dim: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+) -> u64 needs { std.sys.Fs, xb_net.NetTransport } {
+    if eid == 0u64 || eid > 0x7FFF_FFFFu64 {
+        return 0u64
+    }
+    if marrow_sync_dim_code(srv, dim) is .None {
+        return 0u64
+    }
+    if eid <= 0xFFFF_FFFFu64 {
+        let peid = eid.to_u32()
+        if marrow_find_online_conn(srv, peid) is .Some(_) {
+            if srv.marrow_exec_teleport(peid, dim, x, y, z, yaw, pitch) {
+                return eid
+            }
+            return 0u64
+        }
+    }
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) || !std.f64.is_finite(z)
+        || !std.f32.is_finite(yaw) || !std.f32.is_finite(pitch)
+        || x < -MARROW_WORLD_BORDER || x > MARROW_WORLD_BORDER
+        || y < -MARROW_WORLD_BORDER || y > MARROW_WORLD_BORDER
+        || z < -MARROW_WORLD_BORDER || z > MARROW_WORLD_BORDER {
+        return 0u64
+    }
+    let .Some(code) = marrow_sync_dim_code(srv, dim) else { return 0u64 }
+    let e = eid.to_i32()
+    let ueid = eid.to_u32()
+    let y_block = std.f64.floor(y).to_i32()
+    if !marrow_y_in_bounds(code, y_block) {
+        return 0u64
+    }
+    let target_cp = xb_math.BlockPos.new(
+        std.f64.floor(x).to_i32(),
+        y_block,
+        std.f64.floor(z).to_i32(),
+    ).chunk_pos()
+    let prev_code = srv.stage8.entity_dims.lookup(e) ?? 0u8
+    if prev_code != code && !dim_has_chunk(srv, code, target_cp) {
+        return 0u64
+    }
+    if srv.stage8.mobs.contains(ueid) {
+        if srv.stage8.mobs.row_of(ueid) is .Some(row) {
+            if row < srv.stage8.mobs.hot.len() {
+                let v = srv.stage8.mobs.hot.view_of_mut()
+                v.x[row] = x
+                v.y[row] = y
+                v.z[row] = z
+                v.yaw[row] = yaw
+                v.pitch[row] = pitch
+                srv.stage8.entity_dims.insert(e, code)
+                return eid
+            }
+        }
+    }
+    for i in 0..srv.stage8.extras.len() {
+        if srv.stage8.extras[i].entity_id == e && srv.stage8.extras[i].alive {
+            srv.stage8.extras[i].x = x
+            srv.stage8.extras[i].y = y
+            srv.stage8.extras[i].z = z
+            srv.stage8.extras[i].yaw = yaw
+            srv.stage8.entity_dims.insert(e, code)
+            return eid
+        }
+    }
+    0u64
+}
+
+/// SNBT snapshot of a live entity (reuses `s7_data_entity_compound`).
+pub fn marrow_sync_entity_save_nbt(srv: ServerState, eid: u64) -> Option<str> {
+    let .Some(e) = marrow_sync_entity_i32(eid) else { return .None }
+    let comp = s7_data_entity_compound(srv, e)
+    if comp.is_empty() {
+        return .None
+    }
+    .Some(xb_nbt.to_snbt_sorted(.Compound(comp)))
+}
+
+// --- CommandResults 800..804 in-memory bounded table ----------------------
+
+fn marrow_sync_cmd_owner_slot(owner: u64) -> Option<u32> {
+    if (owner >> 16u64) == 0u64 {
+        return .None
+    }
+    let raw = (owner & 0xFFFFu64).to_u32()
+    if raw < 1u32 || raw > 1024u32 {
+        return .None
+    }
+    .Some(raw - 1u32)
+}
+
+/// Reserves a non-zero command request id for `owner`.
+pub fn marrow_sync_exec_cmd_reserve(mut srv: ServerState, owner: u64) -> u64 {
+    if marrow_sync_cmd_owner_slot(owner) is .None {
+        return 0u64
+    }
+    if srv.marrow.cmd_reserved.len() >= MARROW_SYNC_CMD_RESULTS_MAX_ENTRIES {
+        return 0u64
+    }
+    let id = srv.marrow.cmd_next_id
+    if id == 0u64 {
+        return 0u64
+    }
+    let next = id.wrapping_add(1u64)
+    srv.marrow.cmd_next_id = if next == 0u64 { 1u64 } else { next }
+    srv.marrow.cmd_reserved.insert(id, owner)
+    id
+}
+
+/// Releases a reserved command request owned by `owner`.
+pub fn marrow_sync_exec_cmd_release(mut srv: ServerState, owner: u64, id: u64) -> bool {
+    if id == 0u64 || marrow_sync_cmd_owner_slot(owner) is .None {
+        return false
+    }
+    let .Some(cur_owner) = srv.marrow.cmd_reserved.get_view(id) else { return false }
+    if cur_owner != owner {
+        return false
+    }
+    let _ = srv.marrow.cmd_reserved.remove(id)
+    true
+}
+
+/// Takes a command result: `(status, value, successes)`. An unsealed reserved
+/// entry reports `STATUS_PENDING`; unknown/wrong-owner ids report `MISSING`.
+pub fn marrow_sync_exec_cmd_take(mut srv: ServerState, owner: u64, id: u64) -> (u32, i32, u32) {
+    if id == 0u64 || marrow_sync_cmd_owner_slot(owner) is .None {
+        return (MARROW_SYNC_CMD_STATUS_MISSING, 0i32, 0u32)
+    }
+    let .Some(cur_owner) = srv.marrow.cmd_reserved.get_view(id) else {
+        return (MARROW_SYNC_CMD_STATUS_MISSING, 0i32, 0u32)
+    }
+    if cur_owner != owner {
+        return (MARROW_SYNC_CMD_STATUS_MISSING, 0i32, 0u32)
+    }
+    (MARROW_SYNC_CMD_STATUS_PENDING, 0i32, 0u32)
+}
+
+/// Clears all reserved command requests for one mod slot.
+pub fn marrow_sync_exec_cmd_clear_slot(mut srv: ServerState, slot: u32) -> bool {
+    if slot >= 1024u32 {
+        return false
+    }
+    let remove: Vec<u64> = Vec.new()
+    let keys = srv.marrow.cmd_reserved.keys_view()
+    for i in 0..keys.len() {
+        let id = keys[i]
+        if srv.marrow.cmd_reserved.lookup(id) is .Some(owner) {
+            if marrow_sync_cmd_owner_slot(owner) is .Some(s) && s == slot {
+                remove.push(id)
+            }
+        }
+    }
+    for i in 0..remove.len() {
+        let _ = srv.marrow.cmd_reserved.remove(remove[i])
+    }
+    true
+}
+
+/// Clears all reserved command requests across every slot.
+pub fn marrow_sync_exec_cmd_clear_all(mut srv: ServerState) -> bool {
+    srv.marrow.cmd_reserved.clear()
+    true
+}
+
+/// Alias clearing every reserved command request.
+pub fn marrow_sync_exec_cmd_clear(mut srv: ServerState) -> bool {
+    marrow_sync_exec_cmd_clear_all(mut srv)
+}
+
+pub fn ServerState.marrow_sync_dimension_flags(srv: ServerState, dim: i32) -> u32 {
+    marrow_sync_dimension_flags(srv, dim)
+}
+
+pub fn ServerState.marrow_sync_world_telemetry(
+    srv: ServerState,
+    dim: i32,
+) -> Option<(i32, i32, i32, i64, str)> {
+    marrow_sync_world_telemetry(srv, dim)
+}
+
+pub fn ServerState.marrow_sync_redstone_signal(
+    mut srv: ServerState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    face: u8,
+) -> (u8, u8) {
+    marrow_sync_redstone_signal(mut srv, dim, x, y, z, face)
+}
+
+pub fn ServerState.marrow_sync_comparator_signal(
+    srv: ServerState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> u8 {
+    marrow_sync_comparator_signal(srv, dim, x, y, z)
+}
+
+pub fn ServerState.marrow_sync_block_entities_in_chunk(
+    srv: ServerState,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    offset: u32,
+    max_out: u32,
+) -> Vec<(i32, i32, i32, u32)> {
+    marrow_sync_block_entities_in_chunk(srv, dim, cx, cz, offset, max_out)
+}
+
+pub fn ServerState.marrow_sync_be_nbt_get(
+    srv: ServerState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> Option<str> {
+    marrow_sync_be_nbt_get(srv, dim, x, y, z)
+}
+
+pub fn ServerState.marrow_sync_be_nbt_set(
+    mut srv: ServerState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    snbt: str,
+) -> bool {
+    marrow_sync_be_nbt_set(mut srv, dim, x, y, z, snbt)
+}
+
+pub fn ServerState.marrow_sync_be_nbt_set_compound(
+    mut srv: ServerState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    comp: xb_nbt.NbtCompound,
+) -> bool {
+    marrow_sync_be_nbt_set_compound(mut srv, dim, x, y, z, comp)
+}
+
+pub fn ServerState.marrow_sync_chunk_ticket(
+    mut srv: ServerState,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    radius: u8,
+    ticks: u32,
+) -> bool {
+    marrow_sync_chunk_ticket(mut srv, dim, cx, cz, radius, ticks)
+}
+
+pub fn ServerState.marrow_sync_container_info(
+    srv: ServerState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> Option<(u32, u32, str)> {
+    marrow_sync_container_info(srv, dim, x, y, z)
+}
+
+pub fn ServerState.marrow_sync_container_slot(
+    srv: ServerState,
+    dim: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    slot: u16,
+) -> (u64, i32, u32) {
+    marrow_sync_container_slot(srv, dim, x, y, z, slot)
+}
+
+pub fn ServerState.marrow_sync_player_set_gamemode(
+    mut srv: ServerState,
+    player_eid: u32,
+    mode: u8,
+) -> bool needs { xb_net.NetTransport } {
+    marrow_sync_player_set_gamemode(mut srv, player_eid, mode)
+}
+
+pub fn ServerState.marrow_sync_player_give(
+    mut srv: ServerState,
+    player_eid: u32,
+    item_hash: u64,
+    count: i32,
+) -> bool needs { xb_net.NetTransport } {
+    marrow_sync_player_give(mut srv, player_eid, item_hash, count)
+}
+
+pub fn ServerState.marrow_sync_player_toss(
+    mut srv: ServerState,
+    player_eid: u32,
+    item_hash: u64,
+    count: i32,
+) -> bool needs { xb_net.NetTransport } {
+    marrow_sync_player_toss(mut srv, player_eid, item_hash, count)
+}
+
+pub fn ServerState.marrow_sync_player_add_xp(
+    mut srv: ServerState,
+    player_eid: u32,
+    delta: i32,
+    levels: bool,
+) -> i32 needs { xb_net.NetTransport } {
+    marrow_sync_player_add_xp(mut srv, player_eid, delta, levels)
+}
+
+pub fn ServerState.marrow_sync_player_score(srv: ServerState, player_eid: u32) -> i32 {
+    marrow_sync_player_score(srv, player_eid)
+}
+
+pub fn ServerState.marrow_sync_player_respawn_get(
+    srv: ServerState,
+    player_eid: u32,
+) -> Option<(i32, i32, i32, i32, f32, u8)> {
+    marrow_sync_player_respawn_get(srv, player_eid)
+}
+
+pub fn ServerState.marrow_sync_player_respawn_set(
+    mut srv: ServerState,
+    player_eid: u32,
+    respawn: Option<(i32, i32, i32, i32, f32, u8)>,
+) -> bool {
+    marrow_sync_player_respawn_set(mut srv, player_eid, respawn)
+}
+
+pub fn ServerState.marrow_sync_entity_eye_height(srv: ServerState, eid: u64) -> Option<f32> {
+    marrow_sync_entity_eye_height(srv, eid)
+}
+
+pub fn ServerState.marrow_sync_entity_max_health(srv: ServerState, eid: u64) -> Option<f32> {
+    marrow_sync_entity_max_health(srv, eid)
+}
+
+pub fn ServerState.marrow_sync_entity_pose(srv: ServerState, eid: u64) -> Option<(u8, u32)> {
+    marrow_sync_entity_pose(srv, eid)
+}
+
+pub fn ServerState.marrow_sync_entity_fire_ticks(srv: ServerState, eid: u64) -> i32 {
+    marrow_sync_entity_fire_ticks(srv, eid)
+}
+
+pub fn ServerState.marrow_sync_entity_frozen_ticks(srv: ServerState, eid: u64) -> i32 {
+    marrow_sync_entity_frozen_ticks(srv, eid)
+}
+
+pub fn ServerState.marrow_sync_entity_set_frozen_ticks(
+    mut srv: ServerState,
+    eid: u64,
+    ticks: i32,
+) -> bool {
+    marrow_sync_entity_set_frozen_ticks(mut srv, eid, ticks)
+}
+
+pub fn ServerState.marrow_sync_entity_set_custom_name(
+    mut srv: ServerState,
+    eid: u64,
+    name: str,
+    visible: bool,
+) -> bool {
+    marrow_sync_entity_set_custom_name(mut srv, eid, name, visible)
+}
+
+pub fn ServerState.marrow_sync_entity_teleport(
+    mut srv: ServerState,
+    eid: u64,
+    dim: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+) -> u64 needs { std.sys.Fs, xb_net.NetTransport } {
+    marrow_sync_entity_teleport(mut srv, eid, dim, x, y, z, yaw, pitch)
+}
+
+pub fn ServerState.marrow_sync_entity_save_nbt(srv: ServerState, eid: u64) -> Option<str> {
+    marrow_sync_entity_save_nbt(srv, eid)
+}
+
+pub fn ServerState.marrow_sync_exec_cmd_reserve(mut srv: ServerState, owner: u64) -> u64 {
+    marrow_sync_exec_cmd_reserve(mut srv, owner)
+}
+
+pub fn ServerState.marrow_sync_exec_cmd_release(mut srv: ServerState, owner: u64, id: u64) -> bool {
+    marrow_sync_exec_cmd_release(mut srv, owner, id)
+}
+
+pub fn ServerState.marrow_sync_exec_cmd_take(
+    mut srv: ServerState,
+    owner: u64,
+    id: u64,
+) -> (u32, i32, u32) {
+    marrow_sync_exec_cmd_take(mut srv, owner, id)
+}
+
+pub fn ServerState.marrow_sync_exec_cmd_clear_slot(mut srv: ServerState, slot: u32) -> bool {
+    marrow_sync_exec_cmd_clear_slot(mut srv, slot)
+}
+
+pub fn ServerState.marrow_sync_exec_cmd_clear_all(mut srv: ServerState) -> bool {
+    marrow_sync_exec_cmd_clear_all(mut srv)
+}
+
+pub fn ServerState.marrow_sync_exec_cmd_clear(mut srv: ServerState) -> bool {
+    marrow_sync_exec_cmd_clear(mut srv)
 }

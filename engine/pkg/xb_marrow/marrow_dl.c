@@ -37,6 +37,7 @@
 #define XB_MARROW_MAX_HANDLES 64u
 #define XB_MARROW_ARENA_ALIGN 128u
 #define XB_MARROW_ARENA_MAX_BYTES (256u * 1024u * 1024u)
+#define XB_MARROW_SYNC_MAX_BYTES 1048576u
 
 typedef int32_t (*MarrowAbiVersionFn)(void);
 typedef int32_t (*MarrowInitFn)(uint64_t frame_addr, uint64_t gl_loader);
@@ -76,7 +77,9 @@ typedef struct XbMarrowHandle {
 
 typedef struct XbMarrowSlot {
     int in_use;
+    int closing;
     uint32_t generation;
+    uint32_t in_flight;
     XbMarrowHandle handle;
 } XbMarrowSlot;
 
@@ -316,17 +319,37 @@ int32_t xb_marrow_close(uint64_t handle) {
         return -1;
     }
     XbMarrowSlot *slot = &g_handles[slot_idx];
+    if (slot->closing) {
+        xb_unlock();
+        xb_set_error("runtime handle is already closing");
+        return -1;
+    }
+    if (slot->in_flight > 0u) {
+        xb_unlock();
+        xb_set_error("runtime handle has an active dispatch");
+        return -EBUSY;
+    }
+    slot->closing = 1;
     XbMarrowHandle *h = &slot->handle;
     int was_initialized = h->initialized;
     void *lib = h->lib;
+    MarrowShutdownFn shutdown_fn = NULL;
     if (was_initialized) {
-        if (h->shutdown) {
-            h->shutdown();
-        }
+        /* Mark the handle uninitialized before invoking shutdown outside the
+         * lock so a synchronous host upcall during HOOK_SHUTDOWN can re-enter
+         * loader APIs without deadlocking on g_marrow_lock. */
         h->initialized = 0;
+        shutdown_fn = h->shutdown;
         if (g_active_initialized_handle == handle) {
             g_active_initialized_handle = 0u;
         }
+    }
+    if (was_initialized) {
+        xb_unlock();
+        if (shutdown_fn) {
+            shutdown_fn();
+        }
+        xb_lock();
     }
 #ifdef _WIN32
     /* Deliberately never FreeLibrary(marrow.dll): Marrow shutdown leaves
@@ -342,6 +365,7 @@ int32_t xb_marrow_close(uint64_t handle) {
 #endif
     memset(h, 0, sizeof(*h));
     slot->in_use = 0;
+    slot->closing = 0;
     xb_unlock();
     return 0;
 }
@@ -450,10 +474,24 @@ uint32_t xb_marrow_dispatch(uint64_t handle, uint64_t frame_ptr, uint64_t hook_b
         xb_set_error("invalid, stale, or closed runtime handle");
         return 0u;
     }
-    XbMarrowHandle *h = &g_handles[slot_idx].handle;
-    uint32_t rc = h->dispatch(frame_ptr, hook_bit);
+    XbMarrowSlot *slot = &g_handles[slot_idx];
+    if (!slot->handle.initialized || slot->closing) {
+        xb_unlock();
+        xb_set_error(slot->closing ? "runtime handle is closing"
+                                   : "runtime handle is not initialized");
+        return 0u;
+    }
+    MarrowDispatchFn dispatch_fn = slot->handle.dispatch;
+    slot->in_flight++;
+    /* Invoke dispatch outside g_marrow_lock so synchronous host SyncOp
+     * upcalls can re-enter loader APIs without self-deadlocking.  The
+     * in_flight counter keeps close from racing shutdown against dispatch. */
     xb_unlock();
-    return rc;
+    uint32_t result = dispatch_fn(frame_ptr, hook_bit);
+    xb_lock();
+    slot->in_flight--;
+    xb_unlock();
+    return result;
 }
 
 int64_t xb_marrow_query(
@@ -687,4 +725,250 @@ uint64_t xb_marrow_last_error(uint8_t *out, size_t out_len) {
         memcpy(out, g_last_error, n);
     }
     return (uint64_t)n;
+}
+
+/* -------------------------------------------------------------------------
+ * CFG_HOST_SYNC_CALL callback (Marrow 0.3.29 FfmNativeBackend ABI)
+ *
+ * Marrow publishes the C-ABI address of `xb_marrow_host_sync_cb` through
+ * `marrow.host_sync_call`.  Each synchronous server-thread upcall arrives as
+ * `int32_t fn(int32_t op, uint64_t in_addr, int32_t in_len,
+ *            uint64_t out_addr, int32_t out_cap)`.
+ *
+ * The callback copies the bounded request into thread-local scratch, invokes
+ * the thread-local handler function pointer registered by
+ * `xb_marrow_set_active_sync_hook` directly, and copies the stored thread-local
+ * response into `out_addr` up to `out_cap`.  Direct dispatch avoids a strong
+ * external C symbol on Windows and removes the old indirect trampoline.
+ * ------------------------------------------------------------------------- */
+
+typedef int32_t (*MarrowSyncHookFn)(
+    uint64_t ctx,
+    int32_t op,
+    const uint8_t *req_ptr,
+    size_t req_len);
+
+typedef struct XbMarrowSyncBuf {
+    uint8_t *buf;
+    size_t len;
+    size_t cap;
+} XbMarrowSyncBuf;
+
+static _Thread_local XbMarrowSyncBuf g_sync_resp = { NULL, 0u, 0u };
+static _Thread_local uint8_t *g_sync_in = NULL;
+static _Thread_local size_t g_sync_in_cap = 0u;
+static _Thread_local int g_in_sync_call = 0;
+static _Thread_local uint64_t g_sync_hook_fn = 0u;
+static _Thread_local uint64_t g_sync_hook_ctx = 0u;
+
+static int xb_sync_buf_reserve(uint8_t **buf, size_t *cap, size_t need) {
+    if (need > (size_t)XB_MARROW_SYNC_MAX_BYTES) {
+        return 0;
+    }
+    if (need <= *cap && *buf != NULL) {
+        return 1;
+    }
+    size_t ncap = need < 256u ? 256u : need;
+    uint8_t *nb = (uint8_t *)realloc(*buf, ncap);
+    if (!nb) {
+        return 0;
+    }
+    *buf = nb;
+    *cap = ncap;
+    return 1;
+}
+
+int32_t xb_marrow_set_sync_resp(const uint8_t *data, size_t len) {
+    if (len > (size_t)XB_MARROW_SYNC_MAX_BYTES) {
+        g_sync_resp.len = 0u;
+        return -1;
+    }
+    if (len == 0u) {
+        g_sync_resp.len = 0u;
+        return 0;
+    }
+    if (!data) {
+        g_sync_resp.len = 0u;
+        return -1;
+    }
+    if (!xb_sync_buf_reserve(&g_sync_resp.buf, &g_sync_resp.cap, len)) {
+        g_sync_resp.len = 0u;
+        return -1;
+    }
+    memcpy(g_sync_resp.buf, data, len);
+    g_sync_resp.len = len;
+    return (int32_t)len;
+}
+
+static int32_t xb_marrow_host_sync_cb(
+    int32_t op,
+    uint64_t in_addr,
+    int32_t in_len,
+    uint64_t out_addr,
+    int32_t out_cap) {
+    if (op < 0) {
+        return -1;
+    }
+    if (in_len < 0 || out_cap < 0
+        || in_len > (int32_t)XB_MARROW_SYNC_MAX_BYTES
+        || out_cap > (int32_t)XB_MARROW_SYNC_MAX_BYTES) {
+        return -1;
+    }
+    if ((in_len > 0 && in_addr == 0u) || (out_cap > 0 && out_addr == 0u)) {
+        return -1;
+    }
+    if (g_in_sync_call != 0) {
+        return -1;
+    }
+    g_in_sync_call = 1;
+    g_sync_resp.len = 0u;
+
+    const uint8_t *req_ptr = g_empty_byte;
+    size_t req_len = (size_t)in_len;
+    if (req_len > 0u) {
+        if (!xb_sync_buf_reserve(&g_sync_in, &g_sync_in_cap, req_len)) {
+            g_in_sync_call = 0;
+            return -1;
+        }
+        memcpy(g_sync_in, (const void *)(uintptr_t)in_addr, req_len);
+        req_ptr = g_sync_in;
+    }
+
+    int32_t trc = -1;
+    if (g_sync_hook_fn != 0u) {
+        MarrowSyncHookFn hook = (MarrowSyncHookFn)(uintptr_t)g_sync_hook_fn;
+        trc = hook(g_sync_hook_ctx, op, req_ptr, req_len);
+    }
+
+    int32_t result = -1;
+    if (trc == 0) {
+        size_t rlen = g_sync_resp.len;
+        if (rlen <= (size_t)out_cap) {
+            if (rlen > 0u) {
+                memcpy((void *)(uintptr_t)out_addr, g_sync_resp.buf, rlen);
+            }
+            result = (int32_t)rlen;
+        }
+    }
+    g_sync_resp.len = 0u;
+    g_in_sync_call = 0;
+    return result;
+}
+
+uint64_t xb_marrow_sync_cb_addr(void) {
+    return (uint64_t)(uintptr_t)&xb_marrow_host_sync_cb;
+}
+
+/* Test-only helpers below exercise the production callback path without a
+ * loaded Marrow runtime.  `xb_marrow_test_invoke_sync_cb` is a minimal bounds-
+ * checked invoker around `xb_marrow_host_sync_cb`; the echo/reenter callbacks
+ * are pure in-memory functions that only read bounded caller slices and write
+ * to the thread-local response buffer (no file, network, or arbitrary pointer
+ * access).  They are pair-named `_test_` and are not used by host callbacks. */
+static int32_t xb_marrow_test_sync_echo_cb(
+    uint64_t ctx,
+    int32_t op,
+    const uint8_t *req_ptr,
+    size_t req_len);
+static int32_t xb_marrow_test_sync_reenter_cb(
+    uint64_t ctx,
+    int32_t op,
+    const uint8_t *req_ptr,
+    size_t req_len);
+
+int32_t xb_marrow_test_invoke_sync_cb(
+    uint32_t op,
+    const uint8_t *in_ptr,
+    size_t in_len,
+    uint8_t *out_ptr,
+    size_t out_len) {
+    if (in_len > (size_t)0x7FFFFFFFu || out_len > (size_t)0x7FFFFFFFu) {
+        return -1;
+    }
+    return xb_marrow_host_sync_cb(
+        (int32_t)op,
+        (uint64_t)(uintptr_t)in_ptr,
+        (int32_t)in_len,
+        (uint64_t)(uintptr_t)out_ptr,
+        (int32_t)out_len);
+}
+
+static int32_t xb_marrow_test_sync_echo_cb(
+    uint64_t ctx,
+    int32_t op,
+    const uint8_t *req_ptr,
+    size_t req_len) {
+    if (op < 0 || req_len == 0u) {
+        return -1;
+    }
+    uint8_t out[1 + 8 + 256];
+    if (req_len > 256u) {
+        return -1;
+    }
+    out[0] = 0xA5u;
+    for (size_t i = 0u; i < 8u; i++) {
+        out[1u + i] = (uint8_t)((ctx >> (i * 8u)) & 0xFFu);
+    }
+    if (req_len > 0u && req_ptr) {
+        memcpy(out + 9u, req_ptr, req_len);
+    }
+    if (xb_marrow_set_sync_resp(out, 9u + req_len) < 0) {
+        return -1;
+    }
+    return 0;
+}
+
+static int32_t xb_marrow_test_sync_reenter_cb(
+    uint64_t ctx,
+    int32_t op,
+    const uint8_t *req_ptr,
+    size_t req_len) {
+    (void)ctx;
+    (void)op;
+    uint8_t nested_out[16];
+    int32_t nested_rc = xb_marrow_test_invoke_sync_cb(
+        34u, /* SYNC_OP_ENTITY_EYE_HEIGHT */
+        req_ptr,
+        req_len,
+        nested_out,
+        sizeof(nested_out));
+    uint8_t out[4];
+    out[0] = (uint8_t)(nested_rc & 0xFF);
+    out[1] = (uint8_t)((nested_rc >> 8) & 0xFF);
+    out[2] = (uint8_t)((nested_rc >> 16) & 0xFF);
+    out[3] = (uint8_t)((nested_rc >> 24) & 0xFF);
+    if (xb_marrow_set_sync_resp(out, sizeof(out)) < 0) {
+        return -1;
+    }
+    return 0;
+}
+
+uint64_t xb_marrow_test_sync_echo_addr(void) {
+    return (uint64_t)(uintptr_t)&xb_marrow_test_sync_echo_cb;
+}
+
+uint64_t xb_marrow_test_sync_reenter_addr(void) {
+    return (uint64_t)(uintptr_t)&xb_marrow_test_sync_reenter_cb;
+}
+
+int32_t xb_marrow_set_active_sync_hook(uint64_t fn_ptr, uint64_t ctx) {
+    if (fn_ptr == 0u) {
+        g_sync_hook_fn = 0u;
+        g_sync_hook_ctx = 0u;
+        return 0;
+    }
+    if (g_sync_hook_fn != 0u) {
+        return -1;
+    }
+    g_sync_hook_fn = fn_ptr;
+    g_sync_hook_ctx = ctx;
+    return 0;
+}
+
+uint64_t xb_marrow_active_sync_hook_fn(void) {
+    return g_sync_hook_fn;
+}
+
+uint64_t xb_marrow_active_sync_hook_ctx(void) {
+    return g_sync_hook_ctx;
 }

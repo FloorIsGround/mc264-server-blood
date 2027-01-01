@@ -1386,13 +1386,536 @@ priv fn marrow_apply_pack_actions(
     }
 }
 
+priv shareable extern service BamMarrowSyncSym {
+    @c_symbol("bam_marrow_sync_handler_c")
+    fn entry() -> std.ffi.CFn<u64>
+}
+
+priv fn bam_marrow_sync_handler_c_addr() -> u64 needs { BamMarrowSyncSym } {
+    std.ffi.CFn.raw(BamMarrowSyncSym.entry())
+}
+
+priv struct BamMarrowSyncCtx {
+    srv_box: u64,
+    bridge_box: u64,
+}
+
+priv layer BamMarrowNoopNet: xb_net.NetTransport {
+    fn local_port() -> u16 { 0u16 }
+    fn conn_count() -> u64 { 0u64 }
+    fn poll_events(_timeout_ns: Option<u64>, mut out: Vec<xb_net.NetEvent>) -> u64 fails { xb_net.NetError } {
+        out.clear()
+        0u64
+    }
+    fn send_frame(_id: xb_net.ConnId, _payload: [u8]) fails { xb_net.NetError } {}
+    fn set_compression(_id: xb_net.ConnId, _threshold: i32) fails { xb_net.NetError } {}
+    fn disconnect(_id: xb_net.ConnId, _reason: str) {}
+    fn shutdown() {}
+}
+
+priv fn bam_sync_str_bytes(text: str) -> Vec<u8> {
+    std.bytes.of_str(text)
+}
+
+priv fn bam_sync_vec_slice(src: [u8], offset: u64, want: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(0u64)
+    if offset >= src.len() || want == 0u64 {
+        return out
+    }
+    let avail = src.len() - offset
+    let n = std.num.min(avail, want)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(src[offset + i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn bam_marrow_sync_dispatch_one(
+    mut srv: xb_server.ServerState,
+    op: u32,
+    req: [u8],
+) -> i32 needs { xb_marrow.MarrowDl, xb_net.NetTransport, std.sys.Fs } {
+    let decoded = match xb_marrow.decode_sync_req(op, req) {
+        .Ok(r) => r,
+        .Err(_) => return -1i32,
+    }
+    let resp: xb_marrow.SyncResp = match decoded {
+        .ContainerInfo { dim, x, y, z, player_id: _ } => {
+            match xb_server.marrow_sync_container_info(srv, dim, x, y, z) {
+                .Some((slot_count, flags, loot)) => {
+                    let loot_bytes = bam_sync_str_bytes(loot)
+                    xb_marrow.SyncResp.ContainerInfo {
+                        info: .Some(xb_marrow.ContainerInfoResp {
+                            slot_count: slot_count,
+                            flags: flags,
+                            loot_table_len: loot_bytes.len().to_u32(),
+                            loot_table: move loot_bytes,
+                        }),
+                    }
+                },
+                .None => xb_marrow.SyncResp.ContainerInfo { info: .None },
+            }
+        },
+        .ContainerSlotGet { dim, x, y, z, slot } => {
+            let (key, count, meta) = xb_server.marrow_sync_container_slot(srv, dim, x, y, z, slot)
+            xb_marrow.SyncResp.StackHandle {
+                handle: xb_marrow.StackHandleData {
+                    key: key,
+                    amount: count.to_i64(),
+                    aux_val: meta.to_u64(),
+                },
+            }
+        },
+        .RedstoneSignal { dim, x, y, z, face } => {
+            let (weak, strong) = xb_server.marrow_sync_redstone_signal(mut srv, dim, x, y, z, face)
+            xb_marrow.SyncResp.RedstoneSignal { weak: weak, strong: strong }
+        },
+        .ComparatorSignal { dim, x, y, z, face: _ } => {
+            let signal = xb_server.marrow_sync_comparator_signal(srv, dim, x, y, z)
+            xb_marrow.SyncResp.ComparatorSignal { signal: signal }
+        },
+        .BlockEntityNbtGet { dim, x, y, z, flags: _, offset, want, gen: _ } => {
+            match xb_server.marrow_sync_be_nbt_get(srv, dim, x, y, z) {
+                .Some(text) => {
+                    let all = bam_sync_str_bytes(text)
+                    let total: i64 = all.len().to_i64()
+                    let data = bam_sync_vec_slice(all.view_of(), offset.to_u64(), want.to_u64())
+                    xb_marrow.SyncResp.BlockEntityNbtGet {
+                        total: total,
+                        gen: 1u64,
+                        data: move data,
+                    }
+                },
+                .None => xb_marrow.SyncResp.BlockEntityNbtGet {
+                    total: -1i64,
+                    gen: 0u64,
+                    data: Vec.new<u8>(),
+                },
+            }
+        },
+        .BlockEntityNbtSet { dim, x, y, z, flags: _, offset, total, data } => {
+            let ok = if offset == 0u32 && data.len() == total.to_u64() {
+                let parsed_opt: Option<(xb_nbt.NbtCompound, u64)> = try {
+                    let acc = xb_nbt.Accounter.default_quota()
+                    .Some(xb_nbt.decode_network_with(data.view_of(), 0u64, mut acc)?)
+                } catch {
+                    err => {
+                        let _ = err
+                        .None
+                    },
+                }
+                match parsed_opt {
+                    .Some(pair) => {
+                        let (comp, next) = pair
+                        if next == data.len() {
+                            xb_server.marrow_sync_be_nbt_set_compound(
+                                mut srv,
+                                dim,
+                                x,
+                                y,
+                                z,
+                                comp,
+                            )
+                        } else {
+                            false
+                        }
+                    },
+                    .None => false,
+                }
+            } else {
+                false
+            }
+            xb_marrow.SyncResp.Ok { ok: ok }
+        },
+        .EntityTeleport { entity, dim, flags: _, x, y, z, yaw, pitch } => {
+            let new_eid = xb_server.marrow_sync_entity_teleport(
+                mut srv,
+                entity,
+                dim,
+                x,
+                y,
+                z,
+                yaw,
+                pitch,
+            )
+            xb_marrow.SyncResp.EntityTeleport { entity: new_eid }
+        },
+        .WorldTelemetry { dim } => {
+            match xb_server.marrow_sync_world_telemetry(srv, dim) {
+                .Some((rain, thunder, clear, avg_ns, name)) => {
+                    let name_full = bam_sync_str_bytes(name)
+                    let name_bytes = bam_sync_vec_slice(
+                        name_full.view_of(),
+                        0u64,
+                        xb_marrow.WORLD_TELEMETRY_NAME_MAX_BYTES,
+                    )
+                    xb_marrow.SyncResp.WorldTelemetry {
+                        telemetry: .Some(xb_marrow.WorldTelemetryResp {
+                            rain_time: rain,
+                            thunder_time: thunder,
+                            clear_weather_time: clear,
+                            avg_tick_time_ns: avg_ns,
+                            name_len: name_bytes.len().to_u32(),
+                            name: move name_bytes,
+                        }),
+                    }
+                },
+                .None => xb_marrow.SyncResp.WorldTelemetry { telemetry: .None },
+            }
+        },
+        .BlockEntities { dim, cx, cz, offset, max_out } => {
+            let rows = xb_server.marrow_sync_block_entities_in_chunk(srv, dim, cx, cz, offset, max_out)
+            let entries: Vec<xb_marrow.BlockEntityPos> = Vec.with_capacity(rows.len())
+            let i: u64 = 0u64
+            while i < rows.len() {
+                let r = rows[i]
+                entries.push(xb_marrow.BlockEntityPos {
+                    x: r.0,
+                    y: r.1,
+                    z: r.2,
+                    state_id: r.3,
+                })
+                i += 1u64
+            }
+            xb_marrow.SyncResp.BlockEntities { entries: move entries }
+        },
+        .ChunkTicket { slot: _, dim, cx, cz, radius, ticks } => {
+            let ok = xb_server.marrow_sync_chunk_ticket(mut srv, dim, cx, cz, radius, ticks)
+            xb_marrow.SyncResp.Ok { ok: ok }
+        },
+        .PlayerGive { player_id, count, item_hash, meta_id: _ } => {
+            let ok = xb_server.marrow_sync_player_give(
+                mut srv,
+                player_id,
+                item_hash,
+                count.to_i32(),
+            )
+            xb_marrow.SyncResp.Ok { ok: ok }
+        },
+        .PlayerToss { player_id, count, item_hash, meta_id: _ } => {
+            let ok = xb_server.marrow_sync_player_toss(
+                mut srv,
+                player_id,
+                item_hash,
+                count.to_i32(),
+            )
+            xb_marrow.SyncResp.Ok { ok: ok }
+        },
+        .XpOrbGet { entity: _ } => {
+            xb_marrow.SyncResp.XpOrbGet { info: .None }
+        },
+        .XpOrbSet { entity: _, value: _, count: _, age: _, mask: _ } => {
+            xb_marrow.SyncResp.Ok { ok: false }
+        },
+        .EntityDataGet { entity: _, mod_id: _ } => {
+            xb_marrow.SyncResp.EntityDataGet {
+                total: -1i64,
+                data: Vec.new<u8>(),
+            }
+        },
+        .EntityDataSet { entity: _, mod_id: _, data: _ } => {
+            xb_marrow.SyncResp.Ok { ok: false }
+        },
+        .EntityDetails { entity: _ } => {
+            xb_marrow.SyncResp.EntityDetails {
+                present: false,
+                v2: false,
+                details: xb_marrow.entity_details_empty(),
+            }
+        },
+        .EntityEffects { entity: _, max_count: _ } => {
+            xb_marrow.SyncResp.EntityEffects {
+                effects: Vec.new<xb_marrow.EntityEffectData>(),
+            }
+        },
+        .EntityDisplayName { entity: _ } => {
+            xb_marrow.SyncResp.EntityDisplayName {
+                total_len: -1i64,
+                data: Vec.new<u8>(),
+            }
+        },
+        .PlayerSetGameMode { mc_id, mode } => {
+            let ok = xb_server.marrow_sync_player_set_gamemode(mut srv, mc_id, mode)
+            xb_marrow.SyncResp.Ok { ok: ok }
+        },
+        .EntityEyeHeight { entity } => {
+            match xb_server.marrow_sync_entity_eye_height(srv, entity) {
+                .Some(v) => xb_marrow.SyncResp.EntityEyeHeight { present: true, value: v },
+                .None => xb_marrow.SyncResp.EntityEyeHeight { present: false, value: 0.0f32 },
+            }
+        },
+        .PlayerRespawn { mc_id } => {
+            match xb_server.marrow_sync_player_respawn_get(srv, mc_id) {
+                .Some(r) => {
+                    let (dim, x, y, z, yaw, forced) = r
+                    xb_marrow.SyncResp.PlayerRespawn {
+                        respawn: .Some(xb_marrow.PlayerRespawnData {
+                            dim: dim,
+                            x: x,
+                            y: y,
+                            z: z,
+                            yaw: yaw,
+                            pitch: 0.0f32,
+                            forced: forced != 0u8,
+                        }),
+                    }
+                },
+                .None => xb_marrow.SyncResp.PlayerRespawn { respawn: .None },
+            }
+        },
+        .EntityPoseInfo { entity } => {
+            match xb_server.marrow_sync_entity_pose(srv, entity) {
+                .Some((pose_id, flags)) => xb_marrow.SyncResp.EntityPoseInfo {
+                    present: true,
+                    pose_id: pose_id,
+                    flags: flags,
+                },
+                .None => xb_marrow.SyncResp.EntityPoseInfo {
+                    present: false,
+                    pose_id: 0u8,
+                    flags: 0u32,
+                },
+            }
+        },
+        .PlayerSave { mc_id: _ } => {
+            xb_marrow.SyncResp.Ok { ok: true }
+        },
+        .EntitySaveNbt { entity, flags: _, want } => {
+            match xb_server.marrow_sync_entity_save_nbt(srv, entity) {
+                .Some(text) => {
+                    let all = bam_sync_str_bytes(text)
+                    let total_len: i64 = all.len().to_i64()
+                    let data = bam_sync_vec_slice(all.view_of(), 0u64, want.to_u64())
+                    xb_marrow.SyncResp.EntitySaveNbt {
+                        total_len: total_len,
+                        data: move data,
+                    }
+                },
+                .None => xb_marrow.SyncResp.EntitySaveNbt {
+                    total_len: -1i64,
+                    data: Vec.new<u8>(),
+                },
+            }
+        },
+        .EntitySetFlags { slot: _, entity: _, set_mask: _, clear_mask: _ } => {
+            xb_marrow.SyncResp.Ok { ok: false }
+        },
+        .EntitySetCustomName { entity, flags: _, name } => {
+            let name_bytes = std.bytes.Bytes.from_vec(move name)
+            let text = name_bytes.into_str_lossy()
+            let ok = xb_server.marrow_sync_entity_set_custom_name(mut srv, entity, text, true)
+            xb_marrow.SyncResp.Ok { ok: ok }
+        },
+        .PlayerAddXpEx { player_id, delta_points, flags: _ } => {
+            let value = xb_server.marrow_sync_player_add_xp(
+                mut srv,
+                player_id,
+                delta_points,
+                false,
+            )
+            xb_marrow.SyncResp.Int { value: value }
+        },
+        .EntityMaxHealth { entity } => {
+            match xb_server.marrow_sync_entity_max_health(srv, entity) {
+                .Some(v) => xb_marrow.SyncResp.EntityMaxHealth { present: true, value: v },
+                .None => xb_marrow.SyncResp.EntityMaxHealth { present: false, value: 0.0f32 },
+            }
+        },
+        .PlayerScore { player_id } => {
+            xb_marrow.SyncResp.Int {
+                value: xb_server.marrow_sync_player_score(srv, player_id),
+            }
+        },
+        .EntityFrozenTicks { entity } => {
+            xb_marrow.SyncResp.Int {
+                value: xb_server.marrow_sync_entity_frozen_ticks(srv, entity),
+            }
+        },
+        .EntitySetFrozenTicks { entity, ticks } => {
+            let ok = xb_server.marrow_sync_entity_set_frozen_ticks(mut srv, entity, ticks)
+            xb_marrow.SyncResp.Ok { ok: ok }
+        },
+        .EntityFireTicks { entity } => {
+            xb_marrow.SyncResp.Int {
+                value: xb_server.marrow_sync_entity_fire_ticks(srv, entity),
+            }
+        },
+        .PlayerSetFoodMax { slot: _, player_id: _, max: _ } => {
+            xb_marrow.SyncResp.Ok { ok: false }
+        },
+        .PlayerSetRespawn { mc_id, respawn } => {
+            let mapped: Option<(i32, i32, i32, i32, f32, u8)> = match respawn {
+                .Some(r) => .Some((
+                    r.dim,
+                    r.x,
+                    r.y,
+                    r.z,
+                    r.yaw,
+                    if r.forced { 1u8 } else { 0u8 },
+                )),
+                .None => .None,
+            }
+            let ok = xb_server.marrow_sync_player_respawn_set(mut srv, mc_id, mapped)
+            xb_marrow.SyncResp.Ok { ok: ok }
+        },
+        .DimensionFlags { dim } => {
+            xb_marrow.SyncResp.DimensionFlags {
+                flags: xb_server.marrow_sync_dimension_flags(srv, dim),
+            }
+        },
+        .ExecCmdReserve { owner } => {
+            xb_marrow.SyncResp.CommandReserve {
+                id: xb_server.marrow_sync_exec_cmd_reserve(mut srv, owner),
+            }
+        },
+        .ExecCmdRelease { owner, id } => {
+            let _ = xb_server.marrow_sync_exec_cmd_release(mut srv, owner, id)
+            xb_marrow.SyncResp.Empty
+        },
+        .ExecCmdTake { owner, id } => {
+            let (status, value, successes) = xb_server.marrow_sync_exec_cmd_take(mut srv, owner, id)
+            xb_marrow.SyncResp.CommandTake {
+                status: status,
+                value: value,
+                successes: successes,
+            }
+        },
+        .ExecCmdClearSlot { slot } => {
+            let _ = xb_server.marrow_sync_exec_cmd_clear_slot(mut srv, slot)
+            xb_marrow.SyncResp.Empty
+        },
+        .ExecCmdClearAll => {
+            let _ = xb_server.marrow_sync_exec_cmd_clear_all(mut srv)
+            xb_marrow.SyncResp.Empty
+        },
+    }
+    match xb_marrow.encode_sync_resp(op, resp) {
+        .Ok(bytes) => {
+            if xb_marrow.MarrowDl.set_sync_resp(bytes.view_of()) < 0i32 {
+                return -1i32
+            }
+            0i32
+        },
+        .Err(_) => -1i32,
+    }
+}
+
+@c_fn("bam_marrow_sync_handler_c")
+pub fn bam_marrow_sync_handler_c(
+    ctx: u64,
+    op: i32,
+    req: [u8],
+) -> i32 {
+    if ctx == 0u64 || op < 0i32 {
+        return -1i32
+    }
+    provide { std.sys.SystemFs, std.sys.Poll.Live, std.sys.Net.Live, xb_http_tls.Native, xb_net.SessionWire.OpenSSL, xb_plugins.HotLoader.Native, xb_marrow.MarrowDl } {
+        bam_marrow_sync_handler_trampoline(ctx, op.to_u32(), req)
+    }
+}
+
+priv fn bam_marrow_sync_run_live_net(
+    r_share: std.sync.Shared<std.sync.Mutex<xb_net.LiveReactor>>,
+    fp: xb_net.FramePool,
+    srv_box: u64,
+    op: u32,
+    req: [u8],
+) -> i32 needs { std.sys.Fs, std.sys.Poll, std.sys.Net, xb_net.SessionWire, xb_plugins.HotLoader, xb_marrow.MarrowDl } {
+    provide { xb_net.NetTransport.Live(r_share, fp) } {
+        bam_marrow_sync_handler_boxed(srv_box, op, req)
+    }
+}
+
+priv fn bam_marrow_sync_handler_trampoline(
+    ctx: u64,
+    op: u32,
+    req: [u8],
+) -> i32 needs { std.sys.Fs, std.sys.Poll, std.sys.Net, xb_net.SessionWire, xb_plugins.HotLoader, xb_marrow.MarrowDl } {
+    let ctx_opt = std.hot.try_with_box<BamMarrowSyncCtx, (u64, u64)>(ctx) { c =>
+        (c.srv_box, c.bridge_box)
+    }
+    let .Some(parts) = ctx_opt else { return -1i32 }
+    let srv_box = parts.0
+    let bridge_box = parts.1
+    if srv_box == 0u64 {
+        return -1i32
+    }
+    if bridge_box != 0u64 {
+        let shared_opt = std.hot.try_with_box_mut<xb_native_host.LiveNetBridge, xb_native_host.LiveNetBridge>(bridge_box) { mut b =>
+            xb_native_host.LiveNetBridge {
+                reactor: b.reactor.share(),
+                frames: b.frames.share(),
+            }
+        }
+        match shared_opt {
+            .Some(xb_native_host.LiveNetBridge { reactor: r_share, frames: f_share }) => {
+                let result = std.sync.Shared.with(f_share) { fp =>
+                    bam_marrow_sync_run_live_net(r_share, fp, srv_box, op, req)
+                }
+                std.sync.Shared.release_mutex(move r_share)
+                std.sync.Shared.release_with(move f_share, { move fp => xb_net.FramePool.release(move fp) })
+                return result
+            },
+            .None => {},
+        }
+    }
+    provide { BamMarrowNoopNet } {
+        bam_marrow_sync_handler_boxed(srv_box, op, req)
+    }
+}
+
+pub fn bam_marrow_sync_handler_boxed(
+    ctx: u64,
+    op: u32,
+    req: [u8],
+) -> i32 needs { xb_marrow.MarrowDl, xb_net.NetTransport, std.sys.Fs } {
+    let out_opt = std.hot.try_with_box_mut<xb_server.ServerState, i32>(ctx) { mut srv =>
+        if srv.marrow.in_mod_command {
+            return -1i32
+        }
+        srv.marrow.in_mod_command = true
+        let rc = provide { xb_marrow.MarrowDl } {
+            bam_marrow_sync_dispatch_one(mut srv, op, req)
+        }
+        srv.marrow.in_mod_command = false
+        rc
+    }
+    match out_opt {
+        .Some(rc) => rc,
+        .None => -1i32,
+    }
+}
+
+priv fn bam_marrow_with_srv_box<R>(
+    mut srv: xb_server.ServerState,
+    f: (u64) -> R from { f },
+) -> R needs { xb_marrow.MarrowDl, xb_net.NetTransport, std.sys.Fs } {
+    let placeholder = xb_server.ServerState.minimal(xb_server.ServerConfig.default())
+    let bridge_box = srv.marrow.sync_bridge_box
+    let real = std.mem.replace(mut srv, move placeholder)
+    let srv_box = std.hot.box_new<xb_server.ServerState>(move real)
+    let ctx_box = std.hot.box_new<BamMarrowSyncCtx>(BamMarrowSyncCtx {
+        srv_box: srv_box,
+        bridge_box: bridge_box,
+    })
+    defer {
+        xb_marrow.clear_sync_handler()
+        let _ctx = std.hot.box_into_inner<BamMarrowSyncCtx>(ctx_box)
+        let back = std.hot.box_into_inner<xb_server.ServerState>(srv_box)
+        let _ = std.mem.replace(mut srv, move back)
+    }
+    f(ctx_box)
+}
+
 priv fn marrow_tick_pump(
     mut srv: xb_server.ServerState,
     mut mh_opt: Option<xb_marrow.MarrowHost>,
     mut pack_sessions: Map<u64, xb_marrow.MarrowPackSyncSession>,
     data_packs: MarrowDataPacks,
     mut deferred_cmds: MarrowDeferredCmds,
-) needs { xb_marrow.MarrowDl, xb_net.NetTransport, std.sys.Fs, xb_plugins.HotLoader } {
+) needs { xb_marrow.MarrowDl, BamMarrowSyncSym, xb_net.NetTransport, std.sys.Fs, std.sys.Stdio, xb_plugins.HotLoader } {
     if !srv.marrow.enabled {
         return
     }
@@ -1607,11 +2130,17 @@ priv fn marrow_tick_pump(
         }
     }
 
-    let cmds = host.tick(
-        srv.tick,
-        srv.stage7.world_time.day_time,
-        srv.play_conns.len().to_u32(),
-    )
+    let tick_now = srv.tick
+    let day_time_now = srv.stage7.world_time.day_time
+    let player_count_now = srv.play_conns.len().to_u32()
+    let cmds = bam_marrow_with_srv_box(mut srv) { ctx_box =>
+        if xb_marrow.install_sync_handler(bam_marrow_sync_handler_c_addr(), ctx_box) {
+            host.tick(tick_now, day_time_now, player_count_now)
+        } else {
+            write_err("error: failed to install Marrow sync handler")
+            Vec.new<xb_marrow.MarrowHostCmd>()
+        }
+    }
     let block_budget: u64 = MARROW_BLOCK_EDITS_PER_TICK_CAP
     let cmd_seen: u32 = 0u32
     let malformed_logged: u32 = 0u32
@@ -1823,7 +2352,7 @@ fn run_loop(
     save_pool: xb_server.SavePool,
     frames: xb_net.FramePool,
     layer_reactor: std.sync.Shared<std.sync.Mutex<xb_net.LiveReactor>>,
-) needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, xb_net.SessionWire, std.sys.Stdio, xb_net.NetTransport, xb_plugins.HotLoader, xb_marrow.MarrowDl, xb_http_tls.Native } {
+) needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, xb_net.SessionWire, std.sys.Stdio, xb_net.NetTransport, xb_plugins.HotLoader, xb_marrow.MarrowDl, BamMarrowSyncSym, xb_http_tls.Native } {
     let cmd_buf: Vec<xb_rcon.RconCommand> = Vec.with_capacity(8)
     let marrow_pack_sessions: Map<u64, xb_marrow.MarrowPackSyncSession> = Map.new()
     let marrow_deferred_cmds = MarrowDeferredCmds.new()
@@ -2037,7 +2566,7 @@ priv fn run_live_session(
     actual_rcon_port: u16,
     fwd_str: str,
     vd_str: str,
-) -> u8 needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Random, xb_net.SessionWire, std.sys.Stdio, std.tasks.Tasks, xb_plugins.HotLoader, xb_native_host.NativeDl, xb_http_tls.Native, xb_marrow.MarrowDl } {
+) -> u8 needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Random, xb_net.SessionWire, std.sys.Stdio, std.tasks.Tasks, xb_plugins.HotLoader, xb_native_host.NativeDl, xb_http_tls.Native, xb_marrow.MarrowDl, BamMarrowSyncSym } {
     let exit_code: u8 = scope {
         let t_frames = fork { frames.run() }
         let workers = srv.config.chunk_workers
@@ -2069,7 +2598,12 @@ priv fn run_live_session(
                 .Err(msg) => {
                     write_err("error: $msg")
                     if std.mem.replace(mut marrow_host, .None) is .Some(mh) {
-                        mh.shutdown()
+                        bam_marrow_with_srv_box(mut srv) { ctx_box =>
+                            if !xb_marrow.install_sync_handler(bam_marrow_sync_handler_c_addr(), ctx_box) {
+                                write_err("error: failed to install Marrow sync handler during shutdown")
+                            }
+                            mh.shutdown()
+                        }
                     }
                     match std.mem.replace(mut rcon_opt, .None) {
                         .Some(rcon) => xb_rcon.close(mut rcon),
@@ -2088,7 +2622,12 @@ priv fn run_live_session(
                         .Err(msg) => {
                             write_err("error: $msg")
                             if std.mem.replace(mut marrow_host, .None) is .Some(mh) {
-                                mh.shutdown()
+                                bam_marrow_with_srv_box(mut srv) { ctx_box =>
+                                    if !xb_marrow.install_sync_handler(bam_marrow_sync_handler_c_addr(), ctx_box) {
+                                        write_err("error: failed to install Marrow sync handler during shutdown")
+                                    }
+                                    mh.shutdown()
+                                }
                             }
                             match std.mem.replace(mut rcon_opt, .None) {
                                 .Some(rcon) => xb_rcon.close(mut rcon),
@@ -2123,7 +2662,12 @@ priv fn run_live_session(
                             run_loop(mut srv, mut rcon_opt, mut mgmt_opt, mut marrow_host, marrow_data_packs, tui_enabled, max_ticks, gen_pool, save_pool, frames, layer_reactor)
                             mgmt_shutdown(mut mgmt_opt, mut srv)
                             if std.mem.replace(mut marrow_host, .None) is .Some(mh) {
-                                mh.shutdown()
+                                bam_marrow_with_srv_box(mut srv) { ctx_box =>
+                                    if !xb_marrow.install_sync_handler(bam_marrow_sync_handler_c_addr(), ctx_box) {
+                                        write_err("error: failed to install Marrow sync handler during shutdown")
+                                    }
+                                    mh.shutdown()
+                                }
                             }
                         },
                     }
@@ -2189,7 +2733,7 @@ priv fn start_live_or_standby(
     move cfg_in: xb_server.ServerConfig,
     move synced: xb_synced_reg.SyncedRegistries,
     move vdata: Option<xb_data.VanillaData>,
-) -> u8 needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Random, xb_net.SessionWire, std.sys.Stdio, std.tasks.Tasks, xb_plugins.HotLoader, xb_native_host.NativeDl, xb_http_tls.Native, xb_marrow.MarrowDl } {
+) -> u8 needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Random, xb_net.SessionWire, std.sys.Stdio, std.tasks.Tasks, xb_plugins.HotLoader, xb_native_host.NativeDl, xb_http_tls.Native, xb_marrow.MarrowDl, BamMarrowSyncSym } {
     let cfg = cfg_in
     let mojang_public_keys: Vec<Vec<u8>> = []
     let mojang_keys_warn = false
@@ -2383,6 +2927,8 @@ priv fn start_live_or_standby(
                         srv.marrow.cfg_snapshot_bytes = snap
                         srv.marrow.manifest_json = manifest
                         srv.marrow.next_nonce = if seed_nonce == 0u32 { 1u32 } else { seed_nonce }
+                        let _ = host.publish_world_seed(srv.config.world_seed)
+                        let _ = host.publish_sync_call(true)
                         let req_str = bool_label(marrow_required)
                         let ready_line = "Marrow runtime ready: abi=1 clots=${marrow_clots.len()} required=$req_str clot_hash=$clot_hash"
                         write_out_str("$ready_line\n")
@@ -2451,6 +2997,27 @@ priv fn start_live_or_standby(
     } else {
         0u64
     }
+    let marrow_sync_bridge_box: u64 = if marrow_host is .Some(_) {
+        let bridge = xb_native_host.LiveNetBridge {
+            reactor: shared_reactor.share(),
+            frames: shared_frames.share(),
+        }
+        match std.hot.try_box_new<xb_native_host.LiveNetBridge>(move bridge) {
+            .Ok(b) => b,
+            .Err(b_back) => {
+                match move b_back {
+                    xb_native_host.LiveNetBridge { reactor, frames } => {
+                        std.sync.Shared.release_mutex(move reactor)
+                        std.sync.Shared.release_with(move frames, { move fp => xb_net.FramePool.release(move fp) })
+                    },
+                }
+                0u64
+            },
+        }
+    } else {
+        0u64
+    }
+    srv.marrow.sync_bridge_box = marrow_sync_bridge_box
 
     let exit_code: u8 = std.sync.Shared.with(shared_frames) { frames =>
         run_live_session(
@@ -2472,6 +3039,8 @@ priv fn start_live_or_standby(
         )
     }
 
+    srv.marrow.sync_bridge_box = 0u64
+    xb_native_host.release_reactor_box(marrow_sync_bridge_box)
     std.sync.Shared.release_with(move shared_frames, { move fp => xb_net.FramePool.release(move fp) })
     xb_server.GenPool.release(move gen_pool)
     xb_server.SavePool.release(move save_pool)
@@ -2493,7 +3062,7 @@ priv fn run_with_drivers(
     move cfg: xb_server.ServerConfig,
     move synced: xb_synced_reg.SyncedRegistries,
     move vdata: Option<xb_data.VanillaData>,
-) -> u8 needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, xb_plugins.HotLoader, xb_native_host.NativeDl, xb_http_tls.Native, xb_net.SessionWire, xb_marrow.MarrowDl } {
+) -> u8 needs { xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Random, std.sys.Stdio, std.os.Libc, std.tasks.Tasks, xb_plugins.HotLoader, xb_native_host.NativeDl, xb_http_tls.Native, xb_net.SessionWire, xb_marrow.MarrowDl, BamMarrowSyncSym } {
     scope {
         let relay_task = fork { relay.run() }
         let rc: u8 = provide { xb_net.PeerTracking(peer_key) } {
@@ -2577,7 +3146,7 @@ Optional Operations & Profiling:
 """
 }
 
-pub fn run_server(args: [str]) -> u8 needs { std.sys.Random, xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.os.Libc, std.tasks.Tasks, xb_plugins.HotLoader, xb_native_host.NativeDl, xb_http_tls.Native, xb_net.SessionWire, xb_marrow.MarrowDl } {
+pub fn run_server(args: [str]) -> u8 needs { std.sys.Random, xb_hot_restart.HotRestartProc, xb_hot_restart.HotRestartSys, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Net, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.os.Libc, std.tasks.Tasks, xb_plugins.HotLoader, xb_native_host.NativeDl, xb_http_tls.Native, xb_net.SessionWire, xb_marrow.MarrowDl, BamMarrowSyncSym } {
     if args.len()==1 && args[0]=="--version" {
         write_out_str("Blood & Metal | Java Edition 26.4.1 | protocol 779\n")
         return 0
@@ -2860,8 +3429,10 @@ pub fn main() -> u8 {
                             provide { xb_marrow.MarrowDl } {
                                 provide { xb_http_tls.Native, xb_net.SessionWire.OpenSSL } {
                                     provide { std.tasks.PoolTasks } {
-                                        let args = std.os.args()
-                                        run_server(args.view_of())
+                                        provide { BamMarrowSyncSym } {
+                                            let args = std.os.args()
+                                            run_server(args.view_of())
+                                        }
                                     }
                                 }
                             }

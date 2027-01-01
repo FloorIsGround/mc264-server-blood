@@ -2383,7 +2383,1123 @@ test "live_libmarrow_0_3_29_headless_bridge" {
         assert get_u64_le(abi_hash.view_of(), 0u64) == ABI_SCHEMA_HASH
         let mods = h.query(QUERY_MOD_LIST_JSON, 0u64)
         assert mods.len() >= 2u64
+        assert h.publish_world_seed(-1i64) == 0i32
+        assert h.publish_svc_caps_mask(0u64) == 0i32
+        assert h.publish_sync_call(true) == 0i32
+        assert h.publish_sync_call(false) == 0i32
         h.shutdown()
         assert h.handle == 0u64
     }
+}
+
+// ---------------------------------------------------------------------------
+// Wave 15A: CFG_HOST_SYNC_CALL native trampoline and server SyncOp codecs
+// ---------------------------------------------------------------------------
+
+priv fn sync_test_vec(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(src.len())
+    let i: u64 = 0u64
+    while i < src.len() {
+        out.push(src[i])
+        i += 1u64
+    }
+    out
+}
+
+priv fn unwrap_sync_req(move res: Result<SyncReq, SyncOpError>) -> SyncReq {
+    match res {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            SyncReq.DimensionFlags { dim: 0i32 }
+        },
+    }
+}
+
+priv fn unwrap_sync_resp(move res: Result<Vec<u8>, SyncOpError>) -> Vec<u8> {
+    match res {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            Vec.new<u8>()
+        },
+    }
+}
+
+test "sync_ops_trampoline_roundtrip_reentrancy_and_bounds" {
+    // Config keys and unsigned-decimal formatting match Marrow 0.3.29.
+    assert CFG_HOST_SYNC_CALL == "marrow.host_sync_call"
+    assert CFG_HOST_SVC_CAPS_MASK == "marrow.host_svc_caps_mask"
+    assert CFG_WORLD_SEED == "marrow.world_seed"
+    assert SYNC_MAX_BYTES == 1_048_576u64
+    assert format_sync_u64_decimal(0u64) == "0"
+    assert format_sync_u64_decimal(1u64) == "1"
+    assert format_sync_u64_decimal(42u64) == "42"
+    assert format_sync_u64_decimal(0xFFFF_FFFF_FFFF_FFFFu64) == "18446744073709551615"
+    assert format_sync_u64_decimal((-1i64).to_u64()) == "18446744073709551615"
+
+    provide { MarrowDl } {
+        assert MarrowDl.sync_cb_addr() != 0u64
+        let echo_fp: u64 = MarrowDl.test_sync_echo_addr()
+        let reenter_fp: u64 = MarrowDl.test_sync_reenter_addr()
+        assert echo_fp != 0u64 && reenter_fp != 0u64
+
+        let req: Vec<u8> = Vec.filled<u8>(5u64, 0u8)
+        req[0u64] = 1u8
+        req[1u64] = 2u8
+        req[2u64] = 3u8
+        req[3u64] = 4u8
+        req[4u64] = 5u8
+        let out: Vec<u8> = Vec.filled<u8>(32u64, 0u8)
+
+        // No handler armed -> -1.
+        assert MarrowDl.test_invoke_sync_cb(
+            SYNC_OP_ENTITY_EYE_HEIGHT,
+            req.view_of(),
+            mut out.view_of_mut(),
+        ) == -1i32
+
+        // Install echo handler; reject null and duplicate installs.
+        assert !install_sync_handler(0u64, 0u64)
+        assert install_sync_handler(echo_fp, 0x1122_3344_5566_7742u64)
+        assert !install_sync_handler(echo_fp, 99u64)
+        let rc: i32 = MarrowDl.test_invoke_sync_cb(
+            SYNC_OP_ENTITY_EYE_HEIGHT,
+            req.view_of(),
+            mut out.view_of_mut(),
+        )
+        assert rc == 14i32
+        assert out[0u64] == 0xA5u8
+        assert get_u64_le(out.view_of(), 1u64) == 0x1122_3344_5566_7742u64
+        let i: u64 = 0u64
+        while i < req.len() {
+            assert out[9u64 + i] == req[i]
+            i += 1u64
+        }
+        assert out[14u64] == 0u8
+
+        // Handler error (empty request) fails closed.
+        let empty_req: Vec<u8> = Vec.new<u8>()
+        assert MarrowDl.test_invoke_sync_cb(
+            SYNC_OP_ENTITY_EYE_HEIGHT,
+            empty_req.view_of(),
+            mut out.view_of_mut(),
+        ) == -1i32
+
+        // Response overflow (handler returns 14 B, out cap 4) fails closed.
+        let tiny_out: Vec<u8> = Vec.filled<u8>(4u64, 0u8)
+        assert MarrowDl.test_invoke_sync_cb(
+            SYNC_OP_ENTITY_EYE_HEIGHT,
+            req.view_of(),
+            mut tiny_out.view_of_mut(),
+        ) == -1i32
+
+        // Oversized input (> 1 MiB) and oversized output cap are rejected.
+        let big_in: Vec<u8> = Vec.filled<u8>(1_048_577u64, 1u8)
+        let big_out: Vec<u8> = Vec.filled<u8>(1_048_577u64, 0u8)
+        assert MarrowDl.test_invoke_sync_cb(
+            SYNC_OP_ENTITY_EYE_HEIGHT,
+            big_in.view_of(),
+            mut out.view_of_mut(),
+        ) == -1i32
+        assert MarrowDl.test_invoke_sync_cb(
+            SYNC_OP_ENTITY_EYE_HEIGHT,
+            req.view_of(),
+            mut big_out.view_of_mut(),
+        ) == -1i32
+
+        clear_sync_handler()
+        assert MarrowDl.test_invoke_sync_cb(
+            SYNC_OP_ENTITY_EYE_HEIGHT,
+            req.view_of(),
+            mut out.view_of_mut(),
+        ) == -1i32
+
+        // Re-entrant callback on the same thread fails closed with -1 while the
+        // outer callback still succeeds.
+        assert install_sync_handler(reenter_fp, 7u64)
+        let outer_out: Vec<u8> = Vec.filled<u8>(8u64, 0u8)
+        assert MarrowDl.test_invoke_sync_cb(
+            SYNC_OP_ENTITY_EYE_HEIGHT,
+            req.view_of(),
+            mut outer_out.view_of_mut(),
+        ) == 4i32
+        assert get_i32_le(outer_out.view_of(), 0u64) == -1i32
+        clear_sync_handler()
+        assert MarrowDl.test_invoke_sync_cb(
+            SYNC_OP_ENTITY_EYE_HEIGHT,
+            req.view_of(),
+            mut out.view_of_mut(),
+        ) == -1i32
+    }
+}
+
+test "sync_ops_hostcall_world_block_codecs" {
+    let empty: Vec<u8> = Vec.new<u8>()
+    // Unsupported / client-only fallbacks.
+    match decode_sync_req(200u32, empty.view_of()) {
+        .Err(.Unsupported { op }) => assert op == 200u32,
+        _ => assert false,
+    }
+    match decode_sync_req(414u32, empty.view_of()) {
+        .Err(.Unsupported { op }) => assert op == 414u32,
+        _ => assert false,
+    }
+    match encode_sync_resp(200u32, .Ok { ok: true }) {
+        .Err(.Unsupported { op }) => assert op == 200u32,
+        _ => assert false,
+    }
+    match encode_sync_resp(HC_CONTAINER_SLOT_GET, .Ok { ok: true }) {
+        .Err(.BadValue { op }) => assert op == HC_CONTAINER_SLOT_GET,
+        _ => assert false,
+    }
+
+    // HC_CONTAINER_INFO (105).
+    let ci: Vec<u8> = Vec.filled<u8>(20u64, 0u8)
+    put_i32_le(mut ci.view_of_mut(), 0u64, -1i32)
+    put_i32_le(mut ci.view_of_mut(), 4u64, 10i32)
+    put_i32_le(mut ci.view_of_mut(), 8u64, 64i32)
+    put_i32_le(mut ci.view_of_mut(), 12u64, -20i32)
+    put_u32_le(mut ci.view_of_mut(), 16u64, 7u32)
+    match unwrap_sync_req(decode_sync_req(HC_CONTAINER_INFO, ci.view_of())) {
+        .ContainerInfo { dim, x, y, z, player_id } => {
+            assert dim == -1i32 && x == 10i32 && y == 64i32 && z == -20i32 && player_id == 7u32
+        },
+        _ => assert false,
+    }
+    assert decode_sync_req(HC_CONTAINER_INFO, ci.view_of()[0u64..19u64]).is_err()
+    assert decode_sync_req(HC_CONTAINER_INFO, ci.view_of()).is_ok()
+    let lt_str: [u8] = "loot!"
+    let ci_absent = unwrap_sync_resp(encode_sync_resp(HC_CONTAINER_INFO, .ContainerInfo {
+        info: .None,
+    }))
+    assert ci_absent.len() == 1u64 && ci_absent[0u64] == 0u8
+    let ci_resp = unwrap_sync_resp(encode_sync_resp(HC_CONTAINER_INFO, .ContainerInfo {
+        info: .Some(ContainerInfoResp {
+            slot_count: 27u32,
+            flags: 0x15u32,
+            loot_table_len: 5u32,
+            loot_table: sync_test_vec(lt_str),
+        }),
+    }))
+    assert ci_resp.len() == 21u64
+    assert ci_resp[0u64] == 1u8 && ci_resp[1u64] == 0u8 && ci_resp[2u64] == 0u8 && ci_resp[3u64] == 0u8
+    assert get_u32_le(ci_resp.view_of(), 4u64) == 27u32
+    assert get_u32_le(ci_resp.view_of(), 8u64) == 0x15u32
+    assert get_u32_le(ci_resp.view_of(), 12u64) == 5u32
+    assert ci_resp[16u64] == 'l' && ci_resp[20u64] == '!'
+    let big_loot: Vec<u8> = Vec.filled<u8>(3000u64, 65u8)
+    let ci_big = unwrap_sync_resp(encode_sync_resp(HC_CONTAINER_INFO, .ContainerInfo {
+        info: .Some(ContainerInfoResp {
+            slot_count: 27u32,
+            flags: 0u32,
+            loot_table_len: 3000u32,
+            loot_table: big_loot,
+        }),
+    }))
+    assert ci_big.len() == 16u64 + 2048u64
+    assert get_u32_le(ci_big.view_of(), 12u64) == 3000u32
+
+    // HC_CONTAINER_SLOT_GET (106).
+    let cs: Vec<u8> = Vec.filled<u8>(18u64, 0u8)
+    put_i32_le(mut cs.view_of_mut(), 0u64, 0i32)
+    put_i32_le(mut cs.view_of_mut(), 4u64, 1i32)
+    put_i32_le(mut cs.view_of_mut(), 8u64, 2i32)
+    put_i32_le(mut cs.view_of_mut(), 12u64, 3i32)
+    put_u16_le(mut cs.view_of_mut(), 16u64, 5u16)
+    match unwrap_sync_req(decode_sync_req(HC_CONTAINER_SLOT_GET, cs.view_of())) {
+        .ContainerSlotGet { dim, x, y, z, slot } => {
+            assert dim == 0i32 && x == 1i32 && y == 2i32 && z == 3i32 && slot == 5u16
+        },
+        _ => assert false,
+    }
+    let cs_resp = unwrap_sync_resp(encode_sync_resp(HC_CONTAINER_SLOT_GET, .StackHandle {
+        handle: StackHandleData { key: 0x1122_3344_5566_7788u64, amount: -3i64, aux_val: 0x99u64 },
+    }))
+    assert cs_resp.len() == 24u64
+    assert get_u64_le(cs_resp.view_of(), 0u64) == 0x1122_3344_5566_7788u64
+    assert get_i64_le(cs_resp.view_of(), 8u64) == -3i64
+    assert get_u64_le(cs_resp.view_of(), 16u64) == 0x99u64
+
+    // HC_REDSTONE_SIGNAL (110) / HC_COMPARATOR_SIGNAL (143).
+    let rs: Vec<u8> = Vec.filled<u8>(17u64, 0u8)
+    put_i32_le(mut rs.view_of_mut(), 0u64, 1i32)
+    put_i32_le(mut rs.view_of_mut(), 4u64, 2i32)
+    put_i32_le(mut rs.view_of_mut(), 8u64, 3i32)
+    put_i32_le(mut rs.view_of_mut(), 12u64, 4i32)
+    rs[16u64] = 5u8
+    match unwrap_sync_req(decode_sync_req(HC_REDSTONE_SIGNAL, rs.view_of())) {
+        .RedstoneSignal { dim, x, y, z, face } => {
+            assert dim == 1i32 && x == 2i32 && y == 3i32 && z == 4i32 && face == 5u8
+        },
+        _ => assert false,
+    }
+    let rs_bad: Vec<u8> = rs.clone()
+    rs_bad[16u64] = 6u8
+    assert decode_sync_req(HC_REDSTONE_SIGNAL, rs_bad.view_of()).is_err()
+    let rs_none: Vec<u8> = rs.clone()
+    rs_none[16u64] = 255u8
+    match unwrap_sync_req(decode_sync_req(HC_REDSTONE_SIGNAL, rs_none.view_of())) {
+        .RedstoneSignal { face, .. } => assert face == 255u8,
+        _ => assert false,
+    }
+    let rs_resp = unwrap_sync_resp(encode_sync_resp(HC_REDSTONE_SIGNAL, .RedstoneSignal { weak: 12u8, strong: 3u8 }))
+    assert rs_resp.len() == 2u64 && rs_resp[0u64] == 12u8 && rs_resp[1u64] == 3u8
+    assert encode_sync_resp(HC_REDSTONE_SIGNAL, .RedstoneSignal { weak: 16u8, strong: 0u8 }).is_err()
+    assert encode_sync_resp(HC_REDSTONE_SIGNAL, .RedstoneSignal { weak: 0u8, strong: 16u8 }).is_err()
+    match unwrap_sync_req(decode_sync_req(HC_COMPARATOR_SIGNAL, rs.view_of())) {
+        .ComparatorSignal { face, .. } => assert face == 5u8,
+        _ => assert false,
+    }
+    let cmp_resp = unwrap_sync_resp(encode_sync_resp(HC_COMPARATOR_SIGNAL, .ComparatorSignal { signal: 9u8 }))
+    assert cmp_resp.len() == 1u64 && cmp_resp[0u64] == 9u8
+    assert encode_sync_resp(HC_COMPARATOR_SIGNAL, .ComparatorSignal { signal: 16u8 }).is_err()
+
+    // HC_BLOCK_ENTITY_NBT_GET (123).
+    let ng: Vec<u8> = Vec.filled<u8>(40u64, 0u8)
+    put_i32_le(mut ng.view_of_mut(), 0u64, 0i32)
+    put_i32_le(mut ng.view_of_mut(), 4u64, 1i32)
+    put_i32_le(mut ng.view_of_mut(), 8u64, 2i32)
+    put_i32_le(mut ng.view_of_mut(), 12u64, 3i32)
+    put_u32_le(mut ng.view_of_mut(), 16u64, 1u32)
+    put_u32_le(mut ng.view_of_mut(), 20u64, 4u32)
+    put_u32_le(mut ng.view_of_mut(), 24u64, 8u32)
+    put_u64_le(mut ng.view_of_mut(), 32u64, 0x0102_0304_0506_0708u64)
+    match unwrap_sync_req(decode_sync_req(HC_BLOCK_ENTITY_NBT_GET, ng.view_of())) {
+        .BlockEntityNbtGet { dim, x, y, z, flags, offset, want, gen } => {
+            assert dim == 0i32 && x == 1i32 && y == 2i32 && z == 3i32
+            assert flags == 1u32 && offset == 4u32 && want == 8u32
+            assert gen == 0x0102_0304_0506_0708u64
+        },
+        _ => assert false,
+    }
+    let ng_pad: Vec<u8> = ng.clone()
+    ng_pad[28u64] = 1u8
+    assert decode_sync_req(HC_BLOCK_ENTITY_NBT_GET, ng_pad.view_of()).is_err()
+    let ng_flags: Vec<u8> = ng.clone()
+    put_u32_le(mut ng_flags.view_of_mut(), 16u64, 8u32)
+    assert decode_sync_req(HC_BLOCK_ENTITY_NBT_GET, ng_flags.view_of()).is_err()
+    let ng_want: Vec<u8> = ng.clone()
+    put_u32_le(mut ng_want.view_of_mut(), 24u64, 262_145u32)
+    assert decode_sync_req(HC_BLOCK_ENTITY_NBT_GET, ng_want.view_of()).is_err()
+    let nbt_data: Vec<u8> = Vec.filled<u8>(3u64, 0u8)
+    nbt_data[0u64] = 0x0Au8
+    nbt_data[1u64] = 0x0Bu8
+    nbt_data[2u64] = 0x0Cu8
+    let ng_resp = unwrap_sync_resp(encode_sync_resp(HC_BLOCK_ENTITY_NBT_GET, .BlockEntityNbtGet {
+        total: 16i64,
+        gen: 0x42u64,
+        data: nbt_data.clone(),
+    }))
+    assert ng_resp.len() == 19u64
+    assert get_i64_le(ng_resp.view_of(), 0u64) == 16i64
+    assert get_u64_le(ng_resp.view_of(), 8u64) == 0x42u64
+    assert ng_resp[16u64] == 0x0Au8 && ng_resp[18u64] == 0x0Cu8
+    let ng_err = unwrap_sync_resp(encode_sync_resp(HC_BLOCK_ENTITY_NBT_GET, .BlockEntityNbtGet {
+        total: -1i64,
+        gen: 0u64,
+        data: Vec.new<u8>(),
+    }))
+    assert ng_err.len() == 16u64 && get_i64_le(ng_err.view_of(), 0u64) == -1i64
+
+    // HC_BLOCK_ENTITY_NBT_SET (124).
+    let ns: Vec<u8> = Vec.filled<u8>(31u64, 0u8)
+    put_i32_le(mut ns.view_of_mut(), 0u64, -1i32)
+    put_i32_le(mut ns.view_of_mut(), 4u64, 10i32)
+    put_i32_le(mut ns.view_of_mut(), 8u64, 64i32)
+    put_i32_le(mut ns.view_of_mut(), 12u64, -20i32)
+    put_u32_le(mut ns.view_of_mut(), 16u64, 3u32)
+    put_u32_le(mut ns.view_of_mut(), 20u64, 4u32)
+    put_u32_le(mut ns.view_of_mut(), 24u64, 8u32)
+    ns[28u64] = 9u8
+    ns[29u64] = 8u8
+    ns[30u64] = 7u8
+    match unwrap_sync_req(decode_sync_req(HC_BLOCK_ENTITY_NBT_SET, ns.view_of())) {
+        .BlockEntityNbtSet { dim, x, y, z, flags, offset, total, data } => {
+            assert dim == -1i32 && x == 10i32 && y == 64i32 && z == -20i32
+            assert flags == 3u32 && offset == 4u32 && total == 8u32
+            assert data.len() == 3u64 && data[0u64] == 9u8 && data[2u64] == 7u8
+        },
+        _ => assert false,
+    }
+    let ns_bad_total: Vec<u8> = ns.clone()
+    put_u32_le(mut ns_bad_total.view_of_mut(), 24u64, 0u32)
+    assert decode_sync_req(HC_BLOCK_ENTITY_NBT_SET, ns_bad_total.view_of()).is_err()
+    let ns_bad_off: Vec<u8> = ns.clone()
+    put_u32_le(mut ns_bad_off.view_of_mut(), 20u64, 6u32)
+    assert decode_sync_req(HC_BLOCK_ENTITY_NBT_SET, ns_bad_off.view_of()).is_err()
+    let ns_bad_flags: Vec<u8> = ns.clone()
+    put_u32_le(mut ns_bad_flags.view_of_mut(), 16u64, 4u32)
+    assert decode_sync_req(HC_BLOCK_ENTITY_NBT_SET, ns_bad_flags.view_of()).is_err()
+    let ns_empty: Vec<u8> = Vec.filled<u8>(28u64, 0u8)
+    put_i32_le(mut ns_empty.view_of_mut(), 0u64, -1i32)
+    put_u32_le(mut ns_empty.view_of_mut(), 24u64, 8u32)
+    assert decode_sync_req(HC_BLOCK_ENTITY_NBT_SET, ns_empty.view_of()).is_err()
+    let ns_resp = unwrap_sync_resp(encode_sync_resp(HC_BLOCK_ENTITY_NBT_SET, .Ok { ok: true }))
+    assert ns_resp.len() == 1u64 && ns_resp[0u64] == 1u8
+
+    // HC_ENTITY_TELEPORT (140).
+    let tp: Vec<u8> = Vec.filled<u8>(48u64, 0u8)
+    put_u64_le(mut tp.view_of_mut(), 0u64, 0x1122_3344_5566_7788u64)
+    put_i32_le(mut tp.view_of_mut(), 8u64, -1i32)
+    put_u32_le(mut tp.view_of_mut(), 12u64, 1u32)
+    put_f64_le(mut tp.view_of_mut(), 16u64, 1.5f64)
+    put_f64_le(mut tp.view_of_mut(), 24u64, 64.25f64)
+    put_f64_le(mut tp.view_of_mut(), 32u64, -3.75f64)
+    put_f32_le(mut tp.view_of_mut(), 40u64, 90.0f32)
+    put_f32_le(mut tp.view_of_mut(), 44u64, -15.0f32)
+    match unwrap_sync_req(decode_sync_req(HC_ENTITY_TELEPORT, tp.view_of())) {
+        .EntityTeleport { entity, dim, flags, x, y, z, yaw, pitch } => {
+            assert entity == 0x1122_3344_5566_7788u64 && dim == -1i32 && flags == 1u32
+            assert x == 1.5f64 && y == 64.25f64 && z == -3.75f64
+            assert yaw == 90.0f32 && pitch == -15.0f32
+        },
+        _ => assert false,
+    }
+    let tp_flags: Vec<u8> = tp.clone()
+    put_u32_le(mut tp_flags.view_of_mut(), 12u64, 2u32)
+    assert decode_sync_req(HC_ENTITY_TELEPORT, tp_flags.view_of()).is_err()
+    let tp_nan: Vec<u8> = tp.clone()
+    put_f64_le(mut tp_nan.view_of_mut(), 16u64, std.f64.from_bits(0x7FF0_0000_0000_0000u64))
+    assert decode_sync_req(HC_ENTITY_TELEPORT, tp_nan.view_of()).is_err()
+    let tp_resp = unwrap_sync_resp(encode_sync_resp(HC_ENTITY_TELEPORT, .EntityTeleport {
+        entity: 0x0102_0304_0506_0708u64,
+    }))
+    assert tp_resp.len() == 8u64
+    assert get_u64_le(tp_resp.view_of(), 0u64) == 0x0102_0304_0506_0708u64
+
+    // HC_WORLD_TELEMETRY (157).
+    let wt: Vec<u8> = Vec.filled<u8>(4u64, 0u8)
+    put_i32_le(mut wt.view_of_mut(), 0u64, -1i32)
+    match unwrap_sync_req(decode_sync_req(HC_WORLD_TELEMETRY, wt.view_of())) {
+        .WorldTelemetry { dim } => assert dim == -1i32,
+        _ => assert false,
+    }
+    let wname: [u8] = "world"
+    let wt_absent = unwrap_sync_resp(encode_sync_resp(HC_WORLD_TELEMETRY, .WorldTelemetry {
+        telemetry: .None,
+    }))
+    assert wt_absent.len() == 28u64
+    let wt_i: u64 = 0u64
+    while wt_i < 28u64 {
+        assert wt_absent[wt_i] == 0u8
+        wt_i += 1u64
+    }
+    let wt_resp = unwrap_sync_resp(encode_sync_resp(HC_WORLD_TELEMETRY, .WorldTelemetry {
+        telemetry: .Some(WorldTelemetryResp {
+            rain_time: -10i32,
+            thunder_time: 20i32,
+            clear_weather_time: 30i32,
+            avg_tick_time_ns: 1_234_567_890_123i64,
+            name_len: 5u32,
+            name: sync_test_vec(wname),
+        }),
+    }))
+    assert wt_resp.len() == 33u64
+    assert wt_resp[0u64] == 1u8 && wt_resp[1u64] == 0u8
+    assert get_u16_le(wt_resp.view_of(), 2u64) == 5u16
+    assert get_i32_le(wt_resp.view_of(), 4u64) == -10i32
+    assert get_i32_le(wt_resp.view_of(), 8u64) == 20i32
+    assert get_i32_le(wt_resp.view_of(), 12u64) == 30i32
+    assert get_i64_le(wt_resp.view_of(), 16u64) == 1_234_567_890_123i64
+    assert get_u32_le(wt_resp.view_of(), 24u64) == 5u32
+    assert wt_resp[28u64] == 'w' && wt_resp[32u64] == 'd'
+
+    // HC_BLOCK_ENTITIES (169).
+    let be: Vec<u8> = Vec.filled<u8>(20u64, 0u8)
+    put_i32_le(mut be.view_of_mut(), 0u64, 0i32)
+    put_i32_le(mut be.view_of_mut(), 4u64, 10i32)
+    put_i32_le(mut be.view_of_mut(), 8u64, -20i32)
+    put_u32_le(mut be.view_of_mut(), 12u64, 3u32)
+    put_u32_le(mut be.view_of_mut(), 16u64, 2u32)
+    match unwrap_sync_req(decode_sync_req(HC_BLOCK_ENTITIES, be.view_of())) {
+        .BlockEntities { dim, cx, cz, offset, max_out } => {
+            assert dim == 0i32 && cx == 10i32 && cz == -20i32 && offset == 3u32 && max_out == 2u32
+        },
+        _ => assert false,
+    }
+    let be_bad: Vec<u8> = be.clone()
+    put_u32_le(mut be_bad.view_of_mut(), 16u64, 16_385u32)
+    assert decode_sync_req(HC_BLOCK_ENTITIES, be_bad.view_of()).is_err()
+    let entries: Vec<BlockEntityPos> = Vec.with_capacity(2u64)
+    entries.push(BlockEntityPos { x: 160i32, y: 64i32, z: -320i32, state_id: 1000u32 })
+    entries.push(BlockEntityPos { x: 161i32, y: 65i32, z: -319i32, state_id: 1001u32 })
+    let be_resp = unwrap_sync_resp(encode_sync_resp(HC_BLOCK_ENTITIES, .BlockEntities { entries: entries }))
+    assert be_resp.len() == 36u64
+    assert get_u32_le(be_resp.view_of(), 0u64) == 2u32
+    assert get_i32_le(be_resp.view_of(), 4u64) == 160i32
+    assert get_i32_le(be_resp.view_of(), 8u64) == 64i32
+    assert get_i32_le(be_resp.view_of(), 12u64) == -320i32
+    assert get_u32_le(be_resp.view_of(), 16u64) == 1000u32
+    assert get_i32_le(be_resp.view_of(), 20u64) == 161i32
+    assert get_u32_le(be_resp.view_of(), 32u64) == 1001u32
+
+    // HC_CHUNK_TICKET (173).
+    let ct: Vec<u8> = Vec.filled<u8>(24u64, 0u8)
+    put_u32_le(mut ct.view_of_mut(), 0u64, 5u32)
+    put_i32_le(mut ct.view_of_mut(), 4u64, 0i32)
+    put_i32_le(mut ct.view_of_mut(), 8u64, 100i32)
+    put_i32_le(mut ct.view_of_mut(), 12u64, -200i32)
+    ct[16u64] = 4u8
+    put_u32_le(mut ct.view_of_mut(), 20u64, 1200u32)
+    match unwrap_sync_req(decode_sync_req(HC_CHUNK_TICKET, ct.view_of())) {
+        .ChunkTicket { slot, dim, cx, cz, radius, ticks } => {
+            assert slot == 5u32 && dim == 0i32 && cx == 100i32 && cz == -200i32
+            assert radius == 4u8 && ticks == 1200u32
+        },
+        _ => assert false,
+    }
+    let ct_pad: Vec<u8> = ct.clone()
+    ct_pad[17u64] = 1u8
+    assert decode_sync_req(HC_CHUNK_TICKET, ct_pad.view_of()).is_err()
+    let ct_r: Vec<u8> = ct.clone()
+    ct_r[16u64] = 5u8
+    assert decode_sync_req(HC_CHUNK_TICKET, ct_r.view_of()).is_err()
+    let ct_ticks: Vec<u8> = ct.clone()
+    put_u32_le(mut ct_ticks.view_of_mut(), 20u64, 1201u32)
+    assert decode_sync_req(HC_CHUNK_TICKET, ct_ticks.view_of()).is_err()
+    let ct_resp = unwrap_sync_resp(encode_sync_resp(HC_CHUNK_TICKET, .Ok { ok: true }))
+    assert ct_resp.len() == 1u64 && ct_resp[0u64] == 1u8
+
+    // HC_PLAYER_GIVE (193).
+    let pg: Vec<u8> = Vec.filled<u8>(20u64, 0u8)
+    put_u32_le(mut pg.view_of_mut(), 0u64, 7u32)
+    put_u32_le(mut pg.view_of_mut(), 4u64, 64u32)
+    put_u64_le(mut pg.view_of_mut(), 8u64, 0xAABB_CCDD_EEFF_0011u64)
+    put_u32_le(mut pg.view_of_mut(), 16u64, 3u32)
+    match unwrap_sync_req(decode_sync_req(HC_PLAYER_GIVE, pg.view_of())) {
+        .PlayerGive { player_id, count, item_hash, meta_id } => {
+            assert player_id == 7u32 && count == 64u32
+            assert item_hash == 0xAABB_CCDD_EEFF_0011u64 && meta_id == 3u32
+        },
+        _ => assert false,
+    }
+    let pg_zero: Vec<u8> = pg.clone()
+    put_u32_le(mut pg_zero.view_of_mut(), 4u64, 0u32)
+    assert decode_sync_req(HC_PLAYER_GIVE, pg_zero.view_of()).is_err()
+    let pg_big: Vec<u8> = pg.clone()
+    put_u32_le(mut pg_big.view_of_mut(), 4u64, 9_901u32)
+    assert decode_sync_req(HC_PLAYER_GIVE, pg_big.view_of()).is_err()
+    let pg_resp = unwrap_sync_resp(encode_sync_resp(HC_PLAYER_GIVE, .Ok { ok: true }))
+    assert pg_resp.len() == 1u64 && pg_resp[0u64] == 1u8
+}
+
+test "sync_ops_player_entity_codecs" {
+    // XP_ORB_GET (3).
+    let xg: Vec<u8> = Vec.filled<u8>(8u64, 0u8)
+    put_u64_le(mut xg.view_of_mut(), 0u64, 7u64)
+    match unwrap_sync_req(decode_sync_req(SYNC_OP_XP_ORB_GET, xg.view_of())) {
+        .XpOrbGet { entity } => assert entity == 7u64,
+        _ => assert false,
+    }
+    let xg_resp = unwrap_sync_resp(encode_sync_resp(SYNC_OP_XP_ORB_GET, .XpOrbGet {
+        info: .Some(XpOrbInfo { value: 25i32, count: 2i32, age: 100i32, health: 5i32 }),
+    }))
+    assert xg_resp.len() == 17u64 && xg_resp[0u64] == 1u8
+    assert get_i32_le(xg_resp.view_of(), 1u64) == 25i32
+    assert get_i32_le(xg_resp.view_of(), 5u64) == 2i32
+    assert get_i32_le(xg_resp.view_of(), 9u64) == 100i32
+    assert get_i32_le(xg_resp.view_of(), 13u64) == 5i32
+    let xg_none = unwrap_sync_resp(encode_sync_resp(SYNC_OP_XP_ORB_GET, .XpOrbGet { info: .None }))
+    assert xg_none.len() == 1u64 && xg_none[0u64] == 0u8
+
+    // XP_ORB_SET (4).
+    let xs: Vec<u8> = Vec.filled<u8>(24u64, 0u8)
+    put_u64_le(mut xs.view_of_mut(), 0u64, 7u64)
+    put_i32_le(mut xs.view_of_mut(), 8u64, 10i32)
+    put_i32_le(mut xs.view_of_mut(), 12u64, 3i32)
+    put_i32_le(mut xs.view_of_mut(), 16u64, 5i32)
+    put_u32_le(mut xs.view_of_mut(), 20u64, 7u32)
+    match unwrap_sync_req(decode_sync_req(SYNC_OP_XP_ORB_SET, xs.view_of())) {
+        .XpOrbSet { entity, value, count, age, mask } => {
+            assert entity == 7u64 && value == 10i32 && count == 3i32 && age == 5i32 && mask == 7u32
+        },
+        _ => assert false,
+    }
+    let xs_mask: Vec<u8> = xs.clone()
+    put_u32_le(mut xs_mask.view_of_mut(), 20u64, 8u32)
+    assert decode_sync_req(SYNC_OP_XP_ORB_SET, xs_mask.view_of()).is_err()
+    let xs_neg: Vec<u8> = xs.clone()
+    put_i32_le(mut xs_neg.view_of_mut(), 8u64, -1i32)
+    assert decode_sync_req(SYNC_OP_XP_ORB_SET, xs_neg.view_of()).is_err()
+    let xs_resp = unwrap_sync_resp(encode_sync_resp(SYNC_OP_XP_ORB_SET, .Ok { ok: true }))
+    assert xs_resp.len() == 1u64 && xs_resp[0u64] == 1u8
+
+    // ENTITY_DATA_GET (5).
+    let mod_b: [u8] = "abc"
+    let dg: Vec<u8> = Vec.filled<u8>(12u64 + 3u64, 0u8)
+    put_u64_le(mut dg.view_of_mut(), 0u64, 7u64)
+    put_u16_le(mut dg.view_of_mut(), 8u64, 3u16)
+    dg[12u64] = 'a'
+    dg[13u64] = 'b'
+    dg[14u64] = 'c'
+    match unwrap_sync_req(decode_sync_req(SYNC_OP_ENTITY_DATA_GET, dg.view_of())) {
+        .EntityDataGet { entity, mod_id } => {
+            assert entity == 7u64 && mod_id.len() == 3u64 && mod_id[0u64] == 'a' && mod_id[2u64] == 'c'
+        },
+        _ => assert false,
+    }
+    let dg_pad: Vec<u8> = dg.clone()
+    dg_pad[10u64] = 1u8
+    assert decode_sync_req(SYNC_OP_ENTITY_DATA_GET, dg_pad.view_of()).is_err()
+    let dg_s: [u8] = "xy"
+    let dg_resp = unwrap_sync_resp(encode_sync_resp(SYNC_OP_ENTITY_DATA_GET, .EntityDataGet {
+        total: 10i64,
+        data: sync_test_vec(dg_s),
+    }))
+    assert dg_resp.len() == 14u64
+    assert get_i64_le(dg_resp.view_of(), 0u64) == 10i64
+    assert get_u32_le(dg_resp.view_of(), 8u64) == 2u32
+    assert dg_resp[12u64] == 'x' && dg_resp[13u64] == 'y'
+    let dg_err = unwrap_sync_resp(encode_sync_resp(SYNC_OP_ENTITY_DATA_GET, .EntityDataGet {
+        total: -1i64,
+        data: Vec.new<u8>(),
+    }))
+    assert dg_err.len() == 12u64 && get_i64_le(dg_err.view_of(), 0u64) == -1i64
+
+    // ENTITY_DATA_SET (6).
+    let ds: Vec<u8> = Vec.filled<u8>(16u64 + 3u64 + 4u64, 0u8)
+    put_u64_le(mut ds.view_of_mut(), 0u64, 7u64)
+    put_u16_le(mut ds.view_of_mut(), 8u64, 3u16)
+    put_u32_le(mut ds.view_of_mut(), 12u64, 4u32)
+    ds[16u64] = 'a'
+    ds[17u64] = 'b'
+    ds[18u64] = 'c'
+    ds[19u64] = 1u8
+    ds[22u64] = 4u8
+    match unwrap_sync_req(decode_sync_req(SYNC_OP_ENTITY_DATA_SET, ds.view_of())) {
+        .EntityDataSet { entity, mod_id, data } => {
+            assert entity == 7u64 && mod_id.len() == 3u64 && mod_id[0u64] == 'a'
+            assert data.len() == 4u64 && data[0u64] == 1u8 && data[3u64] == 4u8
+        },
+        _ => assert false,
+    }
+    assert decode_sync_req(SYNC_OP_ENTITY_DATA_SET, ds.view_of()[0u64..22u64]).is_err()
+    let ds_resp = unwrap_sync_resp(encode_sync_resp(SYNC_OP_ENTITY_DATA_SET, .Ok { ok: true }))
+    assert ds_resp.len() == 1u64 && ds_resp[0u64] == 1u8
+
+    // ENTITY_DETAILS (7).
+    let ed_req: Vec<u8> = Vec.filled<u8>(8u64, 0u8)
+    put_u64_le(mut ed_req.view_of_mut(), 0u64, 7u64)
+    match unwrap_sync_req(decode_sync_req(SYNC_OP_ENTITY_DETAILS, ed_req.view_of())) {
+        .EntityDetails { entity } => assert entity == 7u64,
+        _ => assert false,
+    }
+    let details = EntityDetailsData {
+        flags: 0x1234_5678u32,
+        health: 12.5f32,
+        max_health: 20.0f32,
+        absorption: 4.0f32,
+        armor: 7u32,
+        age: -24_000i32,
+        no_action_time: 3i32,
+        revenge_timer: 4i32,
+        move_speed: 0.25f32,
+        attr_speed: 0.125f64,
+        jump_strength: 0.42f64,
+        owner_uuid_hi: 0x1111_2222_3333_4444u64,
+        owner_uuid_lo: 0x5555_6666_7777_8888u64,
+        collar_color: 0x0Cu8,
+        item_rotation: 0x07u8,
+        cube_size: 3u8,
+        type_hash: 0xDEAD_BEEF_CAFE_BABEu64,
+        pos_x: 1.5f64,
+        pos_y: 64.0f64,
+        pos_z: -2.25f64,
+    }
+    let ed_resp = unwrap_sync_resp(encode_sync_resp(SYNC_OP_ENTITY_DETAILS, .EntityDetails {
+        present: true,
+        v2: true,
+        details: details,
+    }))
+    assert ed_resp.len() == 105u64 && ed_resp[0u64] == 1u8
+    assert get_u32_le(ed_resp.view_of(), 1u64) == 0x1234_5678u32
+    assert get_f32_le(ed_resp.view_of(), 5u64) == 20.0f32
+    assert get_f32_le(ed_resp.view_of(), 9u64) == 4.0f32
+    assert get_u32_le(ed_resp.view_of(), 13u64) == 7u32
+    assert get_i32_le(ed_resp.view_of(), 17u64) == -24_000i32
+    assert get_i32_le(ed_resp.view_of(), 21u64) == 3i32
+    assert get_i32_le(ed_resp.view_of(), 25u64) == 4i32
+    assert get_f32_le(ed_resp.view_of(), 29u64) == 0.25f32
+    assert get_f64_le(ed_resp.view_of(), 33u64) == 0.125f64
+    assert get_f64_le(ed_resp.view_of(), 41u64) == 0.42f64
+    assert get_u64_le(ed_resp.view_of(), 49u64) == 0x1111_2222_3333_4444u64
+    assert get_u64_le(ed_resp.view_of(), 57u64) == 0x5555_6666_7777_8888u64
+    assert ed_resp[65u64] == 0x0Cu8 && ed_resp[66u64] == 0x07u8 && ed_resp[67u64] == 3u8
+    assert ed_resp[68u64] == 0u8
+    assert get_f32_le(ed_resp.view_of(), 69u64) == 12.5f32
+    assert get_u64_le(ed_resp.view_of(), 73u64) == 0xDEAD_BEEF_CAFE_BABEu64
+    assert get_f64_le(ed_resp.view_of(), 81u64) == 1.5f64
+    assert get_f64_le(ed_resp.view_of(), 89u64) == 64.0f64
+    assert get_f64_le(ed_resp.view_of(), 97u64) == -2.25f64
+    let ed_v1 = unwrap_sync_resp(encode_sync_resp(SYNC_OP_ENTITY_DETAILS, .EntityDetails {
+        present: true,
+        v2: false,
+        details: details,
+    }))
+    assert ed_v1.len() == 73u64 && ed_v1[0u64] == 1u8
+    let ed_none = unwrap_sync_resp(encode_sync_resp(SYNC_OP_ENTITY_DETAILS, .EntityDetails {
+        present: false,
+        v2: false,
+        details: details,
+    }))
+    assert ed_none.len() == 1u64 && ed_none[0u64] == 0u8
+
+    // ENTITY_EFFECTS (8).
+    let ef: Vec<u8> = Vec.filled<u8>(12u64, 0u8)
+    put_u64_le(mut ef.view_of_mut(), 0u64, 7u64)
+    put_u32_le(mut ef.view_of_mut(), 8u64, 2u32)
+    match unwrap_sync_req(decode_sync_req(SYNC_OP_ENTITY_EFFECTS, ef.view_of())) {
+        .EntityEffects { entity, max_count } => assert entity == 7u64 && max_count == 2u32,
+        _ => assert false,
+    }
+    let ef_max: Vec<u8> = ef.clone()
+    put_u32_le(mut ef_max.view_of_mut(), 8u64, 65u32)
+    assert decode_sync_req(SYNC_OP_ENTITY_EFFECTS, ef_max.view_of()).is_err()
+    let effects: Vec<EntityEffectData> = Vec.with_capacity(2u64)
+    effects.push(EntityEffectData {
+        effect_hash: 0xAAAA_BBBB_CCCC_DDDDu64,
+        amplifier: 1i32,
+        duration_ticks: 200i32,
+        flags: 5u32,
+    })
+    effects.push(EntityEffectData {
+        effect_hash: 0xBBBB_CCCC_DDDD_EEEEu64,
+        amplifier: 0i32,
+        duration_ticks: -1i32,
+        flags: 0x10u32,
+    })
+    let ef_resp = unwrap_sync_resp(encode_sync_resp(SYNC_OP_ENTITY_EFFECTS, .EntityEffects { effects: effects }))
+    assert ef_resp.len() == 44u64
+    assert get_u32_le(ef_resp.view_of(), 0u64) == 2u32
+    assert get_u64_le(ef_resp.view_of(), 4u64) == 0xAAAA_BBBB_CCCC_DDDDu64
+    assert get_i32_le(ef_resp.view_of(), 12u64) == 1i32
+    assert get_i32_le(ef_resp.view_of(), 16u64) == 200i32
+    assert get_u32_le(ef_resp.view_of(), 20u64) == 5u32
+    assert get_u64_le(ef_resp.view_of(), 24u64) == 0xBBBB_CCCC_DDDD_EEEEu64
+    assert get_i32_le(ef_resp.view_of(), 36u64) == -1i32
+    assert get_u32_le(ef_resp.view_of(), 40u64) == 0x10u32
+
+    // ENTITY_DISPLAY_NAME (9).
+    match unwrap_sync_req(decode_sync_req(SYNC_OP_ENTITY_DISPLAY_NAME, ed_req.view_of())) {
+        .EntityDisplayName { entity } => assert entity == 7u64,
+        _ => assert false,
+    }
+    let dn_name: [u8] = "Steve"
+    let dn_resp = unwrap_sync_resp(encode_sync_resp(SYNC_OP_ENTITY_DISPLAY_NAME, .EntityDisplayName {
+        total_len: 5i64,
+        data: sync_test_vec(dn_name),
+    }))
+    assert dn_resp.len() == 17u64
+    assert get_i64_le(dn_resp.view_of(), 0u64) == 5i64
+    assert get_u32_le(dn_resp.view_of(), 8u64) == 5u32
+    assert dn_resp[12u64] == 'S' && dn_resp[16u64] == 'e'
+    let dn_err = unwrap_sync_resp(encode_sync_resp(SYNC_OP_ENTITY_DISPLAY_NAME, .EntityDisplayName {
+        total_len: -1i64,
+        data: Vec.new<u8>(),
+    }))
+    assert dn_err.len() == 12u64 && get_i64_le(dn_err.view_of(), 0u64) == -1i64
+
+    // PLAYER_SET_GAME_MODE (33).
+    let gm: Vec<u8> = Vec.filled<u8>(5u64, 0u8)
+    put_u32_le(mut gm.view_of_mut(), 0u64, 42u32)
+    gm[4u64] = 1u8
+    match unwrap_sync_req(decode_sync_req(SYNC_OP_PLAYER_SET_GAME_MODE, gm.view_of())) {
+        .PlayerSetGameMode { mc_id, mode } => assert mc_id == 42u32 && mode == 1u8,
+        _ => assert false,
+    }
+    let gm_bad: Vec<u8> = gm.clone()
+    gm_bad[4u64] = 4u8
+    assert decode_sync_req(SYNC_OP_PLAYER_SET_GAME_MODE, gm_bad.view_of()).is_err()
+    let gm_resp = unwrap_sync_resp(encode_sync_resp(SYNC_OP_PLAYER_SET_GAME_MODE, .Ok { ok: true }))
+    assert gm_resp.len() == 1u64 && gm_resp[0u64] == 1u8
+
+    // ENTITY_EYE_HEIGHT (34).
+    match unwrap_sync_req(decode_sync_req(SYNC_OP_ENTITY_EYE_HEIGHT, ed_req.view_of())) {
+        .EntityEyeHeight { entity } => assert entity == 7u64,
+        _ => assert false,
+    }
+    let eh_resp = unwrap_sync_resp(encode_sync_resp(SYNC_OP_ENTITY_EYE_HEIGHT, .EntityEyeHeight {
+        present: true,
+        value: 1.62f32,
+    }))
+    assert eh_resp.len() == 5u64 && eh_resp[0u64] == 1u8
+    assert get_f32_le(eh_resp.view_of(), 1u64) == 1.62f32
+    let eh_none = unwrap_sync_resp(encode_sync_resp(SYNC_OP_ENTITY_EYE_HEIGHT, .EntityEyeHeight {
+        present: false,
+        value: 0.0f32,
+    }))
+    assert eh_none.len() == 1u64 && eh_none[0u64] == 0u8
+
+    // PLAYER_RESPAWN (36).
+    let pr: Vec<u8> = Vec.filled<u8>(4u64, 0u8)
+    put_u32_le(mut pr.view_of_mut(), 0u64, 42u32)
+    match unwrap_sync_req(decode_sync_req(SYNC_OP_PLAYER_RESPAWN, pr.view_of())) {
+        .PlayerRespawn { mc_id } => assert mc_id == 42u32,
+        _ => assert false,
+    }
+    let pr_resp = unwrap_sync_resp(encode_sync_resp(SYNC_OP_PLAYER_RESPAWN, .PlayerRespawn {
+        respawn: .Some(PlayerRespawnData {
+            dim: -1i32, x: 10i32, y: 64i32, z: -20i32,
+            yaw: 45.0f32, pitch: -10.0f32, forced: true,
+        }),
+    }))
+    assert pr_resp.len() == 25u64
+    assert get_i32_le(pr_resp.view_of(), 0u64) == -1i32
+    assert get_i32_le(pr_resp.view_of(), 4u64) == 10i32
+    assert get_i32_le(pr_resp.view_of(), 8u64) == 64i32
+    assert get_i32_le(pr_resp.view_of(), 12u64) == -20i32
+    assert get_f32_le(pr_resp.view_of(), 16u64) == 45.0f32
+    assert get_f32_le(pr_resp.view_of(), 20u64) == -10.0f32
+    assert pr_resp[24u64] == 1u8
+    let pr_none = unwrap_sync_resp(encode_sync_resp(SYNC_OP_PLAYER_RESPAWN, .PlayerRespawn { respawn: .None }))
+    assert pr_none.len() == 0u64
+
+    // ENTITY_POSE_INFO (44).
+    match unwrap_sync_req(decode_sync_req(SYNC_OP_ENTITY_POSE_INFO, ed_req.view_of())) {
+        .EntityPoseInfo { entity } => assert entity == 7u64,
+        _ => assert false,
+    }
+    let pi_resp = unwrap_sync_resp(encode_sync_resp(SYNC_OP_ENTITY_POSE_INFO, .EntityPoseInfo {
+        present: true,
+        pose_id: 3u8,
+        flags: 9u32,
+    }))
+    assert pi_resp.len() == 6u64 && pi_resp[0u64] == 1u8 && pi_resp[1u64] == 3u8
+    assert get_u32_le(pi_resp.view_of(), 2u64) == 9u32
+    let pi_none = unwrap_sync_resp(encode_sync_resp(SYNC_OP_ENTITY_POSE_INFO, .EntityPoseInfo {
+        present: false,
+        pose_id: 0u8,
+        flags: 0u32,
+    }))
+    assert pi_none.len() == 1u64 && pi_none[0u64] == 0u8
+
+    // PLAYER_SAVE (48).
+    match unwrap_sync_req(decode_sync_req(SYNC_OP_PLAYER_SAVE, pr.view_of())) {
+        .PlayerSave { mc_id } => assert mc_id == 42u32,
+        _ => assert false,
+    }
+    let ps_resp = unwrap_sync_resp(encode_sync_resp(SYNC_OP_PLAYER_SAVE, .Ok { ok: true }))
+    assert ps_resp.len() == 1u64 && ps_resp[0u64] == 1u8
+}
+
+test "sync_ops_combat_policy_command_codecs" {
+    let ed_req: Vec<u8> = Vec.filled<u8>(8u64, 0u8)
+    put_u64_le(mut ed_req.view_of_mut(), 0u64, 7u64)
+
+    // ENTITY_SAVE_NBT (511).
+    let sn: Vec<u8> = Vec.filled<u8>(16u64, 0u8)
+    put_u64_le(mut sn.view_of_mut(), 0u64, 7u64)
+    put_u32_le(mut sn.view_of_mut(), 8u64, 0x1Fu32)
+    put_u32_le(mut sn.view_of_mut(), 12u64, 100u32)
+    match unwrap_sync_req(decode_sync_req(SYNC_OP_ENTITY_SAVE_NBT, sn.view_of())) {
+        .EntitySaveNbt { entity, flags, want } => {
+            assert entity == 7u64 && flags == 0x1Fu32 && want == 100u32
+        },
+        _ => assert false,
+    }
+    let sn_flags: Vec<u8> = sn.clone()
+    put_u32_le(mut sn_flags.view_of_mut(), 8u64, 0x20u32)
+    assert decode_sync_req(SYNC_OP_ENTITY_SAVE_NBT, sn_flags.view_of()).is_err()
+    let sn_text: [u8] = "1234567890"
+    let sn_resp = unwrap_sync_resp(encode_sync_resp(SYNC_OP_ENTITY_SAVE_NBT, .EntitySaveNbt {
+        total_len: 10i64,
+        data: sync_test_vec(sn_text),
+    }))
+    assert sn_resp.len() == 18u64
+    assert get_i64_le(sn_resp.view_of(), 0u64) == 10i64
+    assert sn_resp[8u64] == '1' && sn_resp[17u64] == '0'
+    let sn_err = unwrap_sync_resp(encode_sync_resp(SYNC_OP_ENTITY_SAVE_NBT, .EntitySaveNbt {
+        total_len: -1i64,
+        data: Vec.new<u8>(),
+    }))
+    assert sn_err.len() == 8u64 && get_i64_le(sn_err.view_of(), 0u64) == -1i64
+
+    // ENTITY_SET_FLAGS (513).
+    let sf: Vec<u8> = Vec.filled<u8>(20u64, 0u8)
+    put_u32_le(mut sf.view_of_mut(), 0u64, 100u32)
+    put_u64_le(mut sf.view_of_mut(), 4u64, 7u64)
+    put_u32_le(mut sf.view_of_mut(), 12u64, 0x15u32)
+    put_u32_le(mut sf.view_of_mut(), 16u64, 0x0Au32)
+    match unwrap_sync_req(decode_sync_req(SYNC_OP_ENTITY_SET_FLAGS, sf.view_of())) {
+        .EntitySetFlags { slot, entity, set_mask, clear_mask } => {
+            assert slot == 100u32 && entity == 7u64 && set_mask == 0x15u32 && clear_mask == 0x0Au32
+        },
+        _ => assert false,
+    }
+    let sf_over: Vec<u8> = sf.clone()
+    put_u32_le(mut sf_over.view_of_mut(), 16u64, 0x05u32)
+    assert decode_sync_req(SYNC_OP_ENTITY_SET_FLAGS, sf_over.view_of()).is_err()
+    let sf_bad: Vec<u8> = sf.clone()
+    put_u32_le(mut sf_bad.view_of_mut(), 12u64, 0x40u32)
+    assert decode_sync_req(SYNC_OP_ENTITY_SET_FLAGS, sf_bad.view_of()).is_err()
+    let sf_resp = unwrap_sync_resp(encode_sync_resp(SYNC_OP_ENTITY_SET_FLAGS, .Ok { ok: true }))
+    assert sf_resp.len() == 1u64 && sf_resp[0u64] == 1u8
+
+    // ENTITY_SET_CUSTOM_NAME (528).
+    let name_b: [u8] = "Bessie"
+    let cn: Vec<u8> = Vec.filled<u8>(16u64 + 6u64, 0u8)
+    put_u64_le(mut cn.view_of_mut(), 0u64, 7u64)
+    put_u32_le(mut cn.view_of_mut(), 8u64, 0u32)
+    put_u32_le(mut cn.view_of_mut(), 12u64, 6u32)
+    let ni: u64 = 0u64
+    while ni < 6u64 {
+        cn[16u64 + ni] = name_b[ni]
+        ni += 1u64
+    }
+    match unwrap_sync_req(decode_sync_req(SYNC_OP_ENTITY_SET_CUSTOM_NAME, cn.view_of())) {
+        .EntitySetCustomName { entity, flags, name } => {
+            assert entity == 7u64 && flags == 0u32
+            assert name.len() == 6u64 && name[0u64] == 'B' && name[5u64] == 'e'
+        },
+        _ => assert false,
+    }
+    assert decode_sync_req(SYNC_OP_ENTITY_SET_CUSTOM_NAME, cn.view_of()[0u64..21u64]).is_err()
+    let cn_flags: Vec<u8> = cn.clone()
+    put_u32_le(mut cn_flags.view_of_mut(), 8u64, 2u32)
+    assert decode_sync_req(SYNC_OP_ENTITY_SET_CUSTOM_NAME, cn_flags.view_of()).is_err()
+    let cn_long: Vec<u8> = Vec.filled<u8>(16u64 + 513u64, 0u8)
+    put_u64_le(mut cn_long.view_of_mut(), 0u64, 7u64)
+    put_u32_le(mut cn_long.view_of_mut(), 12u64, 513u32)
+    assert decode_sync_req(SYNC_OP_ENTITY_SET_CUSTOM_NAME, cn_long.view_of()).is_err()
+    let cn_resp = unwrap_sync_resp(encode_sync_resp(SYNC_OP_ENTITY_SET_CUSTOM_NAME, .Ok { ok: true }))
+    assert cn_resp.len() == 1u64 && cn_resp[0u64] == 1u8
+
+    // PLAYER_ADD_XP_EX (536).
+    let xp: Vec<u8> = Vec.filled<u8>(12u64, 0u8)
+    put_u32_le(mut xp.view_of_mut(), 0u64, 42u32)
+    put_i32_le(mut xp.view_of_mut(), 4u64, -100i32)
+    put_u32_le(mut xp.view_of_mut(), 8u64, 1u32)
+    match unwrap_sync_req(decode_sync_req(SYNC_OP_PLAYER_ADD_XP_EX, xp.view_of())) {
+        .PlayerAddXpEx { player_id, delta_points, flags } => {
+            assert player_id == 42u32 && delta_points == -100i32 && flags == 1u32
+        },
+        _ => assert false,
+    }
+    let xp_flags: Vec<u8> = xp.clone()
+    put_u32_le(mut xp_flags.view_of_mut(), 8u64, 2u32)
+    assert decode_sync_req(SYNC_OP_PLAYER_ADD_XP_EX, xp_flags.view_of()).is_err()
+    let xp_resp = unwrap_sync_resp(encode_sync_resp(SYNC_OP_PLAYER_ADD_XP_EX, .Int { value: 500i32 }))
+    assert xp_resp.len() == 4u64 && get_i32_le(xp_resp.view_of(), 0u64) == 500i32
+
+    // ENTITY_MAX_HEALTH (546).
+    match unwrap_sync_req(decode_sync_req(SYNC_OP_ENTITY_MAX_HEALTH, ed_req.view_of())) {
+        .EntityMaxHealth { entity } => assert entity == 7u64,
+        _ => assert false,
+    }
+    let mh_resp = unwrap_sync_resp(encode_sync_resp(SYNC_OP_ENTITY_MAX_HEALTH, .EntityMaxHealth {
+        present: true,
+        value: 20.5f32,
+    }))
+    assert mh_resp.len() == 5u64 && mh_resp[0u64] == 1u8
+    assert get_f32_le(mh_resp.view_of(), 1u64) == 20.5f32
+    let mh_none = unwrap_sync_resp(encode_sync_resp(SYNC_OP_ENTITY_MAX_HEALTH, .EntityMaxHealth {
+        present: false,
+        value: 0.0f32,
+    }))
+    assert mh_none.len() == 1u64 && mh_none[0u64] == 0u8
+
+    // PLAYER_SCORE (547).
+    let psc: Vec<u8> = Vec.filled<u8>(4u64, 0u8)
+    put_u32_le(mut psc.view_of_mut(), 0u64, 42u32)
+    match unwrap_sync_req(decode_sync_req(SYNC_OP_PLAYER_SCORE, psc.view_of())) {
+        .PlayerScore { player_id } => assert player_id == 42u32,
+        _ => assert false,
+    }
+    let psc_resp = unwrap_sync_resp(encode_sync_resp(SYNC_OP_PLAYER_SCORE, .Int { value: -7i32 }))
+    assert psc_resp.len() == 4u64 && get_i32_le(psc_resp.view_of(), 0u64) == -7i32
+
+    // ENTITY_FROZEN_TICKS (560) / ENTITY_SET_FROZEN_TICKS (561) / ENTITY_FIRE_TICKS (563).
+    match unwrap_sync_req(decode_sync_req(SYNC_OP_ENTITY_FROZEN_TICKS, ed_req.view_of())) {
+        .EntityFrozenTicks { entity } => assert entity == 7u64,
+        _ => assert false,
+    }
+    let fr_resp = unwrap_sync_resp(encode_sync_resp(SYNC_OP_ENTITY_FROZEN_TICKS, .Int { value: 140i32 }))
+    assert fr_resp.len() == 4u64 && get_i32_le(fr_resp.view_of(), 0u64) == 140i32
+    let sfr: Vec<u8> = Vec.filled<u8>(12u64, 0u8)
+    put_u64_le(mut sfr.view_of_mut(), 0u64, 7u64)
+    put_i32_le(mut sfr.view_of_mut(), 8u64, 1200i32)
+    match unwrap_sync_req(decode_sync_req(SYNC_OP_ENTITY_SET_FROZEN_TICKS, sfr.view_of())) {
+        .EntitySetFrozenTicks { entity, ticks } => assert entity == 7u64 && ticks == 1200i32,
+        _ => assert false,
+    }
+    let sfr_bad: Vec<u8> = sfr.clone()
+    put_i32_le(mut sfr_bad.view_of_mut(), 8u64, 1201i32)
+    assert decode_sync_req(SYNC_OP_ENTITY_SET_FROZEN_TICKS, sfr_bad.view_of()).is_err()
+    let sfr_resp = unwrap_sync_resp(encode_sync_resp(SYNC_OP_ENTITY_SET_FROZEN_TICKS, .Ok { ok: true }))
+    assert sfr_resp.len() == 1u64 && sfr_resp[0u64] == 1u8
+    match unwrap_sync_req(decode_sync_req(SYNC_OP_ENTITY_FIRE_TICKS, ed_req.view_of())) {
+        .EntityFireTicks { entity } => assert entity == 7u64,
+        _ => assert false,
+    }
+    let fire_resp = unwrap_sync_resp(encode_sync_resp(SYNC_OP_ENTITY_FIRE_TICKS, .Int { value: 80i32 }))
+    assert fire_resp.len() == 4u64 && get_i32_le(fire_resp.view_of(), 0u64) == 80i32
+
+    // SYNC_OP_CHUNK_TICKET_TICKING (904).
+    let ck: Vec<u8> = Vec.filled<u8>(24u64, 0u8)
+    put_u32_le(mut ck.view_of_mut(), 0u64, 7u32)
+    put_i32_le(mut ck.view_of_mut(), 4u64, -1i32)
+    put_i32_le(mut ck.view_of_mut(), 8u64, 1i32)
+    put_i32_le(mut ck.view_of_mut(), 12u64, -2i32)
+    ck[16u64] = 16u8
+    put_u32_le(mut ck.view_of_mut(), 20u64, 72_000u32)
+    match unwrap_sync_req(decode_sync_req(SYNC_OP_CHUNK_TICKET_TICKING, ck.view_of())) {
+        .ChunkTicket { slot, dim, cx, cz, radius, ticks } => {
+            assert slot == 7u32 && dim == -1i32 && cx == 1i32 && cz == -2i32
+            assert radius == 16u8 && ticks == 72_000u32
+        },
+        _ => assert false,
+    }
+    let ck_r: Vec<u8> = ck.clone()
+    ck_r[16u64] = 17u8
+    assert decode_sync_req(SYNC_OP_CHUNK_TICKET_TICKING, ck_r.view_of()).is_err()
+    let ck_resp = unwrap_sync_resp(encode_sync_resp(SYNC_OP_CHUNK_TICKET_TICKING, .Ok { ok: true }))
+    assert ck_resp.len() == 1u64 && ck_resp[0u64] == 1u8
+
+    // SYNC_OP_PLAYER_SET_FOOD_MAX (913).
+    let fm: Vec<u8> = Vec.filled<u8>(12u64, 0u8)
+    put_u32_le(mut fm.view_of_mut(), 0u64, 7u32)
+    put_u32_le(mut fm.view_of_mut(), 4u64, 42u32)
+    put_i32_le(mut fm.view_of_mut(), 8u64, 100i32)
+    match unwrap_sync_req(decode_sync_req(SYNC_OP_PLAYER_SET_FOOD_MAX, fm.view_of())) {
+        .PlayerSetFoodMax { slot, player_id, max } => {
+            assert slot == 7u32 && player_id == 42u32 && max == 100i32
+        },
+        _ => assert false,
+    }
+    let fm_zero: Vec<u8> = fm.clone()
+    put_i32_le(mut fm_zero.view_of_mut(), 8u64, 0i32)
+    assert decode_sync_req(SYNC_OP_PLAYER_SET_FOOD_MAX, fm_zero.view_of()).is_err()
+    let fm_big: Vec<u8> = fm.clone()
+    put_i32_le(mut fm_big.view_of_mut(), 8u64, 10_001i32)
+    assert decode_sync_req(SYNC_OP_PLAYER_SET_FOOD_MAX, fm_big.view_of()).is_err()
+    let fm_resp = unwrap_sync_resp(encode_sync_resp(SYNC_OP_PLAYER_SET_FOOD_MAX, .Ok { ok: true }))
+    assert fm_resp.len() == 1u64 && fm_resp[0u64] == 1u8
+
+    // SYNC_OP_PLAYER_SET_RESPAWN (917).
+    let rs_clear: Vec<u8> = Vec.filled<u8>(5u64, 0u8)
+    put_u32_le(mut rs_clear.view_of_mut(), 0u64, 42u32)
+    match unwrap_sync_req(decode_sync_req(SYNC_OP_PLAYER_SET_RESPAWN, rs_clear.view_of())) {
+        .PlayerSetRespawn { mc_id, respawn } => {
+            assert mc_id == 42u32 && respawn.is_none()
+        },
+        _ => assert false,
+    }
+    let rs_set: Vec<u8> = Vec.filled<u8>(30u64, 0u8)
+    put_u32_le(mut rs_set.view_of_mut(), 0u64, 42u32)
+    rs_set[4u64] = 1u8
+    put_i32_le(mut rs_set.view_of_mut(), 5u64, -1i32)
+    put_i32_le(mut rs_set.view_of_mut(), 9u64, 10i32)
+    put_i32_le(mut rs_set.view_of_mut(), 13u64, 64i32)
+    put_i32_le(mut rs_set.view_of_mut(), 17u64, -20i32)
+    put_f32_le(mut rs_set.view_of_mut(), 21u64, 45.0f32)
+    put_f32_le(mut rs_set.view_of_mut(), 25u64, -10.0f32)
+    rs_set[29u64] = 1u8
+    match unwrap_sync_req(decode_sync_req(SYNC_OP_PLAYER_SET_RESPAWN, rs_set.view_of())) {
+        .PlayerSetRespawn { mc_id, respawn } => {
+            assert mc_id == 42u32
+            let .Some(r) = respawn else {
+                assert false
+                return
+            }
+            assert r.dim == -1i32 && r.x == 10i32 && r.y == 64i32 && r.z == -20i32
+            assert r.yaw == 45.0f32 && r.pitch == -10.0f32 && r.forced
+        },
+        _ => assert false,
+    }
+    let rs_bad: Vec<u8> = rs_set.clone()
+    rs_bad[4u64] = 2u8
+    assert decode_sync_req(SYNC_OP_PLAYER_SET_RESPAWN, rs_bad.view_of()).is_err()
+    assert decode_sync_req(SYNC_OP_PLAYER_SET_RESPAWN, rs_set.view_of()[0u64..6u64]).is_err()
+    let rs_resp = unwrap_sync_resp(encode_sync_resp(SYNC_OP_PLAYER_SET_RESPAWN, .Ok { ok: true }))
+    assert rs_resp.len() == 1u64 && rs_resp[0u64] == 1u8
+
+    // SYNC_OP_DIMENSION_FLAGS (931).
+    let df: Vec<u8> = Vec.filled<u8>(4u64, 0u8)
+    put_i32_le(mut df.view_of_mut(), 0u64, -1i32)
+    match unwrap_sync_req(decode_sync_req(SYNC_OP_DIMENSION_FLAGS, df.view_of())) {
+        .DimensionFlags { dim } => assert dim == -1i32,
+        _ => assert false,
+    }
+    let df_resp = unwrap_sync_resp(encode_sync_resp(SYNC_OP_DIMENSION_FLAGS, .DimensionFlags { flags: 0xFu32 }))
+    assert df_resp.len() == 4u64 && get_u32_le(df_resp.view_of(), 0u64) == 0xFu32
+
+    // SYNC_OP_PLAYER_TOSS (981).
+    let pt: Vec<u8> = Vec.filled<u8>(20u64, 0u8)
+    put_u32_le(mut pt.view_of_mut(), 0u64, 7u32)
+    put_u32_le(mut pt.view_of_mut(), 4u64, 64u32)
+    put_u64_le(mut pt.view_of_mut(), 8u64, 0xAABB_CCDD_EEFF_0011u64)
+    put_u32_le(mut pt.view_of_mut(), 16u64, 3u32)
+    match unwrap_sync_req(decode_sync_req(SYNC_OP_PLAYER_TOSS, pt.view_of())) {
+        .PlayerToss { player_id, count, item_hash, meta_id } => {
+            assert player_id == 7u32 && count == 64u32
+            assert item_hash == 0xAABB_CCDD_EEFF_0011u64 && meta_id == 3u32
+        },
+        _ => assert false,
+    }
+    let pt_bad: Vec<u8> = pt.clone()
+    put_u32_le(mut pt_bad.view_of_mut(), 4u64, 100u32)
+    assert decode_sync_req(SYNC_OP_PLAYER_TOSS, pt_bad.view_of()).is_err()
+    let pt_resp = unwrap_sync_resp(encode_sync_resp(SYNC_OP_PLAYER_TOSS, .Ok { ok: true }))
+    assert pt_resp.len() == 1u64 && pt_resp[0u64] == 1u8
+
+    // CommandResults 800..804.
+    let cr: Vec<u8> = Vec.filled<u8>(8u64, 0u8)
+    put_u64_le(mut cr.view_of_mut(), 0u64, 0x0102_0304_0506_0708u64)
+    match unwrap_sync_req(decode_sync_req(SYNC_OP_EXEC_CMD_RESERVE, cr.view_of())) {
+        .ExecCmdReserve { owner } => assert owner == 0x0102_0304_0506_0708u64,
+        _ => assert false,
+    }
+    let cr_resp = unwrap_sync_resp(encode_sync_resp(SYNC_OP_EXEC_CMD_RESERVE, .CommandReserve {
+        id: 0x1112_1314_1516_1718u64,
+    }))
+    assert cr_resp.len() == 8u64
+    assert get_u64_le(cr_resp.view_of(), 0u64) == 0x1112_1314_1516_1718u64
+
+    let rel: Vec<u8> = Vec.filled<u8>(16u64, 0u8)
+    put_u64_le(mut rel.view_of_mut(), 0u64, 0x101u64)
+    put_u64_le(mut rel.view_of_mut(), 8u64, 0x202u64)
+    match unwrap_sync_req(decode_sync_req(SYNC_OP_EXEC_CMD_RELEASE, rel.view_of())) {
+        .ExecCmdRelease { owner, id } => assert owner == 0x101u64 && id == 0x202u64,
+        _ => assert false,
+    }
+    assert unwrap_sync_resp(encode_sync_resp(SYNC_OP_EXEC_CMD_RELEASE, .Empty)).len() == 0u64
+    match unwrap_sync_req(decode_sync_req(SYNC_OP_EXEC_CMD_TAKE, rel.view_of())) {
+        .ExecCmdTake { owner, id } => assert owner == 0x101u64 && id == 0x202u64,
+        _ => assert false,
+    }
+    let take_resp = unwrap_sync_resp(encode_sync_resp(SYNC_OP_EXEC_CMD_TAKE, .CommandTake {
+        status: 1u32,
+        value: -7i32,
+        successes: 0x8000_0000u32,
+    }))
+    assert take_resp.len() == 12u64
+    assert get_u32_le(take_resp.view_of(), 0u64) == 1u32
+    assert get_i32_le(take_resp.view_of(), 4u64) == -7i32
+    assert get_u32_le(take_resp.view_of(), 8u64) == 0x8000_0000u32
+
+    let cs: Vec<u8> = Vec.filled<u8>(4u64, 0u8)
+    put_u32_le(mut cs.view_of_mut(), 0u64, 1023u32)
+    match unwrap_sync_req(decode_sync_req(SYNC_OP_EXEC_CMD_CLEAR_SLOT, cs.view_of())) {
+        .ExecCmdClearSlot { slot } => assert slot == 1023u32,
+        _ => assert false,
+    }
+    let cs_bad: Vec<u8> = cs.clone()
+    put_u32_le(mut cs_bad.view_of_mut(), 0u64, 1024u32)
+    assert decode_sync_req(SYNC_OP_EXEC_CMD_CLEAR_SLOT, cs_bad.view_of()).is_err()
+    assert unwrap_sync_resp(encode_sync_resp(SYNC_OP_EXEC_CMD_CLEAR_SLOT, .Empty)).len() == 0u64
+
+    let empty: Vec<u8> = Vec.new<u8>()
+    match unwrap_sync_req(decode_sync_req(SYNC_OP_EXEC_CMD_CLEAR_ALL, empty.view_of())) {
+        .ExecCmdClearAll => {},
+        _ => assert false,
+    }
+    assert unwrap_sync_resp(encode_sync_resp(SYNC_OP_EXEC_CMD_CLEAR_ALL, .Empty)).len() == 0u64
+    assert decode_sync_req(SYNC_OP_EXEC_CMD_CLEAR_ALL, cs.view_of()).is_err()
+
+    // Supported predicate coverage.
+    assert sync_op_is_supported(HC_BLOCK_ENTITY_NBT_GET)
+    assert sync_op_is_supported(SYNC_OP_PLAYER_SET_RESPAWN)
+    assert sync_op_is_supported(SYNC_OP_EXEC_CMD_CLEAR_ALL)
+    assert !sync_op_is_supported(200u32)
 }
