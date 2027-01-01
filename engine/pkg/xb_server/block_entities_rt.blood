@@ -597,12 +597,31 @@ priv fn s6_dispense_give_remainder(
         return
     }
     for i in 0..slots.len() {
-        if xb_menu.is_empty(slots[i]) {
-            slots[i] = xb_menu.clone_stack(remainder)
-            return
-        }
+        let count = remainder.count
+        let _ = xb_menu.merge_stack_into(mut slots[i], mut remainder, count)
+        if xb_menu.is_empty(remainder) { return }
     }
     drop_from_front(mut srv, pos, facing, move remainder)
+}
+
+priv fn s6_equip_matches(srv: ServerState, rule: str, entity: str, id: i32) -> bool {
+    if !rule.starts_with("#") { return rule == entity }
+    let .Some(tags) = srv.tags else { return false }
+    id >= 0 && tags.tag_contains("minecraft:entity_type", rule[1..rule.len()], id.cast_unsigned())
+}
+
+priv fn s6_equip_allowed(srv: ServerState, component: xb_nbt.NbtCompound, entity: str, id: i32) -> bool {
+    match component.get_view("allowed_entities") {
+        .None => true,
+        .Some(.String(rule)) => s6_equip_matches(srv, rule, entity, id),
+        .Some(.List(list)) => {
+            for i in 0..list.len() {
+                if list.get_str(i) is .Some(rule) && s6_equip_matches(srv, rule, entity, id) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
 }
 
 /// Runs the dispenser's per-item behaviour (`DispenserBlock.DISPENSER_REGISTRY`) for the single
@@ -631,7 +650,6 @@ priv fn s6_dispense_behaviour(
         "spectral_arrow" => "minecraft:spectral_arrow",
         "snowball" => "minecraft:snowball",
         "egg" | "blue_egg" | "brown_egg" => "minecraft:egg",
-        "ender_pearl" => "minecraft:ender_pearl",
         "experience_bottle" => "minecraft:experience_bottle",
         "splash_potion" => "minecraft:splash_potion",
         "lingering_potion" => "minecraft:lingering_potion",
@@ -655,7 +673,7 @@ priv fn s6_dispense_behaviour(
         motion.push(.Double(dz * power))
         nbt.put_list("Motion", move motion)
         nbt.put_compound("item", stack_to_template_nbt_pub(srv, one))
-        let _ = s8_summon_extra(mut srv, proj_type, sx, sy, sz, .Some(move nbt))
+        if s8_summon_extra(mut srv, proj_type, sx, sy, sz, .Some(move nbt)) is .Err(_) { return false }
         s6_dispense_shrink_one(mut slots, slot)
         return true
     }
@@ -693,7 +711,7 @@ priv fn s6_dispense_behaviour(
             let hit = false
             {
                 let v = srv.stage8.mobs.hot.view_of()
-                if mi < srv.stage8.mobs.hot.len() && v.alive[mi] {
+                if mi < srv.stage8.mobs.hot.len() && v.alive[mi] && in_active_dim(srv, v.entity_id[mi].cast_signed()) {
                     meid = v.entity_id[mi]
                     if srv.stage8.mobs.kind_of(meid) is .Some(.Armadillo) {
                         let sp = xb_mobs.mob_spec(.Armadillo)
@@ -750,18 +768,87 @@ priv fn s6_dispense_behaviour(
         return false
     }
 
+    // Block items placed by dispenser before attempting equipment.
+    if bare == "carved_pumpkin" || bare == "wither_skeleton_skull" || bare == "shulker_box" || bare.ends_with("_shulker_box") {
+        let box = bare.ends_with("shulker_box")
+        if srv.stage6.blocks.meta(target_state).is_air || (box && wi_is_replaceable(srv, target_state)) {
+            if s6_resolve_block_state(srv, name) is .Some(bs) {
+                let supported = box && !srv.stage6.blocks.meta(srv.world.get_block(target.offset(0, -1, 0))).is_air
+                let new_st = if box { s6_state_with_prop(srv, bs.1, "facing", if supported { "up" } else { wi_dir_name(facing) }) ?? bs.1 } else { bs.1 }
+                if set_block_and_propagate(mut srv, target, new_st) {
+                    stage6_on_block_mutated(mut srv, target, target_state, new_st)
+                    if box {
+                        let contents = xb_block_entities.ContainerBe.new()
+                        if one.components.get_view("minecraft:container") is .Some(.List(list)) {
+                            for i in 0..list.len() {
+                                let .Some(entry) = list.get_compound(i) else { continue }
+                                let index = entry.get_int("slot") ?? -1
+                                if index < 0 || index >= 27 { continue }
+                                let .Some(item) = entry.get_compound("item") else { continue }
+                                if s8_stack_from_template(srv, item) is .Some(st) {
+                                    contents.slots[index.to_u64()] = move st
+                                }
+                            }
+                        }
+                        if one.components.get_view("minecraft:custom_name") is .Some(.String(custom)) {
+                            contents.custom_name = custom.clone()
+                        }
+                        srv.stage6.block_entities.insert(target, .ShulkerBox(move contents))
+                    }
+                    if bare == "carved_pumpkin" {
+                        let _ = cf_try_spawn_golem(mut srv, target)
+                    } else if bare == "wither_skeleton_skull" {
+                        let _ = wither_check_spawn(mut srv, srv.active_dim, target)
+                    }
+                    s6_dispense_shrink_one(mut slots, slot)
+                    return true
+                }
+            }
+        }
+        if box { return false }
+    }
+
     // Equippable items: put onto a mob standing in the target cell.
     if equippable_of(srv, one) is .Some(eq) {
+        let .Some(.Compound(component)) = item_component_tag(srv, one, "minecraft:equippable") else { return false }
+        if !component_bool(component, "dispensable", true) { return false }
         let area = xb_math.Aabb.new(target.x.to_f64(), target.y.to_f64(), target.z.to_f64(), target.x.to_f64() + 1.0, target.y.to_f64() + 1.0, target.z.to_f64() + 1.0)
         let key = match eq.slot.clone() {
             "head" => "head",
-            "chest" | "body" => "chest",
+            "chest" => "chest",
+            "body" => "body",
             "legs" => "legs",
             "feet" => "feet",
             "offhand" => "offhand",
             "mainhand" => "mainhand",
             "saddle" => "saddle",
             _ => "",
+        }
+        let armor = match key {
+            "head" => xb_menu.SLOT_ARMOR_START,
+            "chest" => xb_menu.SLOT_ARMOR_START + 1u64,
+            "legs" => xb_menu.SLOT_ARMOR_START + 2u64,
+            "feet" => xb_menu.SLOT_ARMOR_START + 3u64,
+            "offhand" => xb_menu.SLOT_OFFHAND,
+            _ => 0u64,
+        }
+        if armor > 0 && s6_equip_allowed(srv, component, "minecraft:player", resolve_display_entity_type_id(srv, "player")) {
+            let players = snapshot_play_conns(srv)
+            for conn in players {
+                if !player_in_active_dim(srv, conn) { continue }
+                let .Some(ps) = srv.sessions.get_view(conn) else { continue }
+                if ps.vitals.dead || ps.vitals.gamemode == .Spectator || !xb_menu.is_empty(ps.inventory.slots[armor])
+                    || ps.x + 0.3 <= area.min_x || ps.x - 0.3 >= area.max_x
+                    || ps.z + 0.3 <= area.min_z || ps.z - 0.3 >= area.max_z
+                    || ps.y + 1.8 <= area.min_y || ps.y >= area.max_y { continue }
+                let .Some(player) = srv.sessions.remove(conn) else { continue }
+                player.inventory.slots[armor] = xb_menu.clone_stack(one)
+                sync_inventory_slot(mut srv, player, armor)
+                broadcast_sound(mut srv, eq.equip_sound, xb_proto.SOUND_SRC_PLAYERS, player.x, player.y + 1.0, player.z, 1.0f32, 1.0f32, .None)
+                srv.sessions.insert(conn, move player)
+                s6_dispense_shrink_one(mut slots, slot)
+                return true
+            }
         }
         if !key.is_empty() {
             let n = srv.stage8.mobs.hot.len()
@@ -770,7 +857,7 @@ priv fn s6_dispense_behaviour(
                 let hit = false
                 {
                     let v = srv.stage8.mobs.hot.view_of()
-                    if mi < srv.stage8.mobs.hot.len() && v.alive[mi] {
+                    if mi < srv.stage8.mobs.hot.len() && v.alive[mi] && in_active_dim(srv, v.entity_id[mi].cast_signed()) {
                         meid = v.entity_id[mi]
                         let .Some(mk) = xb_mobs.MobKind.from_id(v.kind_id[mi]) else { continue }
                         let sp = xb_mobs.mob_spec(mk)
@@ -782,7 +869,15 @@ priv fn s6_dispense_behaviour(
                     }
                 }
                 if hit {
+                    let .Some(kind) = srv.stage8.mobs.kind_of(meid) else { continue }
+                    if !s6_equip_allowed(srv, component, xb_mobs.mob_spec(kind).registry_name, s8_entity_type_id(srv.stage8, kind)) { continue }
+                    if srv.stage8.mob_nbt_extra.get_view(meid) is .Some(tag) {
+                        if tag.get_compound("equipment") is .Some(equipment) {
+                            if equipment.get_compound(key).is_some() { continue }
+                        }
+                    }
                     equip_mob_nbt_item(mut srv, meid, key, one)
+                    s8_refresh_mob_equipment_stats(mut srv, meid)
                     send_mob_metadata_and_equipment(mut srv, meid)
                     broadcast_sound(mut srv, eq.equip_sound, xb_proto.SOUND_SRC_NEUTRAL, target.x.to_f64() + 0.5, target.y.to_f64() + 0.5, target.z.to_f64() + 0.5, 1.0f32, 1.0f32, .None)
                     s6_dispense_shrink_one(mut slots, slot)
@@ -793,27 +888,9 @@ priv fn s6_dispense_behaviour(
         return false
     }
 
-    // Block items placed by dispenser (chest, shulker boxes, carved pumpkin, skulls).
-    if bare == "chest" || bare == "carved_pumpkin" || bare == "jack_o_lantern" || bare == "wither_skeleton_skull" || bare == "shulker_box" || bare.ends_with("_shulker_box") {
-        if srv.stage6.blocks.meta(target_state).is_air {
-            if s6_resolve_block_state(srv, name) is .Some(bs) {
-                let new_st = bs.1
-                if set_block_and_propagate(mut srv, target, new_st) {
-                    stage6_on_block_mutated(mut srv, target, target_state, new_st)
-                    if bare == "carved_pumpkin" || bare == "jack_o_lantern" {
-                        let _ = cf_try_spawn_golem(mut srv, target)
-                    }
-                    s6_dispense_shrink_one(mut slots, slot)
-                    return true
-                }
-            }
-        }
-        return false
-    }
-
     // TNT: primed at the target's bottom centre with the vanilla launch velocity.
     if bare == "tnt" {
-        if !srv.stage7.gamerules.tnt_explodes { return true }
+        if !srv.stage7.gamerules.tnt_explodes { return false }
         s8_prime_tnt(mut srv,srv.active_dim,target,0,80)
         tr_reconcile_all_now(mut srv)
         s6_dispense_shrink_one(mut slots, slot)
@@ -823,10 +900,13 @@ priv fn s6_dispense_behaviour(
     // Filled buckets: place the fluid (or powder snow) in a replaceable target cell.
     if bare == "water_bucket" || bare == "lava_bucket" || bare == "powder_snow_bucket" {
         let tmeta = srv.stage6.blocks.meta(target_state)
-        if !(tmeta.is_air || tmeta.replaceable || tmeta.liquid) {
+        let loggable = bare == "water_bucket" && (s6_prop_value(srv, target_state, "waterlogged") ?? "") == "false"
+        if !(loggable || tmeta.is_air || tmeta.replaceable || tmeta.liquid) {
             return false
         }
-        let new_state: u32 = if bare == "powder_snow_bucket" {
+        let new_state: u32 = if loggable {
+            s6_state_with_prop(srv, target_state, "waterlogged", "true") ?? 0u32
+        } else if bare == "powder_snow_bucket" {
             match s6_resolve_block_state(srv, "minecraft:powder_snow") {
                 .Some((_, sid)) => sid,
                 .None => return false,
@@ -850,15 +930,16 @@ priv fn s6_dispense_behaviour(
     // Empty bucket: scoop a fluid source cell in front.
     if bare == "bucket" {
         let fs = srv.stage6.fluids.table.fluid_of(target_state)
-        if fs.is_empty() || !fs.is_source() {
-            return false
-        }
-        let air = srv.stage6.blocks.ids.air
-        if !set_block_and_propagate(mut srv, target, air) {
-            return false
-        }
-        stage6_on_block_mutated(mut srv, target, target_state, air)
-        let fill_name = if fs.kind == xb_fluids.FluidKind.Lava { "minecraft:lava_bucket" } else { "minecraft:water_bucket" }
+        let powder = tname == "minecraft:powder_snow"
+        let logged = s6_prop_bool(srv, target_state, "waterlogged")
+        if !powder && !logged && (fs.is_empty() || !fs.is_source()) { return false }
+        let drained = if logged {
+            s6_state_with_prop(srv, target_state, "waterlogged", "false") ?? target_state
+        } else { srv.stage6.blocks.ids.air }
+        if !set_block_and_propagate(mut srv, target, drained) { return false }
+        stage6_on_block_mutated(mut srv, target, target_state, drained)
+        let fill_name = if powder { "minecraft:powder_snow_bucket" }
+            else if fs.kind == xb_fluids.FluidKind.Lava { "minecraft:lava_bucket" } else { "minecraft:water_bucket" }
         let rem = new_item_stack_by_name(srv, fill_name, 1u8) ?? xb_menu.ItemStack.empty()
         s6_dispense_give_remainder(mut srv, pos, facing, mut slots, slot, move rem)
         return true
@@ -875,7 +956,7 @@ priv fn s6_dispense_behaviour(
                 handled = true
             }
         } else if tname == "minecraft:tnt" {
-            if !srv.stage7.gamerules.tnt_explodes { return true }
+            if !srv.stage7.gamerules.tnt_explodes { return false }
             s8_prime_tnt(mut srv,srv.active_dim,target,0,80)
             tr_reconcile_all_now(mut srv)
             let air = srv.stage6.blocks.ids.air
@@ -924,18 +1005,68 @@ priv fn s6_dispense_behaviour(
                 }
             }
         }
+        for i in 0..srv.stage8.mobs.hot.len() {
+            let v = srv.stage8.mobs.hot.view_of()
+            let eid = v.entity_id[i]
+            if !v.alive[i] || !in_active_dim(srv, eid.cast_signed()) { continue }
+            let .Some(.Sheep) = srv.stage8.mobs.kind_of(eid) else { continue }
+            let x = v.x[i]
+            let y = v.y[i]
+            let z = v.z[i]
+            let sp = xb_mobs.mob_spec(.Sheep)
+            let hw = sp.width * 0.5
+            if x + hw <= target.x.to_f64() || x - hw >= target.x.to_f64() + 1.0
+                || y + sp.height <= target.y.to_f64() || y >= target.y.to_f64() + 1.0
+                || z + hw <= target.z.to_f64() || z - hw >= target.z.to_f64() + 1.0 { continue }
+            if mob_age_ticks(srv, eid) < 0 || mob_extra_bool(srv, eid, "Sheared") { continue }
+            let color = sheep_color(srv, eid)
+            sheep_write(mut srv, eid, color, true)
+            let table = "minecraft:shearing/sheep/${dye_name_for_color(color.to_i32())}"
+            if srv.stage7.loot_reg.get_view(table).is_some() {
+                roll_loot_and_drop(mut srv, table, x, y, z)
+            } else {
+                let count = (1 + srv.stage8.rng.next_int_bounded(3)).to_u8()
+                let wool = s8_make_item_stack(srv, wool_item_for_color(color.to_i32()), count, S8_FB_WHITE_WOOL, 64)
+                let _ = drop_at(mut srv, x, y + 1.0, z, move wool)
+            }
+            let _ = apply_item_damage(mut srv, mut slots[slot], 1u16)
+            broadcast_sound(mut srv, "minecraft:entity.sheep.shear", xb_proto.SOUND_SRC_NEUTRAL, x, y, z, 1.0f32, 1.0f32, .None)
+            return true
+        }
         return false
     }
 
-    // Glass bottle: fill from a water source, leaving a water potion.
+    if bare == "potion" && one.potion_id == xb_menu.POTION_WATER {
+        let .Some(reg) = srv.block_registry else { return false }
+        let .Some(rec) = reg.state_by_id(target_state) else { return false }
+        if !uo_tag_has(srv, "minecraft:convertible_to_mud", rec.block_id) { return false }
+        let .Some(mud) = reg.default_state_id("minecraft:mud") else { return false }
+        let .Some(bottle) = new_item_stack_by_name(srv, "minecraft:glass_bottle", 1) else { return false }
+        if !set_block_and_propagate(mut srv, target, mud) { return false }
+        stage6_on_block_mutated(mut srv, target, target_state, mud)
+        s6_dispense_give_remainder(mut srv, pos, facing, mut slots, slot, move bottle)
+        return true
+    }
+
+    // FillBottleDispenseBehavior accepts flowing water too.
     if bare == "glass_bottle" {
+        if (tname == "minecraft:beehive" || tname == "minecraft:bee_nest")
+            && (s6_prop_value(srv, target_state, "honey_level") ?? "0") == "5" {
+            let .Some(empty) = s6_state_with_prop(srv, target_state, "honey_level", "0") else { return false }
+            let .Some(honey) = new_item_stack_by_name(srv, "minecraft:honey_bottle", 1) else { return false }
+            if !set_block_and_propagate(mut srv, target, empty) { return false }
+            stage6_on_block_mutated(mut srv, target, target_state, empty)
+            cf_hive_harvest(mut srv, target, 0, -1)
+            s6_dispense_give_remainder(mut srv, pos, facing, mut slots, slot, move honey)
+            return true
+        }
         let fs = srv.stage6.fluids.table.fluid_of(target_state)
-        if fs.is_empty() || !fs.is_source() || fs.kind != xb_fluids.FluidKind.Water {
+        if fs.is_empty() || fs.kind != xb_fluids.FluidKind.Water {
             return false
         }
         let rem = new_item_stack_by_name(srv, "minecraft:potion", 1u8) ?? xb_menu.ItemStack.empty()
         if !xb_menu.is_empty(rem) {
-            rem.potion_id = 1u8
+            rem.potion_id = xb_menu.POTION_WATER
         }
         s6_dispense_give_remainder(mut srv, pos, facing, mut slots, slot, move rem)
         return true
@@ -1020,12 +1151,81 @@ priv fn s6_dispense_behaviour(
     false
 }
 
+// Cache registry facts, never position pairs. The world state determines
+// pairing on each transfer, including after a split or a chunk unload.
+priv fn s6_automation_registry(mut srv: ServerState) {
+    if srv.stage6.block_entities.shulker_items.is_empty() {
+        if srv.item_registry is .Some(items) {
+            for i in 0..items.count() {
+                if items.by_id(i.to_u32()) is .Some(item) {
+                    if item.name.ends_with("shulker_box") {
+                        let _ = srv.stage6.block_entities.shulker_items.insert(i.to_u32())
+                    }
+                }
+            }
+            srv.stage6.block_entities.empty_bucket_id = items.id_by_name("minecraft:bucket") ?? 0u32
+        }
+    }
+    if srv.stage6.block_entities.chest_states.is_empty() {
+        if srv.block_registry is .Some(reg) {
+            let origin = xb_math.BlockPos.new(0, 0, 0)
+            for name in ["minecraft:chest", "minecraft:trapped_chest"] {
+                let .Some(block) = reg.block_by_name(name) else { continue }
+                for sid in block.min_state_id..=block.max_state_id {
+                    if s6_chest_double_pair(srv, origin, sid) is .Some((dx, dz, lead)) {
+                        srv.stage6.block_entities.chest_states.insert(sid, (dx, dz, lead, name == "minecraft:trapped_chest"))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Dropper retains a rejected stack. Crafter ejects the unaccepted portion.
+/// Split per item so a facing crafter can rebalance after every insertion.
+priv fn s6_output_stack(
+    mut srv: ServerState, pos: xb_math.BlockPos, front: xb_math.Direction,
+    move stack: xb_menu.ItemStack, dropper: bool,
+) -> bool needs { xb_net.NetTransport } {
+    let target = pos.offset_dir(front, 1)
+    let container = match srv.stage6.block_entities.get_view(target) {
+        .Some(be) => s6_be_is_container(be),
+        .None => false,
+    }
+    if container {
+        let (first, second) = srv.stage6.block_entities.automation_halves(srv.world, target)
+        for pass in 0..2 {
+            if pass == 1 && first == second { break }
+            let dest = if pass == 0 { first } else { second }
+            let before = stack.count
+            while stack.count > 0 {
+                let one = xb_menu.clone_stack(stack)
+                one.count = 1
+                if !srv.stage6.block_entities.insert_item_through_face(dest, front.index(), srv.recipes, srv.tick, move one) {
+                    break
+                }
+                stack.count -= 1
+            }
+            if before != stack.count {
+                stage6_mark_chunk_dirty(mut srv, dest.chunk_pos())
+                s6_live_sync_container(mut srv, dest)
+            }
+            if stack.count == 0 { return true }
+        }
+        if dropper { return false }
+    }
+    drop_from_front(mut srv, pos, front, move stack)
+    true
+}
+
 priv fn s6_dispense_from(
     mut srv: ServerState,
     pos: xb_math.BlockPos,
     is_dropper: bool,
     facing: xb_math.Direction,
 ) needs { xb_net.NetTransport } {
+    if !srv.world.contains_chunk(pos.chunk_pos()) || !srv.world.contains_chunk(pos.offset_dir(facing, 1).chunk_pos()) { return }
+    s6_automation_registry(mut srv)
     let key = pos.pack_long()
     let slots: Vec<xb_menu.ItemStack> = match srv.stage6.block_entities.get_view(pos) {
         .Some(.Dispenser(d)) => s6_clone_slots(d.slots.view_of()),
@@ -1052,40 +1252,28 @@ priv fn s6_dispense_from(
     let one = xb_menu.clone_stack(slots[slot])
     one.count = 1u8
     if is_dropper {
-        let target = pos.offset_dir(facing, 1)
-        let has_container = match srv.stage6.block_entities.get_view(target) {
-            .Some(tbe) => s6_be_is_container(tbe),
-            .None => false,
+        if !s6_output_stack(mut srv, pos, facing, move one, true) { return }
+        s6_dispense_shrink_one(mut slots, slot)
+    } else if !s6_dispense_behaviour(mut srv, pos, facing, mut slots, slot, one) {
+        // These behavior lists have no drop_item fallback in 26.4.1.
+        let name = item_name_by_id(srv, one.item_id)
+        let no_drop = match name {
+            "minecraft:armor_stand" | "minecraft:carved_pumpkin" | "minecraft:wither_skeleton_skull"
+            | "minecraft:tnt" | "minecraft:arrow" | "minecraft:tipped_arrow" | "minecraft:spectral_arrow"
+            | "minecraft:snowball" | "minecraft:egg" | "minecraft:blue_egg" | "minecraft:brown_egg"
+            | "minecraft:experience_bottle" | "minecraft:splash_potion" | "minecraft:lingering_potion"
+            | "minecraft:wind_charge" | "minecraft:fire_charge" | "minecraft:firework_rocket" => true,
+            _ => name.ends_with("_spawn_egg") || name.ends_with("shulker_box"),
         }
-        if has_container {
-            if srv.stage6.block_entities.insert_item_through_face(
-                target,
-                facing.index(),
-                srv.recipes,
-                srv.tick,
-                move one,
-            ) {
-                slots[slot].count -= 1u8
-                if slots[slot].count == 0u8 {
-                    xb_menu.clear_stack(mut slots[slot])
-                }
-            }
-        } else {
-            drop_from_front(mut srv, pos, facing, move one)
-            slots[slot].count -= 1u8
-            if slots[slot].count == 0u8 {
-                xb_menu.clear_stack(mut slots[slot])
-            }
+        if no_drop || name == "minecraft:flint_and_steel"
+            || name == "minecraft:shears" || name == "minecraft:bone_meal" || name == "minecraft:brush" {
+            broadcast_level_event(mut srv, 1001, pos, 0, false, .None)
+            return
         }
-    } else {
-        if !s6_dispense_behaviour(mut srv, pos, facing, mut slots, slot, one) {
-            drop_from_front(mut srv, pos, facing, move one)
-            slots[slot].count -= 1u8
-            if slots[slot].count == 0u8 {
-                xb_menu.clear_stack(mut slots[slot])
-            }
-        }
+        drop_from_front(mut srv, pos, facing, move one)
+        s6_dispense_shrink_one(mut slots, slot)
     }
+    srv.stage6.block_entities.touch()
     if srv.stage6.block_entities.entries.remove(key) is .Some(removed) {
         match move removed {
             .Dispenser(d) => {
@@ -1123,19 +1311,45 @@ priv fn s6_orientation_front(orientation: str) -> xb_math.Direction {
     }
 }
 
+priv fn s6_set_crafter_crafting(mut srv: ServerState, pos: xb_math.BlockPos, active: bool) needs { xb_net.NetTransport } {
+    let state = srv.world.get_block(pos)
+    if s6_state_with_prop(srv, state, "crafting", if active { "true" } else { "false" }) is .Some(next) {
+        s6_apply_block_state(mut srv, pos, next)
+    }
+}
+
 priv fn s6_crafter_dispense_from(
     mut srv: ServerState,
     pos: xb_math.BlockPos,
 ) needs { xb_net.NetTransport } {
+    let state = srv.world.get_block(pos)
+    let front = match s6_prop_value(srv, state, "orientation") {
+        .Some(o) => s6_orientation_front(o),
+        .None => xb_math.Direction.North,
+    }
+    if !srv.world.contains_chunk(pos.chunk_pos()) || !srv.world.contains_chunk(pos.offset_dir(front, 1).chunk_pos()) { return }
+    s6_automation_registry(mut srv)
     let key = pos.pack_long()
     let slots: Vec<xb_menu.ItemStack> = match srv.stage6.block_entities.get_view(pos) {
-        .Some(.Crafter(c)) => s6_clone_slots(c.slots.view_of()),
+        .Some(.Crafter(c)) => {
+            for i in 0..9u64 {
+                if c.slot_disabled(i) && !xb_menu.is_empty(c.slots[i]) {
+                    broadcast_level_event(mut srv, 1050, pos, 0, false, .None)
+                    return
+                }
+            }
+            s6_clone_slots(c.slots.view_of())
+        },
         _ => return,
     }
     let result_opt = xb_menu.match_crafting_grid(srv.recipes, 3u64, 3u64, slots.view_of())
     if result_opt is .None {
+        broadcast_level_event(mut srv, 1050, pos, 0, false, .None)
         return
     }
+    s6_set_crafter_crafting(mut srv, pos, true)
+    broadcast_level_event(mut srv, 1049, pos, 0, false, .None)
+    broadcast_level_event(mut srv, 2010, pos, front.index().to_i32(), false, .None)
     let result = result_opt ?? xb_menu.ItemStack.empty()
     let cr_recipe = adv_crafting_recipe_id(srv, slots.view_of(), 3u64, 3u64)
     let cr_ingredients = s6_clone_slots(slots.view_of())
@@ -1162,41 +1376,14 @@ priv fn s6_crafter_dispense_from(
             }
         }
     }
-    let state = srv.world.get_block(pos)
-    let front = match s6_prop_value(srv, state, "orientation") {
-        .Some(o) => s6_orientation_front(o),
-        .None => xb_math.Direction.North,
+    // CrafterBlock.dispenseFrom sends the result, then every remainder,
+    // through the same output face before shrinking the inputs.
+    let rems = xb_menu.recipe_grid_remainders(srv.recipes, 3, 3, slots.view_of(), cr_recipe.contains("banner_duplicate"))
+    let _ = s6_output_stack(mut srv, pos, front, move result, false)
+    for i in 0..rems.len() {
+        let _ = s6_output_stack(mut srv, pos, front, xb_menu.clone_stack(rems[i].1), false)
     }
-    let target = pos.offset_dir(front, 1)
-    let leftover = xb_menu.clone_stack(result)
-    let has_container = match srv.stage6.block_entities.get_view(target) {
-        .Some(tbe) => s6_be_is_container(tbe),
-        .None => false,
-    }
-    if has_container {
-        while !xb_menu.is_empty(leftover) {
-            let one = xb_menu.clone_stack(leftover)
-            one.count = 1u8
-            if srv.stage6.block_entities.insert_item_through_face(
-                target,
-                front.index(),
-                srv.recipes,
-                srv.tick,
-                move one,
-            ) {
-                leftover.count -= 1u8
-                if leftover.count == 0u8 {
-                    xb_menu.clear_stack(mut leftover)
-                }
-            } else {
-                break
-            }
-        }
-    }
-    if !xb_menu.is_empty(leftover) {
-        drop_from_front(mut srv, pos, front, move leftover)
-    }
-    // `CrafterBlock`: every non-empty grid slot shrinks by one.
+    srv.stage6.block_entities.touch()
     let grid = slots
     for i in 0..grid.len() {
         if !xb_menu.is_empty(grid[i]) {
@@ -1225,22 +1412,9 @@ priv fn s6_hopper_merge_stack(
     move stack: xb_menu.ItemStack,
 ) -> xb_menu.ItemStack {
     for i in 0..h.slots.len() {
-        if xb_menu.is_empty(stack) {
-            break
-        }
-        if !xb_menu.is_empty(h.slots[i]) && xb_menu.can_stack_with(h.slots[i], stack) {
-            let avail = stack.count
-            let _ = xb_menu.merge_stack_into(mut h.slots[i], mut stack, avail)
-        }
-    }
-    for i in 0..h.slots.len() {
-        if xb_menu.is_empty(stack) {
-            break
-        }
-        if xb_menu.is_empty(h.slots[i]) {
-            let avail = stack.count
-            let _ = xb_menu.merge_stack_into(mut h.slots[i], mut stack, avail)
-        }
+        if xb_menu.is_empty(stack) { break }
+        let avail = stack.count
+        let _ = xb_menu.merge_stack_into(mut h.slots[i], mut stack, avail)
     }
     move stack
 }
@@ -1253,6 +1427,8 @@ priv fn s6_hopper_pull_ground(
 ) needs { xb_net.NetTransport } {
     let key = pos.pack_long()
     let above = pos.offset(0, 1, 0)
+    let .Some(.Hopper(hopper)) = srv.stage6.block_entities.get_view(pos) else { return }
+    if hopper.redstone_locked || !srv.world.contains_chunk(pos.chunk_pos()) { return }
     // 1. Container minecart overlapping the cell above.
     if s6_minecart_eid_at_cell(srv, above) is .Some(cart_eid) {
         if srv.stage6.cart_items.get_view(cart_eid) is .Some(_) {
@@ -1285,10 +1461,25 @@ priv fn s6_hopper_pull_ground(
             }
             srv.stage6.cart_items.insert(cart_eid, move cart_slots)
             if moved {
+                srv.stage6.block_entities.touch()
                 stage6_mark_chunk_dirty(mut srv, pos.chunk_pos())
                 stage6_mark_chunk_dirty(mut srv, above.chunk_pos())
             }
             return
+        }
+    }
+    // Full collision blocks obstruct suction unless explicitly exempted.
+    if srv.block_registry is .Some(reg) {
+        let state = srv.world.get_block(above)
+        let boxes = reg.collision_boxes(state)
+        for box in boxes {
+            if box.min_x <= 0.0 && box.min_y <= 0.0 && box.min_z <= 0.0
+                && box.max_x >= 1.0 && box.max_y >= 1.0 && box.max_z >= 1.0 {
+                if reg.state_by_id(state) is .Some(rec) {
+                    if !uo_tag_has(srv, "minecraft:does_not_block_hoppers", rec.block_id) { return }
+                }
+                break
+            }
         }
     }
     // 2. Dropped item entities in the hopper suck box.
@@ -1305,16 +1496,23 @@ priv fn s6_hopper_pull_ground(
         let v = srv.entities.rows.view_of()
         let n = srv.entities.rows.len()
         for i in 0..n {
-            if !v.alive[i] || v.kind[i] != xb_entity.EntityKind.DroppedItem {
+            if !v.alive[i] || v.kind[i] != xb_entity.EntityKind.DroppedItem || !in_active_dim(srv, v.entity_id[i]) {
                 continue
             }
             let ex = v.x[i]
             let ey = v.y[i]
             let ez = v.z[i]
-            if ex + 0.125 >= min_x && ex - 0.125 <= max_x
-                && ez + 0.125 >= min_z && ez - 0.125 <= max_z
-                && ey + 0.25 >= min_y && ey <= max_y
+            if ex + 0.125 > min_x && ex - 0.125 < max_x
+                && ez + 0.125 > min_z && ez - 0.125 < max_z
+                && ey + 0.25 > min_y && ey < max_y
             {
+                let .Some(st) = srv.ground_stacks.get_view(v.entity_id[i]) else { continue }
+                let .Some(.Hopper(h)) = srv.stage6.block_entities.get_view(pos) else { return }
+                let fits = for j in 0..h.slots.len() {
+                    let cur = h.slots[j]
+                    if xb_menu.is_empty(cur) || (cur.count < cur.max_stack && xb_menu.can_stack_with(cur, st)) { break true }
+                } else { false }
+                if !fits { continue }
                 mut_eid = v.entity_id[i]
                 mut_idx = i
                 found = true
@@ -1349,6 +1547,7 @@ priv fn s6_hopper_pull_ground(
         srv.ground_stacks.insert(mut_eid, move left)
         return
     }
+    srv.stage6.block_entities.touch()
     if xb_menu.is_empty(left) {
         if srv.entities.handle_of_slot(mut_idx.to_u32()) is .Some(hd) {
             let _ = srv.entities.despawn(hd)
@@ -1370,6 +1569,7 @@ priv fn s6_hopper_pull_ground(
 // ---------------------------------------------------------------------------
 
 priv fn s6_rt_ensure_tags(mut srv: ServerState) {
+    s6_automation_registry(mut srv)
     if srv.stage6.blocks.has_tag_flags() {
         return
     }

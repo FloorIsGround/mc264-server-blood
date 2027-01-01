@@ -4,6 +4,7 @@ namespace xb_block_entities
 
 /// Events emitted by `BlockEntityStore.tick_all` and `tick_spawner_at`.
 pub enum BeTickEvent {
+    CrafterFinished { pos: xb_math.BlockPos }
     HopperPullGround { pos: xb_math.BlockPos }
     HopperTransferred { pos: xb_math.BlockPos, target_pos: xb_math.BlockPos, pushed: bool, pulled: bool }
     FurnaceLitChanged { pos: xb_math.BlockPos, lit: bool }
@@ -20,6 +21,9 @@ pub struct BlockEntityStore {
     /// An unloaded world or a world with only containers has no command tick work.
     pub command_keys: Set<i64>,
     pub by_chunk: Map<i64, Vec<i64>>,
+    // Registry-derived metadata, shared by all loaded positions in this dimension.
+    pub chest_states: Map<u32, (i32, i32, bool, bool)> = Map.new(),
+    pub shulker_items: Set<u32> = Set.new(),
     pub lava_bucket_id: u32,
     pub empty_bucket_id: u32,
     pub water_bucket_id: u32 = 0,
@@ -214,6 +218,20 @@ pub fn BlockEntityStore.unload_chunk(mut s: BlockEntityStore, cpos: xb_math.Chun
     removed
 }
 
+/// Return right then left only for reciprocal halves of the same chest kind.
+pub fn BlockEntityStore.automation_halves(
+    s: BlockEntityStore, world: xb_world_core.WorldMap, pos: xb_math.BlockPos,
+) -> (xb_math.BlockPos, xb_math.BlockPos) {
+    let .Some(.Chest(_)) = s.get_view(pos) else { return (pos, pos) }
+    let .Some((dx, dz, lead, trapped)) = s.chest_states.lookup(world.get_block(pos)) else { return (pos, pos) }
+    let other = pos.offset(dx, 0, dz)
+    if !world.contains_chunk(other.chunk_pos()) { return (pos, pos) }
+    let .Some(.Chest(_)) = s.get_view(other) else { return (pos, pos) }
+    let .Some((x, z, first, trap)) = s.chest_states.lookup(world.get_block(other)) else { return (pos, pos) }
+    if x != -dx || z != -dz || lead == first || trapped != trap { return (pos, pos) }
+    if lead { (pos, other) } else { (other, pos) }
+}
+
 /// Inserts one item from a source facing `source_facing` into the container at
 /// `pos` through the opposite face, using the same routing rules as a hopper.
 pub fn BlockEntityStore.insert_item_through_face(
@@ -229,7 +247,7 @@ pub fn BlockEntityStore.insert_item_through_face(
     let h = HopperBe.new(source_facing)
     h.slots[0] = move stack
     let blaze_bid = s.blaze_powder_id
-    let (moved, out) = push_from_hopper_into_entry(mut h, move target, recipes, current_tick, blaze_bid)
+    let (moved, out) = push_from_hopper_into_entry(mut h, move target, recipes, current_tick, blaze_bid, s.empty_bucket_id, s.shulker_items, false)
     s.entries.insert(key, move out)
     if moved {
         s.content_revision = s.content_revision.wrapping_add(1u64)
@@ -255,6 +273,9 @@ priv fn push_from_hopper_into_entry(
     recipes: xb_menu.RecipeBook,
     current_tick: u64,
     blaze_powder_id: u32,
+    bucket: u32,
+    shulkers: Set<u32>,
+    from_hopper: bool,
 ) -> (bool, BlockEntity) {
     match move target {
         .Chest(c) => {
@@ -266,15 +287,21 @@ priv fn push_from_hopper_into_entry(
             (moved, BlockEntity.Barrel(move c))
         },
         .ShulkerBox(c) => {
-            let moved = hopper_push_into_container(mut h, mut c)
+            let moved = for i in 0..h.slots.len() {
+                if !shulkers.contains(h.slots[i].item_id) && try_insert_one_into_slots(mut h.slots[i], mut c.slots) {
+                    break true
+                }
+            } else { false }
             (moved, BlockEntity.ShulkerBox(move c))
         },
         .Hopper(dst) => {
+            let reset = !from_hopper && dst.is_empty() && dst.transfer_cooldown <= HOPPER_TRANSFER_COOLDOWN
             let moved = hopper_push_into_hopper(mut h, mut dst, current_tick)
+            if moved && reset { dst.transfer_cooldown = HOPPER_TRANSFER_COOLDOWN }
             (moved, BlockEntity.Hopper(move dst))
         },
         .Furnace(f) => {
-            let moved = hopper_push_into_furnace_with_recipes(mut h, mut f, recipes)
+            let moved = hopper_insert_furnace(mut h, mut f, recipes, bucket)
             (moved, BlockEntity.Furnace(move f))
         },
         .BrewingStand(s) => {
@@ -305,6 +332,7 @@ priv fn pull_into_hopper_from_entry(
     mut h: HopperBe,
     move src: BlockEntity,
     empty_bucket_id: u32,
+    water_bucket_id: u32,
     glass_bottle_id: u32,
 ) -> (bool, BlockEntity) {
     match move src {
@@ -325,7 +353,7 @@ priv fn pull_into_hopper_from_entry(
             (moved, BlockEntity.Hopper(move above))
         },
         .Furnace(f) => {
-            let moved = hopper_pull_from_furnace(mut h, mut f, empty_bucket_id)
+            let moved = hopper_pull_from_furnace(mut h, mut f, empty_bucket_id, water_bucket_id)
             (moved, BlockEntity.Furnace(move f))
         },
         .BrewingStand(s) => {
@@ -398,7 +426,7 @@ pub fn BlockEntityStore.tick_spawner_at(
 /// Zero heap allocations when the store is empty.
 pub fn BlockEntityStore.tick_all(
     mut s: BlockEntityStore,
-    _world: xb_world_core.WorldMap,
+    world: xb_world_core.WorldMap,
     recipes: xb_menu.RecipeBook,
     current_tick: u64,
     mut out_events: Vec<BeTickEvent>,
@@ -420,6 +448,10 @@ pub fn BlockEntityStore.tick_all(
 
         match move be {
             .Hopper(h) => {
+                if !world.contains_chunk(pos.chunk_pos()) {
+                    s.entries.insert(pkey, BlockEntity.Hopper(move h))
+                    continue
+                }
                 let ready = hopper_begin_tick(mut h, current_tick)
                 if ready {
                     let pushed = false
@@ -427,37 +459,61 @@ pub fn BlockEntityStore.tick_all(
                     let pull_ground = false
                     let tpos = hopper_target_pos(pos, h.facing_dir)
 
-                    // 1. Push FIRST into target block entity at pos.offset(facing_dir).
-                    if !h.is_empty() {
-                        let tkey = tpos.pack_long()
-                        if tkey != pkey {
-                            if s.entries.remove(tkey) is .Some(target) {
-                                let (did_push, target_out) = push_from_hopper_into_entry(mut h, move target, recipes, current_tick, blaze_bid)
-                                pushed = did_push
-                                s.entries.insert(tkey, move target_out)
+                    let changed_target = tpos
+                    if !h.is_empty() && world.contains_chunk(tpos.chunk_pos()) {
+                        let (first, second) = s.automation_halves(world, tpos)
+                        if first != second {
+                            // Source slot order takes priority over the choice of half.
+                            for i in 0..h.slots.len() {
+                                if xb_menu.is_empty(h.slots[i]) { continue }
+                                for pass in 0..2 {
+                                    let dest = if pass == 0 { first } else { second }
+                                    let key = dest.pack_long()
+                                    let .Some(.Chest(chest)) = s.entries.remove(key) else { continue }
+                                    pushed = try_insert_one_into_slots(mut h.slots[i], mut chest.slots)
+                                    s.entries.insert(key, .Chest(move chest))
+                                    if pushed {
+                                        changed_target = dest
+                                        break
+                                    }
+                                }
+                                if pushed { break }
                             }
+                        } else if s.entries.remove(tpos.pack_long()) is .Some(target) {
+                            let (did, updated) = push_from_hopper_into_entry(mut h, move target, recipes,
+                                current_tick, blaze_bid, empty_bid, s.shulker_items, true)
+                            s.entries.insert(tpos.pack_long(), move updated)
+                            pushed = did
                         }
                     }
 
-                    // 2. Pull SECOND from container directly above (pos.y + 1), else request ground pull.
+                    // Pull after pushing. Even an empty inventory blocks ground suction.
                     if !h.is_full() {
-                        let apos = pos.offset(0, 1, 0)
-                        let akey = apos.pack_long()
-                        let had_container_above = false
-                        if akey != pkey {
-                            if s.entries.remove(akey) is .Some(above) {
-                                if is_pullable_block_entity(above) {
-                                    had_container_above = true
-                                    let (did_pull, above_out) = pull_into_hopper_from_entry(mut h, move above, empty_bid, glass_bid)
-                                    pulled = did_pull
-                                    s.entries.insert(akey, move above_out)
-                                } else {
-                                    s.entries.insert(akey, move above)
-                                }
+                        let above = pos.offset(0, 1, 0)
+                        let (first, second) = s.automation_halves(world, above)
+                        pull_ground = true
+                        for pass in 0..2 {
+                            if pass == 1 && first == second { break }
+                            let src = if pass == 0 { first } else { second }
+                            let key = src.pack_long()
+                            let .Some(container) = s.entries.remove(key) else { continue }
+                            if !is_pullable_block_entity(container) {
+                                s.entries.insert(key, move container)
+                                break
                             }
-                        }
-                        if !had_container_above {
-                            pull_ground = true
+                            pull_ground = false
+                            let (did, updated) = pull_into_hopper_from_entry(mut h, move container, empty_bid, s.water_bucket_id, glass_bid)
+                            s.entries.insert(key, move updated)
+                            if did {
+                                pulled = true
+                                // The server dirties the chunk above the hopper by default.
+                                if src.chunk_pos() != above.chunk_pos() {
+                                    out_events.push(BeTickEvent.HopperTransferred {
+                                        pos: src, target_pos: pos, pushed: false, pulled: true,
+                                    })
+                                }
+                                break
+                            }
                         }
                     }
 
@@ -474,7 +530,7 @@ pub fn BlockEntityStore.tick_all(
                         s.content_revision = s.content_revision.wrapping_add(1u64)
                         out_events.push(BeTickEvent.HopperTransferred {
                             pos,
-                            target_pos: tpos,
+                            target_pos: changed_target,
                             pushed: out.pushed,
                             pulled: out.pulled,
                         })
@@ -536,10 +592,11 @@ pub fn BlockEntityStore.tick_all(
                 s.entries.insert(pkey, BlockEntity.BrewingStand(move bs))
             },
             .Crafter(c) => {
-                if c.crafting_ticks_remaining >= 0 {
+                if c.crafting_ticks_remaining > 0 {
                     c.crafting_ticks_remaining -= 1
-                    if c.crafting_ticks_remaining < 0 && c.crafting {
+                    if c.crafting_ticks_remaining == 0 && c.crafting {
                         c.crafting = false
+                        out_events.push(BeTickEvent.CrafterFinished { pos })
                     }
                 }
                 s.entries.insert(pkey, BlockEntity.Crafter(move c))

@@ -1,0 +1,241 @@
+namespace xb_server
+
+test "P0 automation dropper rejects full target and crafter routes result then remainders" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let pos = xb_math.BlockPos.new(4, 64, 4)
+        let dest = pos.offset(0, 0, -1)
+        ensure_chunk_loaded(mut srv, pos.chunk_pos())
+        let dropper = xb_block_entities.DispenserBe.new()
+        dropper.slots[7] = xb_menu.ItemStack.new(9, 3, 64)
+        let chest = xb_block_entities.ContainerBe.new()
+        for i in 0..27u64 { chest.slots[i] = xb_menu.ItemStack.new(9, 64, 64) }
+        srv.stage6.block_entities.insert(pos, .Dropper(move dropper))
+        srv.stage6.block_entities.insert(dest, .Chest(move chest))
+        s6_dispense_from(mut srv, pos, true, .North)
+        let .Some(.Dropper(d)) = srv.stage6.block_entities.get_view(pos) else { assert false; return }
+        assert d.slots[7].count == 3
+        assert srv.ground_stacks.is_empty()
+
+        let partner = dest.offset(1, 0, 0)
+        let _ = srv.world.set_block(dest, 10)
+        let _ = srv.world.set_block(partner, 11)
+        srv.stage6.block_entities.chest_states.insert(10, (1, 0, true, false))
+        srv.stage6.block_entities.chest_states.insert(11, (-1, 0, false, false))
+        srv.stage6.block_entities.insert(partner, .Chest(xb_block_entities.ContainerBe.new()))
+        s6_dispense_from(mut srv, pos, true, .North)
+        let .Some(.Chest(second)) = srv.stage6.block_entities.get_view(partner) else { assert false; return }
+        assert second.slots[0].count == 1 && srv.ground_stacks.is_empty()
+        let _ = srv.stage6.block_entities.remove(partner)
+
+        srv.recipes = xb_menu.RecipeBook.default_pvp_fallback()
+        srv.recipes.crafting_remainders.insert(xb_menu.FALLBACK_OAK_LOG, xb_menu.ItemStack.new(99, 1, 16))
+        let crafter = xb_block_entities.CrafterBe.new()
+        crafter.disabled_slots = 0x1feu16
+        crafter.slots[0] = xb_menu.ItemStack.new(xb_menu.FALLBACK_OAK_LOG, 2, 64)
+        assert crafter.comparator_signal() == 9
+        srv.stage6.block_entities.insert(pos, .Crafter(move crafter))
+        srv.stage6.block_entities.insert(dest, .Chest(xb_block_entities.ContainerBe.new()))
+        s6_crafter_dispense_from(mut srv, pos)
+        let .Some(.Crafter(c)) = srv.stage6.block_entities.get_view(pos) else { assert false; return }
+        assert c.slots[0].count == 1 && c.crafting_ticks_remaining == 6
+        let .Some(.Chest(out)) = srv.stage6.block_entities.get_view(dest) else { assert false; return }
+        assert out.slots[0].item_id == xb_menu.FALLBACK_OAK_PLANKS && out.slots[0].count == 4
+        assert out.slots[1].item_id == 99 && out.slots[1].count == 1
+        assert srv.ground_stacks.is_empty()
+        let almost = xb_block_entities.ContainerBe.new()
+        for i in 0..27u64 { almost.slots[i] = xb_menu.ItemStack.new(xb_menu.FALLBACK_OAK_PLANKS, 64, 64) }
+        almost.slots[0].count = 62
+        srv.stage6.block_entities.insert(dest, .Chest(move almost))
+        s6_crafter_dispense_from(mut srv, pos)
+        assert srv.ground_stacks.len() == 2
+        let .Some(.Chest(full)) = srv.stage6.block_entities.get_view(dest) else { assert false; return }
+        assert full.slots[0].count == 64
+        let dropped = 0u64
+        for eid in srv.ground_stacks.keys_view() {
+            if srv.ground_stacks.get_view(eid) is .Some(st) { dropped += st.count.to_u64() }
+        }
+        assert dropped == 3
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 automation dispenser buckets shears and shulker contents" {
+    provide { std.sys.Host } {
+        let root = std.sys.Env.var("XBEICHEN_VANILLA_DATA") ?? "../.tools/reference/beichen-full-779"
+        let .Ok(data) = try xb_data.VanillaData.load(root) else { assert false; return }
+        let recipes = xb_menu.RecipeBook.load_from_vanilla_data(root, data.items)
+        let srv = ServerState.new_live(ServerConfig.default(), xb_synced_reg.SyncedRegistries.minimal_overworld_fallback(), .Some(move data))
+        srv.recipes = move recipes
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let lay = hub.share()
+        provide { xb_net.NetTransport.Loopback(lay) } {
+            let pos = xb_math.BlockPos.new(4, 64, 4)
+            let front = pos.offset(1, 0, 0)
+            srv.world.insert_chunk(xb_world_core.ChunkColumn.empty(pos.chunk_pos(), -64, 24, 0))
+            let craft = xb_math.BlockPos.new(10, 64, 10)
+            let chest = craft.offset(0, 0, -1)
+            let .Some(crafter_state) = resolve_block_state_arg(srv, "minecraft:crafter") else { assert false; return }
+            let _ = srv.world.set_block(craft, s6_state_with_prop(srv, crafter_state, "orientation", "north_up") ?? crafter_state)
+            let honey = xb_block_entities.CrafterBe.new()
+            for i in [0u64, 1u64, 3u64, 4u64] {
+                honey.slots[i] = new_item_stack_by_name(srv, "minecraft:honey_bottle", 1) ?? xb_menu.ItemStack.empty()
+            }
+            honey.disabled_slots = 0x1e4u16
+            srv.stage6.block_entities.insert(craft, .Crafter(move honey))
+            srv.stage6.block_entities.insert(chest, .Chest(xb_block_entities.ContainerBe.new()))
+            assert s6_analog_signal_at(srv, craft) == 9
+            s6_crafter_dispense_from(mut srv, craft)
+            let .Some(.Chest(output)) = srv.stage6.block_entities.get_view(chest) else { assert false; return }
+            assert item_name_by_id(srv, output.slots[0].item_id) == "minecraft:honey_block"
+            assert item_name_by_id(srv, output.slots[1].item_id) == "minecraft:glass_bottle"
+            assert output.slots[1].count == 4 && s6_analog_signal_at(srv, craft) == 5
+
+            for i in 0..6u64 {
+                assert s6_prop_bool(srv, srv.world.get_block(craft), "crafting")
+                srv.tick += 1
+                step_stage6_tick(mut srv)
+            }
+            assert !s6_prop_bool(srv, srv.world.get_block(craft), "crafting")
+
+            let machine = xb_block_entities.DispenserBe.new()
+            machine.slots[4] = new_item_stack_by_name(srv, "minecraft:water_bucket", 1) ?? xb_menu.ItemStack.empty()
+            srv.stage6.block_entities.insert(pos, .Dispenser(move machine))
+            s6_dispense_from(mut srv, pos, false, .East)
+            let .Some(.Dispenser(d)) = srv.stage6.block_entities.get_view(pos) else { assert false; return }
+            assert item_name_by_id(srv, d.slots[4].item_id) == "minecraft:bucket"
+            assert s6_block_name_for_state(srv, srv.world.get_block(front)) == "minecraft:water"
+            s6_dispense_from(mut srv, pos, false, .East)
+            let .Some(.Dispenser(filled)) = srv.stage6.block_entities.get_view(pos) else { assert false; return }
+            assert item_name_by_id(srv, filled.slots[4].item_id) == "minecraft:water_bucket"
+            let tools = xb_block_entities.DispenserBe.new()
+            tools.slots[1] = new_item_stack_by_name(srv, "minecraft:shears", 1) ?? xb_menu.ItemStack.empty()
+            srv.stage6.block_entities.insert(pos, .Dispenser(move tools))
+            s6_dispense_from(mut srv, pos, false, .East)
+            assert srv.ground_stacks.is_empty()
+            let .Ok((_, sheep)) = summon_mob_raw(mut srv, "minecraft:sheep", 5.5, 64.0, 4.5) else { assert false; return }
+            s6_dispense_from(mut srv, pos, false, .East)
+            assert mob_extra_bool(srv, sheep, "Sheared")
+            let box = xb_block_entities.ContainerBe.new()
+            box.slots[5] = new_item_stack_by_name(srv, "minecraft:diamond", 3) ?? xb_menu.ItemStack.empty()
+            let .Some(box_state) = resolve_block_state_arg(srv, "minecraft:red_shulker_box") else { assert false; return }
+            let .Some(item) = s6_shulker_box_item(srv, box_state, box) else { assert false; return }
+            let .Some(stone) = resolve_block_state_arg(srv, "minecraft:stone") else { assert false; return }
+            let _ = srv.world.set_block(pos.offset(0, -1, -1), stone)
+            let placer = xb_block_entities.DispenserBe.new()
+            placer.slots[0] = move item
+            srv.stage6.block_entities.insert(pos, .Dispenser(move placer))
+            s6_dispense_from(mut srv, pos, false, .North)
+            let .Some(.ShulkerBox(placed)) = srv.stage6.block_entities.get_view(pos.offset(0, 0, -1)) else { assert false; return }
+            assert s6_prop_value(srv, srv.world.get_block(pos.offset(0, 0, -1)), "facing") == .Some("up")
+            assert placed.slots[5].count == 3
+            let .Some(nested) = new_item_stack_by_name(srv, "minecraft:blue_shulker_box", 1) else { assert false; return }
+            assert !srv.stage6.block_entities.insert_item_through_face(pos.offset(0, 0, -1), 2, srv.recipes, 1, move nested)
+
+            let cid = xb_net.client_connect(hub, "loopback")
+            let player = Session.new(cid, "loopback")
+            player.phase = .Play
+            player.loaded = true
+            player.x = 4.5
+            player.y = 64.0
+            player.z = 5.5
+            srv.sessions.insert(cid.raw, move player)
+            let _ = srv.play_conns.insert(cid.raw)
+            let west = pos.offset(-1, 0, 0)
+            let _ = srv.world.set_block(west, stone)
+            let prior_drops = srv.ground_stacks.len()
+            srv.stage7.gamerules.tnt_explodes = false
+            for name in ["minecraft:tnt", "minecraft:carved_pumpkin"] {
+                let blocked = xb_block_entities.DispenserBe.new()
+                blocked.slots[0] = new_item_stack_by_name(srv, name, 1) ?? xb_menu.ItemStack.empty()
+                srv.stage6.block_entities.insert(pos, .Dispenser(move blocked))
+                let before = srv.stage8.extras.len()
+                s6_dispense_from(mut srv, pos, false, .West)
+                assert srv.stage8.extras.len() == before && srv.ground_stacks.len() == prior_drops
+                let .Some(.Dispenser(held)) = srv.stage6.block_entities.get_view(pos) else { assert false; return }
+                assert held.slots[0].count == 1
+                let failed = false
+                for frame in drain_s2c(hub, cid) {
+                    let .Ok((pid, r)) = try read_pkt_id(frame.view_of()) else { assert false; return }
+                    if pid == xb_proto.PLAY_CB_LEVEL_EVENT {
+                        let .Ok(event) = try xb_proto.LevelEvent.decode(mut r) else { assert false; return }
+                        if event.event_type == 1001 && event.pos == pos { failed = true }
+                    }
+                }
+                assert failed
+            }
+            srv.stage7.gamerules.tnt_explodes = true
+            let _ = srv.world.set_block(west, 0)
+            s6_dispense_from(mut srv, pos, false, .West)
+            assert s6_block_name_for_state(srv, srv.world.get_block(west)) == "minecraft:carved_pumpkin"
+            let _ = srv.world.set_block(west, 0)
+            let allowed = xb_nbt.NbtCompound.new()
+            let rules = xb_nbt.NbtList.new()
+            rules.push(.String("minecraft:pig"))
+            rules.push(.String("#minecraft:can_wear_horse_armor"))
+            allowed.put_list("allowed_entities", move rules)
+            assert s6_equip_allowed(srv, allowed, "minecraft:horse", s8_entity_type_id(srv.stage8, .Horse))
+            assert !s6_equip_allowed(srv, allowed, "minecraft:sheep", s8_entity_type_id(srv.stage8, .Sheep))
+            let armor = xb_block_entities.DispenserBe.new()
+            armor.slots[0] = new_item_stack_by_name(srv, "minecraft:iron_helmet", 1) ?? xb_menu.ItemStack.empty()
+            let .Some(dead) = srv.sessions.remove(cid.raw) else { assert false; return }
+            dead.vitals.dead = true
+            srv.sessions.insert(cid.raw, move dead)
+            let helmet = xb_menu.clone_stack(armor.slots[0])
+            assert !s6_dispense_behaviour(mut srv, pos, .South, mut armor.slots, 0, helmet)
+            let .Some(alive) = srv.sessions.remove(cid.raw) else { assert false; return }
+            assert xb_menu.is_empty(alive.inventory.slots[xb_menu.SLOT_ARMOR_START])
+            alive.vitals.dead = false
+            srv.sessions.insert(cid.raw, move alive)
+            srv.stage6.block_entities.insert(pos, .Dispenser(move armor))
+            s6_dispense_from(mut srv, pos, false, .South)
+            let .Some(equipped) = srv.sessions.get_view(cid.raw) else { assert false; return }
+            assert item_name_by_id(srv, equipped.inventory.slots[xb_menu.SLOT_ARMOR_START].item_id) == "minecraft:iron_helmet"
+
+            for name in ["minecraft:arrow", "minecraft:snowball", "minecraft:egg", "minecraft:fire_charge",
+                "minecraft:splash_potion", "minecraft:experience_bottle", "minecraft:wind_charge", "minecraft:tnt"] {
+                let shooter = xb_block_entities.DispenserBe.new()
+                shooter.slots[3] = new_item_stack_by_name(srv, name, 1) ?? xb_menu.ItemStack.empty()
+                srv.stage6.block_entities.insert(pos, .Dispenser(move shooter))
+                let before = srv.stage8.extras.len()
+                s6_dispense_from(mut srv, pos, false, .West)
+                assert srv.stage8.extras.len() == before + 1
+            }
+        }
+        std.sync.Shared.release_mutex(move lay)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}
+
+test "P0 automation hopper dimension and dispenser overflow conserve items" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(lay), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let pos = xb_math.BlockPos.new(4, 64, 4)
+        ensure_chunk_loaded(mut srv, pos.chunk_pos())
+        srv.stage6.block_entities.insert(pos, .Hopper(xb_block_entities.HopperBe.new(0)))
+        let eid = drop_at(mut srv, 4.5, 65.1, 4.5, xb_menu.ItemStack.new(5, 6, 64))
+        srv.stage8.entity_dims.insert(eid, 1)
+        s6_hopper_pull_ground(mut srv, pos)
+        assert srv.ground_stacks.len() == 1
+        srv.stage8.entity_dims.insert(eid, 0)
+        s6_hopper_pull_ground(mut srv, pos)
+        assert srv.ground_stacks.is_empty()
+        let .Some(.Hopper(h)) = srv.stage6.block_entities.get_view(pos) else { assert false; return }
+        assert h.slots[0].count == 6 && h.transfer_cooldown == 8
+
+        let d = xb_block_entities.DispenserBe.new()
+        for i in 0..9u64 { d.slots[i] = xb_menu.ItemStack.new(5, 64, 64) }
+        d.slots[2] = xb_menu.ItemStack.new(7, 15, 16)
+        s6_dispense_give_remainder(mut srv, pos, .East, mut d.slots, 0, xb_menu.ItemStack.new(7, 1, 16))
+        assert d.slots[2].count == 16 && srv.ground_stacks.is_empty()
+        s6_dispense_give_remainder(mut srv, pos, .East, mut d.slots, 0, xb_menu.ItemStack.new(7, 1, 16))
+        assert d.slots[0].count == 62 && srv.ground_stacks.len() == 1
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
