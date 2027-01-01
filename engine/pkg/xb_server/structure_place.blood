@@ -865,7 +865,7 @@ priv fn sp_pick_weighted_location(entries: [SpPoolEntry], rng_seed: u64) -> Opti
     .Some(entries[0].location.clone())
 }
 
-priv fn sp_find_matching_jigsaw(tpl: SpTemplate, target_name: str) -> Option<(i32, i32, i32, str)> {
+priv fn sp_find_matching_jigsaw(tpl: SpTemplate, target_name: str, strict: bool) -> Option<(i32, i32, i32, str)> {
     let fallback: Option<(i32, i32, i32, str)> = .None
     let want = sp_norm_id(target_name)
     for i in 0..tpl.blocks.len() {
@@ -885,7 +885,7 @@ priv fn sp_find_matching_jigsaw(tpl: SpTemplate, target_name: str) -> Option<(i3
                 return .Some((blk.x, blk.y, blk.z, front))
             }
         }
-        if fallback is .None {
+        if !strict && fallback is .None {
             fallback = .Some((blk.x, blk.y, blk.z, front))
         }
     }
@@ -908,12 +908,37 @@ priv fn sp_place_jigsaw_from_pool(
     mut loaded_chunks: SpChunkAccess,
     mut dirty_chunks: Set<i64>,
 ) -> Option<SpPlaceStats> needs { std.sys.Fs, xb_net.NetTransport } {
+    sp_expand_pool(mut srv, dim, vd_dir, start_pool, origin, seed, mut loaded_chunks, mut dirty_chunks, "", SP_MAX_JIGSAW_DEPTH)
+}
+
+priv fn sp_expand_pool(
+    mut srv: ServerState,
+    dim: xb_survival.SurvivalDim,
+    vd_dir: str,
+    start_pool: str,
+    anchor: xb_math.BlockPos,
+    seed: i64,
+    mut loaded_chunks: SpChunkAccess,
+    mut dirty_chunks: Set<i64>,
+    target: str, max_depth: u32,
+) -> Option<SpPlaceStats> needs { std.sys.Fs, xb_net.NetTransport } {
+    let origin = anchor
     let start_entries = sp_load_pool_entries(vd_dir, start_pool)
     let .Some(start_loc) = sp_pick_weighted_location(start_entries.view_of(), seed.cast_unsigned()) else {
         return .None
     }
     let .Some(start_tpl) = sp_load_template_from_vd(vd_dir, start_loc) else {
         return .None
+    }
+    if !target.is_empty() {
+        let .Some((x, y, z, _)) = sp_find_matching_jigsaw(start_tpl, target, true) else { return .None }
+        origin = origin.offset(-x, -y, -z)
+        if origin.y < srv.light.min_y() || origin.y + start_tpl.size_y > srv.light.max_y() { return .None }
+        if s7_count_unloaded_chunks_in_box(srv, origin.x, origin.x + start_tpl.size_x - 1,
+            origin.z, origin.z + start_tpl.size_z - 1, 0) > 0 {
+            loaded_chunks.missing = true
+            return .None
+        }
     }
     let total_stats = SpPlaceStats { placed: 0u64, block_entities: 0u64 }
     let placed_boxes: Vec<SpBounds> = []
@@ -951,7 +976,7 @@ priv fn sp_place_jigsaw_from_pool(
 
     let placed_pieces: u64 = 1u64
     let q_idx: u64 = 0u64
-    while q_idx < queue.len() && placed_pieces < SP_MAX_JIGSAW_PIECES && total_stats.placed < SP_MAX_TOTAL_BLOCKS {
+    while !loaded_chunks.missing && q_idx < queue.len() && placed_pieces < SP_MAX_JIGSAW_PIECES && total_stats.placed < SP_MAX_TOTAL_BLOCKS {
         let ax = queue[q_idx].world_x
         let ay = queue[q_idx].world_y
         let az = queue[q_idx].world_z
@@ -960,7 +985,7 @@ priv fn sp_place_jigsaw_from_pool(
         let atarget = queue[q_idx].target.clone()
         let adepth = queue[q_idx].depth
         q_idx += 1u64
-        if adepth > SP_MAX_JIGSAW_DEPTH {
+        if adepth > max_depth {
             continue
         }
         let child_entries = sp_load_pool_entries(vd_dir, apool)
@@ -971,7 +996,7 @@ priv fn sp_place_jigsaw_from_pool(
         let .Some(child_tpl) = sp_load_template_from_vd(vd_dir, child_loc) else {
             continue
         }
-        let .Some((jx, jy, jz, jfront)) = sp_find_matching_jigsaw(child_tpl, atarget) else {
+        let .Some((jx, jy, jz, jfront)) = sp_find_matching_jigsaw(child_tpl, atarget, !target.is_empty()) else {
             continue
         }
         let desired_child_front = sp_opposite_dir(afront)
@@ -1010,16 +1035,21 @@ priv fn sp_place_jigsaw_from_pool(
         if overlaps {
             continue
         }
+        if cbox.min_y < srv.light.min_y() || cbox.max_y >= srv.light.max_y()
+            || s7_count_unloaded_chunks_in_box(srv, cbox.min_x, cbox.max_x, cbox.min_z, cbox.max_z, 0) > 0 {
+            continue
+        }
         let budget = SP_MAX_TOTAL_BLOCKS - total_stats.placed
         let (cst, cj) = sp_place_template_core(
             mut srv, dim, child_tpl, child_origin, child_rot, "none", 1.0f32,
             child_seed.cast_signed(), true, mut loaded_chunks, mut dirty_chunks, budget,
         )
+        if loaded_chunks.missing { break }
         total_stats.placed += cst.placed
         total_stats.block_entities += cst.block_entities
         placed_boxes.push(cbox)
         placed_pieces += 1u64
-        if adepth < SP_MAX_JIGSAW_DEPTH {
+        if adepth < max_depth {
             for a in move cj {
                 queue.push(SpJigsawAnchor {
                     world_x: a.world_x,
@@ -1402,6 +1432,38 @@ priv fn exec_s7_place_here(
     let default_seed = srv.level_dat.seed ^ srv.tick.cast_signed()
 
     match cmd {
+        .Feature { pos, .. } | .Jigsaw { pos, .. } => {
+            let bpos = match pos {
+                .Some(c) => s7_resolve_block_pos(c, ctx),
+                .None => xb_math.BlockPos.new(floor_to_i32(ctx.ox), floor_to_i32(ctx.oy), floor_to_i32(ctx.oz)),
+            }
+            if !s7_valid_block_xz(bpos.x, bpos.z) || bpos.y < srv.light.min_y() || bpos.y >= srv.light.max_y() {
+                return "Failed: position is out of world bounds"
+            }
+            if !cmd_world_has_chunk(srv, ctx.dim, bpos.chunk_pos()) { return "That position is not loaded" }
+            if cmd is .Feature { id, .. } {
+                if s7_count_unloaded_chunks_in_box(srv, bpos.x - 16, bpos.x + 16, bpos.z - 16, bpos.z + 16, 0) > 0 {
+                    return "That position is not loaded"
+                }
+                let .Some(idx) = srv.tree_features.by_name.lookup(id) else { return "Failed: unknown or unsupported feature '$id'" }
+                let edits: Vec<xb_blocks.BlockEditEvent> = []
+                let ok = xb_blocks.tg_place_configured_idx(idx.to_i32(), mut srv.world, srv.stage6.blocks,
+                    srv.tree_features, mut srv.stage6.random_tick_rng, mut edits, bpos)
+                if !edits.is_empty() { uo_apply_edits(mut srv, mut edits) }
+                if !ok { return "Failed: could not place feature '$id'" }
+                return "Placed the feature '$id' at ${bpos.x}, ${bpos.y}, ${bpos.z}"
+            }
+            let .Jigsaw { pool, target, max_depth, .. } = cmd else { return "Failed: expected jigsaw" }
+            if max_depth < 1 || max_depth > 20 { return "Failed: invalid jigsaw depth" }
+            let .Some(dir) = srv.config.vanilla_data_dir else { return "Failed: --vanilla-data is required for jigsaw pools" }
+            let placed = sp_expand_pool(mut srv, ctx.dim, dir, pool, bpos, default_seed,
+                mut loaded_chunks, mut dirty_chunks, target, max_depth.to_u32())
+            sp_flush_dirty_chunks(mut srv, dirty_chunks)
+            if loaded_chunks.missing { return "That position is not loaded" }
+            let .Some(stats) = placed else { return "Failed: could not place jigsaw pool '$pool' with target '$target'" }
+            if stats.placed == 0 { return "Failed: jigsaw placed no blocks" }
+            "Placed the jigsaw '$pool' at ${bpos.x}, ${bpos.y}, ${bpos.z}"
+        },
         .Template { id, pos, rotation, mirror, integrity, seed } => {
             let bpos = match pos {
                 .Some(c) => s7_resolve_block_pos(c, ctx),

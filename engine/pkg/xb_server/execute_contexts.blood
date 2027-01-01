@@ -40,7 +40,7 @@ priv fn queue_store(ctx: CmdExecCtx, step: u64, mut plan: CommandPlan) -> (str, 
 
 priv fn commit_store(
     mut srv: ServerState, subcommands: [xb_commands.ExecuteSub], idx: u64,
-    ctx: CmdExecCtx, r: str, cnt: u64,
+    ctx: CmdExecCtx, ok: bool, cnt: i32,
 ) needs { xb_net.NetTransport } {
     match subcommands[idx] {
         .StoreResultScore { target, obj } | .StoreSuccessScore { target, obj } => {
@@ -51,9 +51,9 @@ priv fn commit_store(
             let holders = resolve_holder_names(mut srv, target, ctx)
             if !holders.is_empty() {
                 let val: i32 = if is_result {
-                    if cnt > 2147483647u64 { 2147483647 } else { cnt.to_i32() }
+                    cnt
                 } else {
-                    if !command_reply_succeeded(r) { 0 } else { 1 }
+                    if !ok { 0 } else { 1 }
                 }
                 for holder in holders {
                     let _ = srv.stage7.scoreboard.set_score(obj, holder, val)
@@ -65,16 +65,11 @@ priv fn commit_store(
                 .StoreResultStorage { .. } => true,
                 _ => false,
             }
-            let val: i64 = if is_result {
-                let scaled = cnt.to_f64() * scale
-                scaled.floor().to_i64()
-            } else {
-                if !command_reply_succeeded(r) { 0 } else { 1 }
-            }
+            let scaled: f64 = (if is_result { cnt } else if ok { 1i32 } else { 0i32 }).to_f64() * scale
             let mut_root = s7_data_storage_compound(srv, id)
             let p_opt = s7_nbt_path_parse(path)
             if p_opt is .Some(p) {
-                let tag = s7_store_typed_tag(kind, val)
+                let tag = s7_store_typed_tag(kind, scaled)
                 let _ = p.modify(mut mut_root, xb_commands.NbtModifyOp.Set, move tag)
                 srv.stage7.scoreboard.set_storage(id, move mut_root)
             }
@@ -87,25 +82,20 @@ priv fn commit_store(
             let eids = resolve_selector_entities(mut srv, target, ctx)
             if !eids.is_empty() {
                 let eid = eids[0]
-                let val: i64 = if is_result {
-                    (cnt.to_f64() * scale).floor().to_i64()
-                } else {
-                    if !command_reply_succeeded(r) { 0 } else { 1 }
-                }
+                let scaled: f64 = (if is_result { cnt } else if ok { 1i32 } else { 0i32 }).to_f64() * scale
                 let p_opt = s7_nbt_path_parse(path)
                 if p_opt is .Some(p) {
                     let mut_root = s7_data_entity_compound(srv, eid)
-                    let tag = s7_store_typed_tag(kind, val)
+                    let tag = s7_store_typed_tag(kind, scaled)
                     let _ = p.modify(mut mut_root, xb_commands.NbtModifyOp.Set, move tag)
                     let _ = s7_set_data_entity(mut srv, eid, mut_root)
                 }
             }
         },
         .StoreResultBossbar { id } => {
-            let _ = srv.stage7.scoreboard.set_bossbar_value(id, cnt.to_i32())
+            let _ = srv.stage7.scoreboard.set_bossbar_value(id, cnt)
         },
         .StoreSuccessBossbar { id } => {
-            let ok = command_reply_succeeded(r)
             let _ = srv.stage7.scoreboard.set_bossbar_value(id, if ok { 1 } else { 0 })
         },
         _ => {},
@@ -114,58 +104,63 @@ priv fn commit_store(
 
 priv fn apply_command_stores(
     mut srv: ServerState, plan: CommandPlan, subs: [xb_commands.ExecuteSub],
-    observer: u64, reply: str, count: u64,
+    observer: u64, ok: bool, count: i32,
 ) needs { xb_net.NetTransport } {
     let current = observer
     while current > 0 {
         let store = plan.stores[current - 1]
-        commit_store(mut srv, subs, store.step, store.ctx, reply, count)
+        commit_store(mut srv, subs, store.step, store.ctx, ok, count)
         current = store.prior
     }
 }
 
 priv fn dispatch_leaf(
     mut srv: ServerState, run_raw: Option<str>, ctx: CmdExecCtx, mut budget: u32,
-) -> (str, bool, u64) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+) -> (str, bool, i32, bool) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
     if budget == 0u32 {
-        return ("Failed: command chain budget exceeded", false, 0u64)
+        return ("Failed: command chain budget exceeded", false, 0, false)
     }
     budget -= 1u32
     let .Some(tail) = run_raw else {
-        return ("Test passed", false, 1u64)
+        return ("Test passed", false, 1, true)
     }
     let next_depth = ctx.depth + 1u32
     if next_depth > xb_commands.MAX_EXECUTE_DEPTH {
-        return ("Failed: execute depth limit exceeded", false, 0u64)
+        return ("Failed: execute depth limit exceeded", false, 0, false)
     }
     if adv_is_command(tail) {
         if s7_validate_command_line(srv, tail) is .Some(err) {
-            return (err, false, 0u64)
+            return (err, false, 0, false)
         }
         let child_ctx = clone_exec_ctx(ctx)
-        return (adv_handle_command(mut srv, tail, child_ctx), false, 1u64)
+        return (adv_handle_command(mut srv, tail, child_ctx), false, 1, true)
     }
     if s7_try_exec_spectate(mut srv, tail, ctx) is .Some(spec_reply) {
-        return (spec_reply, false, 1u64)
+        return (spec_reply, false, 1, true)
     }
     if s7_validate_command_line(srv, tail) is .Some(err) {
-        return (err, false, 0u64)
+        return (err, false, 0, false)
     }
     let parsed_opt: Option<xb_commands.ParsedCommand> = try {
         .Some(xb_commands.parse_command_with_depth(tail, next_depth)?)
     } catch {
         xb_commands.ParseError { message, cursor: _ } => {
-            return ("Syntax error in execute run: $message", false, 0u64)
+            return ("Syntax error in execute run: $message", false, 0, false)
         },
     }
     let .Some(parsed) = parsed_opt else {
-        return ("Syntax error in execute run", false, 0u64)
+        return ("Syntax error in execute run", false, 0, false)
     }
     let child_ctx = clone_exec_ctx(ctx)
     child_ctx.depth = next_depth
-    let (reply, should_stop) = exec_s7_parsed_with_budget(mut srv, move parsed, child_ctx, mut budget)
-    let count = if command_reply_succeeded(reply) { 1u64 } else { 0u64 }
-    (reply, should_stop, count)
+    let reports_value = match parsed {
+        .Loot(_) | .Data(.GetStorage { .. }) | .Data(.GetBlock { .. }) | .Data(.GetEntity { .. }) => true,
+        _ => false,
+    }
+    let result: Option<i32> = .None
+    let (reply, should_stop) = exec_s7_with_result(mut srv, move parsed, child_ctx, mut budget, mut result)
+    let ok = if reports_value { result.is_some() } else { command_reply_succeeded(reply) }
+    (reply, should_stop, result ?? (if ok { 1i32 } else { 0i32 }), ok)
 }
 
 priv fn execute_contexts(
@@ -221,23 +216,23 @@ priv fn execute_contexts(
     }
 
     for (observer, msg, count) in terminal {
-        apply_command_stores(mut srv, plan, chain.subcommands.view_of(), observer, msg, count)
+        apply_command_stores(mut srv, plan, chain.subcommands.view_of(), observer, command_reply_succeeded(msg), if count > 2147483647 { 2147483647 } else { count.to_i32() })
     }
     for route in plan.next {
         if budget == 0 {
             replies.push_str("Failed: command chain budget exceeded")
             break
         }
-        let (msg, halt, count) = dispatch_leaf(mut srv, chain.run_raw, route.ctx, mut budget)
+        let (msg, halt, count, ok) = dispatch_leaf(mut srv, chain.run_raw, route.ctx, mut budget)
         if route.observer != 0 {
-            apply_command_stores(mut srv, plan, chain.subcommands.view_of(), route.observer, msg, count)
+            apply_command_stores(mut srv, plan, chain.subcommands.view_of(), route.observer, ok, count)
         }
         if !msg.is_empty() {
             replies.push_str(msg)
             replies.push_str("\n")
         }
         if halt { stop = true }
-        succeeded += count
+        if ok { succeeded += 1 }
     }
     let result = replies.finish()
     if result.is_empty() && chain.run_raw.is_none() {

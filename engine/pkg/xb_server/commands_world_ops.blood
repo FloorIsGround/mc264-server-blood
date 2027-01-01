@@ -529,7 +529,7 @@ priv fn s7_item_modifier(raw: str) -> Option<S7ItemModifier> {
 }
 
 priv fn s7_apply_item_modifier(srv: ServerState, mut st: xb_menu.ItemStack, modifier: S7ItemModifier) -> bool {
-    if xb_menu.is_empty(st) { return false }
+    if xb_menu.is_empty(st) { return true }
     match modifier {
         .Count(n, add) => {
             let count = n.to_i64() + if add { st.count.to_i64() } else { 0i64 }
@@ -547,6 +547,9 @@ priv fn s7_apply_item_modifier(srv: ServerState, mut st: xb_menu.ItemStack, modi
                 if key.starts_with("!") {
                     let id = s7_norm_id(key[1..])
                     let _ = st.components.remove(id)
+                    if id == "minecraft:damage" { st.damage = 0 }
+                    if id == "minecraft:potion_contents" { st.potion_id = 0 }
+                    if id == "minecraft:enchantments" || id == "minecraft:stored_enchantments" { st.enchants.clear() }
                     if id == "minecraft:max_stack_size" { st.max_stack = menu_item_max_stack(srv, st.item_id, 64) }
                     if id == "minecraft:max_damage" { st.max_damage = menu_item_max_damage(srv, st.item_id) }
                 } else if c.get_cloned(key) is .Some(tag) {
@@ -555,11 +558,15 @@ priv fn s7_apply_item_modifier(srv: ServerState, mut st: xb_menu.ItemStack, modi
             }
             if st.components.get_int("minecraft:max_stack_size") is .Some(v) {
                 st.max_stack = if v < 1 { 1u8 } else if v > 99 { 99u8 } else { v.to_u8() }
+                st.components.put_int("minecraft:max_stack_size", st.max_stack.to_i32())
             }
             if st.components.get_int("minecraft:max_damage") is .Some(v) {
                 st.max_damage = if v <= 0 { 0u16 } else if v > 65535 { 65535u16 } else { v.to_u16() }
+                st.components.put_int("minecraft:max_damage", st.max_damage.to_i32())
             }
             xb_menu.extract_typed_item_components(mut st)
+            let limit = xb_menu.max_stack_size(st)
+            if st.count > limit { st.count = limit }
         },
     }
     true
@@ -598,24 +605,11 @@ priv fn s7_write_mob_slot(mut srv: ServerState, eid: u32, slot: str, st: xb_menu
 }
 
 /// Copies a source stack into each target's slot (`item replace ... from`).
-priv fn exec_s7_item_replace_entity_from(
-    mut srv: ServerState,
-    targets: xb_commands.EntitySelector,
-    slot: str,
-    src: xb_commands.EntitySelector,
-    src_slot: str,
-    count: u32,
-    ctx: CmdExecCtx,
-) -> str needs { xb_net.NetTransport } {
-    let _ = count
-    let eids = resolve_selector_entities(mut srv, targets, ctx)
-    if eids.is_empty() {
-        return "No entity was found"
-    }
+priv fn s7_copy_entity_source(
+    mut srv: ServerState, src: xb_commands.EntitySelector, src_slot: str, ctx: CmdExecCtx,
+) -> Option<xb_menu.ItemStack> {
     let seids = resolve_selector_entities(mut srv, src, ctx)
-    if seids.is_empty() {
-        return "No entity was found"
-    }
+    if seids.len() != 1 { return .None }
     let source_stack: Option<xb_menu.ItemStack> = .None
     if find_conn_by_entity_id(srv, seids[0]) is .Some(scid) {
         if s7_parse_enderchest_slot(src_slot) is .Some(ec_idx) {
@@ -630,11 +624,92 @@ priv fn exec_s7_item_replace_entity_from(
     } else {
         source_stack = s7_entity_slot_stack(srv, seids[0], src_slot)
     }
-    let .Some(stack) = source_stack else {
-        let norm_src = if src_slot.contains(":") { src_slot.clone() } else { "minecraft:$src_slot" }
-        return "Can't find element '$norm_src' in registry 'minecraft:slot_source'"
+    source_stack
+}
+
+/// Resolve a named modifier in enabled directory packs, highest priority first.
+/// Inline modifiers use the same component/count operations as /item modify.
+priv fn s7_copy_modifier(srv: ServerState, raw: str) -> Option<str> needs { std.sys.Fs } {
+    if raw.starts_with("{") || raw.starts_with("[") { return .Some(raw.clone()) }
+    let colon = raw.find(":") catch { _ => { return .None } }
+    let ns = raw[0..colon]
+    let path = raw[colon + 1..]
+    if !sp_is_safe_rel_path(ns) || ns.contains("/") || !sp_is_safe_rel_path(path) { return .None }
+    for i in 0..srv.extra.packs.len() {
+        let pack = srv.extra.packs[srv.extra.packs.len() - 1 - i]
+        if !pack.enabled || pack.is_builtin || pack.path.is_empty() { continue }
+        let file = std.path.join(pack.path, "data/$ns/item_modifier/$path.json")
+        let text = std.sys.Fs.read_text(file) catch { _ => { continue } }
+        return .Some(text.trim().clone())
     }
-    let replaced: u64 = 0u64
+    .None
+}
+
+priv fn s7_modify_copy(srv: ServerState, mut stack: xb_menu.ItemStack, raw: str) -> bool {
+    if raw.starts_with("[") {
+        let tag = xb_nbt.parse_snbt(raw) catch { _ => { return false } }
+        let .List(list) = tag else { return false }
+        for i in 0..list.len() {
+            let .Some(step) = list.get_view(i) else { return false }
+            let .Some(op) = s7_item_modifier(xb_nbt.to_snbt(step)) else { return false }
+            if !s7_apply_item_modifier(srv, mut stack, op) { return false }
+        }
+        return true
+    }
+    let .Some(op) = s7_item_modifier(raw) else { return false }
+    s7_apply_item_modifier(srv, mut stack, op)
+}
+
+priv fn exec_s7_item_copy(
+    mut srv: ServerState, dest: xb_commands.ItemEndpoint, slot: str, src: xb_commands.ItemEndpoint,
+    src_slot: str, modifier: Option<str>, ctx: CmdExecCtx,
+) -> str needs { std.sys.Fs, xb_net.NetTransport } {
+    let source = match src {
+        .Entity(sel) => s7_copy_entity_source(mut srv, sel, src_slot, ctx),
+        .Block(pos) => {
+            let bpos = s7_resolve_block_pos(pos, ctx)
+            if !s7_valid_block_xz(bpos.x, bpos.z) || bpos.y < srv.light.min_y() || bpos.y >= srv.light.max_y() {
+                return "That position is out of this world!"
+            }
+            if !cmd_world_has_chunk(srv, ctx.dim, bpos.chunk_pos()) { return "That position is not loaded" }
+            let entered = dim_enter(mut srv, ctx.dim)
+            let value = s7_read_container_slot(srv, bpos, src_slot)
+            if entered { dim_leave(mut srv) }
+            value
+        },
+    }
+    let .Some(stack) = source else { return "Failed: the source does not have slot $src_slot" }
+    if modifier is .Some(raw) {
+        let .Some(payload) = s7_copy_modifier(srv, raw) else {
+            return "Failed: Can't find element '${s7_norm_id(raw)}' in registry 'minecraft:item_modifier'"
+        }
+        if !s7_modify_copy(srv, mut stack, payload) { return "Failed: could not apply modifier" }
+    }
+    match dest {
+        .Block(pos) => {
+            let bpos = s7_resolve_block_pos(pos, ctx)
+            if !s7_valid_block_xz(bpos.x, bpos.z) || bpos.y < srv.light.min_y() || bpos.y >= srv.light.max_y() {
+                return "That position is out of this world!"
+            }
+            if !cmd_world_has_chunk(srv, ctx.dim, bpos.chunk_pos()) { return "That position is not loaded" }
+            let entered = dim_enter(mut srv, ctx.dim)
+            let name = s6_block_name_for_state(srv, srv.world.get_block(bpos))
+            extra_ensure_container_be(mut srv, bpos, name)
+            let reply = s7_write_container_slot(mut srv, bpos, slot, stack, "", false)
+            if entered { dim_leave(mut srv) }
+            reply
+        },
+        .Entity(targets) => {
+            let eids = resolve_selector_entities(mut srv, targets, ctx)
+            let replaced = 0u64
+            s7_copy_to_entities(mut srv, eids.view_of(), slot, stack, mut replaced)
+        },
+    }
+}
+
+priv fn s7_copy_to_entities(
+    mut srv: ServerState, eids: [i32], slot: str, stack: xb_menu.ItemStack, mut replaced: u64,
+) -> str needs { xb_net.NetTransport } {
     let last_name = ""
     for i in 0..eids.len() {
         let eid = eids[i]
@@ -675,6 +750,12 @@ priv fn exec_s7_item_replace_entity_from(
                 s7_sync_player_equipment_slot(mut srv, cid, eid, idx)
             }
             replaced += 1u64
+        } else if xb_commands.ascii_lower_str(slot.trim()).starts_with("container.") && (srv.stage8.vehicle_kinds.lookup(eid.cast_unsigned()).is_some() || srv.stage6.cart_items.contains(eid)) {
+            if s7_container_slot_index(slot, 54) is .Some(idx) && s6_cart_replace_slot(mut srv, eid, idx, xb_menu.clone_stack(stack)) {
+                last_name = s7_entity_display_name(srv, eid)
+                s8_veh_sync_container(mut srv, eid.cast_unsigned())
+                replaced += 1
+            }
         } else if s7_write_mob_slot(mut srv, eid.cast_unsigned(), slot, stack) {
             last_name = s7_entity_display_name(srv, eid)
             replaced += 1u64
@@ -688,30 +769,6 @@ priv fn exec_s7_item_replace_entity_from(
     } else {
         "Replaced slot(s) on $replaced entities"
     }
-}
-
-priv fn exec_s7_item_replace_block_from(
-    mut srv: ServerState,
-    pos: xb_commands.Coord3,
-    slot: str,
-    src_pos: xb_commands.Coord3,
-    src_slot: str,
-    count: u32,
-    ctx: CmdExecCtx,
-) -> str {
-    let _ = count
-    let entered = dim_enter(mut srv, ctx.dim)
-    let bpos = s7_resolve_block_pos(pos, ctx)
-    let sbpos = s7_resolve_block_pos(src_pos, ctx)
-    let reply = if !cmd_world_has_chunk(srv, ctx.dim, bpos.chunk_pos()) || !cmd_world_has_chunk(srv, ctx.dim, sbpos.chunk_pos()) {
-        "That position is not loaded"
-    } else if s7_read_container_slot(srv, sbpos, src_slot) is .Some(stack) {
-        s7_write_container_slot(mut srv, bpos, slot, stack, "", false)
-    } else {
-        "The source does not have slot $src_slot"
-    }
-    if entered { dim_leave(mut srv) }
-    reply
 }
 
 priv fn exec_s7_item_modify_entity(
@@ -776,14 +833,23 @@ priv fn exec_s7_item_modify_block(
     reply
 }
 
-priv fn s7_store_typed_tag(kind: str, value: i64) -> xb_nbt.NbtTag {
+priv fn s7_store_typed_tag(kind: str, raw: f64) -> xb_nbt.NbtTag {
+    if kind == "float" { return .Float(raw.to_f32()) }
+    if kind == "double" { return .Double(raw) }
+    // Java saturates before narrowing byte and short to their low bits.
+    let scaled: f64 = if raw != raw { 0.0 } else { raw }
+    if kind == "long" {
+        if scaled >= 9223372036854775808.0 { return .Long(9223372036854775807i64) }
+        if scaled <= -9223372036854775808.0 { return .Long(-9223372036854775807i64 - 1i64) }
+        return .Long(scaled.to_i64())
+    }
+    let value: i32 = if scaled >= 2147483647.0 { 2147483647 }
+        else if scaled <= -2147483648.0 { -2147483647 - 1 }
+        else { scaled.to_i32() }
     match kind {
-        "byte" => .Byte(value.to_i32().to_i8()),
-        "short" => .Short(value.to_i32().to_i16()),
-        "long" => .Long(value),
-        "float" => .Float(value.to_f32()),
-        "double" => .Double(value.to_f64()),
-        _ => .Int(value.to_i32()),
+        "byte" => .Byte((((value & 255) ^ 128) - 128).to_i8()),
+        "short" => .Short((((value & 65535) ^ 32768) - 32768).to_i16()),
+        _ => .Int(value),
     }
 }
 
@@ -1758,6 +1824,22 @@ priv fn s7_write_container_slot(
     mut srv: ServerState, bpos: xb_math.BlockPos, slot: str, new_stack: xb_menu.ItemStack, disp: str, modified: bool,
 ) -> str {
     let known_item = !disp.is_empty()
+    let replaced = s7_put_container_slot(mut srv, bpos, slot, new_stack)
+    if !replaced {
+        return "Target position ${bpos.x}, ${bpos.y}, ${bpos.z} is not a container"
+    }
+    if modified {
+        "Modified 1 slot(s) at ${bpos.x}, ${bpos.y}, ${bpos.z}"
+    } else if known_item {
+        "Replaced 1 slot(s) at ${bpos.x}, ${bpos.y}, ${bpos.z} with [$disp]"
+    } else {
+        "Replaced 1 slot(s) at ${bpos.x}, ${bpos.y}, ${bpos.z}"
+    }
+}
+
+priv fn s7_put_container_slot(
+    mut srv: ServerState, bpos: xb_math.BlockPos, slot: str, new_stack: xb_menu.ItemStack,
+) -> bool {
     let replaced = false
     if srv.stage6.block_entities.remove(bpos) is .Some(owned) {
         match move owned {
@@ -1855,17 +1937,8 @@ priv fn s7_write_container_slot(
             },
         }
     }
-    if !replaced {
-        return "Target position ${bpos.x}, ${bpos.y}, ${bpos.z} is not a container"
-    }
-    stage6_mark_chunk_dirty(mut srv, bpos.chunk_pos())
-    if modified {
-        "Modified 1 slot(s) at ${bpos.x}, ${bpos.y}, ${bpos.z}"
-    } else if known_item {
-        "Replaced 1 slot(s) at ${bpos.x}, ${bpos.y}, ${bpos.z} with [$disp]"
-    } else {
-        "Replaced 1 slot(s) at ${bpos.x}, ${bpos.y}, ${bpos.z}"
-    }
+    if replaced { stage6_mark_chunk_dirty(mut srv, bpos.chunk_pos()) }
+    replaced
 }
 
 priv fn s7_nbt_list_f64(l: xb_nbt.NbtList, idx: u64) -> Option<f64> {
@@ -2731,4 +2804,102 @@ priv fn s7_kill_falling_block(mut srv: ServerState, eid: i32) -> bool needs { xb
         }
     }
     false
+}
+
+priv fn exec_s7_loot(
+    mut srv: ServerState, move cmd: xb_commands.ExtraCommand, ctx: CmdExecCtx, mut result: Option<i32>,
+) -> str needs { xb_net.NetTransport } {
+    let entered = dim_enter(mut srv, ctx.dim)
+    let reply = s7_loot_here(mut srv, move cmd, ctx, mut result)
+    if entered { dim_leave(mut srv) }
+    reply
+}
+
+priv fn s7_loot_here(
+    mut srv: ServerState, move cmd: xb_commands.ExtraCommand, ctx: CmdExecCtx, mut result: Option<i32>,
+) -> str needs { xb_net.NetTransport } {
+    let .Loot { action, targets, pos, slot, count, source } = move cmd else { return "Failed: expected loot" }
+    let (drops, err, label) = extra_roll_loot_source(mut srv, ctx, move source)
+    if !err.is_empty() { return err }
+    let used: Vec<xb_menu.ItemStack> = []
+    let amount = count ?? drops.len().to_i32()
+    if amount < 0 { return "Count must be non-negative" }
+    if targets is .Some(sel) {
+        let eids = resolve_selector_entities(mut srv, sel, ctx)
+        if eids.is_empty() { return "No entity was found" }
+        let players = 0u64
+        for eid in eids {
+            if action == "give" {
+                let .Some(cid) = find_conn_by_entity_id(srv, eid) else { continue }
+                let .Some(s) = srv.sessions.remove(cid) else { continue }
+                players += 1
+                for i in 0..drops.len() {
+                    let left = xb_menu.give_item(mut s.inventory, xb_menu.clone_stack(drops[i]))
+                    if left.count < drops[i].count { used.push(xb_menu.clone_stack(drops[i])) }
+                }
+                let _ = send_container_content(mut srv, s.conn_id, s.inventory)
+                sync_session_to_entity_table(mut srv, s)
+                srv.sessions.insert(cid, move s)
+            } else {
+                let one: [i32; 1] = [eid]
+                // Only a finite range of slots exists, even for a huge explicit count.
+                for i in 0..amount.to_u64() {
+                    if i >= 54 { break }
+                    let dst = s7_loot_slot(slot, i)
+                    if dst.is_empty() { break }
+                    let stack = drops.get_cloned(i) ?? xb_menu.ItemStack.empty()
+                    let written = 0u64
+                    let _ = s7_copy_to_entities(mut srv, one, dst, stack, mut written)
+                    if written > 0 { used.push(move stack) }
+                }
+            }
+        }
+        if action == "give" && players == 0 { return "No player was found" }
+    } else if pos is .Some(c) {
+        let v = c.resolve_vec3(ctx.ox, ctx.oy, ctx.oz, ctx.yaw, ctx.pitch)
+        if action == "spawn" {
+            for i in 0..drops.len() {
+                if xb_menu.is_empty(drops[i]) { continue }
+                let _ = drop_at(mut srv, v.x, v.y, v.z, xb_menu.clone_stack(drops[i]))
+                used.push(xb_menu.clone_stack(drops[i]))
+            }
+        } else {
+            let bpos = s7_resolve_block_pos(c, ctx)
+            if !cmd_world_has_chunk(srv, ctx.dim, bpos.chunk_pos()) { return "That position is not loaded" }
+            let name = s6_block_name_for_state(srv, srv.world.get_block(bpos))
+            extra_ensure_container_be(mut srv, bpos, name)
+            if s7_read_container_slot(srv, bpos, "container.0").is_none() {
+                return "Target position ${bpos.x}, ${bpos.y}, ${bpos.z} is not a container"
+            }
+            if action == "insert" {
+                used = extra_container_insert(mut srv, bpos, name, drops.view_of())
+            } else {
+                let .Some(start) = s7_container_slot_index(slot, 54) else { return "The target does not have slot $slot" }
+                if s7_read_container_slot(srv, bpos, slot).is_none() { return "The target does not have slot $slot" }
+                for i in 0..amount.to_u64() {
+                    if start + i >= 54 { break }
+                    let stack = drops.get_cloned(i) ?? xb_menu.ItemStack.empty()
+                    if s7_put_container_slot(mut srv, bpos, "container.${start + i}", stack) { used.push(move stack) }
+                }
+            }
+        }
+    }
+    // CommandResponseTracker.track(stack) adds one, even for an explicit empty replacement.
+    result = .Some(used.len().to_i32())
+    extra_loot_reply(srv, used.view_of(), label)
+}
+
+priv fn s7_loot_slot(raw: str, offset: u64) -> str {
+    let slot = xb_commands.ascii_lower_str(raw.trim())
+    if offset == 0 { return slot.clone() }
+    for prefix in ["container.", "hotbar.", "inventory.", "enderchest."] {
+        if slot.starts_with(prefix) {
+            let base = std.num.parse_u64(slot[prefix.len()..]) catch { _ => { return "" } }
+            if base >= 54 { return "" }
+            let n = base + offset
+            if prefix == "hotbar." && n >= 9 { return "inventory.${n - 9}" }
+            return "$prefix$n"
+        }
+    }
+    ""
 }

@@ -1096,15 +1096,13 @@ priv fn parse_bossbar(mut r: CmdReader) -> ParsedCommand fails { ParseError } {
     fail cmd_err(r.cursor, "Unknown /bossbar subcommand '$sub'")
 }
 
-priv fn parse_data_source(mut r: CmdReader) -> DataModifySource fails { ParseError } {
-    r.expect_whitespace()?
-    let kind = read_required_word(mut r, "data modify source")?
+priv fn parse_data_source(mut r: CmdReader, kind: str) -> DataModifySource fails { ParseError } {
     if kind == "value" {
         r.expect_whitespace()?
         let tag = r.read_snbt_tag()?
         return DataModifySource.Value(tag)
     }
-    if kind == "from" {
+    if kind == "from" || kind == "string" {
         r.expect_whitespace()?
         let src_kind = read_required_word(mut r, "data source kind")?
         r.expect_whitespace()?
@@ -1137,7 +1135,7 @@ priv fn parse_data_source(mut r: CmdReader) -> DataModifySource fails { ParseErr
         }
         fail cmd_err(r.cursor, "Unknown /data source '$src_kind'")
     }
-    fail cmd_err(r.cursor, "Expected 'value' or 'from' in /data modify")
+    fail cmd_err(r.cursor, "Expected 'value', 'string' or 'from' in /data modify")
 }
 
 priv fn parse_data(mut r: CmdReader) -> ParsedCommand fails { ParseError } {
@@ -1321,8 +1319,18 @@ priv fn parse_data_modify_spec(mut r: CmdReader) -> DataModifySpec fails { Parse
     } else if op != "set" && op != "append" && op != "prepend" && op != "merge" {
         fail cmd_err(r.cursor, "Unknown /data modify operation '$op'")
     }
-    let source = parse_data_source(mut r)?
-    DataModifySpec { op: move op, index: index, source: move source }
+    r.expect_whitespace()?
+    let kind = read_required_word(mut r, "data modify source")?
+    let source = parse_data_source(mut r, kind)?
+    let string_range: Option<(Option<i32>, Option<i32>)> = .None
+    if kind == "string" {
+        r.skip_whitespace()
+        let start: Option<i32> = if r.can_read() { .Some(r.read_int()?) } else { .None }
+        r.skip_whitespace()
+        let end: Option<i32> = if r.can_read() { .Some(r.read_int()?) } else { .None }
+        string_range = .Some((start, end))
+    }
+    DataModifySpec { op: move op, index, source: move source, string_range }
 }
 
 priv fn parse_execute_cond(mut r: CmdReader, negated: bool) -> ExecuteSub fails { ParseError } {
@@ -1934,6 +1942,32 @@ priv fn parse_difficulty(mut r: CmdReader) -> ParsedCommand fails { ParseError }
     ParsedCommand.Difficulty { mode: move mode }
 }
 
+priv fn parse_item_copy(mut r: CmdReader, move dest: ItemEndpoint, move slot: str) -> ParsedCommand fails { ParseError } {
+    r.expect_whitespace()?
+    let kind = read_required_word(mut r, "source kind")?
+    r.expect_whitespace()?
+    let src: ItemEndpoint = match kind {
+        "entity" => .Entity(parse_selector(mut r)?),
+        "block" => .Block(r.read_coord3()?),
+        _ => { fail cmd_err(r.cursor, "Expected block or entity") },
+    }
+    r.expect_whitespace()?
+    let src_slot = read_required_word(mut r, "item source slot")?
+    r.skip_whitespace()
+    let modifier: Option<str> = .None
+    if r.can_read() {
+        let start = r.cursor
+        if r.peek() == 123u8 || r.peek() == 91u8 {
+            let _ = r.read_snbt_tag()?
+            modifier = .Some(r.input[start..r.cursor].clone())
+        } else {
+            modifier = .Some(r.read_resource_location()?)
+        }
+    }
+    ensure_end(mut r)?
+    ParsedCommand.Item(.Copy { dest: move dest, slot: move slot, src: move src, src_slot, modifier })
+}
+
 priv fn parse_item(mut r: CmdReader) -> ParsedCommand fails { ParseError } {
     r.expect_whitespace()?
     let sub = read_required_word(mut r, "item subcommand")?
@@ -1961,38 +1995,9 @@ priv fn parse_item(mut r: CmdReader) -> ParsedCommand fails { ParseError } {
         }
         r.expect_whitespace()?
         let kw_pos = r.cursor
-        let kw = read_required_word(mut r, "with")?
+        let kw = read_required_word(mut r, "with or from")?
         if kw == "from" {
-            r.expect_whitespace()?
-            let src_kind = read_required_word(mut r, "from target kind")?
-            if src_kind != "entity" {
-                fail cmd_err(kw_pos, "Expected 'entity' after 'from'")
-            }
-            r.expect_whitespace()?
-            let src = parse_selector(mut r)?
-            r.expect_whitespace()?
-            let src_slot = read_required_word(mut r, "item source slot")?
-            let count0: u32 = 1u32
-            r.skip_whitespace()
-            if r.can_read() {
-                let c_pos = r.cursor
-                let c = r.read_int()?
-                if c < 1 {
-                    fail cmd_err(c_pos, "Integer must not be less than 1: found $c")
-                }
-                if c > 99 {
-                    fail cmd_err(c_pos, "Integer must not be more than 99: found $c")
-                }
-                count0 = c.to_u32()
-            }
-            ensure_end(mut r)?
-            return ParsedCommand.Item(ItemCmd.ReplaceEntityFrom {
-                targets: move targets,
-                slot: move slot,
-                src: move src,
-                src_slot: move src_slot,
-                count: count0,
-            })
+            return parse_item_copy(mut r, .Entity(move targets), move slot)?
         }
         if kw != "with" {
             fail cmd_err(kw_pos, "Expected 'with' in /item replace")
@@ -2039,38 +2044,9 @@ priv fn parse_item(mut r: CmdReader) -> ParsedCommand fails { ParseError } {
         }
         r.expect_whitespace()?
         let kw_pos = r.cursor
-        let kw = read_required_word(mut r, "with")?
+        let kw = read_required_word(mut r, "with or from")?
         if kw == "from" {
-            r.expect_whitespace()?
-            let src_kind = read_required_word(mut r, "from target kind")?
-            if src_kind != "block" {
-                fail cmd_err(kw_pos, "Expected 'block' after 'from'")
-            }
-            r.expect_whitespace()?
-            let src_pos = r.read_coord3()?
-            r.expect_whitespace()?
-            let src_slot = read_required_word(mut r, "item source slot")?
-            let count0: u32 = 1u32
-            r.skip_whitespace()
-            if r.can_read() {
-                let c_pos = r.cursor
-                let c = r.read_int()?
-                if c < 1 {
-                    fail cmd_err(c_pos, "Integer must not be less than 1: found $c")
-                }
-                if c > 99 {
-                    fail cmd_err(c_pos, "Integer must not be more than 99: found $c")
-                }
-                count0 = c.to_u32()
-            }
-            ensure_end(mut r)?
-            return ParsedCommand.Item(ItemCmd.ReplaceBlockFrom {
-                pos: pos,
-                slot: move slot,
-                src_pos: src_pos,
-                src_slot: move src_slot,
-                count: count0,
-            })
+            return parse_item_copy(mut r, .Block(pos), move slot)?
         }
         if kw != "with" {
             fail cmd_err(kw_pos, "Expected 'with' in /item replace")
@@ -2288,6 +2264,8 @@ pub fn parse_command_with_depth(raw: str, depth: u32) -> ParsedCommand fails { P
         parse_tick(mut r)?
     } else if cmd_name == "forceload" {
         parse_forceload(mut r)?
+    } else if cmd_name == "loot" {
+        ParsedCommand.Loot(parse_extra_command(raw)?)
     } else if cmd_name == "place" {
         parse_place(mut r)?
     } else if cmd_name == "spawnpoint" {

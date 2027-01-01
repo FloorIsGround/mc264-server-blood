@@ -2059,33 +2059,35 @@ priv fn s7_data_lookup(
     }
 }
 
-priv fn s7_data_lookup_tag(
-    move comp: xb_nbt.NbtCompound,
-    path_raw: Option<str>,
-) -> Option<xb_nbt.NbtTag> {
-    match path_raw {
-        .None => .Some(.Compound(comp)),
-        .Some(praw) => {
-            let p_opt = s7_nbt_path_parse(praw)
-            let .Some(p) = p_opt else {
-                return .None
-            }
-            let tags = p.get(comp)
-            if tags.len() == 1u64 {
-                tags.get_cloned(0u64)
-            } else {
-                .None
-            }
-        },
+priv fn s7_get_value(tag: xb_nbt.NbtTag, has_path: bool) -> i32 {
+    if !has_path { return 1 }
+    if tag.as_f64() is .Some(n) { return xb_math.floor_f64(n) }
+    match tag {
+        .String(v) => xb_proto.utf16_unit_count(v).to_i32(),
+        .Compound(c) => c.keys_view().len().to_i32(),
+        .List(v) => v.len().to_i32(),
+        .ByteArray(v) => v.len().to_i32(),
+        .IntArray(v) => v.len().to_i32(),
+        .LongArray(v) => v.len().to_i32(),
+        _ => 0,
     }
 }
 
 priv fn exec_s7_data_get_entity(
+    mut srv: ServerState, target: xb_commands.EntitySelector, path: Option<str>,
+    scale: Option<f64>, ctx: CmdExecCtx,
+) -> str {
+    let result: Option<i32> = .None
+    s7_data_get_entity_result(mut srv, target, path, scale, ctx, mut result)
+}
+
+priv fn s7_data_get_entity_result(
     mut srv: ServerState,
     target: xb_commands.EntitySelector,
     path: Option<str>,
     scale: Option<f64>,
     ctx: CmdExecCtx,
+    mut result: Option<i32>,
 ) -> str {
     let eids = resolve_selector_entities(mut srv, target, ctx)
     if eids.is_empty() {
@@ -2116,8 +2118,10 @@ priv fn exec_s7_data_get_entity(
             return "Can't get $praw; only numeric tags are allowed"
         }
         let val = xb_math.floor_f64(v * sc)
+        result = .Some(val)
         return "$praw on $name after scale factor of ${s7_fmt2(sc)} is $val"
     }
+    result = .Some(s7_get_value(tag, path.is_some()))
     "$name has the following entity data: ${xb_nbt.to_snbt_display(tag)}"
 }
 
@@ -2127,9 +2131,10 @@ priv fn exec_s7_data_get_block(
     path: Option<str>,
     scale: Option<f64>,
     ctx: CmdExecCtx,
+    mut result: Option<i32>,
 ) -> str {
     let entered = dim_enter(mut srv, ctx.dim)
-    let reply = exec_s7_data_get_block_here(mut srv, pos, path, scale, ctx)
+    let reply = exec_s7_data_get_block_here(mut srv, pos, path, scale, ctx, mut result)
     if entered {
         dim_leave(mut srv)
     }
@@ -2143,6 +2148,7 @@ priv fn exec_s7_data_get_block_here(
     path: Option<str>,
     scale: Option<f64>,
     ctx: CmdExecCtx,
+    mut result: Option<i32>,
 ) -> str {
     let bpos = s7_resolve_block_pos(pos, ctx)
     if !s7_valid_block_xz(bpos.x, bpos.z) || bpos.y < srv.light.min_y() || bpos.y >= srv.light.max_y() {
@@ -2151,13 +2157,7 @@ priv fn exec_s7_data_get_block_here(
     if !cmd_world_has_chunk(srv, ctx.dim, bpos.chunk_pos()) {
         return "That position is not loaded"
     }
-    let state_id = cmd_world_get_block(srv, ctx.dim, bpos)
-    let bname = s6_block_name_for_state(srv, state_id)
-    let is_comparator = bname == "minecraft:comparator"
-    let is_sculk_be = bname == "minecraft:sculk_shrieker" || bname == "minecraft:sculk_sensor" || bname == "minecraft:calibrated_sculk_sensor"
-    if !is_comparator && !is_sculk_be && srv.stage6.block_entities.get_view(bpos).is_none() && s10_block_entity_nbt(srv, bpos).is_none() {
-        return "The target block is not a block entity"
-    }
+    if !s7_has_data_block(srv, ctx.dim, bpos) { return "The target block is not a block entity" }
     let comp = s7_data_block_compound(srv, ctx.dim, bpos)
     let praw = match path {
         .Some(pp) => pp.clone(),
@@ -2181,9 +2181,22 @@ priv fn exec_s7_data_get_block_here(
             return "Can't get $praw; only numeric tags are allowed"
         }
         let val = xb_math.floor_f64(v * sc)
+        result = .Some(val)
         return "$praw on block $label after scale factor of ${s7_fmt2(sc)} is $val"
     }
+    result = .Some(s7_get_value(tag, path.is_some()))
     "$label has the following block data: ${xb_nbt.to_snbt_display(tag)}"
+}
+
+priv fn s7_has_data_block(srv: ServerState, dim: xb_survival.SurvivalDim, bpos: xb_math.BlockPos) -> bool {
+    let state_id = cmd_world_get_block(srv, dim, bpos)
+    let bname = s6_block_name_for_state(srv, state_id)
+    let is_comparator = bname == "minecraft:comparator"
+    let is_sculk_be = bname == "minecraft:sculk_shrieker" || bname == "minecraft:sculk_sensor" || bname == "minecraft:calibrated_sculk_sensor"
+    if !is_comparator && !is_sculk_be && srv.stage6.block_entities.get_view(bpos).is_none() && s10_block_entity_nbt(srv, bpos).is_none() {
+        return false
+    }
+    true
 }
 
 priv fn exec_s7_data_get_storage(
@@ -2191,6 +2204,7 @@ priv fn exec_s7_data_get_storage(
     id: str,
     path: Option<str>,
     scale: Option<f64>,
+    mut result: Option<i32>,
 ) -> str {
     let comp = s7_data_storage_compound(srv, id)
     let praw = match path {
@@ -2214,8 +2228,10 @@ priv fn exec_s7_data_get_storage(
             return "Can't get $praw; only numeric tags are allowed"
         }
         let val = xb_math.floor_f64(v * sc)
+        result = .Some(val)
         return "$praw in storage $id after scale factor of ${s7_fmt2(sc)} is $val"
     }
+    result = .Some(s7_get_value(tag, path.is_some()))
     "Storage $id has the following contents: ${xb_nbt.to_snbt_display(tag)}"
 }
 
@@ -2338,44 +2354,87 @@ priv fn s7_modify_snapshot(
     ""
 }
 
-priv fn s7_resolve_modify_value(
-    mut srv: ServerState,
-    spec: xb_commands.DataModifySpec,
-    ctx: CmdExecCtx,
-) -> Option<xb_nbt.NbtTag> {
+/// Java substring offsets count UTF-16 units, while Blood slices use UTF-8 bytes.
+priv fn s7_string_offset(text: str, offset: i32) -> Option<u64> {
+    let units = 0i32
+    let bytes = 0u64
+    for c in text.chars() {
+        if units == offset { return .Some(bytes) }
+        units += if c > 0xffff { 2 } else { 1 }
+        bytes += if c < 128 { 1u64 } else if c < 2048 { 2u64 } else if c <= 0xffff { 3u64 } else { 4u64 }
+    }
+    if units == offset { .Some(bytes) } else { .None }
+}
+
+priv fn s7_modify_from_source(
+    mut srv: ServerState, mut comp: xb_nbt.NbtCompound, p: xb_commands.NbtPath,
+    spec: xb_commands.DataModifySpec, ctx: CmdExecCtx,
+) -> str {
+    let source = xb_nbt.NbtCompound.new()
+    let path = ""
     match spec.source {
-        .Value(tag) => .Some(xb_nbt.clone_tag(tag)),
-        .FromEntity { target, path } => {
+        .Value(tag) => { return s7_modify_snapshot(mut comp, p, spec, xb_nbt.clone_tag(tag)) },
+        .FromEntity { target, path: sp } => {
             let eids = resolve_selector_entities(mut srv, target, ctx)
-            if eids.len() != 1 {
-                return .None
-            }
-            let comp = s7_data_entity_compound(srv, eids[0])
-            let p2: Option<str> = match path {
-                .Some(s) => .Some(s.clone()),
-                .None => .None,
-            }
-            s7_data_lookup_tag(move comp, p2)
+            if eids.is_empty() { return "No entity was found" }
+            if eids.len() != 1 { return "Only one entity is allowed" }
+            source = s7_data_entity_compound(srv, eids[0])
+            if sp is .Some(v) { path = v.clone() }
         },
-        .FromBlock { pos, path } => {
+        .FromBlock { pos, path: sp } => {
             let bpos = s7_resolve_block_pos(pos, ctx)
-            if !cmd_world_has_chunk(srv, ctx.dim, bpos.chunk_pos()) { return .None }
-            let comp = s7_data_block_compound(srv, ctx.dim, bpos)
-            let p2: Option<str> = match path {
-                .Some(s) => .Some(s.clone()),
-                .None => .None,
+            if !cmd_world_has_chunk(srv, ctx.dim, bpos.chunk_pos()) { return "That position is not loaded" }
+            let entered = dim_enter(mut srv, ctx.dim)
+            if !s7_has_data_block(srv, ctx.dim, bpos) {
+                if entered { dim_leave(mut srv) }
+                return "The target block is not a block entity"
             }
-            s7_data_lookup_tag(move comp, p2)
+            source = s7_data_block_compound(srv, ctx.dim, bpos)
+            if entered { dim_leave(mut srv) }
+            if sp is .Some(v) { path = v.clone() }
         },
-        .FromStorage { id, path } => {
-            let comp = s7_data_storage_compound(srv, id)
-            let p2: Option<str> = match path {
-                .Some(s) => .Some(s.clone()),
-                .None => .None,
-            }
-            s7_data_lookup_tag(move comp, p2)
+        .FromStorage { id, path: sp } => {
+            source = s7_data_storage_compound(srv, id)
+            if sp is .Some(v) { path = v.clone() }
         },
     }
+    let tags: Vec<xb_nbt.NbtTag> = []
+    if path.is_empty() {
+        tags.push(.Compound(move source))
+    } else {
+        let .Some(src) = s7_nbt_path_parse(path) else { return "Invalid NBT path element" }
+        tags = src.get(source)
+    }
+    if tags.is_empty() { return "Found no elements matching $path" }
+    if spec.string_range is .Some(range) {
+        for i in 0..tags.len() {
+            let text = match tags[i] {
+                .String(v) => v.clone(),
+                _ => {
+                    if !tags[i].is_numeric() { return "Failed: Expected value, got ${xb_nbt.to_snbt(tags[i])}" }
+                    xb_nbt.to_snbt(tags[i])
+                },
+            }
+            let len = xb_proto.utf16_unit_count(text).to_i32()
+            let start = range.0 ?? 0i32
+            let end = range.1 ?? len
+            if start < 0 { start += len }
+            if end < 0 { end += len }
+            if start < 0 || end < start || end > len { return "Failed: Invalid substring bounds $start, $end" }
+            let .Some(lo) = s7_string_offset(text, start) else { return "Failed: Invalid substring start" }
+            let .Some(hi) = s7_string_offset(text, end) else { return "Failed: Invalid substring end" }
+            tags[i] = .String(text[lo..hi].clone())
+        }
+    }
+    // A set takes the final match. Inserting repeatedly at a fixed position
+    // needs reverse traversal to keep the source list in order.
+    for i in 0..tags.len() {
+        let reverse = spec.op == "set" || spec.op == "prepend" || (spec.op == "insert" && (spec.index ?? 0) >= 0)
+        let idx = if reverse { tags.len() - 1 - i } else { i }
+        let err = s7_modify_snapshot(mut comp, p, spec, xb_nbt.clone_tag(tags[idx]))
+        if !err.is_empty() || spec.op == "set" { return err }
+    }
+    ""
 }
 
 priv fn exec_s7_data_merge_entity(
@@ -2496,18 +2555,8 @@ priv fn exec_s7_data_modify_entity(
     let .Some(p) = p_opt else {
         return "Invalid NBT path element"
     }
-    let src_path = match spec.source {
-        .Value(_) => "",
-        .FromEntity { path: sp, .. } => match sp { .Some(s) => s.clone(), .None => "" },
-        .FromBlock { path: sp, .. } => match sp { .Some(s) => s.clone(), .None => "" },
-        .FromStorage { path: sp, .. } => match sp { .Some(s) => s.clone(), .None => "" },
-    }
-    let val_opt = s7_resolve_modify_value(mut srv, spec, ctx)
-    let .Some(val) = val_opt else {
-        return "Found no elements matching $src_path"
-    }
     let comp = s7_data_entity_compound(srv, eid)
-    let err = s7_modify_snapshot(mut comp, p, spec, move val)
+    let err = s7_modify_from_source(mut srv, mut comp, p, spec, ctx)
     if !err.is_empty() { return err }
     if !s7_set_data_entity(mut srv, eid, comp) { return "Unable to modify entity data" }
     "Modified entity data of ${s7_entity_display_name(srv, eid)}"
@@ -2547,18 +2596,8 @@ priv fn exec_s7_data_modify_block_here(
     let .Some(p) = p_opt else {
         return "Invalid NBT path element"
     }
-    let src_path = match spec.source {
-        .Value(_) => "",
-        .FromEntity { path: sp, .. } => match sp { .Some(s) => s.clone(), .None => "" },
-        .FromBlock { path: sp, .. } => match sp { .Some(s) => s.clone(), .None => "" },
-        .FromStorage { path: sp, .. } => match sp { .Some(s) => s.clone(), .None => "" },
-    }
-    let val_opt = s7_resolve_modify_value(mut srv, spec, ctx)
-    let .Some(val) = val_opt else {
-        return "Found no elements matching $src_path"
-    }
     let comp = s7_data_block_compound(srv, ctx.dim, bpos)
-    let err = s7_modify_snapshot(mut comp, p, spec, move val)
+    let err = s7_modify_from_source(mut srv, mut comp, p, spec, ctx)
     if !err.is_empty() { return err }
     if !command_apply_data_edit(mut srv, bpos, move comp) {
         return "The target block is not a block entity"
@@ -2578,18 +2617,8 @@ priv fn exec_s7_data_modify_storage(
     let .Some(p) = p_opt else {
         return "Invalid NBT path element"
     }
-    let src_path = match spec.source {
-        .Value(_) => "",
-        .FromEntity { path: sp, .. } => match sp { .Some(s) => s.clone(), .None => "" },
-        .FromBlock { path: sp, .. } => match sp { .Some(s) => s.clone(), .None => "" },
-        .FromStorage { path: sp, .. } => match sp { .Some(s) => s.clone(), .None => "" },
-    }
-    let val_opt = s7_resolve_modify_value(mut srv, spec, ctx)
-    let .Some(val) = val_opt else {
-        return "Found no elements matching $src_path"
-    }
     let comp = s7_data_storage_compound(srv, id)
-    let err = s7_modify_snapshot(mut comp, p, spec, move val)
+    let err = s7_modify_from_source(mut srv, mut comp, p, spec, ctx)
     if !err.is_empty() { return err }
     srv.stage7.scoreboard.set_storage(id, move comp)
     "Modified storage $id"
