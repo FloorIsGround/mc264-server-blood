@@ -23,6 +23,10 @@ pub struct OpsState {
     pub metrics_http: Option<xb_profiler.MetricsHttpServer>,
     pub replay: Option<xb_replay.ReplayRecorder>,
     pub datapacks: xb_datapack.DatapackOverlay,
+    priv base_tags: Option<xb_data.TagRegistry> = .None,
+    priv base_recipes: Option<xb_menu.RecipeBook> = .None,
+    priv pack_originals: Option<OpsPackEntries> = .None,
+    priv running_load: bool = false,
     priv in_tick: bool,
     priv rss_refresh_counter: u64,
 }
@@ -227,6 +231,14 @@ pub fn ops_startup_live(
         extra_on_world_open(mut srv)
     }
     if srv.ops_state.datapacks_loaded {
+        // World persistence has selected packs and built the function index.
+        // Install their gameplay data before the first player joins.
+        if srv.ops_state.pack_originals.is_none() {
+            let selected = std.mem.replace(mut srv.ops_state.datapacks, xb_datapack.DatapackOverlay.empty())
+            let failure = ops_apply_resources(mut srv, selected)
+            srv.ops_state.datapacks = move selected
+            if failure is .Some(reason) { return .Err("Failed to load datapacks ($reason)") }
+        }
         let summary = ops_datapack_summary_line(srv.ops_state.datapacks)
         srv.log_line(summary)
     }
@@ -554,7 +566,7 @@ priv fn handle_xreplay_cmd(mut srv: ServerState, toks: [str]) -> str needs { std
     "Usage: xreplay <status|start|stop|dump <path>>"
 }
 
-priv fn handle_xdatapack_cmd(mut srv: ServerState, toks: [str]) -> str needs { std.sys.Fs } {
+priv fn handle_xdatapack_cmd(mut srv: ServerState, toks: [str]) -> str needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
     if toks.len() < 2u64 {
         return "Usage: xdatapack <list|reload>"
     }
@@ -566,11 +578,8 @@ priv fn handle_xdatapack_cmd(mut srv: ServerState, toks: [str]) -> str needs { s
         return ops_xdatapack_list(srv)
     }
     if sub == "reload" {
-        if !srv.extra.packs_scanned {
-            extra_on_world_open(mut srv)
-        } else {
-            extra_refresh_packs(mut srv, true)
-        }
+        if !srv.extra.packs_scanned { extra_load_pack_state(mut srv) }
+        if ops_reload(mut srv, true) is .Some(err) { return err }
         let summary = ops_datapack_summary_line(srv.ops_state.datapacks)
         srv.log_line(summary)
         return summary
@@ -583,7 +592,7 @@ priv fn handle_xdatapack_cmd(mut srv: ServerState, toks: [str]) -> str needs { s
 pub fn handle_ops_rcon_command(
     mut srv: ServerState,
     cmd: str,
-) -> Option<(str, bool)> needs { std.sys.Fs } {
+) -> Option<(str, bool)> needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
     let trimmed = cmd.trim()
     if trimmed == "xprof" || trimmed.starts_with("xprof ") {
         let toks = split_ws_tokens(trimmed)
@@ -596,6 +605,400 @@ pub fn handle_ops_rcon_command(
     if trimmed == "xdatapack" || trimmed.starts_with("xdatapack ") {
         let toks = split_ws_tokens(trimmed)
         return .Some((handle_xdatapack_cmd(mut srv, toks.view_of()), false))
+    }
+    .None
+}
+
+/// Resolve nested references against the candidate plus unshadowed vanilla tags.
+priv fn ops_tag_members(
+    srv: ServerState, ov: xb_datapack.DatapackOverlay, base: xb_data.TagRegistry,
+    kind: xb_datapack.TagKind, registry: str, id: str, mut visiting: Set<str>,
+    mut memo: Map<str, Vec<u32>>, mut heights: Map<str, u64>, mut remaining: u64,
+) -> Result<Vec<u32>, str> {
+    let height = heights.get_cloned_str(id) ?? 1u64
+    if visiting.contains(id) || visiting.len() + height > 128u64 { return .Err("Circular or deep tag #$id") }
+    if memo.get_cloned_str(id) is .Some(cached) { return .Ok(cached) }
+    let seen: Set<u32> = Set.new()
+    let _ = visiting.insert(id.clone())
+    let ids: Vec<u32> = []
+    let layer = ov.tag_layer(kind, id)
+    let replace = match layer { .Some(l) => l.replace, .None => false }
+    if !replace && base.tag_ids(registry, id) is .Some(old) {
+        if old.len() > remaining { return .Err("Tag expansion limit at #$id") }
+        remaining -= old.len()
+        for n in old.view_of() { if seen.insert(n) { ids.push(n) } }
+    }
+    if layer is .Some(l) {
+        for entry in l.values.view_of() {
+            if remaining == 0 { return .Err("Tag expansion limit at #$id") }
+            remaining -= 1
+            let key = xb_datapack.canonical_id(entry.id)
+            if entry.id.starts_with("#") {
+                if !memo.contains_str(key) && ov.tag_layer(kind, key).is_none() && base.tag_ids(registry, key).is_none() {
+                    if entry.required { return .Err("Unknown tag #$key in #$id") }
+                    continue
+                }
+                let nested = match ops_tag_members(srv, ov, base, kind, registry, key, mut visiting, mut memo, mut heights, mut remaining) {
+                    .Ok(v) => v, .Err(e) => return .Err(e),
+                }
+                let h = 1u64 + (heights.get_cloned_str(key) ?? 0u64)
+                if h > height { height = h }
+                if nested.len() > remaining { return .Err("Tag expansion limit at #$id") }
+                remaining -= nested.len()
+                for n in nested.view_of() { if seen.insert(n) { ids.push(n) } }
+            } else {
+                let value: Option<u32> = .None
+                if kind == .Item && srv.item_registry is .Some(items) {
+                    value = items.id_by_name(key)
+                } else if kind == .Block && srv.block_registry is .Some(blocks) {
+                    value = blocks.block_id_by_name(key)
+                } else if srv.stat_registries is .Some(regs) {
+                    value = regs.id(registry, key)
+                }
+                if value is .Some(n) {
+                    if seen.insert(n) { ids.push(n) }
+                } else if entry.required { return .Err("Unknown $registry $key in #$id") }
+            }
+        }
+    }
+    let _ = visiting.remove(id)
+    memo.insert(id.clone(), ids.clone())
+    heights.insert(id.clone(), height)
+    .Ok(move ids)
+}
+
+priv fn ops_build_tags(srv: ServerState, ov: xb_datapack.DatapackOverlay) -> Result<xb_data.TagRegistry, str> {
+    let base = if srv.ops_state.pack_originals.is_none() && srv.tags is .Some(t) {
+        xb_menu.me_clone_tag_registry(t)
+    } else if srv.ops_state.base_tags is .Some(saved) {
+        xb_menu.me_clone_tag_registry(saved)
+    } else {
+        xb_data.TagRegistry { by_registry: Map.new(), total_tags: 0, total_members: 0 }
+    }
+    let tags = xb_menu.me_clone_tag_registry(base)
+    let kinds: [xb_datapack.TagKind; 3] = [.Item, .Block, .EntityType]
+    let names: [str; 3] = ["minecraft:item", "minecraft:block", "minecraft:entity_type"]
+    let remaining = 65536u64
+    for i in 0..3u64 {
+        let memo: Map<str, Vec<u32>> = Map.new()
+        let heights: Map<str, u64> = Map.new()
+        let registry = names[i]
+        let keys = ov.tag_ids(kinds[i])
+        if keys.is_empty() { continue }
+        let entries = tags.by_registry.remove(registry) ?? Map.new()
+        for id in keys.view_of() {
+            let visiting: Set<str> = Set.new()
+            let members = match ops_tag_members(srv, ov, base, kinds[i], registry, id, mut visiting, mut memo, mut heights, mut remaining) {
+                .Ok(v) => v, .Err(e) => return .Err(e),
+            }
+            if entries.remove(id) is .Some(old) {
+                tags.total_members -= old.ids.len()
+            } else { tags.total_tags += 1u64 }
+            tags.total_members += members.len()
+            entries.insert(id.clone(), xb_menu.me_make_tag_entry(id, members.view_of()))
+        }
+        tags.by_registry.insert(registry.clone(), move entries)
+    }
+    .Ok(move tags)
+}
+
+priv fn ops_tags_json(tags: xb_data.TagRegistry) -> str {
+    let regs: Vec<(str, str)> = []
+    let keys = tags.by_registry.keys_view()
+    for k in keys {
+        let .Some(entries) = tags.by_registry.get_view(k) else { continue }
+        let fields: Vec<(str, str)> = []
+        let names = entries.keys_view()
+        for name in names {
+            let .Some(t) = entries.get_view(name) else { continue }
+            let ids: Vec<str> = []
+            for n in t.ids.view_of() { ids.push("$n") }
+            fields.push((name.clone(), mgmt_json_array(ids)))
+        }
+        regs.push((k.clone(), mgmt_json_obj(fields)))
+    }
+    mgmt_json_obj(regs)
+}
+
+/// Feed both recipe matchers and the display builder the same merged inputs.
+/// The loader accepts a directory, so isolate synthetic files in memory.
+priv fn ops_recipe_book(srv: ServerState, ov: xb_datapack.DatapackOverlay, tags: xb_data.TagRegistry,
+    items: xb_data.ItemRegistry) -> Result<xb_menu.RecipeBook, str> needs { std.sys.Fs } {
+    let files: Map<str, str> = Map.new()
+    let paths: [str; 8] = ["menu/recipes.json", "menu/cooking.json", "menu/stonecutting.json",
+        "menu/fuel.json", "menu/brewing.json", "data/items.json", "data/registries.json", "data/synced_registries.json"]
+    if srv.config.vanilla_data_dir is .Some(root) {
+        for path in paths {
+            if s7_read_opt_text(std.path.join(root, path)) is .Some(raw) {
+                files.insert(path.clone(), move raw)
+            }
+        }
+    }
+    files.insert("data/tags.json", ops_tags_json(tags))
+    let ids = ov.recipe_ids()
+    for i in 0..3u64 {
+        let rows: Vec<str> = []
+        for id in ids.view_of() {
+            let .Some(r) = ov.get_recipe(id) else { continue }
+            let ty = xb_datapack.canonical_id(r.recipe_type)
+            let cooking = ty == "minecraft:smelting" || ty == "minecraft:smoking"
+                || ty == "minecraft:blasting" || ty == "minecraft:campfire_cooking"
+            let index = if cooking { 1u64 } else if ty == "minecraft:stonecutting" { 2u64 } else { 0u64 }
+            if i != index { continue }
+            // Both downstream parsers match the namespaced type in the JSON itself.
+            let bytes = std.bytes.of_str(r.raw_json)
+            let cursor = std.json.Cursor.new(bytes.view_of())
+            let row = std.bytes.Bytes.new()
+            row.push_str("{\"_id\":${mgmt_json_str(id)},\"type\":${mgmt_json_str(ty)}")
+            loop {
+                let next = try { cursor.next_field()? } catch { _ => return .Err("Invalid recipe $id") }
+                let .Some(field) = next else { break }
+                if field.key_eq("type") || field.key_eq("_id") { continue }
+                let value = try { field.value.raw()? } catch { _ => return .Err("Invalid recipe $id") }
+                row.push_str(",\"")
+                row.push_str(std.text.from_utf8_lossy(field.key_raw))
+                row.push_str("\":")
+                row.push_str(std.text.from_utf8_lossy(value))
+            }
+            row.push_str("}")
+            rows.push(row.into_str_lossy())
+        }
+        if files.remove(paths[i]) is .Some(raw) {
+            let .Ok(vanilla) = mgmt_array_elems(raw) else { return .Err("Invalid ${paths[i]}") }
+            for row in vanilla.view_of() {
+                let .Ok(id) = mgmt_req_str_field(row, "_id") else { return .Err("Missing vanilla recipe id") }
+                if !ids.contains(id) { rows.push(row.clone()) }
+            }
+        }
+        files.insert(paths[i].clone(), mgmt_json_array(rows))
+    }
+    let book = xb_menu.RecipeBook.empty()
+    provide { std.sys.MemFs } {
+        let ok = try {
+            std.sys.Fs.make_dir_all("/pack/data")?
+            std.sys.Fs.make_dir_all("/pack/menu")?
+            let keys = files.keys_view()
+            for key in keys {
+                if files.get_view(key) is .Some(raw) { std.sys.write_text("/pack/$key", raw)? }
+            }
+            true
+        } catch { _ => false }
+        if ok { book = xb_menu.RecipeBook.load_from_vanilla_data("/pack", items) }
+    }
+    for id in ids.view_of() {
+        if !book.display_by_recipe.contains(id) {
+            return .Err("Invalid or unsupported recipe $id")
+        }
+    }
+    if srv.config.vanilla_data_dir is .Some(root) {
+        xb_menu.rb_load_extra_data(mut book, root, items, .Some(tags))
+    }
+    .Ok(move book)
+}
+
+priv struct OpsPackEntries {
+    tables: Map<str, xb_loot.LootTable> = Map.new(),
+    predicates: Map<str, str> = Map.new(),
+    defs: Map<str, xb_rules.AdvancementDef> = Map.new(),
+    meta: Map<str, S7AdvMeta> = Map.new(),
+    criteria: Vec<xb_advancements.CriterionDef> = [],
+}
+
+/// Restore the displaced entries first, then retain only the originals hidden by
+/// this generation. Unrelated entries (including plugin registrations) stay put.
+priv fn ops_swap_entries<T>(mut live: Map<str, T>, old_ids: Vec<str>,
+    mut originals: Map<str, T>, mut incoming: Map<str, T>) {
+    for id in old_ids.view_of() {
+        let _ = live.remove(id)
+        if originals.remove(id) is .Some(v) { live.insert(id.clone(), move v) }
+    }
+    let keys = incoming.keys()
+    for id in keys.view_of() {
+        if live.remove(id) is .Some(v) { originals.insert(id.clone(), move v) }
+        if incoming.remove(id) is .Some(v) { live.insert(id.clone(), move v) }
+    }
+}
+
+priv fn ops_apply_resources(mut srv: ServerState, ov: xb_datapack.DatapackOverlay) -> Option<str> needs { std.sys.Fs } {
+    if ov.reload_error() is .Some(err) { return .Some(err) }
+    let incoming = OpsPackEntries {}
+    let loot_ids = ov.loot_table_ids()
+    for id in loot_ids.view_of() {
+        let .Some(r) = ov.get_loot_table(id) else { continue }
+        let bytes = std.bytes.of_str(r.raw_json)
+        let .Some(table) = xb_loot.parse_loot_table_json(id, bytes.view_of()) else { return .Some("Invalid loot table $id") }
+        incoming.tables.insert(id.clone(), move table)
+    }
+    let predicates = ov.predicate_ids()
+    for id in predicates.view_of() {
+        if ov.get_predicate(id) is .Some(r) { incoming.predicates.insert(id.clone(), r.raw_json.clone()) }
+    }
+    let adv_ids = ov.advancement_ids()
+    let catalog = xb_advancements.Catalog.new()
+    for id in adv_ids.view_of() {
+        let .Some(r) = ov.get_advancement(id) else { continue }
+        let .Some(meta) = s7_parse_adv_meta(id, r.raw_json) else { return .Some("Invalid advancement $id") }
+        for c in meta.criteria.view_of() {
+            if c.trigger.is_empty() { return .Some("Missing trigger in $id") }
+        }
+        let requirements: Vec<Vec<str>> = []
+        if mgmt_obj_field(r.raw_json, "requirements") is .Ok(.Some(raw)) {
+            let .Ok(groups) = mgmt_array_elems(raw) else { return .Some("Invalid requirements in $id") }
+            for group in groups.view_of() {
+                let .Ok(names) = mgmt_array_elems(group) else { return .Some("Invalid requirement in $id") }
+                let row: Vec<str> = []
+                for name in names.view_of() {
+                    let .Some(key) = mgmt_parse_str_raw(name) else { return .Some("Invalid criterion in $id") }
+                    if !r.criteria.contains(key) { return .Some("Unknown criterion $key in $id") }
+                    row.push(key.clone())
+                }
+                if row.is_empty() { return .Some("Empty requirement in $id") }
+                requirements.push(move row)
+            }
+        }
+        incoming.defs.insert(id.clone(), xb_rules.AdvancementDef {
+            id: id.clone(), parent: r.parent.clone(), criteria: r.criteria.clone(), title: meta.title.clone(), requirements,
+        })
+        incoming.meta.insert(id.clone(), move meta)
+        adv_parse_catalog_text(id, r.raw_json, mut catalog)
+    }
+    let has_tags = !ov.tag_ids(.Item).is_empty() || !ov.tag_ids(.Block).is_empty() || !ov.tag_ids(.EntityType).is_empty()
+    let tags = match ops_build_tags(srv, ov) {
+        .Ok(v) => v, .Err(e) => return .Some(e),
+    }
+    let recipes: Option<xb_menu.RecipeBook> = .None
+    if (has_tags || !ov.recipe_ids().is_empty()) && srv.item_registry is .Some(items) {
+        match ops_recipe_book(srv, ov, tags, items) {
+            .Ok(v) => recipes = .Some(move v), .Err(e) => return .Some(e),
+        }
+    }
+
+    // No fallible work or callbacks below this point until all tables agree.
+    if srv.ops_state.pack_originals.is_none() && srv.tags is .Some(t) {
+        srv.ops_state.base_tags = .Some(xb_menu.me_clone_tag_registry(t))
+    }
+    let old = std.mem.replace(mut srv.ops_state.pack_originals, .None)
+    let applied = old.is_some()
+    let originals = old ?? OpsPackEntries {}
+    let previous = srv.ops_state.datapacks
+    let old_loot: Vec<str> = if applied { previous.loot_table_ids() } else { [] }
+    let old_pred: Vec<str> = if applied { previous.predicate_ids() } else { [] }
+    let old_adv: Vec<str> = if applied { previous.advancement_ids() } else { [] }
+    ops_swap_entries(mut srv.stage7.loot_reg.tables, old_loot, mut originals.tables, mut incoming.tables)
+    ops_swap_entries(mut srv.stage7.loot_reg.predicates, old_pred, mut originals.predicates, mut incoming.predicates)
+    ops_swap_entries(mut srv.stage7.advancements.defs, old_adv, mut originals.defs, mut incoming.defs)
+    ops_swap_entries(mut srv.stage7.adv_meta, old_adv, mut originals.meta, mut incoming.meta)
+    if !old_adv.is_empty() || !adv_ids.is_empty() {
+        let retained: Vec<xb_advancements.CriterionDef> = []
+        loop {
+            let c = srv.stage7.adv_catalog.criteria.pop() catch { _ => break }
+            if !old_adv.contains(c.advancement_id) { retained.push(move c) }
+        }
+        loop {
+            let c = originals.criteria.pop() catch { _ => break }
+            retained.push(move c)
+        }
+        loop {
+            let c = retained.pop() catch { _ => break }
+
+            if adv_ids.contains(c.advancement_id) { originals.criteria.push(move c) }
+            else { catalog.insert(move c) }
+        }
+        srv.stage7.adv_catalog = move catalog
+        srv.stage7.adv_index.clear()
+        srv.stage7.adv_sync.clear()
+        adv_build_tree(mut srv)
+    }
+    srv.ops_state.pack_originals = .Some(move originals)
+    if recipes is .Some(book) {
+        let prior = std.mem.replace(mut srv.recipes, move book)
+        if srv.ops_state.base_recipes.is_none() { srv.ops_state.base_recipes = .Some(move prior) }
+    } else if std.mem.replace(mut srv.ops_state.base_recipes, .None) is .Some(base) {
+        srv.recipes = move base
+    }
+    if has_tags || srv.ops_state.base_tags.is_some() {
+        let flags = xb_blocks.compute_block_tag_flags(srv.stage6.blocks, tags)
+        let support = xb_blocks.compute_block_support_flags(srv.stage6.blocks, tags)
+        srv.stage6.blocks.set_tag_flags(flags)
+        srv.stage6.blocks.set_support_flags(support)
+        srv.tags = .Some(move tags)
+    } else { srv.tags = .None }
+    srv.update_tags_cache = build_update_tags_packet_cache(srv.tags)
+    .None
+}
+
+priv fn ops_pack_list(srv: ServerState, root: str) -> Vec<ExtraPack> needs { std.sys.Fs } {
+    let packs: Vec<ExtraPack> = [ExtraPack { id: "vanilla", path: "", enabled: !srv.extra.pack_disabled.contains("vanilla"), is_builtin: true }]
+    let entries = std.sys.Fs.list(root) catch { _ => return packs }
+    for e in entries.view_of() {
+        let include = match e.kind { .Dir => true, .File => e.name.ends_with(".zip"), _ => false }
+        if !include { continue }
+        let id = "file/${e.name}"
+        let enabled = srv.extra.pack_enabled.contains(id) && !srv.extra.pack_disabled.contains(id)
+        packs.push(ExtraPack { id, path: std.path.join(root, e.name), enabled, is_builtin: false })
+    }
+    packs
+}
+
+priv fn ops_reload(mut srv: ServerState, discover: bool) -> Option<str>
+    needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    if srv.ops_state.running_load { return .Some("Cannot reload inside #minecraft:load") }
+    let root = ops_resolve_datapacks_dir(srv)
+    let cfg = extra_prepare_pack_config(mut srv, root.clone(), discover)
+    let ov = xb_datapack.DatapackOverlay.reload(root, cfg)
+    if ops_apply_resources(mut srv, ov) is .Some(err) {
+        return .Some("Reload failed, keeping old data ($err)")
+    }
+    let infos = ov.all_packs()
+    srv.extra.pack_enabled.clear()
+    if !srv.extra.pack_disabled.contains("vanilla") { let _ = srv.extra.pack_enabled.insert("vanilla") }
+    for p in infos.view_of() {
+        if p.status == .Enabled { let _ = srv.extra.pack_enabled.insert(p.id.clone()) }
+    }
+    srv.extra.packs = ops_pack_list(srv, root)
+    srv.extra.packs_scanned = true
+    srv.ops_state.datapacks_loaded = extra_fs_exists(root)
+    srv.ops_state.datapacks = move ov
+    extra_rebuild_functions(mut srv)
+    let conns = snapshot_play_conns(srv)
+    // The join cache includes the configuration packet id (14). Play uses 138.
+    let play_tags = std.bytes.Bytes.new()
+    if !conns.is_empty() {
+        xb_compat.encode_varint(xb_proto.PLAY_CB_UPDATE_TAGS.cast_unsigned(), mut play_tags)
+        if srv.tags is .Some(tags) {
+            xb_synced_reg.encode_update_tags_body(tags, mut play_tags)
+        } else {
+            xb_compat.encode_varint(0u32, mut play_tags)
+        }
+    }
+    for cid in conns.view_of() {
+        let conn = xb_net.ConnId { raw: cid }
+        let .Some(ps) = srv.sessions.get_view(cid) else { continue }
+        let op = ac_op_level(srv, ps)
+        let key = ps.uuid.to_dashed_str()
+        send_commands_packet(mut srv, conn, op)
+        let _ = send_raw_packet(mut srv, conn, play_tags.view_of())
+        menu_send_recipe_book_on_join(mut srv, cid)
+        if srv.sessions.remove(cid) is .Some(session) {
+            if session.open_container_kind == OPEN_CONT_CRAFTING {
+                if srv.craft_tables.remove(cid) is .Some(ct) {
+                    wi_refresh_table(srv, session.inventory, mut ct)
+                    srv.craft_tables.insert(cid, move ct)
+                }
+            }
+            if session.open_container_id != 0 {
+                let _ = wi_send_open_content(mut srv, mut session)
+            }
+            srv.sessions.insert(cid, move session)
+        }
+        adv_ensure_index(mut srv, key)
+        srv.stage7.adv_sync.insert(key, AdvSync.new())
+        srv.stage7.adv_sync_dirty = true
+    }
+    if srv.extra.func_tags.contains("#minecraft:load") {
+        srv.ops_state.running_load = true
+        let _ = extra_call_function(mut srv, "#minecraft:load", "", 0u64, "Server", 0.0, 0.0, 0.0, 0.0f32, 0.0f32, true)
+        srv.ops_state.running_load = false
     }
     .None
 }

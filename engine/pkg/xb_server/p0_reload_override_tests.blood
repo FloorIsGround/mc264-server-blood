@@ -1,0 +1,223 @@
+namespace xb_server
+
+test "P0 reload empty world" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let shared = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(shared), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let (reply, _) = handle_rcon_command(mut srv, "reload")
+        assert reply == "Reloading!"
+    }
+    std.sync.Shared.release_mutex(move shared)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+priv fn p0_reload_install(name: str, upper: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let result = if upper { "minecraft:diamond" } else { "minecraft:gold_ingot" }
+    let trigger = if upper { "minecraft:tick" } else { "minecraft:impossible" }
+    let chance = if upper { "1.0" } else { "0.0" }
+    let rows: Vec<(str, str)> = [
+        ("pack.mcmeta", r#"{"pack":{"min_format":1,"max_format":200,"description":"reload"}}"#),
+        ("data/minecraft/recipe/oak_planks.json", "{\"type\":\"minecraft:crafting_shapeless\",\"ingredients\":[\"minecraft:oak_log\"],\"result\":{\"id\":\"$result\"}}"),
+        ("data/minecraft/recipe/charcoal.json", "{\"type\":\"smelting\",\"ingredient\":\"minecraft:oak_log\",\"result\":{\"id\":\"$result\"}}"),
+        ("data/minecraft/loot_table/blocks/stone.json", "{\"type\":\"minecraft:block\",\"pools\":[{\"rolls\":1,\"entries\":[{\"type\":\"minecraft:item\",\"name\":\"$result\"}]}]}"),
+        ("data/demo/predicate/pass.json", "{\"condition\":\"minecraft:random_chance\",\"chance\":$chance}"),
+        ("data/demo/advancement/start.json", "{\"criteria\":{\"start\":{\"trigger\":\"$trigger\"}}}"),
+        ("data/minecraft/tags/item/logs.json", "{\"replace\":false,\"values\":[\"$result\"]}"),
+        ("data/minecraft/tags/item/planks.json", "{\"replace\":true,\"values\":[\"$result\"]}"),
+        ("data/demo/function/init.mcfunction", if upper { "time set 6000" } else { "time set 1000" }),
+        ("data/minecraft/tags/function/load.json", r#"{"values":["demo:init"]}"#),
+    ]
+    let root = "/world/datapacks/$name"
+    let zip: Vec<xb_datapack.ZipInput> = []
+    for row in rows.view_of() {
+        if name.ends_with(".zip") { zip.push(xb_datapack.zip_text_input(row.0, row.1, true)) }
+        else { x01_write_text_file("$root/${row.0}", row.1)? }
+    }
+    if !zip.is_empty() { std.sys.Fs.write(root, xb_datapack.build_zip(zip))? }
+}
+
+priv fn p0_reload_outputs(mut srv: ServerState, upper: bool) {
+    let expected = if upper { 3u32 } else { 2u32 }
+    let grid: Vec<xb_menu.ItemStack> = [xb_menu.ItemStack.new(1, 1, 64)]
+    let craft = xb_menu.match_crafting_grid(srv.recipes, 1, 1, grid.view_of())
+    assert craft is .Some(c) && c.item_id == expected
+    assert xb_menu.lookup_smelting(srv.recipes, 1) is .Some(s) && s.result_item_id == expected
+    let rng = xb_rng.LegacyRandom.new(23)
+    let loot: Vec<xb_menu.ItemStack> = []
+    if srv.item_registry is .Some(items) {
+        xb_loot.roll_loot_table(srv.stage7.loot_reg, "minecraft:blocks/stone", xb_loot.LootContext.default(), .Some(items), mut rng, mut loot)
+    }
+    assert loot.len() == 1u64 && loot[0].item_id == expected
+    let raw = s7_selector_predicate_raw(srv, "demo:pass") ?? ""
+    let preds = s7_selector_predicate_map(srv)
+    assert s7_selector_predicate_eval(srv, 1, raw, preds.view_of(), 0.5) == upper
+    adv_ensure_index(mut srv, "probe")
+    let hits = adv_scan(srv, "probe", xb_advancements.AdvEvent.new(.Tick), 0.0, 0.0, 0.0)
+    assert (!hits.is_empty()) == upper
+    if srv.tags is .Some(t) {
+        assert t.tag_contains("minecraft:item", "minecraft:logs", 1)
+        assert t.tag_contains("minecraft:item", "minecraft:logs", 2)
+        assert t.tag_contains("minecraft:item", "minecraft:logs", 3) == upper
+        assert t.tag_contains("minecraft:item", "minecraft:planks", expected)
+        assert !t.tag_contains("minecraft:item", "minecraft:planks", 1)
+        assert t.tag_contains("minecraft:item", "minecraft:planks", 2) == !upper
+    } else { assert false }
+    assert srv.update_tags_cache.is_some()
+    assert srv.stage7.world_time.day_time == (if upper { 6000i64 } else { 1000i64 })
+}
+
+priv fn p0_reload_case(zip: bool, hub: std.sync.Shared<std.sync.Mutex<xb_net.LoopbackHub>>) needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } fails { std.sys.IoError } {
+    let cfg = ServerConfig.default()
+    cfg.world_dir = .Some("/world")
+    let srv = ServerState.minimal(cfg)
+    let items = xb_data.ItemRegistry { items: [], by_name: Map.new() }
+    let names: [str; 4] = ["minecraft:air", "minecraft:oak_log", "minecraft:gold_ingot", "minecraft:diamond"]
+    for i in 0..names.len() {
+        items.items.push(xb_data.ItemRecord { id: i.to_u32(), name: names[i].clone(), max_stack_size: 64, block_id: .None, components: "{}" })
+        items.by_name.insert(names[i].clone(), i.to_u32())
+    }
+    srv.item_registry = .Some(move items)
+    let tags = std.bytes.of_str(r#"{"minecraft:item":{"minecraft:logs":[1],"minecraft:planks":[1]}}"#)
+    srv.tags = try { .Some(xb_data.TagRegistry.parse(tags.view_of(), "tags")?) } catch { _ => .None }
+    p0_reload_install("base", false)?
+    let tags_dir = "/world/datapacks/base/data/demo/tags/item"
+    x01_write_text_file("$tags_dir/t30.json", r#"{"values":["minecraft:oak_log"]}"#)?
+    for i in 0..30u64 {
+        let next = i + 1
+        x01_write_text_file("$tags_dir/t$i.json", "{\"values\":[\"#demo:t$next\",\"#demo:branch$i\"]}")?
+        x01_write_text_file("$tags_dir/branch$i.json", "{\"values\":[\"#demo:t$next\"]}")?
+    }
+    let (initial, _) = handle_rcon_command(mut srv, "reload")
+    assert initial == "Reloading!"
+    assert srv.tags is .Some(t) && t.tag_contains("minecraft:item", "demo:t0", 1)
+    p0_reload_outputs(mut srv, false)
+    let name = if zip { "upper.zip" } else { "upper" }
+    let cid = xb_net.client_connect(hub, "127.0.0.1:45000")
+    let player = Session.new(cid, "loopback")
+    player.phase = .Play
+    player.loaded = true
+    player.open_container_id = 7
+    player.open_container_kind = OPEN_CONT_CRAFTING
+    srv.sessions.insert(cid.raw, move player)
+    let _ = srv.play_conns.insert(cid.raw)
+    let table = xb_menu.CraftingTableSession.new()
+    table.grid[0] = xb_menu.ItemStack.new(1, 1, 64)
+    srv.craft_tables.insert(cid.raw, move table)
+    p0_reload_install(name, true)?
+    let (enabled, _) = handle_rcon_command(mut srv, "datapack enable file/$name")
+    assert enabled.starts_with("Enabling")
+    let (reply, _) = handle_rcon_command(mut srv, "reload")
+    assert reply == "Reloading!"
+    p0_reload_outputs(mut srv, true)
+    let packets = drain_s2c(hub, cid)
+    assert has_packet_id(packets.view_of(), xb_proto.PLAY_CB_UPDATE_TAGS)
+    assert has_packet_id(packets.view_of(), xb_proto.PLAY_CB_UPDATE_RECIPES)
+    assert srv.sessions.get_view(cid.raw) is .Some(s) && s.open_container_id == 7
+    assert srv.craft_tables.get_view(cid.raw) is .Some(ct) && ct.grid[0].item_id == 1 && ct.result.item_id == 3
+    let before = srv.update_tags_cache.clone()
+    p0_reload_install(name, false)?
+    x01_write_text_file("/world/datapacks/base/data/demo/recipe/broken.json", "{")?
+    let (failed, _) = handle_rcon_command(mut srv, "reload")
+    assert failed.contains("Reload failed, keeping old data")
+    let _ = handle_rcon_command(mut srv, "datapack list")
+    assert srv.update_tags_cache == before
+    p0_reload_outputs(mut srv, true)
+    std.sys.Fs.remove("/world/datapacks/base/data/demo/recipe/broken.json")?
+    let (refused, _) = handle_rcon_command(mut srv, "datapack disable vanilla")
+    assert refused.contains("Cannot disable required pack 'vanilla'")
+    assert srv.extra.pack_enabled.contains("vanilla")
+    let root = "/world/datapacks/base/data/demo"
+    let bad = "$root/tags/function/unused.json"
+    x01_write_text_file(bad, r##"{"values":["#demo:unused"]}"##)?
+    let (cycle, _) = handle_rcon_command(mut srv, "reload")
+    assert cycle.contains("Reload failed, keeping old data")
+    p0_reload_outputs(mut srv, true)
+    std.sys.Fs.remove(bad)?
+    x01_write_text_file("$root/predicate/a.json", r#"{"type":"reference","name":"demo:b"}"#)?
+    x01_write_text_file("$root/predicate/b.json", r#"[{"condition":"minecraft:reference","name":"demo:a"}]"#)?
+    let (predicate, _) = handle_rcon_command(mut srv, "reload")
+    assert predicate.contains("circular predicate")
+    p0_reload_outputs(mut srv, true)
+    assert srv.stage7.loot_reg.predicates.get_view("demo:a").is_none()
+    std.sys.Fs.remove("$root/predicate/a.json")?
+    std.sys.Fs.remove("$root/predicate/b.json")?
+    let (disabled, _) = handle_rcon_command(mut srv, "datapack disable file/$name")
+    assert disabled.starts_with("Disabling")
+    let _ = handle_rcon_command(mut srv, "reload")
+    p0_reload_outputs(mut srv, false)
+    let _ = handle_rcon_command(mut srv, "datapack disable file/base")
+    assert srv.stage7.advancements.get_view("demo:start").is_none()
+    assert srv.extra.funcs.get_view("demo:init").is_none()
+    assert srv.tags is .Some(t) && !t.tag_contains("minecraft:item", "minecraft:logs", 2)
+}
+
+test "P0 datapack P0 reload folder and compressed ZIP runtime overrides rollback and disable" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let shared = hub.share()
+    for i in 0..2u64 {
+        provide { std.sys.MemFs, xb_net.NetTransport.Loopback(shared), xb_plugins.HotLoader.Noop } {
+            p0_reload_case(i == 1u64, hub) catch { _ => { assert false } }
+        }
+    }
+    std.sync.Shared.release_mutex(move shared)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 reload overrides and restores vanilla oak planks without dropping unrelated recipes" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let shared = hub.share()
+    provide { std.sys.SystemFs, std.sys.SystemEnv, xb_net.NetTransport.Loopback(shared), xb_plugins.HotLoader.Noop } {
+        if p0_locate_root() is .Some(root) {
+            let ok = try {
+                let tmp = std.r#test.TempDir.new_in("/tmp", "xb-reload-")?
+                defer tmp.close_quiet()
+                let path = tmp.join("world")?
+                let cfg = ServerConfig.default()
+                cfg.world_dir = .Some(path.clone())
+                cfg.vanilla_data_dir = .Some(root.clone())
+                let srv = ServerState.minimal(cfg)
+                let items = xb_data.ItemRegistry.load(root)?
+                let log = items.id_by_name("minecraft:oak_log") ?? 0u32
+                let planks = items.id_by_name("minecraft:oak_planks") ?? 0u32
+                let diamond = items.id_by_name("minecraft:diamond") ?? 0u32
+                srv.recipes = xb_menu.RecipeBook.load_from_vanilla_data(root, items)
+                srv.item_registry = .Some(move items)
+                srv.tags = .Some(xb_data.TagRegistry.load(root)?)
+                let grid: Vec<xb_menu.ItemStack> = [xb_menu.ItemStack.new(log, 1, 64)]
+                let n = srv.recipes.displays.len()
+                assert xb_menu.match_crafting_grid(srv.recipes, 1, 1, grid.view_of()) is .Some(a) && a.item_id == planks
+                x01_write_text_file("$path/datapacks/live/pack.mcmeta", r#"{"pack":{"min_format":1,"max_format":200,"description":"live"}}"#)?
+                x01_write_text_file("$path/datapacks/live/data/minecraft/recipe/oak_planks.json", r#"{"type":"minecraft:crafting_shapeless","ingredients":["minecraft:oak_log"],"result":{"id":"minecraft:diamond"}}"#)?
+                let (reply, _) = handle_rcon_command(mut srv, "reload")
+                assert reply == "Reloading!"
+                assert srv.recipes.engine.is_some()
+                assert srv.recipes.displays.len() == n
+                assert xb_menu.match_crafting_grid(srv.recipes, 1, 1, grid.view_of()) is .Some(b) && b.item_id == diamond
+                let _ = handle_rcon_command(mut srv, "datapack disable file/live")
+                assert xb_menu.match_crafting_grid(srv.recipes, 1, 1, grid.view_of()) is .Some(c) && c.item_id == planks
+                true
+            } catch { _ => false }
+            assert ok
+        }
+    }
+    std.sync.Shared.release_mutex(move shared)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 datapack P0 reload invalid startup leaves functions and resources unpublished" {
+    provide { std.sys.MemFs } {
+        let cfg = ServerConfig.default()
+        cfg.world_dir = .Some("/world")
+        let srv = ServerState.minimal(cfg)
+        p0_reload_install("bad", false)?
+        x01_write_text_file("/world/datapacks/bad/data/demo/tags/item/missing.json", r##"{"values":["#demo:absent"]}"##)?
+        extra_on_world_open(mut srv)
+        assert !srv.ops_state.datapacks_loaded
+        assert srv.ops_state.datapacks.all_packs().is_empty()
+        assert srv.ops_state.pack_originals.is_none()
+        assert srv.extra.funcs.is_empty()
+        assert srv.extra.func_tags.is_empty()
+        assert srv.stage7.loot_reg.predicates.get_view("demo:pass").is_none()
+    }
+}

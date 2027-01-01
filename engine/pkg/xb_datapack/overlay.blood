@@ -164,6 +164,9 @@ pub fn parse_recipe_json(
             fail .InvalidJson("recipe $id 'result' must be string or object")
         }
     }
+    if recipe_type.is_empty() || result_count <= 0 || result_count > 99 {
+        fail .InvalidJson("invalid recipe type or result count in $id")
+    }
     RecipeEntry {
         id: id.clone(),
         pack_name: pack_name.clone(),
@@ -206,6 +209,56 @@ pub fn parse_loot_table_json(
     }
 }
 
+priv fn predicate_kind(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    if c.kind()? == .Str { return c.as_str()? }
+    let ty = c.str_or("type", "")?
+    if !ty.is_empty() { return ty }
+    c.str_or("condition", "")?
+}
+
+priv fn predicate_edges(c: std.json.Cursor, mut edges: Vec<str>, depth: u64) -> bool fails { std.json.Bad } {
+    if depth >= 128 { return false }
+    if c.kind()? == .Array {
+        let cursor = c
+        loop {
+            let .Some(child) = cursor.next_elem()? else { break }
+            if !predicate_edges(child, mut edges, depth + 1)? { return false }
+        }
+    } else if c.kind()? == .Str {
+        edges.push(canonical_id(c.as_str()?))
+    } else if c.kind()? == .Object {
+        let kind = canonical_id(predicate_kind(c)?)
+        if kind == "minecraft:reference" {
+            let name = c.str_or("name", c.str_or("minecraft:name", "")?)?
+            if name.is_empty() { return false }
+            edges.push(canonical_id(name))
+        }
+        let fields: Vec<str> = ["term", "terms", "minecraft:term", "minecraft:terms"]
+        for field in fields.view_of() {
+            let child = try { c.field(field)? } catch { _ => continue }
+            if !predicate_edges(child, mut edges, depth + 1)? { return false }
+        }
+    }
+    true
+}
+
+priv fn predicate_valid(id: str, predicates: Map<str, PredicateEntry>, mut visiting: Set<str>, mut visited: Set<str>) -> bool {
+    if visited.contains(id) { return true }
+    if visiting.contains(id) || visiting.len() >= 128 { return false }
+    let .Some(entry) = predicates.get_cloned_str(id) else { return true }
+    let _ = visiting.insert(id.clone())
+    let edges: Vec<str> = []
+    let bytes = std.bytes.of_str(entry.raw_json)
+    let ok = try { predicate_edges(std.json.Cursor.new(bytes.view_of()), mut edges, 0)? } catch { _ => false }
+    if !ok { return false }
+    for key in edges.view_of() {
+        if !predicate_valid(key, predicates, mut visiting, mut visited) { return false }
+    }
+    let _ = visiting.remove(id)
+    let _ = visited.insert(id.clone())
+    true
+}
+
 /// Parses and validates a predicate JSON document (object or JSON array of predicates).
 pub fn parse_predicate_json(
     id: str,
@@ -229,12 +282,20 @@ pub fn parse_predicate_json(
     let raw_json = raw_utf8(bytes, "predicate $id")?
     let condition = if k == .Object {
         let root = std.json.Cursor.new(bytes)
-        try { root.str_or("condition", "")? } catch {
-            std.json.Bad { .. } => { fail .InvalidJson("predicate $id invalid 'condition'") },
-        }
+        try { predicate_kind(root)? } catch { _ => fail .InvalidJson("invalid predicate $id") }
     } else {
         "minecraft:all_of"
     }
+    if k == .Array {
+        let cursor = std.json.Cursor.new(bytes)
+        loop {
+            let elem = try { cursor.next_elem()? } catch { _ => fail .InvalidJson("invalid predicate array $id") }
+            let .Some(c) = elem else { break }
+            let name = try { predicate_kind(c)? } catch { _ => fail .InvalidJson("invalid predicate entry $id") }
+            if name.is_empty() { fail .InvalidJson("predicate $id missing condition") }
+        }
+    }
+    if condition.is_empty() { fail .InvalidJson("predicate $id missing condition") }
     PredicateEntry {
         id: id.clone(),
         pack_name: pack_name.clone(),
@@ -282,6 +343,7 @@ pub fn parse_advancement_json(
             }
         }
     }
+    if criteria.is_empty() { fail .InvalidJson("advancement $id missing criteria") }
     let reward_function: Option<str> = .None
     let opt_rewards = try { root.opt_field("rewards")? } catch {
         std.json.Bad { .. } => { fail .InvalidJson("advancement $id invalid 'rewards'") },
@@ -465,45 +527,47 @@ priv fn push_dedup(mut out: Vec<str>, mut seen: Set<str>, item: str) {
     }
 }
 
+priv struct TagPass {
+    visiting: Set<str> = Set.new(),
+    memo: Map<str, Vec<str>> = Map.new(),
+    heights: Map<str, u64> = Map.new(),
+    remaining: u64 = 65536,
+}
+
 priv fn resolve_tag_rec(
-    tag_map: Map<str, Vec<TagEntryRef>>,
-    tag_id: str,
-    mut visiting: Set<str>,
-    mut seen_out: Set<str>,
-    mut out: Vec<str>,
-) fails { DatapackError } {
-    if visiting.contains(tag_id) {
-        fail .TagCycle("tag reference cycle involving #$tag_id")
+    tag_map: Map<str, Vec<TagEntryRef>>, tag_id: str, mut pass: TagPass,
+) -> Vec<str> fails { DatapackError } {
+    let height = pass.heights.get_cloned_str(tag_id) ?? 1u64
+    if pass.visiting.contains(tag_id) || pass.visiting.len() + height > 128u64 {
+        fail .TagCycle("circular or deep tag #$tag_id")
     }
+    if pass.memo.get_cloned_str(tag_id) is .Some(cached) { return cached }
     let .Some(entries) = tag_map.get_cloned_str(tag_id) else {
         fail .NotFound("tag #$tag_id not found")
     }
-    let _ = visiting.insert(tag_id.clone())
-    for i in 0..entries.len() {
-        let entry = entries[i]
+    let _ = pass.visiting.insert(tag_id.clone())
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for entry in entries.view_of() {
+        if pass.remaining == 0 { fail .TagCycle("tag expansion limit at #$tag_id") }
+        pass.remaining -= 1
+        let key = canonical_id(entry.id)
         if entry.id.starts_with("#") {
-            let nested = canonical_id(entry.id)
-            if !tag_map.contains_str(nested) {
-                if entry.required {
-                    let _ = visiting.remove(tag_id)
-                    fail .NotFound("required nested tag #$nested missing from #$tag_id")
-                }
-                continue
-            }
-            try {
-                resolve_tag_rec(tag_map, nested, mut visiting, mut seen_out, mut out)?
-            } catch {
-                err => {
-                    let _ = visiting.remove(tag_id)
-                    fail err
-                },
-            }
+            if !entry.required && !tag_map.contains_str(key) { continue }
+            let members = resolve_tag_rec(tag_map, key, mut pass)?
+            let h = 1u64 + (pass.heights.get_cloned_str(key) ?? 0u64)
+            if h > height { height = h }
+            if members.len() > pass.remaining { fail .TagCycle("tag expansion limit at #$tag_id") }
+            pass.remaining -= members.len()
+            for member in members.view_of() { push_dedup(mut out, mut seen, member.clone()) }
         } else {
-            let leaf = canonical_id(entry.id)
-            push_dedup(mut out, mut seen_out, leaf)
+            push_dedup(mut out, mut seen, key)
         }
     }
-    let _ = visiting.remove(tag_id)
+    let _ = pass.visiting.remove(tag_id)
+    pass.heights.insert(tag_id.clone(), height)
+    pass.memo.insert(tag_id.clone(), out.clone())
+    out
 }
 
 priv fn map_sorted_keys<V>(m: Map<str, V>) -> Vec<str> {
@@ -527,6 +591,7 @@ pub struct DatapackOverlay {
     packs: Vec<PackInfo>,
     diagnostics: Vec<Diagnostic>,
     functions: Map<str, McFunction>,
+    replaced: Set<str>,
     tags_block: Map<str, Vec<TagEntryRef>>,
     tags_item: Map<str, Vec<TagEntryRef>>,
     tags_entity_type: Map<str, Vec<TagEntryRef>>,
@@ -535,8 +600,7 @@ pub struct DatapackOverlay {
     loot_tables: Map<str, LootTableEntry>,
     predicates: Map<str, PredicateEntry>,
     advancements: Map<str, AdvancementEntry>,
-    cached_load_functions: Vec<str>,
-    cached_tick_functions: Vec<str>,
+    resolved_functions: Map<str, Vec<str>>,
 }
 
 /// Namespace struct matching the scanner/loader naming convention.
@@ -549,6 +613,7 @@ pub fn DatapackOverlay.empty() -> DatapackOverlay {
         packs: [],
         diagnostics: [],
         functions: Map.new(),
+        replaced: Set.new(),
         tags_block: Map.new(),
         tags_item: Map.new(),
         tags_entity_type: Map.new(),
@@ -557,14 +622,14 @@ pub fn DatapackOverlay.empty() -> DatapackOverlay {
         loot_tables: Map.new(),
         predicates: Map.new(),
         advancements: Map.new(),
-        cached_load_functions: [],
-        cached_tick_functions: [],
+        resolved_functions: Map.new(),
     }
 }
 
 priv fn load_single_pack_files(
     pack: InMemoryPack,
     mut functions: Map<str, McFunction>,
+    mut replaced: Set<str>,
     mut tags_block: Map<str, Vec<TagEntryRef>>,
     mut tags_item: Map<str, Vec<TagEntryRef>>,
     mut tags_entity_type: Map<str, Vec<TagEntryRef>>,
@@ -583,6 +648,9 @@ priv fn load_single_pack_files(
             continue
         }
         let .Some((ns, rest)) = split_data_entry(rel) else {
+            if rel.starts_with("data/") && (rel.ends_with(".json") || rel.ends_with(".mcfunction")) {
+                diags.push(Diagnostic { severity: .Error, pack_name: pack.name.clone(), path: rel.clone(), code: "invalid_id", message: "invalid resource namespace or path" })
+            }
             continue
         }
         if (rest.starts_with("function/") || rest.starts_with("functions/"))
@@ -630,6 +698,7 @@ priv fn load_single_pack_files(
                 },
             }
             let idx = tag_kind_index(kind)
+            if layer.replace { let _ = replaced.insert("$idx/$id") }
             if idx == 0 {
                 merge_tag_layer(mut tags_block, id, layer)
             } else if idx == 1 {
@@ -720,30 +789,6 @@ priv fn load_single_pack_files(
     }
 }
 
-priv fn validate_and_resolve_hook_tag(
-    tags_function: Map<str, Vec<TagEntryRef>>,
-    tag_id: str,
-    mut diags: Vec<Diagnostic>,
-) -> Vec<str> {
-    if !tags_function.contains_str(tag_id) {
-        return []
-    }
-    let visiting: Set<str> = Set.new()
-    let seen: Set<str> = Set.new()
-    let out: Vec<str> = []
-    try {
-        resolve_tag_rec(tags_function, tag_id, mut visiting, mut seen, mut out)?
-    } catch {
-        err => {
-            let (code, msg) = error_code_and_msg(err)
-            let mapped = if code == "tag_cycle" { "function_cycle" } else { code }
-            diags.push(Diagnostic { severity: .Error, pack_name: "", path: "#$tag_id", code: mapped, message: msg })
-            return []
-        },
-    }
-    out
-}
-
 /// Purely builds a merged `DatapackOverlay` from in-memory packs (zero `needs`).
 ///
 /// Packs are ordered deterministically (lexicographic, or `config.enabled_order` first).
@@ -756,6 +801,7 @@ pub fn DatapackOverlay.build_from_packs(
     let diags: Vec<Diagnostic> = []
     let infos: Vec<PackInfo> = []
     let functions: Map<str, McFunction> = Map.new()
+    let replaced: Set<str> = Set.new()
     let tags_block: Map<str, Vec<TagEntryRef>> = Map.new()
     let tags_item: Map<str, Vec<TagEntryRef>> = Map.new()
     let tags_entity_type: Map<str, Vec<TagEntryRef>> = Map.new()
@@ -821,6 +867,7 @@ pub fn DatapackOverlay.build_from_packs(
         load_single_pack_files(
             pack,
             mut functions,
+            mut replaced,
             mut tags_block,
             mut tags_item,
             mut tags_entity_type,
@@ -858,13 +905,43 @@ pub fn DatapackOverlay.build_from_packs(
         })
     }
 
-    let cached_load = validate_and_resolve_hook_tag(tags_function, "minecraft:load", mut diags)
-    let cached_tick = validate_and_resolve_hook_tag(tags_function, "minecraft:tick", mut diags)
+    let visiting: Set<str> = Set.new()
+    let visited: Set<str> = Set.new()
+    let predicate_keys = map_sorted_keys(predicates)
+    for id in predicate_keys.view_of() {
+        if !predicate_valid(id, predicates, mut visiting, mut visited) {
+            diags.push(Diagnostic { severity: .Error, pack_name: "", path: id.clone(), code: "invalid_json", message: "Invalid or circular predicate reference from $id" })
+            break
+        }
+    }
+    let pass = TagPass {}
+    let function_tags = map_sorted_keys(tags_function)
+    for id in function_tags.view_of() {
+        if tags_function.get_view(id) is .Some(entries) {
+            for entry in entries.view_of() {
+                if entry.required && !entry.id.starts_with("#") && !functions.contains_str(canonical_id(entry.id)) {
+                    diags.push(Diagnostic { severity: .Error, pack_name: "", path: "#$id", code: "not_found", message: "Missing required function ${entry.id}" })
+                    break
+                }
+            }
+        }
+        try {
+            let _ = resolve_tag_rec(tags_function, id, mut pass)?
+        } catch {
+            err => {
+                let (code, msg) = error_code_and_msg(err)
+                let mapped = if code == "tag_cycle" { "function_cycle" } else { code }
+                diags.push(Diagnostic { severity: .Error, pack_name: "", path: "#$id", code: mapped, message: msg })
+                break
+            },
+        }
+    }
 
     DatapackOverlay {
         packs: infos,
         diagnostics: diags,
         functions,
+        replaced,
         tags_block,
         tags_item,
         tags_entity_type,
@@ -873,9 +950,29 @@ pub fn DatapackOverlay.build_from_packs(
         loot_tables,
         predicates,
         advancements,
-        cached_load_functions: cached_load,
-        cached_tick_functions: cached_tick,
+        resolved_functions: pass.memo,
     }
+}
+
+// Charge each extracted entry even if a later ZIP entry overwrites its path.
+priv fn read_pack_zip(bytes: [u8], limits: ZipLimits, mut total: u64, mut remaining_entries: u64)
+    -> Map<str, Vec<u8>> fails { DatapackError } {
+    let budget = ZipLimits {
+        max_entry_bytes: limits.max_entry_bytes,
+        max_total_bytes: limits.max_total_bytes - total,
+        max_entries: remaining_entries,
+    }
+    let entries = ZipArchive.read_entries(bytes, budget)?
+    remaining_entries -= entries.len()
+    let files: Map<str, Vec<u8>> = Map.new()
+    for entry in entries.view_of() {
+        if budget.max_entry_bytes > budget.max_total_bytes { budget.max_entry_bytes = budget.max_total_bytes }
+        let data = ZipArchive.extract_entry(bytes, entry, budget)?
+        total += data.len()
+        budget.max_total_bytes -= data.len()
+        files.insert(entry.name.clone(), move data)
+    }
+    files
 }
 
 priv fn walk_pack_dir(
@@ -887,6 +984,8 @@ priv fn walk_pack_dir(
     max_entry_bytes: u64,
     max_total_bytes: u64,
     total_bytes: u64,
+    mut remaining_entries: u64,
+    depth: u64,
 ) -> u64 needs { std.sys.Fs } {
     let total = total_bytes
     let entries = try { std.sys.Fs.list(abs_dir)? } catch {
@@ -895,6 +994,12 @@ priv fn walk_pack_dir(
             return total
         },
     }
+    if entries.len() > remaining_entries {
+        diags.push(Diagnostic { severity: .Error, pack_name: pack_name.clone(), path: rel_prefix.clone(), code: "zip_too_large", message: "too many directory entries" })
+        remaining_entries = 0
+        return total
+    }
+    remaining_entries -= entries.len()
     let ordered: Vec<u64> = Vec.with_capacity(entries.len())
     for i in 0..entries.len() {
         ordered.push(i)
@@ -912,8 +1017,12 @@ priv fn walk_pack_dir(
         }
         match entry.kind {
             .Dir => {
+                if depth >= 32 {
+                    diags.push(Diagnostic { severity: .Error, pack_name: pack_name.clone(), path: rel.clone(), code: "zip_too_large", message: "directory depth exceeds 32" })
+                    return total
+                }
                 total = walk_pack_dir(full, rel, mut files, pack_name, mut diags,
-                    max_entry_bytes, max_total_bytes, total)
+                    max_entry_bytes, max_total_bytes, total, mut remaining_entries, depth + 1)
             },
             .File => {
                 if total >= max_total_bytes {
@@ -978,16 +1087,28 @@ pub fn DatapackOverlay.load_dir(
 
     let packs: Vec<InMemoryPack> = []
     let pre_diags: Vec<Diagnostic> = []
+    let total = 0u64
+    let remaining_entries = config.zip_limits.max_entries
     let pre_invalid: Vec<PackInfo> = []
 
     for i in 0..ordered.len() {
         let entry = entries[ordered[i]]
         let full = std.path.join(datapacks_dir, entry.name)
+        // Disabled archives must remain discoverable even if unreadable.
+        if contains_key(config.disabled, entry.name) {
+            let source: PackSource = match entry.kind {
+                .Dir => .Directory,
+                .File if entry.name.ends_with(".zip") => .Zip,
+                _ => continue,
+            }
+            packs.push(InMemoryPack { name: entry.name.clone(), source, files: Map.new() })
+            continue
+        }
         match entry.kind {
             .Dir => {
                 let files: Map<str, Vec<u8>> = Map.new()
-                let _ = walk_pack_dir(full, "", mut files, entry.name, mut pre_diags,
-                    config.zip_limits.max_entry_bytes, config.zip_limits.max_total_bytes, 0u64)
+                total = walk_pack_dir(full, "", mut files, entry.name, mut pre_diags,
+                    config.zip_limits.max_entry_bytes, config.zip_limits.max_total_bytes, total, mut remaining_entries, 0u64)
                 packs.push(InMemoryPack { name: entry.name.clone(), source: .Directory, files })
             },
             .File if entry.name.ends_with(".zip") => {
@@ -1008,7 +1129,7 @@ pub fn DatapackOverlay.load_dir(
                         continue
                     },
                 }
-                let files = try { ZipArchive.read_all(raw_zip.view_of(), config.zip_limits)? } catch {
+                let files = try { read_pack_zip(raw_zip.view_of(), config.zip_limits, mut total, mut remaining_entries)? } catch {
                     err => {
                         let (code, msg) = error_code_and_msg(err)
                         pre_diags.push(Diagnostic { severity: .Error, pack_name: entry.name.clone(), path: entry.name.clone(), code, message: msg.clone() })
@@ -1057,12 +1178,12 @@ pub fn DatapackLoader.load(
 
 /// Resolved execution list for `#minecraft:load` (cycle-safe).
 pub fn DatapackOverlay.load_functions(o: DatapackOverlay) -> Vec<str> {
-    o.cached_load_functions.clone()
+    o.resolved_functions.get_cloned_str("minecraft:load") ?? []
 }
 
 /// Resolved execution list for `#minecraft:tick` (cycle-safe).
 pub fn DatapackOverlay.tick_functions(o: DatapackOverlay) -> Vec<str> {
-    o.cached_tick_functions.clone()
+    o.resolved_functions.get_cloned_str("minecraft:tick") ?? []
 }
 
 /// Looks up a parsed `.mcfunction` by canonical `<ns>:<path>` ID.
@@ -1091,20 +1212,16 @@ pub fn DatapackOverlay.resolve_tag(
     tag_id: str,
 ) -> Vec<str> fails { DatapackError } {
     let cid = canonical_id(tag_id)
-    let visiting: Set<str> = Set.new()
-    let seen: Set<str> = Set.new()
-    let out: Vec<str> = []
-    let idx = tag_kind_index(kind)
-    if idx == 0 {
-        resolve_tag_rec(o.tags_block, cid, mut visiting, mut seen, mut out)?
-    } else if idx == 1 {
-        resolve_tag_rec(o.tags_item, cid, mut visiting, mut seen, mut out)?
-    } else if idx == 2 {
-        resolve_tag_rec(o.tags_entity_type, cid, mut visiting, mut seen, mut out)?
-    } else {
-        resolve_tag_rec(o.tags_function, cid, mut visiting, mut seen, mut out)?
+    if kind == .Function && o.resolved_functions.get_cloned_str(cid) is .Some(members) {
+        return members
     }
-    out
+    let pass = TagPass {}
+    match kind {
+        .Block => resolve_tag_rec(o.tags_block, cid, mut pass)?,
+        .Item => resolve_tag_rec(o.tags_item, cid, mut pass)?,
+        .EntityType => resolve_tag_rec(o.tags_entity_type, cid, mut pass)?,
+        .Function => resolve_tag_rec(o.tags_function, cid, mut pass)?,
+    }
 }
 
 /// Convenience helper resolving a `#<ns>:<tag>` function tag with cycle protection.
@@ -1244,13 +1361,36 @@ pub fn DatapackOverlay.summary_json(o: DatapackOverlay) -> str {
     out.push_str(",\"advancements\":")
     out.push_u64(o.advancements.len())
     out.push_str(",\"load_functions\":")
-    out.push_u64(o.cached_load_functions.len())
+    out.push_u64(o.load_functions().len())
     out.push_str(",\"tick_functions\":")
-    out.push_u64(o.cached_tick_functions.len())
+    out.push_u64(o.tick_functions().len())
     out.push_str(",\"diagnostics\":")
     out.push_u64(o.diagnostics.len())
     out.push_str("}}")
     try { out.to_str()? } catch {
         std.Malformed { .. } => "{}",
     }
+}
+
+/// A replacement in any enabled layer masks all lower layers, including vanilla.
+pub fn DatapackOverlay.tag_layer(o: DatapackOverlay, kind: TagKind, id: str) -> Option<TagLayer> {
+    let idx = tag_kind_index(kind)
+    let entries = match kind {
+        .Block => o.tags_block.get_cloned_str(id),
+        .Item => o.tags_item.get_cloned_str(id),
+        .EntityType => o.tags_entity_type.get_cloned_str(id),
+        .Function => o.tags_function.get_cloned_str(id),
+    }
+    let .Some(values) = entries else { return .None }
+    .Some(TagLayer { replace: o.replaced.contains("$idx/$id"), values })
+}
+
+/// Scanning is diagnostic-friendly. Publication must reject the entire candidate.
+pub fn DatapackOverlay.reload_error(o: DatapackOverlay) -> Option<str> {
+    for d in o.diagnostics.view_of() {
+        if d.severity == .Error || d.code == "incompatible_format" {
+            return .Some("${d.pack_name}/${d.path} ${d.message}")
+        }
+    }
+    .None
 }

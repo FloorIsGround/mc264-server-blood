@@ -545,3 +545,83 @@ test "fuzz mcfunction parser and macro expansion never trap" (seed: u64) {
     }
     assert handled == 32
 }
+
+test "reload candidates reject malformed assets metadata and archives without losing the live snapshot" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/packs/base")?
+        let meta = r#"{"pack":{"min_format":1,"max_format":200,"description":"base"}}"#
+        write_pack_file("/packs/base", "pack.mcmeta", meta)?
+        write_pack_file("/packs/base", "data/demo/function/live.mcfunction", "say live")?
+        let cfg = LoadConfig.default()
+        let live = DatapackOverlay.reload("/packs", cfg)
+        assert live.reload_error().is_none()
+        let paths: [str; 5] = ["recipe", "loot_table", "predicate", "advancement", "tags/item"]
+        for path in paths {
+            let rel = "data/demo/$path/bad.json"
+            write_pack_file("/packs/base", rel, "{")?
+            let bad = DatapackOverlay.reload("/packs", cfg)
+            assert bad.reload_error() is .Some(err) && err.contains(rel)
+            assert live.get_function("demo:live").is_some()
+            std.sys.Fs.remove("/packs/base/$rel")?
+        }
+        write_pack_file("/packs/base", "pack.mcmeta", "$meta garbage")?
+        assert DatapackOverlay.reload("/packs", cfg).reload_error().is_some()
+        write_pack_file("/packs/base", "pack.mcmeta", meta)?
+        std.sys.write_text("/packs/bad.zip", "broken")?
+        assert DatapackOverlay.reload("/packs", cfg).reload_error().is_some()
+        cfg.disabled.push("file/bad.zip")
+        assert DatapackOverlay.reload("/packs", cfg).reload_error().is_none()
+    }
+}
+
+test "diamond function tags resolve once per node" {
+    let rows: Vec<(str, str)> = [
+        ("pack.mcmeta", r#"{"pack":{"min_format":1,"max_format":200,"description":"diamond"}}"#),
+        ("data/demo/function/end.mcfunction", "say done"),
+        ("data/demo/tags/function/t30.json", r#"{"values":["demo:end"]}"#),
+        ("data/demo/predicate/shapes.json", r#"[{"type":"minecraft:random_chance"},"demo:other"]"#),
+    ]
+    for i in 0..30u64 {
+        let next = i + 1
+        rows.push(("data/demo/tags/function/branch$i.json", "{\"values\":[\"#demo:t$next\"]}"))
+        rows.push(("data/demo/tags/function/t$i.json", "{\"values\":[\"#demo:t$next\",\"#demo:t$next\",\"#demo:branch$i\"]}"))
+    }
+    let ov = DatapackOverlay.build_from_packs([mk_mem_pack("diamond", rows)], LoadConfig.default())
+    assert ov.reload_error().is_none()
+    assert ov.resolve_tag(.Function, "demo:t0")? == ["demo:end"]
+}
+
+test "directory scan shares byte and entry limits across enabled packs and bounds depth" {
+    provide { std.sys.MemFs } {
+        let meta = r#"{"pack":{"min_format":1,"max_format":200,"description":"bounded"}}"#
+        std.sys.Fs.make_dir_all("/packs/a")?
+        std.sys.Fs.make_dir_all("/packs/b")?
+        write_pack_file("/packs/a", "pack.mcmeta", meta)?
+        write_pack_file("/packs/b", "pack.mcmeta", meta)?
+        let cfg = LoadConfig.default()
+        cfg.zip_limits.max_total_bytes = meta.len()
+        assert DatapackOverlay.reload("/packs", cfg).reload_error().is_some()
+        cfg.disabled.push("file/b")
+        assert DatapackOverlay.reload("/packs", cfg).reload_error().is_none()
+        let small = LoadConfig.default()
+        small.zip_limits.max_entries = 1
+        assert DatapackOverlay.reload("/packs", small).reload_error().is_some()
+        let path = "/packs/a"
+        for i in 0..33u64 { path = "$path/d$i" }
+        std.sys.Fs.make_dir_all(path)?
+        assert DatapackOverlay.reload("/packs", LoadConfig.default()).reload_error().is_some()
+    }
+}
+
+test "function tag depth includes previously memoized descendants" {
+    let rows: Vec<(str, str)> = [
+        ("pack.mcmeta", r#"{"pack":{"min_format":1,"max_format":200,"description":"deep"}}"#),
+        ("data/demo/tags/function/t0.json", r#"{"values":[]}"#),
+    ]
+    for i in 1..129u64 {
+        let prev = i - 1
+        rows.push(("data/demo/tags/function/t$i.json", "{\"values\":[\"#demo:t$prev\"]}"))
+    }
+    let ov = DatapackOverlay.build_from_packs([mk_mem_pack("deep", rows)], LoadConfig.default())
+    assert ov.reload_error() is .Some(err) && err.contains("deep tag")
+}

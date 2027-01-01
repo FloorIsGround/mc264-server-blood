@@ -1869,6 +1869,10 @@ pub fn extra_refresh_packs(mut srv: ServerState, enable_discovered: bool) needs 
     } else {
         xb_datapack.DatapackOverlay.empty()
     }
+    if ops_apply_resources(mut srv, ov) is .Some(reason) {
+        srv.log_line("Failed to load datapacks ($reason)")
+        return
+    }
     let packs: Vec<ExtraPack> = Vec.new()
     let van_en = srv.extra.pack_enabled.contains("vanilla")
         && !srv.extra.pack_disabled.contains("vanilla")
@@ -6035,17 +6039,17 @@ pub fn handle_extra_command(
             if extra_op_level(srv, conn_id.raw) < 2u8 {
                 return "You do not have permission to use this command"
             }
-            extra_ensure_packs(mut srv)
-            extra_refresh_packs(mut srv, false)
+            if !srv.extra.packs_scanned { extra_load_pack_state(mut srv) }
+            let packs = ops_pack_list(srv, ops_resolve_datapacks_dir(srv))
             if action == "list" {
                 let en_n: u64 = 0u64
                 let av_n: u64 = 0u64
                 let eb = std.text.Builder.with_capacity(128u64)
                 let ab = std.text.Builder.with_capacity(128u64)
-                for i in 0..srv.extra.packs.len() {
-                    let pid = srv.extra.packs[i].id.clone()
-                    let builtin = srv.extra.packs[i].is_builtin
-                    let enabled = srv.extra.packs[i].enabled
+                for i in 0..packs.len() {
+                    let pid = packs[i].id.clone()
+                    let builtin = packs[i].is_builtin
+                    let enabled = packs[i].enabled
                     let src = if builtin { "built-in" } else { "world" }
                     if enabled {
                         if en_n > 0u64 {
@@ -6080,14 +6084,17 @@ pub fn handle_extra_command(
                 return "${en_part}${av_part}"
             }
             let target = extra_unquote(name)
+            if action == "disable" && target == "vanilla" {
+                return "Cannot disable required pack 'vanilla'"
+            }
             let target_alt = if target == "vanilla" || target.starts_with("file/") {
                 target.clone()
             } else {
                 "file/$target"
             }
             let found_idx: i64 = -1i64
-            for i in 0..srv.extra.packs.len() {
-                let pid_i = srv.extra.packs[i].id
+            for i in 0..packs.len() {
+                let pid_i = packs[i].id
                 if pid_i == target || pid_i == target_alt {
                     found_idx = i.to_i64()
                 }
@@ -6096,17 +6103,22 @@ pub fn handle_extra_command(
                 return "Unknown data pack '$target'"
             }
             let idx = found_idx.to_u64()
-            let pid = srv.extra.packs[idx].id.clone()
-            let builtin = srv.extra.packs[idx].is_builtin
-            let enabled = srv.extra.packs[idx].enabled
+            let pid = packs[idx].id.clone()
+            let builtin = packs[idx].is_builtin
+            let enabled = packs[idx].enabled
             let src = if builtin { "built-in" } else { "world" }
             if action == "enable" {
                 if enabled {
                     return "Pack '$pid' is already enabled!"
                 }
+                let disabled = srv.extra.pack_disabled.contains(pid)
                 let _ = srv.extra.pack_disabled.remove(pid.clone())
                 let _ = srv.extra.pack_enabled.insert(pid.clone())
-                extra_refresh_packs(mut srv, false)
+                if ops_reload(mut srv, false) is .Some(err) {
+                    let _ = srv.extra.pack_enabled.remove(pid.clone())
+                    if disabled { let _ = srv.extra.pack_disabled.insert(pid.clone()) }
+                    return err
+                }
                 extra_persist_pack_state(srv)
                 return "Enabling data pack [$pid ($src)]"
             }
@@ -6115,7 +6127,11 @@ pub fn handle_extra_command(
             }
             let _ = srv.extra.pack_enabled.remove(pid.clone())
             let _ = srv.extra.pack_disabled.insert(pid.clone())
-            extra_refresh_packs(mut srv, false)
+            if ops_reload(mut srv, false) is .Some(err) {
+                let _ = srv.extra.pack_disabled.remove(pid.clone())
+                let _ = srv.extra.pack_enabled.insert(pid.clone())
+                return err
+            }
             extra_persist_pack_state(srv)
             "Disabling data pack [$pid ($src)]"
         },
@@ -6224,29 +6240,8 @@ pub fn handle_extra_command(
             if extra_op_level(srv, conn_id.raw) < 2u8 {
                 return "You do not have permission to use this command"
             }
-            extra_ensure_packs(mut srv)
-            extra_refresh_packs(mut srv, true)
-            let tags_pkt_opt: Option<Vec<u8>> = if srv.tags is .Some(treg) {
-                let b = std.bytes.Bytes.with_capacity(65536)
-                xb_compat.encode_varint(xb_proto.PLAY_CB_UPDATE_TAGS.cast_unsigned(), mut b)
-                xb_synced_reg.encode_update_tags_body(treg, mut b)
-                .Some(std.bytes.Bytes.into_vec(move b))
-            } else {
-                .None
-            }
-            let conns = snapshot_play_conns(srv)
-            for i in 0..conns.len() {
-                let cid = conns[i]
-                let op = match srv.sessions.get_view(cid) {
-                    .Some(ps) => ac_op_level(srv, ps),
-                    .None => 0u8,
-                }
-                send_commands_packet(mut srv, xb_net.ConnId { raw: cid }, op)
-                if tags_pkt_opt is .Some(tp) {
-                    let _ = send_raw_packet(mut srv, xb_net.ConnId { raw: cid }, tp.view_of())
-                }
-                let _ = rb_send_update_recipes(mut srv, xb_net.ConnId { raw: cid })
-            }
+            if !srv.extra.packs_scanned { extra_load_pack_state(mut srv) }
+            if ops_reload(mut srv, true) is .Some(err) { return err }
             "Reloading!"
         },
         .Compute { source, integer, provider, scale } => {
