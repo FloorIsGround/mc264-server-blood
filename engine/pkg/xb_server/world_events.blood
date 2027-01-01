@@ -71,3 +71,115 @@ test "779 global events clip in three dimensions and local events use the source
     assert world_event_origin(pos, true, false, 65.99, 164.0, 0.0) == .Some(pos)
     assert world_event_origin(pos, true, false, 66.0, 164.0, 0.0) == .None
 }
+
+// UniformInt samples both endpoints. The thunder timer is independent
+// of rain, including while a storm is building under a clear sky.
+priv fn advance_level_weather(mut w: xb_rules.WeatherState, cycle: bool, mut rng: xb_rng.LegacyRandom) {
+    if cycle {
+        if w.clear_time > 0 {
+            w.clear_time -= 1
+            w.thunder_time = if w.thundering { 0 } else { 1 }
+            w.rain_time = if w.raining { 0 } else { 1 }
+            w.thundering = false
+            w.raining = false
+            // set_clear already cleared both flags. Expiry must sample
+            // fresh delays next tick instead of toggling a one-tick timer.
+            if w.clear_time == 0 {
+                w.thunder_time = 0
+                w.rain_time = 0
+            }
+        } else {
+            if w.thunder_time > 0 {
+                w.thunder_time -= 1
+                if w.thunder_time == 0 { w.thundering = !w.thundering }
+            } else if w.thundering {
+                w.thunder_time = 3600 + rng.next_int_bounded(12001)
+            } else {
+                w.thunder_time = 12000 + rng.next_int_bounded(168001)
+            }
+            if w.rain_time > 0 {
+                w.rain_time -= 1
+                if w.rain_time == 0 { w.raining = !w.raining }
+            } else {
+                w.rain_time = 12000 + rng.next_int_bounded(if w.raining { 12001 } else { 168001 })
+            }
+        }
+    }
+    w.rain_level = xb_math.clamp_f32(w.rain_level + (if w.raining { 0.01f32 } else { -0.01f32 }), 0.0f32, 1.0f32)
+    w.thunder_level = xb_math.clamp_f32(w.thunder_level + (if w.thundering { 0.01f32 } else { -0.01f32 }), 0.0f32, 1.0f32)
+}
+
+priv fn weather_to(mut srv: ServerState, conn: xb_net.ConnId, event: u8, param: f32) needs { xb_net.NetTransport } {
+    srv.writer.clear()
+    xb_proto.GameEvent { event, param }.encode(mut srv.writer)
+    let _ = send_packet_from_writer(mut srv, conn, xb_proto.PLAY_CB_GAME_EVENT)
+}
+
+priv fn level_thundering(w: xb_rules.WeatherState) -> bool {
+    (w.rain_level * w.thunder_level).to_f64() > 0.9
+}
+
+priv fn tick_level_weather(mut srv: ServerState) needs { xb_net.NetTransport } {
+    let rain = srv.stage7.weather.rain_level
+    let thunder = srv.stage7.weather.thunder_level
+    advance_level_weather(mut srv.stage7.weather, srv.stage7.gamerules.do_weather_cycle, mut srv.stage7.weather_rng)
+    let rl = srv.stage7.weather.rain_level
+    let tl = srv.stage7.weather.thunder_level
+    let visible = srv.stage7.weather.shows_rain()
+    let changed = visible != srv.stage7.weather.sent_raining
+    srv.stage7.weather.sent_raining = visible
+    if !changed && rain == rl && thunder == tl { return }
+    for i in 0..srv.play_conns.len() {
+        let cid = srv.play_conns.items_view()[i]
+        if stage10_player_dim(srv.stage10, cid) != .Overworld { continue }
+        let conn = xb_net.ConnId { raw: cid }
+        if changed { weather_to(mut srv, conn, if visible { 1u8 } else { 2u8 }, 0.0f32) }
+        if changed || rain != rl { weather_to(mut srv, conn, 7, rl) }
+        if changed || thunder * rain != tl * rl { weather_to(mut srv, conn, 8, tl * rl) }
+    }
+}
+
+priv fn border_axis(center: f64, half: f64) -> (f64, f64) {
+    (std.f64.max(-29999984.0, center - half), std.f64.min(29999984.0, center + half))
+}
+
+priv fn border_hit(wb: xb_rules.WorldBorder, half: f64, x: f64, z: f64) -> f32 {
+    if std.f64.is_nan(x) || std.f64.is_nan(z) || std.f64.is_nan(half)
+        || std.f64.is_nan(wb.center_x) || std.f64.is_nan(wb.center_z) { return 0.0f32 }
+    let (x0, x1) = border_axis(wb.center_x, half)
+    let (z0, z1) = border_axis(wb.center_z, half)
+    let dx = std.f64.max(x0 - x, x - x1)
+    let dz = std.f64.max(z0 - z, z - z1)
+    let excess = std.f64.max(dx, dz) - wb.damage_safe_zone
+    if !(excess > 0.0) || !(wb.damage_per_block > 0.0) { return 0.0f32 }
+    std.f64.max(1.0, std.f64.min(2147483647.0, excess * wb.damage_per_block)).to_i32().to_f32()
+}
+
+priv fn tick_level_border(mut srv: ServerState) needs { xb_net.NetTransport } {
+    let duration = srv.stage7.world_border.lerp_duration_ticks
+    if duration != 0 && srv.tick.saturating_sub(srv.stage7.world_border.lerp_start_tick) >= duration {
+        let target = srv.stage7.world_border.target_size
+        srv.stage7.world_border.set_size(target)
+    }
+    if srv.play_conns.is_empty() || !(srv.stage7.world_border.damage_per_block > 0.0) { return }
+    let half = srv.stage7.world_border.current_size(srv.tick) * 0.5
+    if half == 29999984.0 && srv.stage7.world_border.center_x == 0.0 && srv.stage7.world_border.center_z == 0.0 { return }
+    let hits: Vec<(u64, f32)> = []
+    for cid in srv.play_conns.items_view() {
+        if stage10_player_dim(srv.stage10, cid) != .Overworld { continue }
+        let .Some(s) = srv.sessions.get_view(cid) else { continue }
+        if s.vitals.dead || s.vitals.gamemode == .Creative || s.vitals.gamemode == .Spectator { continue }
+        let dmg = border_hit(srv.stage7.world_border, half, s.x, s.z)
+        if dmg > 0.0f32 { hits.push((cid, dmg)) }
+    }
+    for hit in hits {
+        let (cid, dmg) = hit
+        let .Some(s) = srv.sessions.remove(cid) else { continue }
+        let hurt = session_hurt_state(srv, s)
+        let res = xb_combat.apply_hurt_with_iframes(hurt, dmg, .OutsideBorder, xb_combat.ArmorProfile.empty(), .None)
+        let name = s.name.clone()
+        apply_hurt_resolution_to_session(mut srv, mut s, res, .OutsideBorder, -1, -1, .None, 0.0f32,
+            "$name left the confines of this world")
+        srv.sessions.insert(cid, move s)
+    }
+}

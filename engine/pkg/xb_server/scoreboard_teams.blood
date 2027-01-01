@@ -1,41 +1,21 @@
 /// Stage 7 scoreboard, team, tag, bossbar, damage, difficulty, XP, and attribute commands.
 namespace xb_server
 
-/// True when `a` sorts before `b` bytewise (used for case-insensitive list ordering).
-priv fn s7_str_less(a: str, b: str) -> bool {
-    let n = if a.len() < b.len() { a.len() } else { b.len() }
+priv fn s7_name_order(a: str, b: str) -> Ordering {
+    let n = std.num.min(a.len(), b.len())
     for i in 0..n {
-        let ca = a.byte(i)
-        let cb = b.byte(i)
-        if ca != cb {
-            return ca < cb
-        }
+        let x = a.byte(i)
+        let y = b.byte(i)
+        let ca = if x >= 65u8 && x <= 90u8 { x + 32u8 } else { x }
+        let cb = if y >= 65u8 && y <= 90u8 { y + 32u8 } else { y }
+        if ca < cb { return .Less }
+        if ca > cb { return .Greater }
     }
-    a.len() < b.len()
+    if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal }
 }
 
-/// Sorts names case-insensitively the way vanilla scoreboard/team lists print them.
 priv fn s7_sort_names(move names: Vec<str>) -> Vec<str> {
-    let n = names.len()
-    if n <= 1u64 {
-        return names
-    }
-    let i = 1u64
-    while i < n {
-        let key = names[i].clone()
-        let klow = xb_commands.ascii_lower_str(key)
-        let j = i
-        while j > 0u64 {
-            let prev = names[j - 1u64].clone()
-            if !s7_str_less(klow, xb_commands.ascii_lower_str(prev)) {
-                break
-            }
-            names[j] = names[j - 1u64].clone()
-            j -= 1u64
-        }
-        names[j] = key
-        i += 1u64
-    }
+    if names.len() > 1u64 { names.sort_by(s7_name_order) }
     names
 }
 
@@ -60,19 +40,22 @@ priv fn s7_sb_obj_disp(srv: ServerState, name: str) -> str {
     }
 }
 
-priv fn exec_s7_scoreboard(
-    mut srv: ServerState,
-    sb_cmd: xb_commands.ScoreboardCmd,
-    ctx: CmdExecCtx,
-) -> str {
-    exec_s7_scoreboard_inner(mut srv, sb_cmd, ctx)
+@overflow(wrap)
+priv fn s7_score_sum(a: i32, b: i32) -> i32 { a + b }
+
+/// OperationArgument uses Mth.floorDiv and Mth.positiveModulo.
+priv fn s7_score_divmod(a: i32, b: i32, modulus: bool) -> Option<i32> {
+    if b == 0 { return .None }
+    if a == std.i32.MIN && b == -1 { return .Some(if modulus { 0 } else { std.i32.MIN }) }
+    let r = a % b
+    let adjust = r != 0 && (a < 0) != (b < 0)
+    if modulus { return .Some(if adjust { r + b } else { r }) }
+    .Some(if adjust { a / b - 1 } else { a / b })
 }
 
-priv fn exec_s7_scoreboard_inner(
-    mut srv: ServerState,
-    sb_cmd: xb_commands.ScoreboardCmd,
-    ctx: CmdExecCtx,
-) -> str {
+priv fn exec_s7_scoreboard(
+    mut srv: ServerState, sb_cmd: xb_commands.ScoreboardCmd, ctx: CmdExecCtx, mut result: Option<i32>,
+) -> str needs { xb_net.NetTransport } {
     match sb_cmd {
         .ObjectivesList => {
             let keys = srv.stage7.scoreboard.objectives.keys_view()
@@ -111,6 +94,22 @@ priv fn exec_s7_scoreboard_inner(
         },
         .ObjectivesRemove(name) => {
             let dn = s7_sb_obj_disp(srv, name)
+            if srv.stage7.scoreboard.get_objective_view(name) is .Some(obj) && obj.criterion == "trigger" {
+                let holders: Vec<str> = []
+                for h in obj.scores.keys_view() { holders.push(h.clone()) }
+                for holder in holders { let _ = extra_trigger_set_open(mut srv, name, holder, false) }
+            }
+            if !srv.extra.team_sidebars.is_empty() {
+                if srv.stage7.sb_sent.objectives.remove(name) is .Some(old) {
+                    sb_send_set_objective(mut srv, name, 1i8, old, 0u64)
+                }
+                for slot in 3i32..19i32 {
+                    if srv.extra.team_sidebars.get_view(slot) is .Some(current) && current == name {
+                        let _ = srv.extra.team_sidebars.remove(slot)
+                        sb_send_display(mut srv, slot, "", 0u64)
+                    }
+                }
+            }
             if srv.stage7.scoreboard.remove_objective(name) {
                 srv.scoreboard.clear_objective(name)
                 s7_reply_tr(mut srv, ctx, "commands.scoreboard.objectives.remove.success", ["[$dn]"], false)
@@ -239,6 +238,7 @@ priv fn exec_s7_scoreboard_inner(
                     }
                 },
                 .None => {
+                    let seen: Set<str> = Set.new()
                     let keys = srv.stage7.scoreboard.objectives.keys_view()
                     for j in 0..keys.len() {
                         let obj_name = keys[j].clone()
@@ -246,7 +246,7 @@ priv fn exec_s7_scoreboard_inner(
                             let hs = objv.scores.keys_view()
                             for k in 0..hs.len() {
                                 let h = hs[k].clone()
-                                if !mut_names.contains(h) {
+                                if seen.insert(h.clone()) {
                                     mut_names.push(h)
                                 }
                             }
@@ -273,6 +273,7 @@ priv fn exec_s7_scoreboard_inner(
             }
             let h = holders[0]
             if srv.stage7.scoreboard.get_score(objective, h) is .Some(val) {
+                result = .Some(val)
                 s7_reply_tr(mut srv, ctx, "commands.scoreboard.players.get.success", [
                     h.clone(),
                     s7_num_i32(val),
@@ -299,10 +300,15 @@ priv fn exec_s7_scoreboard_inner(
             }
             let enabled: u64 = 0u64
             for i in 0..holders.len() {
-                if extra_trigger_set_open(mut srv, objective, holders[i].clone(), true) {
+                if extra_trigger_set_open(mut srv, objective, holders[i], true) {
+                    if srv.stage7.scoreboard.get_score(objective, holders[i]).is_none() {
+                        let _ = srv.stage7.scoreboard.set_score(objective, holders[i], 0)
+                        srv.scoreboard.set_score(objective, holders[i], 0i64)
+                    }
                     enabled += 1u64
                 }
             }
+            result = .Some(enabled.to_i32())
             if enabled == 0u64 {
                 return "Nothing changed. That trigger is already enabled"
             }
@@ -321,10 +327,13 @@ priv fn exec_s7_scoreboard_inner(
             if holders.is_empty() {
                 return "No entity was found"
             }
+            let total = 0
             for i in 0..holders.len() {
+                total = s7_score_sum(total, value)
                 let _ = srv.stage7.scoreboard.set_score(objective, holders[i], value)
                 srv.scoreboard.set_score(objective, holders[i], value.to_i64())
             }
+            result = .Some(total)
             let shown = "[${s7_sb_obj_disp(srv, objective)}]"
             if holders.len() == 1 {
                 s7_reply_tr(mut srv, ctx, "commands.scoreboard.players.set.success.single", [
@@ -349,12 +358,15 @@ priv fn exec_s7_scoreboard_inner(
                 return "No entity was found"
             }
             let last_val = 0
+            let total = 0
             for i in 0..holders.len() {
                 if srv.stage7.scoreboard.add_score(objective, holders[i], delta) is .Some(nv) {
                     last_val = nv
+                    total = s7_score_sum(total, nv)
                     srv.scoreboard.set_score(objective, holders[i], nv.to_i64())
                 }
             }
+            result = .Some(total)
             let shown = "[${s7_sb_obj_disp(srv, objective)}]"
             if holders.len() == 1 {
                 s7_reply_tr(mut srv, ctx, "commands.scoreboard.players.add.success.single", [
@@ -380,12 +392,15 @@ priv fn exec_s7_scoreboard_inner(
                 return "No entity was found"
             }
             let last_val = 0
+            let total = 0
             for i in 0..holders.len() {
                 if srv.stage7.scoreboard.remove_score(objective, holders[i], delta) is .Some(nv) {
                     last_val = nv
+                    total = s7_score_sum(total, nv)
                     srv.scoreboard.set_score(objective, holders[i], nv.to_i64())
                 }
             }
+            result = .Some(total)
             let shown = "[${s7_sb_obj_disp(srv, objective)}]"
             if holders.len() == 1 {
                 s7_reply_tr(mut srv, ctx, "commands.scoreboard.players.remove.success.single", [
@@ -414,6 +429,7 @@ priv fn exec_s7_scoreboard_inner(
                     }
                     for i in 0..holders.len() {
                         let _ = srv.stage7.scoreboard.reset_score(obj_name, holders[i])
+                        let _ = extra_trigger_set_open(mut srv, obj_name, holders[i], false)
                         let _ = srv.scoreboard.scores.remove(s7_sb_plugin_key(obj_name, holders[i]))
                     }
                     let shown = "[${s7_sb_obj_disp(srv, obj_name)}]"
@@ -432,6 +448,7 @@ priv fn exec_s7_scoreboard_inner(
                     for i in 0..holders.len() {
                         for j in 0..names.len() {
                             let _ = srv.stage7.scoreboard.reset_score(names[j], holders[i])
+                            let _ = extra_trigger_set_open(mut srv, names[j], holders[i], false)
                             let _ = srv.scoreboard.scores.remove(s7_sb_plugin_key(names[j], holders[i]))
                         }
                     }
@@ -449,22 +466,39 @@ priv fn exec_s7_scoreboard_inner(
                 return "No entity was found"
             }
             let rule_op = s7_convert_score_op(op)
-            let updated: u64 = 0u64
-            for i in 0..dst_holders.len() {
-                for j in 0..src_holders.len() {
-                    if srv.stage7.scoreboard.apply_operation(obj, dst_holders[i], rule_op, src_obj, src_holders[j]) {
-                        updated += 1u64
-                        if srv.stage7.scoreboard.get_score(obj, dst_holders[i]) is .Some(nv) {
-                            srv.scoreboard.set_score(obj, dst_holders[i], nv.to_i64())
+            if !srv.stage7.scoreboard.objectives.contains(obj) { return "Unknown scoreboard objective '$obj'" }
+            if !srv.stage7.scoreboard.objectives.contains(src_obj) { return "Unknown scoreboard objective '$src_obj'" }
+            let total = 0
+            for dst in dst_holders {
+                if srv.stage7.scoreboard.get_score(obj, dst).is_none() {
+                    let _ = srv.stage7.scoreboard.set_score(obj, dst, 0)
+                }
+                for source in src_holders {
+                    if srv.stage7.scoreboard.get_score(src_obj, source).is_none() {
+                        let _ = srv.stage7.scoreboard.set_score(src_obj, source, 0)
+                        srv.scoreboard.set_score(src_obj, source, 0i64)
+                    }
+                    if rule_op == .Div || rule_op == .Mod {
+                        let a = srv.stage7.scoreboard.get_score(obj, dst) ?? 0
+                        let b = srv.stage7.scoreboard.get_score(src_obj, source) ?? 0
+                        let .Some(v) = s7_score_divmod(a, b, rule_op == .Mod) else {
+                            result = .Some(0)
+                            return "Cannot divide by zero"
                         }
-                        if rule_op == xb_rules.ScoreOp.Swap {
-                            if srv.stage7.scoreboard.get_score(src_obj, src_holders[j]) is .Some(sv) {
-                                srv.scoreboard.set_score(src_obj, src_holders[j], sv.to_i64())
-                            }
+                        let _ = srv.stage7.scoreboard.set_score(obj, dst, v)
+                    } else {
+                        let _ = srv.stage7.scoreboard.apply_operation(obj, dst, rule_op, src_obj, source)
+                        if rule_op == .Swap {
+                            let sv = srv.stage7.scoreboard.get_score(src_obj, source) ?? 0
+                            srv.scoreboard.set_score(src_obj, source, sv.to_i64())
                         }
                     }
+                    let nv = srv.stage7.scoreboard.get_score(obj, dst) ?? 0
+                    srv.scoreboard.set_score(obj, dst, nv.to_i64())
                 }
+                total = s7_score_sum(total, srv.stage7.scoreboard.get_score(obj, dst) ?? 0)
             }
+            result = .Some(total)
             let shown = "[${s7_sb_obj_disp(srv, obj)}]"
             if dst_holders.len() == 1u64 {
                 let val = srv.stage7.scoreboard.get_score(obj, dst_holders[0]) ?? 0
@@ -476,7 +510,7 @@ priv fn exec_s7_scoreboard_inner(
             } else {
                 s7_tr(srv, "commands.scoreboard.players.operation.success.multiple", [
                     shown,
-                    s7_num(updated),
+                    s7_num(dst_holders.len()),
                 ])
             }
         },
@@ -1031,16 +1065,11 @@ priv fn s7_bb_send_style(
 priv fn s7_bb_audience(srv: ServerState, id: str) -> Vec<u64> {
     let out: Vec<u64> = []
     let .Some(bb) = srv.stage7.scoreboard.get_bossbar_view(id) else { return out }
-    let names = bb.players.items_view()
+    if bb.players.is_empty() { return out }
     let keys = srv.sessions.keys_view()
-    for i in 0..names.len() {
-        for j in 0..keys.len() {
-            if srv.sessions.get_view(keys[j]) is .Some(s) {
-                if s.name == names[i] {
-                    out.push(keys[j])
-                    break
-                }
-            }
+    for i in 0..keys.len() {
+        if srv.sessions.get_view(keys[i]) is .Some(s) && bb.players.contains(s.name) {
+            out.push(keys[i])
         }
     }
     out
@@ -1088,6 +1117,16 @@ priv fn s7_bb_send_current_style(mut srv: ServerState, conn_raw: u64, id: str) n
 
 /// Sends the current visible bossbars to a newly joined player.
 pub fn s7_bb_on_join(mut srv: ServerState, conn_raw: u64) needs { xb_net.NetTransport } {
+    if !srv.extra.team_sidebars.is_empty() {
+        let sent: Set<str> = Set.new()
+        for n in srv.stage7.scoreboard.display_slots.values_view() { let _ = sent.insert(n.clone()) }
+        for slot in 3i32..19i32 {
+            let .Some(name) = srv.extra.team_sidebars.get_cloned(slot) else { continue }
+            if sent.insert(name.clone()) { s7_send_sidebar_objective(mut srv, name, conn_raw) }
+            sb_send_display(mut srv, slot, name, conn_raw)
+        }
+    }
+    if srv.stage7.scoreboard.bossbars.is_empty() { return }
     let pname = match srv.sessions.get_view(conn_raw) {
         .Some(s) => s.name.clone(),
         .None => return,
@@ -1132,21 +1171,11 @@ priv fn s7_bossbar_display(srv: ServerState, id: str) -> str {
 priv fn s7_bossbar_online_players(srv: ServerState, id: str) -> Vec<str> {
     let out: Vec<str> = []
     let .Some(bb) = srv.stage7.scoreboard.get_bossbar_view(id) else { return out }
-    let names = bb.players.items_view()
-    for i in 0..names.len() {
-        let n = names[i]
-        let found = false
-        let keys = srv.sessions.keys_view()
-        for j in 0..keys.len() {
-            if srv.sessions.get_view(keys[j]) is .Some(s) {
-                if s.name == n {
-                    found = true
-                    break
-                }
-            }
-        }
-        if found {
-            out.push(n.clone())
+    if bb.players.is_empty() { return out }
+    let keys = srv.sessions.keys_view()
+    for i in 0..keys.len() {
+        if srv.sessions.get_view(keys[i]) is .Some(s) && bb.players.contains(s.name) {
+            out.push(s.name.clone())
         }
     }
     out
@@ -1156,10 +1185,13 @@ priv fn exec_s7_bossbar(
     mut srv: ServerState,
     cmd: xb_commands.BossbarCmd,
     ctx: CmdExecCtx,
+    mut result: Option<i32>,
 ) -> str needs { xb_net.NetTransport } {
+    result = .Some(0)
     match cmd {
         .List => {
             let keys = srv.stage7.scoreboard.bossbars.keys_view()
+            result = .Some(keys.len().to_i32())
             if keys.is_empty() {
                 return s7_tr(srv, "commands.bossbar.list.bars.none", [])
             }
@@ -1177,6 +1209,7 @@ priv fn exec_s7_bossbar(
                 return s7_tr(srv, "commands.bossbar.create.failed", [id.clone()])
             }
             let _ = srv.stage7.scoreboard.add_bossbar(id, name)
+            result = .Some(srv.stage7.scoreboard.bossbars.len().to_i32())
             let plain = s7_component_from_raw(srv, name)
             s7_tr(srv, "commands.bossbar.create.success", ["[$plain]"])
         },
@@ -1187,6 +1220,7 @@ priv fn exec_s7_bossbar(
             }
             let aud = s7_bb_audience(srv, id)
             let _ = srv.stage7.scoreboard.remove_bossbar(id)
+            result = .Some(srv.stage7.scoreboard.bossbars.len().to_i32())
             for i in 0..aud.len() {
                 s7_bb_send_remove(mut srv, aud[i], id)
             }
@@ -1198,10 +1232,13 @@ priv fn exec_s7_bossbar(
             }
             let name = s7_bossbar_display(srv, id)
             if field == "value" {
+                result = .Some(bb.value)
                 s7_tr(srv, "commands.bossbar.get.value", [name, s7_num_i32(bb.value)])
             } else if field == "max" {
+                result = .Some(bb.max)
                 s7_tr(srv, "commands.bossbar.get.max", [name, s7_num_i32(bb.max)])
             } else if field == "visible" {
+                result = .Some(if bb.visible { 1 } else { 0 })
                 if bb.visible {
                     s7_tr(srv, "commands.bossbar.get.visible.visible", [name])
                 } else {
@@ -1209,6 +1246,7 @@ priv fn exec_s7_bossbar(
                 }
             } else if field == "players" {
                 let online = s7_bossbar_online_players(srv, id)
+                result = .Some(online.len().to_i32())
                 if online.is_empty() {
                     s7_tr(srv, "commands.bossbar.get.players.none", [name])
                 } else {
@@ -1297,11 +1335,13 @@ priv fn exec_s7_bossbar(
                 let .Some(v) = parse_i32_arg(value) else {
                     return "Invalid bossbar value: $value"
                 }
+                if v < 0 { return "Invalid bossbar value: $value" }
                 if bb.value == v {
                     return s7_tr(srv, "commands.bossbar.set.value.unchanged", [])
                 }
                 let vis = bb.visible
                 let _ = srv.stage7.scoreboard.set_bossbar_value(id, v)
+                result = .Some(v)
                 if vis {
                     let aud = s7_bb_audience(srv, id)
                     for i in 0..aud.len() {
@@ -1320,11 +1360,13 @@ priv fn exec_s7_bossbar(
                 let .Some(m) = parse_i32_arg(value) else {
                     return "Invalid bossbar max: $value"
                 }
+                if m < 1 { return "Invalid bossbar max: $value" }
                 if bb.max == m {
                     return s7_tr(srv, "commands.bossbar.set.max.unchanged", [])
                 }
                 let vis = bb.visible
                 let _ = srv.stage7.scoreboard.set_bossbar_max(id, m)
+                result = .Some(m)
                 if vis {
                     let aud = s7_bb_audience(srv, id)
                     for i in 0..aud.len() {
@@ -1399,39 +1441,21 @@ priv fn exec_s7_bossbar(
                 if same {
                     return s7_tr(srv, "commands.bossbar.set.players.unchanged", [])
                 }
-                let old_names: Vec<str> = match srv.stage7.scoreboard.get_bossbar_view(id) {
-                    .Some(bb) => {
-                        let pv = bb.players.items_view()
-                        let tmp: Vec<str> = []
-                        for i in 0..pv.len() {
-                            tmp.push(pv[i].clone())
-                        }
-                        tmp
-                    },
-                    .None => [],
-                }
-                let visible_now = match srv.stage7.scoreboard.get_bossbar_view(id) {
+                let visible = match srv.stage7.scoreboard.get_bossbar_view(id) {
                     .Some(bb) => bb.visible,
                     .None => false,
                 }
-                let reply = s7_bossbar_set_players(mut srv, id, new_names, false)
-                for i in 0..old_names.len() {
-                    if !new_names.contains(old_names[i].clone()) {
-                        match s7_conn_by_name(srv, old_names[i].clone()) {
-                            .Some(c) => s7_bb_send_remove(mut srv, c, id),
-                            .None => {},
-                        }
-                    }
+                let before: Set<u64> = Set.new()
+                if visible {
+                    for cid in s7_bb_audience(srv, id) { let _ = before.insert(cid) }
                 }
-                if visible_now {
-                    for i in 0..new_names.len() {
-                        if !old_names.contains(new_names[i].clone()) {
-                            match s7_conn_by_name(srv, new_names[i].clone()) {
-                                .Some(c) => s7_bb_send_current_add(mut srv, c, id),
-                                .None => {},
-                            }
-                        }
+                let reply = s7_bossbar_set_players(mut srv, id, new_names, false)
+                result = .Some(new_names.len().to_i32())
+                if visible {
+                    for cid in s7_bb_audience(srv, id) {
+                        if !before.remove(cid) { s7_bb_send_current_add(mut srv, cid, id) }
                     }
+                    for cid in before.items_view() { s7_bb_send_remove(mut srv, cid, id) }
                 }
                 return reply
             } else {
@@ -1480,6 +1504,8 @@ priv fn exec_s7_damage(
     move by: Option<xb_commands.EntitySelector>,
     move from: Option<xb_commands.EntitySelector>,
     ctx: CmdExecCtx,
+    at_pos: Option<(f64, f64)>,
+    mut result: Option<i32>,
 ) -> str needs { xb_net.NetTransport } {
     let kind = xb_combat.DamageKind.Generic
     if damage_type is .Some(raw) {
@@ -1498,39 +1524,36 @@ priv fn exec_s7_damage(
     let attacker_eid: i32 = -1
     let attacker_player_conn: u64 = 0u64
     let attacker_type: str = ""
-    let attacker_sel: Option<xb_commands.EntitySelector> = match move from {
-        .Some(sel) => .Some(sel),
-        .None => match move by {
-            .Some(sel) => .Some(sel),
-            .None => .None,
-        },
+    let direct: i32 = -1
+    if by is .Some(sel) {
+        let ids = resolve_selector_entities(mut srv, sel, ctx)
+        if ids.is_empty() { return "No entity was found" }
+        direct = ids[0]
     }
-    match move attacker_sel {
-        .Some(sel) => {
-            let aeids = resolve_selector_entities(mut srv, sel, ctx)
-            if !aeids.is_empty() {
-                attacker_eid = aeids[0]
-                if find_conn_by_entity_id(srv, attacker_eid) is .Some(cid) {
-                    attacker_player_conn = cid
-                    if srv.sessions.get_view(cid) is .Some(ps) {
-                        attacker_type = "minecraft:player"
-                    }
-                } else if srv.stage8.mobs.contains(attacker_eid.cast_unsigned()) {
-                    if srv.stage8.mobs.kind_of(attacker_eid.cast_unsigned()) is .Some(ak) {
-                        attacker_type = xb_mobs.mob_spec(ak).registry_name
-                    }
-                }
-            }
-        },
-        .None => {},
+    attacker_eid = direct
+    if from is .Some(sel) {
+        let ids = resolve_selector_entities(mut srv, sel, ctx)
+        if ids.is_empty() { return "No entity was found" }
+        attacker_eid = ids[0]
     }
+    if attacker_eid >= 0 {
+        if find_conn_by_entity_id(srv, attacker_eid) is .Some(cid) {
+            attacker_player_conn = cid
+            attacker_type = "minecraft:player"
+        } else if srv.stage8.mobs.kind_of(attacker_eid.cast_unsigned()) is .Some(ak) {
+            attacker_type = xb_mobs.mob_spec(ak).registry_name
+        }
+    }
+    let source: Option<(f64, f64)> = if direct >= 0 && s7_entity_pos(srv, direct) is .Some(p) {
+        .Some((p.0, p.2))
+    } else { at_pos }
     let dealt: u64 = 0u64
     let refused: u64 = 0u64
     let last_name = ""
     for i in 0..eids.len() {
         let eid = eids[i]
         if find_conn_by_entity_id(srv, eid) is .Some(cid) {
-            if srv.stage7.entity_invulnerable.contains(eid) {
+            if !kind.bypasses_invulnerability() && srv.stage7.entity_invulnerable.contains(eid) {
                 refused += 1u64
                 continue
             }
@@ -1552,8 +1575,8 @@ priv fn exec_s7_damage(
             let hurt = session_hurt_state(srv, s)
             let armor = armor_profile_for_damage(srv, s, kind)
             let blocks = session_blocks_attacks(srv, s, kind)
-            let ax: f64 = if attacker_eid >= 0 && s7_entity_pos(srv, attacker_eid) is .Some(ap) { ap.0 } else { s.x }
-            let az: f64 = if attacker_eid >= 0 && s7_entity_pos(srv, attacker_eid) is .Some(ap) { ap.2 } else { s.z }
+            let ax: f64 = if source is .Some(ap) { ap.0 } else { s.x }
+            let az: f64 = if source is .Some(ap) { ap.1 } else { s.z }
             let shield_ctx: xb_combat.ShieldContext = if session_shield_blocks(srv, s, kind, ax, az) {
                 xb_combat.ShieldContext.FrontalBlock
             } else {
@@ -1582,23 +1605,27 @@ priv fn exec_s7_damage(
             srv.sessions.insert(cid, move s)
             dealt += 1u64
         } else if srv.stage8.mobs.contains(eid.cast_unsigned()) {
-            if srv.stage7.entity_invulnerable.contains(eid) {
+            if !kind.bypasses_invulnerability() && srv.stage7.entity_invulnerable.contains(eid) {
+                refused += 1u64
                 continue
             }
             let ueid = eid.cast_unsigned()
             let .Some((mx, my, mz)) = srv.stage8.mobs.pos_of(ueid) else { continue }
             last_name = s7_entity_display_name(srv, eid)
-            let hit = MobHit { amount, kind, attacker: attacker_eid, from_x: mx, from_z: mz }
-            let _ = hurt_mob(mut srv, ueid, hit)
-            dealt += 1u64
+            let hit = MobHit { amount, kind, attacker: attacker_eid, direct,
+                from_x: if source is .Some(ap) { ap.0 } else { mx },
+                from_z: if source is .Some(ap) { ap.1 } else { mz } }
+            if hurt_mob(mut srv, ueid, hit).applied { dealt += 1u64 } else { refused += 1u64 }
         } else if s8_attackable_extra(srv, eid) {
-            if srv.stage7.entity_invulnerable.contains(eid) {
+            if !kind.bypasses_invulnerability() && srv.stage7.entity_invulnerable.contains(eid) {
+                refused += 1u64
                 continue
             }
             last_name = s7_entity_name(srv, eid)
             let attacker_id: i32 = if attacker_player_conn != 0u64 { attacker_eid } else { -1i32 }
-            let _ = s8_damage_extra_entity(mut srv, eid, amount, kind, attacker_player_conn, attacker_id)
-            dealt += 1u64
+            if s8_damage_extra_entity(mut srv, eid, amount, kind, attacker_player_conn, attacker_id) {
+                dealt += 1u64
+            } else { refused += 1u64 }
         }
     }
     if dealt == 0u64 {
@@ -1607,6 +1634,7 @@ priv fn exec_s7_damage(
         }
         return "No entity was found"
     }
+    result = .Some(dealt.to_i32())
     if dealt == 1u64 {
         "Applied $amount damage to $last_name"
     } else {
@@ -1948,10 +1976,18 @@ priv fn s7_attr_modifier_key(eid: i32, a: str, id: str) -> str {
     "${s7_attr_key(eid, a)}|$id"
 }
 
+priv fn s7_java_int(v: f64) -> i32 {
+    if v >= 2147483647.0 { return std.i32.MAX }
+    if v <= -2147483648.0 { return std.i32.MIN }
+    if !std.f64.is_finite(v) { return 0 }
+    v.to_i32()
+}
+
 priv fn exec_s7_attribute(
     mut srv: ServerState,
     cmd: xb_commands.AttributeCmd,
     ctx: CmdExecCtx,
+    mut result: Option<i32>,
 ) -> str {
     let target: xb_commands.EntitySelector = match cmd {
         .Get { target, .. } => target,
@@ -1965,7 +2001,12 @@ priv fn exec_s7_attribute(
     if eids.is_empty() {
         return "No entity was found"
     }
-    let eid = eids[0]
+    s7_attribute_for_entity(mut srv, cmd, eids[0], mut result)
+}
+
+priv fn s7_attribute_for_entity(
+    mut srv: ServerState, cmd: xb_commands.AttributeCmd, eid: i32, mut result: Option<i32>,
+) -> str {
     let name = s7_entity_name(srv, eid)
     let raw_attr: str = match cmd {
         .Get { attr, .. } => attr.clone(),
@@ -1987,10 +2028,12 @@ priv fn exec_s7_attribute(
                 && srv.sessions.get_view(cid) is .Some(s) {
                 mining_attribute(srv, s, a)
             } else { s7_attr_value(srv, eid, a) }
+            result = .Some(s7_java_int(val))
             s7_tr(srv, "commands.attribute.value.get.success", [disp, name, "$val"])
         },
         .BaseGet { .. } => {
             let val = srv.stage7.player_attributes.lookup(s7_attr_key(eid, a)) ?? s7_attr_default(srv, eid, a)
+            result = .Some(s7_java_int(val))
             s7_tr(srv, "commands.attribute.base_value.get.success", [disp, name, "$val"])
         },
         .BaseSet { value, .. } => {
@@ -2018,6 +2061,7 @@ priv fn exec_s7_attribute(
                     }
                 }
             }
+            result = .Some(1)
             return s7_tr(srv, "commands.attribute.base_value.set.success", [disp, name, "$v"])
         },
         .ModifierAdd { id, amount, operation, .. } => {
@@ -2028,6 +2072,7 @@ priv fn exec_s7_attribute(
             }
             srv.stage7.attr_modifiers.insert(mkey, (operation.clone(), amount))
             dirty_mining_attribute(mut srv, eid, a)
+            result = .Some(1)
             s7_tr(srv, "commands.attribute.modifier.add.success", [mid, disp, name])
         },
         .ModifierRemove { id, .. } => {
@@ -2037,6 +2082,7 @@ priv fn exec_s7_attribute(
                 return s7_tr(srv, "commands.attribute.failed.no_modifier", [disp, name, mid])
             }
             dirty_mining_attribute(mut srv, eid, a)
+            result = .Some(1)
             s7_tr(srv, "commands.attribute.modifier.remove.success", [mid, disp, name])
         },
         .ModifierValueGet { id, .. } => {
@@ -2046,7 +2092,68 @@ priv fn exec_s7_attribute(
                 return s7_tr(srv, "commands.attribute.failed.no_modifier", [disp, name, mid])
             }
             let amt = pair.1
+            result = .Some(s7_java_int(amt))
             s7_tr(srv, "commands.attribute.modifier.value.get.success", [mid, disp, name, "$amt"])
         },
+    }
+}
+
+priv fn s7_sidebar_tracked(srv: ServerState, name: str) -> bool {
+    for current in srv.stage7.scoreboard.display_slots.values_view() {
+        if current == name { return true }
+    }
+    for current in srv.extra.team_sidebars.values_view() {
+        if current == name { return true }
+    }
+    false
+}
+
+priv fn s7_send_sidebar_objective(mut srv: ServerState, name: str, cid: u64) needs { xb_net.NetTransport } {
+    let .Some(obj) = srv.stage7.scoreboard.get_objective_view(name) else { return }
+    let snap = sb_copy_obj(obj)
+    sb_send_set_objective(mut srv, name, 0i8, snap, cid)
+    for owner in snap.scores.keys_view() {
+        sb_send_set_score(mut srv, owner, name, snap.scores.lookup(owner) ?? 0, cid)
+    }
+}
+
+priv fn s7_set_team_sidebar(mut srv: ServerState, slot: str, name: str, mut result: Option<i32>) -> str needs { xb_net.NetTransport } {
+    let .Some(color) = xb_rules.team_color_id(slot[13u64..slot.len()]) else { return "Unknown display slot '$slot'" }
+    let id = color + 3
+    if !name.is_empty() && !srv.stage7.scoreboard.objectives.contains(name) {
+        return "Unknown scoreboard objective '$name'"
+    }
+    let old = srv.extra.team_sidebars.get_cloned(id) ?? ""
+    if old == name {
+        return s7_tr(srv, if name.is_empty() { "commands.scoreboard.objectives.display.alreadyEmpty" }
+            else { "commands.scoreboard.objectives.display.alreadySet" }, [])
+    }
+    result = .Some(1)
+    // Apply pending ordinary slot changes before deciding which objectives are live.
+    sb_flush(mut srv)
+    if !name.is_empty() && !srv.stage7.sb_sent.objectives.contains(name) {
+        s7_send_sidebar_objective(mut srv, name, 0u64)
+        if srv.stage7.scoreboard.get_objective_view(name) is .Some(obj) {
+            srv.stage7.sb_sent.objectives.insert(name.clone(), sb_copy_obj(obj))
+        }
+    }
+    if name.is_empty() { let _ = srv.extra.team_sidebars.remove(id) }
+    else { srv.extra.team_sidebars.insert(id, name.clone()) }
+    sb_send_display(mut srv, id, name, 0u64)
+    if !old.is_empty() && !s7_sidebar_tracked(srv, old) {
+        if srv.stage7.sb_sent.objectives.remove(old) is .Some(snapshot) {
+            sb_send_set_objective(mut srv, old, 1i8, snapshot, 0u64)
+        }
+    }
+    if name.is_empty() { return s7_tr(srv, "commands.scoreboard.objectives.display.cleared", [slot.clone()]) }
+    s7_tr(srv, "commands.scoreboard.objectives.display.set", [slot.clone(), s7_sb_obj_disp(srv, name)])
+}
+
+priv fn s7_include_team_sidebars(srv: ServerState, mut next: SbSentState) {
+    for name in srv.extra.team_sidebars.values_view() {
+        if next.objectives.contains(name) { continue }
+        if srv.stage7.scoreboard.get_objective_view(name) is .Some(obj) {
+            next.objectives.insert(name.clone(), sb_copy_obj(obj))
+        }
     }
 }

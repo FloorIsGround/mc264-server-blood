@@ -1,0 +1,266 @@
+namespace xb_server
+
+test "P0 chunk_light_world control_timer freeze step sprint and daylight" {
+    let cfg = ServerConfig.default()
+    cfg.pause_when_empty_seconds = -1
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        srv.stage7.tick_ctrl.apply(.Rate(10000.0f32))
+        assert srv.stage7.tick_ctrl.tick_rate == 10000.0f32
+        srv.stage7.tick_ctrl.apply(.Rate(1.0f32))
+        assert srv.stage7.tick_ctrl.tick_rate == 1.0f32
+        srv.stage7.world_time.day_time = 23999
+        srv.stage7.weather.set_thunder(100)
+        srv.stage7.tick_ctrl.apply(.Freeze)
+        step_tick(mut srv, .Some(0))
+        assert srv.tick == 0 && srv.stage7.weather.rain_time == 100
+        srv.stage7.tick_ctrl.apply(.Step(2))
+        for _ in 0..3 { step_tick(mut srv, .Some(0)) }
+        assert srv.tick == 2 && srv.stage7.tick_ctrl.frozen
+        assert srv.stage7.world_time.day_time == 24001 && sf_moon_brightness(srv, 0) == 0.75f32
+        assert srv.stage7.weather.rain_time == 98
+        srv.stage7.gamerules.do_daylight_cycle = false
+        srv.stage7.gamerules.do_weather_cycle = false
+        srv.stage7.tick_ctrl.apply(.Sprint(3))
+        for _ in 0..3 {
+            assert srv.stage7.tick_ctrl.tick_budget_ns() == 0
+            step_tick(mut srv, .Some(0))
+            srv.record_tick_ms(2.0)
+        }
+        assert srv.stage7.sprint_ticks_run == 3 && srv.stage7.sprint_ms == 6.0
+        step_tick(mut srv, .Some(0))
+        assert srv.tick == 5 && srv.stage7.world_time.world_age == 5
+        assert srv.stage7.world_time.day_time == 24001 && srv.stage7.weather.rain_time == 98
+        assert srv.stage7.sprint_ticks_run == 0 && srv.stage7.tick_ctrl.frozen
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 chunk_light_world independent weather fades sleep and regional difficulty" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let w = xb_rules.WeatherState.default()
+    w.thundering = true
+    advance_level_weather(mut w, true, mut srv.stage7.weather_rng)
+    assert w.thunder_time >= 3600 && w.thunder_time <= 15600
+    assert w.rain_time >= 12000 && w.rain_time <= 180000
+    assert w.thunder_level == 0.01f32 && w.rain_level == 0.0f32
+    w.set_thunder(120)
+    for _ in 0..101 { advance_level_weather(mut w, false, mut srv.stage7.weather_rng) }
+    assert w.rain_level == 1.0f32 && w.thunder_level == 1.0f32 && w.thunder_time == 120
+    assert level_thundering(w)
+    w.rain_level = 0.9f32
+    assert !level_thundering(w)
+    w.rain_level = 1.0f32
+    w.reset_on_sleep(true)
+    advance_level_weather(mut w, true, mut srv.stage7.weather_rng)
+    assert !w.raining && !w.thundering && w.rain_level == 0.99f32
+    assert SfDifficulty.new(3, 1512000, 3600000, 1.0f32).effective == 6.75f32
+    assert SfDifficulty.new(3, 1512000, 3600000, 0.0f32).effective == 6.0f32
+}
+
+test "P0 chunk_light_world moving border clamps and damage" {
+    let wb = xb_rules.WorldBorder.default()
+    assert wb.current_size(0) == 59999968.0
+    wb.set_size(100.0)
+    wb.start_lerp(20.0, 40, 100)
+    assert wb.current_size(120) == 60.0 && wb.current_size(140) == 20.0
+    assert border_hit(wb, 30.0, -35.0, 0.0) == 0.0f32
+    assert border_hit(wb, 30.0, -35.01, 0.0) == 1.0f32
+    assert border_hit(wb, 30.0, 0.0, 49.9) == 2.0f32
+    let (lo, hi) = border_axis(29999980.0, 30.0)
+    assert lo == 29999950.0 && hi == 29999984.0
+}
+
+test "P0 chunk_light_world late join ticking packets and idle weather" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        srv.stage7.tick_ctrl.apply(.Freeze)
+        srv.stage7.tick_ctrl.apply(.Step(3))
+        let id = chunk_pacing_join(mut srv, hub, "Late")
+        let frames = chunk_pacing_drain(hub, id)
+        assert chunk_pacing_count_pkt(frames.view_of(), xb_proto.PLAY_CB_TICKING_STATE) == 1
+        assert chunk_pacing_count_pkt(frames.view_of(), xb_proto.PLAY_CB_TICKING_STEP) == 1
+        tick_level_weather(mut srv)
+        assert chunk_pacing_drain(hub, id).is_empty()
+        srv.stage7.weather.set_thunder(100)
+        srv.stage7.weather.rain_level = 0.195f32
+        tick_level_weather(mut srv)
+        let events = chunk_pacing_drain(hub, id)
+        assert chunk_pacing_count_pkt(events.view_of(), xb_proto.PLAY_CB_GAME_EVENT) == 3
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 chunk_light_world registry light dampening and directional shapes" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(reg) = try xb_data.BlockRegistry.load(root) else { assert false; return }
+        let tbl = xb_light.LightOpacityTable.from_registry(reg)
+        let .Some(glass) = reg.default_state_id("minecraft:tinted_glass") else { assert false; return }
+        assert tbl.damp(glass) == 15 && !tbl.sky_down(glass)
+        let names: Vec<str> = ["minecraft:water", "minecraft:ice", "minecraft:oak_leaves", "minecraft:cobweb"]
+        for name in names {
+            let .Some(state) = reg.default_state_id(name) else { assert false; return }
+            assert tbl.damp(state) == 1
+        }
+        let .Some(stairs) = reg.default_state_id("minecraft:oak_stairs") else { assert false; return }
+        let .Some(door) = reg.default_state_id("minecraft:oak_trapdoor") else { assert false; return }
+        assert xb_light.opacity_use_shape(tbl.raw(stairs))
+        assert !xb_light.opacity_use_shape(tbl.raw(door))
+    }
+}
+
+test "P0 chunk_light_world inhabited time excludes spectators and counts overlapping windows once" {
+    let cfg = ServerConfig.default()
+    cfg.simulation_distance = .Some(2)
+    cfg.view_distance = 10
+    let srv = ServerState.minimal(move cfg)
+    srv.stage7.gamerules.random_tick_speed = 0
+    srv.world.chunks.clear()
+    let center = xb_math.ChunkPos.new(0, 0)
+    let far = xb_math.ChunkPos.new(5, 0)
+    let _ = srv.world.get_or_generate_void(center, -64, 24, 0)
+    let _ = srv.world.get_or_generate_void(far, -64, 24, 0)
+    for cid in 1u64..=3u64 {
+        let s = Session.new(xb_net.ConnId { raw: cid }, "test")
+        s.x = if cid == 3 { 88.0 } else { 8.0 }
+        s.z = 8.0
+        s.vitals.gamemode = if cid == 3 { .Spectator } else { .Survival }
+        srv.sessions.insert(cid, move s)
+        let _ = srv.play_conns.insert(cid)
+    }
+    tick_inhabited_time(mut srv)
+    let .Some(meta) = srv.chunk_meta.get_view(center.pack_long()) else { assert false; return }
+    assert meta.inhabited_time == 1
+    for _ in 0..20 { tick_inhabited_time(mut srv) }
+    assert srv.chunk_meta.len() == 1
+    let .Some(updated) = srv.chunk_meta.get_view(center.pack_long()) else { assert false; return }
+    assert updated.inhabited_time == 21
+    assert !srv.chunk_meta.contains(far.pack_long())
+}
+
+test "P0 chunk_light_world teleport forgets only sent columns before new center" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        let id = chunk_pacing_join(mut srv, hub, "Jump")
+        let initial = chunk_pacing_drain(hub, id)
+        let sent = chunk_pacing_count_pkt(initial.view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT)
+        assert sent == 9
+        let dest = xb_math.ChunkPos.new(80, -40)
+        update_stream_window(mut srv, id, dest, .None)
+        let frames = chunk_pacing_drain(hub, id)
+        assert chunk_pacing_count_pkt(frames.view_of(), xb_proto.PLAY_CB_FORGET_LEVEL_CHUNK) == sent
+        assert frames[sent] == xb_proto.PLAY_CB_SET_CHUNK_CACHE_CENTER
+        assert srv.streamer.peek_pending_send(id.raw) == .Some(dest)
+        assert chunk_send_budget(srv, id.raw) == 0
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 chunk_light_world weather clear expires into fresh clear delays" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let w = xb_rules.WeatherState.default()
+    w.set_thunder(100)
+    w.set_clear(3)
+    for _ in 0..5 {
+        advance_level_weather(mut w, true, mut srv.stage7.weather_rng)
+        assert !w.raining && !w.thundering
+    }
+    assert w.rain_time >= 11999 && w.thunder_time >= 11999
+}
+
+test "P0 chunk_light_world border ignores NaN and other dimensions" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    srv.stage7.world_border.set_size(10.0)
+    let wb = xb_rules.WorldBorder.default()
+    assert border_hit(wb, 5.0, std.f64.NAN, 100.0) == 0.0f32
+    wb.damage_safe_zone = std.f64.NAN
+    assert border_hit(wb, 5.0, 100.0, 0.0) == 0.0f32
+    wb.damage_safe_zone = 0.0
+    wb.damage_per_block = std.f64.NAN
+    assert border_hit(wb, 5.0, 100.0, 0.0) == 0.0f32
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { xb_net.NetTransport.Loopback(lay) } {
+        for cid in 1u64..=2u64 {
+            let s = Session.new(xb_net.ConnId { raw: cid }, "away")
+            s.x = 100.0
+            s.vitals.gamemode = .Survival
+            s.vitals.health = 20.0f32
+            srv.sessions.insert(cid, move s)
+            let _ = srv.play_conns.insert(cid)
+            srv.stage10.player_dims.insert(cid, if cid == 1 { .Nether } else { .TheEnd })
+        }
+        tick_level_border(mut srv)
+        for cid in 1u64..=2u64 {
+            let .Some(s) = srv.sessions.get_view(cid) else { assert false; continue }
+            assert s.vitals.health == 20.0f32
+        }
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 chunk_light_world control_timer late join during frozen sprint" {
+    let cfg = ServerConfig.default()
+    cfg.compression_threshold = -1
+    cfg.view_distance = 2
+    let srv = ServerState.minimal(move cfg)
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let lay = hub.share()
+    provide { std.sys.MemFs, xb_plugins.HotLoader.Noop, xb_net.NetTransport.Loopback(lay) } {
+        srv.stage7.tick_ctrl.apply(.Freeze)
+        srv.stage7.tick_ctrl.apply(.Sprint(100))
+        tick_sprint_state(mut srv)
+        srv.record_tick_ms(2.0)
+        assert srv.stage7.sprint_ticks_run == 1
+        let ctx = make_rcon_ctx(srv)
+        let _ = exec_s7_tick(mut srv, .Sprint(50), ctx)
+        assert srv.stage7.sprint_ticks_run == 0 && srv.stage7.sprint_ms == 0.0
+        let id = chunk_pacing_join(mut srv, hub, "Runner")
+        let found = false
+        loop {
+            let .Some(frame) = xb_net.client_recv_frame(hub, id) else { break }
+            let r = xb_proto.PacketReader.new(frame.view_of())
+            if (try r.read_varint()).ok() != .Some(xb_proto.PLAY_CB_TICKING_STATE) { continue }
+            assert (try r.read_f32_be()).ok() == .Some(srv.stage7.tick_ctrl.tick_rate)
+            assert (try r.read_bool()).ok() == .Some(false)
+            found = true
+        }
+        assert found && srv.stage7.tick_ctrl.frozen
+    }
+    std.sync.Shared.release_mutex(move lay)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 chunk_light_world spectator idle miss invalidates on resident insert" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    let center = xb_math.ChunkPos.new(101, -104)
+    let entered: Vec<xb_math.ChunkPos> = []
+    let batch: Vec<xb_math.ChunkPos> = []
+    srv.streamer.add_player(42, center, 2, mut entered)
+    spectator_columns(mut srv, 42, 0, 8, mut batch)
+    assert batch.is_empty() && srv.tickets.resident_misses.contains(42)
+    srv.tick += 1
+    spectator_columns(mut srv, 42, 0, 8, mut batch)
+    assert batch.is_empty()
+    let _ = srv.world.get_or_generate_void(center, -64, 24, 0)
+    spectator_columns(mut srv, 42, 0, 8, mut batch)
+    assert batch.len() == 1 && batch[0] == center
+    assert !srv.tickets.resident_misses.contains(42)
+}

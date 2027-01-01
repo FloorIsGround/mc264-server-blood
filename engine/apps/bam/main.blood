@@ -1432,6 +1432,10 @@ priv fn bam_sync_vec_slice(src: [u8], offset: u64, want: u64) -> Vec<u8> {
     out
 }
 
+priv fn bam_region(b: xb_marrow.RegionBox) -> xb_server.MarrowRegion {
+    xb_server.MarrowRegion { dim: b.dim, x: b.x, y: b.y, z: b.z, sx: b.sx, sy: b.sy, sz: b.sz }
+}
+
 priv fn bam_marrow_sync_dispatch_one(
     mut srv: xb_server.ServerState,
     op: u32,
@@ -1442,6 +1446,24 @@ priv fn bam_marrow_sync_dispatch_one(
         .Err(_) => return -1i32,
     }
     let resp: xb_marrow.SyncResp = match decoded {
+        .RegionPlacement { src, dim, x, y, z, rotation, flags, ignore } => {
+            let diff = op == xb_marrow.SYNC_OP_REGION_DIFF
+            let (status, blocks, entities) = xb_server.marrow_region_placement(mut srv, bam_region(src),
+                dim, x, y, z, rotation, flags, ignore, diff)
+            if diff { .Long { value: status.to_i64() } } else { .RegionClone { status, blocks, entities } }
+        },
+        .RegionFill { src, state, only, flags } => .Long {
+            value: xb_server.marrow_region_fill(mut srv, bam_region(src), state, only, flags),
+        },
+        .RegionFirstBlock { src, ignore } => .Long {
+            value: xb_server.marrow_region_first_block(srv, bam_region(src), ignore),
+        },
+        .RegionLoaded { src, entities } => .Ok { ok: xb_server.marrow_region_loaded(srv, bam_region(src), entities) },
+        .TickHold { slot, ticks } => .Ok { ok: xb_server.marrow_tick_hold(mut srv, slot, ticks) },
+        .WorldSave => .Long { value: xb_server.marrow_world_save(mut srv) },
+        .WorldSaveState => .WorldSaveState {
+            writing: srv.marrow.control.writing, done: srv.marrow.control.done, ok: srv.marrow.control.ok,
+        },
         .ContainerInfo { dim, x, y, z, player_id: _ } => {
             match xb_server.marrow_sync_container_info(srv, dim, x, y, z) {
                 .Some((slot_count, flags, loot)) => {
@@ -2446,7 +2468,12 @@ fn run_loop(
         max_save_ns = std.num.max(max_save_ns, save_ns)
         if save_ns > 10_000_000 { busy_saves += 1 }
         xb_server.step_tick_timed(mut srv, .Some(0u64)) { std.sys.Clock.now() }
-        marrow_tick_pump(mut srv, mut marrow_host, mut marrow_pack_sessions, marrow_data_packs, mut marrow_deferred_cmds)
+        if srv.marrow.enabled {
+            srv.marrow.control.now = tick_count
+            srv.marrow.control.nanos = now
+            marrow_tick_pump(mut srv, mut marrow_host, mut marrow_pack_sessions, marrow_data_packs, mut marrow_deferred_cmds)
+            xb_server.marrow_world_after_tick(mut srv)
+        }
         let game_ns = t0.elapsed_ns()
         poll_rcon_once(mut rcon_opt, mut srv, mut cmd_buf)
         if mgmt_opt.is_some() {

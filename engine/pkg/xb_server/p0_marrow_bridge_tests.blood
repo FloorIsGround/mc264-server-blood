@@ -1537,3 +1537,155 @@ test "P0 marrow player toss removes and drops only held count" {
     std.sync.Shared.release_mutex(move lay)
     std.sync.Shared.release_mutex(move hub)
 }
+
+test "P0 marrow region geometry and strict loaded writes" {
+    let b = MarrowRegion { dim: 0, x: 1, y: 64, z: 1, sx: 2, sy: 1, sz: 1 }
+    let big = MarrowRegion { dim: 0, x: 0, y: 0, z: 0, sx: 64, sy: 64, sz: 64 }
+    assert big.valid()
+    big.sz = 65
+    assert !big.valid()
+    big.sz = 2147483647
+    assert !big.valid()
+    big.sz = 1
+    big.x = 2147483647
+    assert !big.valid()
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let shared = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(shared) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        p0m_insert_ow_chunk(mut srv)
+        assert marrow_region_loaded(srv,b,1)
+        assert !marrow_region_loaded(srv,b,2)
+        let edge = b
+        edge.x = 160015
+        let _ = srv.world.insert_chunk(xb_world_core.ChunkColumn.empty(xb_math.ChunkPos.new(10000,0),-64,24,0))
+        assert marrow_region_fill(mut srv,edge,DEFAULT_STONE_STATE_ID,MARROW_REGION_ANY,0) == -2
+        assert srv.world.get_block(xb_math.BlockPos.new(160015,64,1)) == 0
+        assert !srv.world.contains_chunk(xb_math.ChunkPos.new(10001,0))
+        assert marrow_region_fill(mut srv,b,DEFAULT_STONE_STATE_ID,MARROW_REGION_ANY,1) == -3
+        assert marrow_region_fill(mut srv,b,DEFAULT_STONE_STATE_ID,MARROW_REGION_ANY,0) == 2
+        assert marrow_region_fill(mut srv,b,DEFAULT_STONE_STATE_ID,MARROW_REGION_ANY,0) == 0
+        assert marrow_region_first_block(srv,b,DEFAULT_STONE_STATE_ID) == -1
+        assert marrow_region_first_block(srv,b,MARROW_REGION_ANY) == 0
+        assert marrow_region_placement(mut srv,b,0,2,64,1,0,0,MARROW_REGION_ANY,false).0 == -5
+        assert marrow_region_placement(mut srv,b,0,4,64,1,4,0,MARROW_REGION_ANY,false).0 == -3
+        let level = xb_blocks.obu_live_level_new(0,"minecraft:overworld",false,false,0)
+        for x in [4i32,9i32] {
+            level.schedule_block_tick(x,64,1,"minecraft:sand",5,0)
+            level.schedule_fluid_tick(x,64,1,"minecraft:water",6)
+        }
+        srv.stage6.obu_level = .Some(move level)
+        let key = xb_math.ChunkPos.new(0,0).pack_long()
+        srv.stage6.deferred_ticks.insert(key,S9DeferredTicks { positions: [],
+            blocks: [xb_blocks.LiveBlockTick { pos: xb_math.BlockPos.new(4,64,2), name: "minecraft:sand", delay: 2, priority: 0 }] })
+        assert marrow_region_placement(mut srv,b,0,4,64,1,1,0,MARROW_REGION_ANY,false).1 == 2
+        if srv.stage6.obu_level is .Some(live) {
+            let blocks = xb_blocks.live_block_snapshot(live,key,0)
+            let fluids = xb_blocks.live_fluid_snapshot(live,key,0)
+            assert blocks.len() == 1 && blocks[0].pos.x == 9
+            assert fluids.len() == 1 && fluids[0].pos.x == 9
+        } else { assert false }
+        if srv.stage6.deferred_ticks.get_view(key) is .Some(rec) { assert rec.blocks.is_empty() }
+        assert srv.world.get_block(xb_math.BlockPos.new(4,64,2)) == DEFAULT_STONE_STATE_ID
+        assert marrow_region_placement(mut srv,b,0,4,64,1,1,0,MARROW_REGION_ANY,true).0 == -1
+        assert srv.marrow_exec_set_block(0,4,64,2,0)
+        assert marrow_region_placement(mut srv,b,0,4,64,1,1,0,MARROW_REGION_ANY,true).0 == 1
+        assert srv.marrow_exec_spawn_xp_orbs(0,1.5,64.0,1.5,1)
+        let cloned = marrow_region_placement(mut srv,b,0,7,64,1,1,1,MARROW_REGION_ANY,false)
+        assert cloned.0 == 0 && cloned.2 == 1
+        assert srv.stage8.xp_orbs.len() == 2 && srv.stage8.xp_orbs[1].x == 7.5
+    }
+    std.sync.Shared.release_mutex(move shared)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 marrow per-slot holds expire while frozen and save tickets wait for quota" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let shared = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(shared) } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        assert !marrow_tick_hold(mut srv,1024,1)
+        assert !marrow_tick_hold(mut srv,0,1201)
+        assert marrow_tick_hold(mut srv,0,1200)
+        assert marrow_tick_hold(mut srv,1,2)
+        assert marrow_tick_hold(mut srv,0,0)
+        assert srv.stage7.tick_ctrl.frozen
+        srv.marrow.control.now = 2
+        marrow_world_after_tick(mut srv)
+        assert !srv.stage7.tick_ctrl.frozen
+        assert marrow_tick_hold(mut srv,2,50)
+        srv.stage7.tick_ctrl.frozen = false
+        assert !marrow_tick_hold(mut srv,2,50)
+        assert marrow_tick_hold(mut srv,2,0)
+        assert marrow_tick_hold(mut srv,3,50)
+        srv.stage7.tick_ctrl.sprint_ticks_remaining = 2
+        marrow_world_after_tick(mut srv)
+        assert !srv.stage7.tick_ctrl.frozen && !srv.marrow.control.held
+        srv.stage7.tick_ctrl.sprint_ticks_remaining = 0
+        assert marrow_world_save(mut srv) == 0
+        let opened = try xb_anvil.AnvilWorldStore.open("/marrow-save")
+        if opened is .Ok(store) {
+            srv.anvil = .Some(move store)
+            srv.extra.auto_save = false
+            assert marrow_world_save(mut srv) == 0
+            srv.extra.auto_save = true
+            assert marrow_world_save(mut srv) == 1
+            assert marrow_world_save(mut srv) == 1
+            assert srv.marrow.control.done == 0
+            marrow_world_after_tick(mut srv)
+            assert srv.marrow.control.done == 1 && srv.marrow.control.ok
+            assert xb_anvil.read_named_root_file("/marrow-save/level.dat").is_some()
+            assert marrow_world_save(mut srv) == 2
+            srv.extra.auto_save = false
+            marrow_world_after_tick(mut srv)
+            assert srv.marrow.control.done == 2 && !srv.marrow.control.ok
+        } else { assert false }
+        let c = MarrowWorldControl {}
+        for i in 0..4u64 {
+            c.pending = i+1
+            assert mr_start_save(mut c)
+            c.writing = 0
+        }
+        c.pending = 5
+        c.now = 79
+        assert !mr_start_save(mut c) && c.pending == 5
+        c.now = 80
+        assert mr_start_save(mut c) && c.writing == 5
+    }
+    std.sync.Shared.release_mutex(move shared)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 marrow operator refusal checks final cell before changing first" {
+    provide { std.sys.Host } {
+        let .Some(root) = std.sys.Env.var("XBEICHEN_VANILLA_DATA") else { return }
+        let .Ok(reg) = try xb_data.BlockRegistry.load(root) else { assert false; return }
+        let .Some(moving) = reg.default_state_id("minecraft:moving_piston") else { assert false; return }
+        let .Some(cmd) = reg.default_state_id("minecraft:command_block") else { assert false; return }
+        let .Some(stone) = reg.default_state_id("minecraft:stone") else { assert false; return }
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.block_registry = .Some(move reg)
+        p0m_insert_ow_chunk(mut srv)
+        let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+        let shared = hub.share()
+        provide { xb_net.NetTransport.Loopback(shared) } {
+            let b = MarrowRegion { dim: 0, x: 1, y: 64, z: 1, sx: 2, sy: 1, sz: 1 }
+            let _ = srv.world.set_block(xb_math.BlockPos.new(2,64,1),cmd)
+            assert marrow_region_fill(mut srv,b,stone,MARROW_REGION_ANY,0) == -6
+            assert srv.world.get_block(xb_math.BlockPos.new(1,64,1)) == 0
+            assert marrow_region_placement(mut srv,b,0,5,64,1,0,0,MARROW_REGION_ANY,false).0 == -6
+            assert marrow_region_fill(mut srv,b,stone,0,0) == 1
+            assert marrow_region_fill(mut srv,b,stone,MARROW_REGION_ANY,4) == 1
+            let pos = xb_math.BlockPos.new(2,64,1)
+            let _ = srv.world.set_block(pos,moving)
+            xb_redstone.set_moving_piston(mut srv.stage6.redstone,xb_redstone.MovingPiston.new(pos,cmd,.North,true,false))
+            assert marrow_region_placement(mut srv,b,0,5,64,1,1,0,MARROW_REGION_ANY,false).0 == -6
+            assert marrow_region_placement(mut srv,b,0,5,64,1,1,4,MARROW_REGION_ANY,false).0 == 0
+            assert marrow_region_placement(mut srv,b,0,5,64,1,1,0,MARROW_REGION_ANY,true).0 == -1
+            let .Some(mp) = xb_redstone.moving_piston_at(srv.stage6.redstone,xb_math.BlockPos.new(5,64,2)) else { assert false; return }
+            assert mp.direction == .East
+        }
+        std.sync.Shared.release_mutex(move shared)
+        std.sync.Shared.release_mutex(move hub)
+    }
+}

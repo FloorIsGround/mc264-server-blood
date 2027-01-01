@@ -14,7 +14,7 @@ priv fn viewer_requests_terrain(srv: ServerState, cid: u64) -> bool {
 
 priv fn resident_columns(
     srv: ServerState, code: u8, state: xb_world_sim.PlayerChunkState,
-    limit: u64, mut batch: Vec<xb_math.ChunkPos>, mut keys: Vec<i64>,
+    limit: u64, mut batch: Vec<xb_math.ChunkPos>,
 ) {
     let n = state.pending_send.len()
     for i in 0..n {
@@ -22,7 +22,6 @@ priv fn resident_columns(
         let pos = state.pending_send[n - i - 1]
         if dim_has_chunk(srv, code, pos) {
             batch.push(pos)
-            keys.push(pos.pack_long())
         }
     }
 }
@@ -30,16 +29,39 @@ priv fn resident_columns(
 priv fn spectator_columns(
     mut srv: ServerState, cid: u64, code: u8, limit: u64, mut batch: Vec<xb_math.ChunkPos>,
 ) {
-    let keys: Vec<i64> = []
-    if code == 0 {
-        if srv.streamer.get_player_view(cid) is .Some(state) {
-            resident_columns(srv, code, state, limit, mut batch, mut keys)
-        }
-        if !keys.is_empty() { srv.streamer.restore_loaded_keys(cid, keys.view_of()) }
+    let start = batch.len()
+    if start >= limit { return }
+    let viewer = if code == 0 {
+        srv.streamer.get_player_view(cid)
     } else {
-        if srv.stage10.dim_streamer.get_player_view(cid) is .Some(state) {
-            resident_columns(srv, code, state, limit, mut batch, mut keys)
+        srv.stage10.dim_streamer.get_player_view(cid)
+    }
+    let .Some(state) = viewer else { return }
+    if state.pending_send.is_empty() { return }
+    // Ticket loads invalidate misses. Direct world inserts also change
+    // the count or final key. Periodically retry same-size replacements.
+    let keys = srv.world.chunks.keys_view()
+    let scan = xb_world_sim.ResidentScan {
+        dimension: code, center: state.center.pack_long(), radius: state.view_distance,
+        pending: state.pending_send.len(), count: keys.len(),
+        last_key: if keys.is_empty() { 0i64 } else { keys[keys.len() - 1] },
+        interval: srv.tick / 20,
+    }
+    if code == srv.active_dim && srv.tickets.resident_misses.lookup(cid) == .Some(scan) { return }
+    resident_columns(srv, code, state, limit, mut batch)
+    if batch.len() == start {
+        if code == srv.active_dim {
+            // Bound stale entries from disconnected viewers.
+            if srv.tickets.resident_misses.len() >= 4096 { srv.tickets.resident_misses.clear() }
+            srv.tickets.resident_misses.insert(cid, scan)
         }
-        if !keys.is_empty() { srv.stage10.dim_streamer.restore_loaded_keys(cid, keys.view_of()) }
+        return
+    }
+    let _ = srv.tickets.resident_misses.remove(cid)
+    let sent = batch.view_of()[start..batch.len()]
+    if code == 0 {
+        srv.streamer.mark_resident_sent(cid, sent)
+    } else {
+        srv.stage10.dim_streamer.mark_resident_sent(cid, sent)
     }
 }

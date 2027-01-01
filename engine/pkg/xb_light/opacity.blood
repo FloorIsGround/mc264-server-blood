@@ -76,17 +76,17 @@ pub fn opacity_sky_down(raw: u16) -> bool {
 
 /// Returns `true` if the block state is marked as occluding.
 pub fn opacity_occludes(raw: u16) -> bool {
-    (raw & OPACITY_OCCLUDES_BIT) != 0u16
+    raw >= SHAPE_BASE || (raw & OPACITY_OCCLUDES_BIT) != 0u16
 }
 
 /// Returns `true` if the block state is air.
 pub fn opacity_is_air(raw: u16) -> bool {
-    (raw & OPACITY_AIR_BIT) != 0u16
+    raw < SHAPE_BASE && (raw & OPACITY_AIR_BIT) != 0u16
 }
 
 /// Returns `true` if the block state uses directional face-occlusion shapes.
 pub fn opacity_use_shape(raw: u16) -> bool {
-    (raw & OPACITY_USE_SHAPE_BIT) != 0u16
+    raw >= SHAPE_BASE || (raw & OPACITY_USE_SHAPE_BIT) != 0u16
 }
 
 /// Returns `true` if the block state has an empty occlusion shape.
@@ -96,7 +96,7 @@ pub fn opacity_is_empty_shape(raw: u16) -> bool {
 
 /// Returns `true` if the block state has a full-cube occlusion shape.
 pub fn opacity_is_full_cube(raw: u16) -> bool {
-    (raw & OPACITY_FULL_CUBE_BIT) != 0u16
+    raw < SHAPE_BASE && (raw & OPACITY_FULL_CUBE_BIT) != 0u16
 }
 
 /// Returns `true` iff skylight `15` passes straight down without attenuation (`sky_down && damp == 0`).
@@ -124,7 +124,7 @@ pub fn opacity_edge_occludes(top: u16, bottom: u16) -> bool {
     if opacity_edge_always(bottom) {
         return true
     }
-    opacity_full_down(top)
+    opacity_shape_occludes(top, bottom, 0u8)
 }
 
 /// Face occlusion kind along direction `d`: `0` = empty, `1` = full, `2` = partial.
@@ -181,32 +181,108 @@ pub fn opacity_shape_occludes(from: u16, to: u16, d: u8) -> bool {
 pub fn opacity_has_diff_props(old_raw: u16, new_raw: u16) -> bool {
     opacity_damp(new_raw) != opacity_damp(old_raw)
         || opacity_emission(new_raw) != opacity_emission(old_raw)
-        || opacity_use_shape(new_raw)
-        || opacity_use_shape(old_raw)
+        || (old_raw != new_raw && (opacity_use_shape(new_raw) || opacity_use_shape(old_raw)))
+}
+
+// Registry shapes share the upper seven bits above the legacy flags.
+// Keep emission, attenuation and sky_down in place for the inner loops.
+// 26.4.1 has 59 distinct light shapes, all on the sixteenth-block grid.
+priv const SHAPE_BASE: u16 = 0x2000u16
+
+priv fn paint_face(mut rows: Vec<u16>, base: u64, x0: f64, x1: f64, y0: f64, y1: f64) {
+    let lo = (std.f64.max(0.0, x0) * 16.0).to_u32()
+    let hi = (std.f64.min(1.0, x1) * 16.0).to_u32()
+    let mask = ((1u32 << hi) - (1u32 << lo)).to_u16()
+    let start = (std.f64.max(0.0, y0) * 16.0).to_u64()
+    let end = (std.f64.min(1.0, y1) * 16.0).to_u64()
+    for y in start..end { rows[base + y] = rows[base + y] | mask }
+}
+
+// Rasterize only the face touching the adjoining block. Opposing faces
+// use the same world axes, so merging them needs no rotation.
+priv fn shape_rows(sh: xb_data.CollisionShapes, ids: [u32]) -> Vec<u16> {
+    let rows = Vec.filled<u16>(ids.len() * 96, 0)
+    for i in 1u64..ids.len() {
+        let (start, end) = sh.ranges[ids[i].to_u64()]
+        let k = i * 96
+        for j in start.to_u64()..end.to_u64() {
+            let b = sh.flat_boxes[j]
+            if b.min_y <= 0.0 { paint_face(mut rows, k, b.min_x,b.max_x,b.min_z,b.max_z) }
+            if b.max_y >= 1.0 { paint_face(mut rows, k+16, b.min_x,b.max_x,b.min_z,b.max_z) }
+            if b.min_z <= 0.0 { paint_face(mut rows, k+32, b.min_x,b.max_x,b.min_y,b.max_y) }
+            if b.max_z >= 1.0 { paint_face(mut rows, k+48, b.min_x,b.max_x,b.min_y,b.max_y) }
+            if b.min_x <= 0.0 { paint_face(mut rows, k+64, b.min_z,b.max_z,b.min_y,b.max_y) }
+            if b.max_x >= 1.0 { paint_face(mut rows, k+80, b.min_z,b.max_z,b.min_y,b.max_y) }
+        }
+    }
+    rows
+}
+
+priv fn merged_faces(rows: [u16], n: u64) -> Vec<u8> {
+    let pairs = Vec.filled<u8>(n * n, 0)
+    for a in 0..n {
+        for b in 0..n {
+            let mask = 0u8
+            for d in 0u8..6u8 {
+                let left = a * 96 + d.to_u64() * 16
+                let right = b * 96 + light_dir_opposite(d).to_u64() * 16
+                let full = true
+                for y in 0..16u64 {
+                    if (rows[left+y] | rows[right+y]) != 65535u16 { full = false; break }
+                }
+                if full { mask = mask | (1u8 << d) }
+            }
+            pairs[a*n+b] = mask
+        }
+    }
+    pairs
+}
+
+@inline(always)
+priv fn blocks_edge(tbl: LightOpacityTable, a: u16, b: u16, d: u8) -> bool {
+    if ((a | b) & 0xf800u16) == 0 { return false }
+    if a < SHAPE_BASE && b < SHAPE_BASE { return opacity_shape_occludes(a, b, d) }
+    let i = if a < SHAPE_BASE { 0u64 } else { ((a - SHAPE_BASE) >> 9).to_u64() }
+    let j = if b < SHAPE_BASE { 0u64 } else { ((b - SHAPE_BASE) >> 9).to_u64() }
+    (tbl.pairs[i * tbl.shape_count + j] & (1u8 << d)) != 0
+}
+
+priv fn blocks_sky_edge(tbl: LightOpacityTable, top: u16, bottom: u16) -> bool {
+    opacity_damp(bottom) != 0 || blocks_edge(tbl, top, bottom, 0)
 }
 
 /// Dense flat optical lookup table indexed directly by `state_id` for zero-alloc hot loops.
 pub struct LightOpacityTable {
     props: Vec<u16>,
+    pairs: Vec<u8> = [],
+    shape_count: u64 = 0,
     unknown_default: u16,
 }
 
 /// Builds a `LightOpacityTable` from a loaded `xb_data.BlockRegistry`.
 pub fn LightOpacityTable.from_registry(blocks: xb_data.BlockRegistry) -> LightOpacityTable {
     let n = blocks.states.len()
-    let n_blocks = blocks.blocks.len()
+    let lookup = Vec.filled<u16>(blocks.shapes.ranges.len(), 0)
+    let ids: Vec<u32> = [xb_data.NO_SHAPE_DATA]
     let props: Vec<u16> = Vec.with_capacity(n)
     for i in 0..n {
         let st = blocks.states[i]
-        let bid = st.block_id.to_u64()
-        let is_snow = bid < n_blocks && blocks.blocks[bid].name == "minecraft:snow"
-        let full_cube = if is_snow {
-            let min_id = blocks.blocks[bid].min_state_id
-            let sid = i.to_u32()
-            sid >= min_id && (sid - min_id) >= 7u32
-        } else {
-            false
+        let shape = st.light_occlusion_shape.to_u64()
+        if shape < lookup.len() {
+            if lookup[shape] == 0 {
+                // Nine low bits are reserved for opacity flags.
+                assert ids.len() < 112
+                lookup[shape] = SHAPE_BASE + ids.len().to_u16() * 512u16
+                ids.push(st.light_occlusion_shape)
+            }
+            let flags = pack_opacity(st.light_emission, st.light_damp, st.sky_down, false, false, false, false)
+            props.push(flags | lookup[shape])
+            continue
         }
+        // Older compact registries only carried snow layer state IDs.
+        let bid = st.block_id.to_u64()
+        let is_snow = bid < blocks.blocks.len() && blocks.blocks[bid].name == "minecraft:snow"
+        let full_cube = is_snow && i >= blocks.blocks[bid].min_state_id.to_u64() + 7
         props.push(pack_opacity(
             st.light_emission,
             st.light_damp,
@@ -217,7 +293,9 @@ pub fn LightOpacityTable.from_registry(blocks: xb_data.BlockRegistry) -> LightOp
             full_cube,
         ))
     }
+    let rows = shape_rows(blocks.shapes, ids.view_of())
     LightOpacityTable {
+        pairs: merged_faces(rows.view_of(), ids.len()), shape_count: ids.len(),
         props,
         unknown_default: OPACITY_OPAQUE,
     }

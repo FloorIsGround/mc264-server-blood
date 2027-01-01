@@ -35,6 +35,8 @@ pub struct ExtraState {
     pub last_action_ms: Map<u64, i64>,
     /// Objectives/holders whose `/trigger` score is unlocked (`scoreboard players enable`).
     pub trigger_open: Map<str, bool>,
+    /// Colored display slots are keyed by the vanilla packet id (3..18).
+    pub team_sidebars: Map<i32, str>,
     /// Defaults for new named random sequences (`RandomSequences`).
     pub rand_salt: i32,
     pub rand_inc_world: bool,
@@ -104,6 +106,7 @@ pub fn ExtraState.new() -> ExtraState {
         spawn_angle: 0.0f32,
         last_action_ms: Map.new(),
         trigger_open: Map.new(),
+        team_sidebars: Map.new(),
         rand_salt: 0,
         rand_inc_world: true,
         rand_inc_id: true,
@@ -595,7 +598,8 @@ pub fn extra_trigger_set_open(mut srv: ServerState, objective: str, holder: str,
     if cur == open {
         return false
     }
-    let _ = srv.extra.trigger_open.insert(key, open)
+    if open { srv.extra.trigger_open.insert(key, true) }
+    else { let _ = srv.extra.trigger_open.remove(key) }
     true
 }
 
@@ -986,7 +990,7 @@ pub fn wb_send_initialize(mut srv: ServerState, conn_id: xb_net.ConnId) needs { 
         lerp_time: 0i64,
         new_absolute_max_size: 29999984,
         warning_blocks: wb.warning_blocks,
-        warning_time: wb.warning_time.wrapping_mul(20i32),
+        warning_time: wb.warning_time,
     }.encode(mut srv.writer)
     let _ = send_packet_from_writer(mut srv, conn_id, xb_proto.PLAY_CB_INITIALIZE_BORDER)
 }
@@ -1023,7 +1027,7 @@ pub fn wb_broadcast_sync(mut srv: ServerState, kind: i32) needs { xb_net.NetTran
             xb_proto.SetBorderWarningDistanceCb { warning_blocks: wb.warning_blocks }.encode(mut srv.writer)
             let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: conns[i] }, xb_proto.PLAY_CB_SET_BORDER_WARNING_DISTANCE)
         } else if kind == 3 {
-            xb_proto.SetBorderWarningDelayCb { warning_delay: wb.warning_time.wrapping_mul(20i32) }.encode(mut srv.writer)
+            xb_proto.SetBorderWarningDelayCb { warning_delay: wb.warning_time }.encode(mut srv.writer)
             let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: conns[i] }, xb_proto.PLAY_CB_SET_BORDER_WARNING_DELAY)
         }
     }
@@ -2205,6 +2209,36 @@ priv fn extra_call_function(
         return "$run_line\nFunction $first_id returned $rval"
     }
     run_line
+}
+
+priv fn extra_ride_cycle(srv: ServerState, rider: i32, vehicle: i32) -> bool {
+    let parent = vehicle
+    // A valid path cannot traverse more edges than the graph contains.
+    let nodes = srv.stage8.rider_vehicle.len() + 1u64
+    for _ in 0..nodes {
+        if parent == rider { return true }
+        let .Some(next) = srv.stage8.rider_vehicle.lookup(parent) else { return false }
+        parent = next.cast_signed()
+    }
+    true
+}
+
+/// Compact in place without reordering unrelated callbacks for the same tick.
+priv fn extra_cancel_schedule(mut srv: ServerState, function: str) -> u64 {
+    let n = srv.extra.schedules.len()
+    let w = 0u64
+    for i in 0..n {
+        if srv.extra.schedules[i].function == function { continue }
+        if w != i {
+            let keep = std.mem.replace(mut srv.extra.schedules[i], extra_empty_schedule())
+            srv.extra.schedules[w] = move keep
+        }
+        w += 1u64
+    }
+    while srv.extra.schedules.len() > w {
+        let _ = srv.extra.schedules.pop() catch { NotFound => break }
+    }
+    n - w
 }
 
 priv fn extra_empty_schedule() -> ExtraSchedule {
@@ -3875,6 +3909,32 @@ pub fn handle_extra_command(
     pitch: f32,
     move parsed: xb_commands.ExtraCommand,
 ) -> str needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    let outcome: Option<i32> = .None
+    let reports = match parsed {
+        .RandomCmd { .. } | .RandomReset { .. } | .Trigger { .. } | .Schedule { .. }
+        | .Stopwatch { .. } | .Title { .. } | .Playsound { .. } | .Stopsound { .. } => true,
+        _ => false,
+    }
+    let reply = extra_command_result(mut srv, conn_id, player_name, px, py, pz, yaw, pitch, move parsed, mut outcome)
+    if reports {
+        srv.extra.last_result_value = outcome ?? 0
+        srv.extra.last_result_success = if outcome.is_some() { 1 } else { 0 }
+    }
+    reply
+}
+
+priv fn extra_command_result(
+    mut srv: ServerState,
+    conn_id: xb_net.ConnId,
+    player_name: str,
+    px: f64,
+    py: f64,
+    pz: f64,
+    yaw: f32,
+    pitch: f32,
+    move parsed: xb_commands.ExtraCommand,
+    mut outcome: Option<i32>,
+) -> str needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
     match parsed {
         .Title { targets, action, text, fade_in, stay, fade_out } => {
             if extra_op_level(srv, conn_id.raw) < 2u8 {
@@ -3887,6 +3947,7 @@ pub fn handle_extra_command(
             for i in 0..conns.len() {
                 extra_send_title(mut srv, xb_net.ConnId { raw: conns[i] }, action, text, fade_in, stay, fade_out)
             }
+            outcome = .Some(conns.len().to_i32())
             let key = if action == "title" {
                 "commands.title.show.title"
             } else if action == "subtitle" {
@@ -4538,13 +4599,13 @@ pub fn handle_extra_command(
             }
         },
         .RandomCmd { roll, range, sequence } => {
-            if extra_op_level(srv, conn_id.raw) < 2u8 {
+            if !sequence.is_empty() && extra_op_level(srv, conn_id.raw) < 2u8 {
                 return "You do not have permission to use this command"
             }
             let lo: i32 = if range.min is .Some(v) { v } else { -2147483648 }
             let hi: i32 = if range.max is .Some(v) { v } else { 2147483647 }
             let span = hi.to_i64() - lo.to_i64()
-            if span == 0i64 {
+            if span <= 0i64 {
                 return "The range of the random value must be at least 1"
             }
             if span >= 2147483647i64 {
@@ -4554,11 +4615,10 @@ pub fn handle_extra_command(
             let off: i32 = if sequence != "" {
                 extra_rand_sample(mut srv, sequence.clone(), bound.to_i32())
             } else {
-                let r = srv.stage8.rng.next_float().to_f64()
-                let o = (r * bound.to_f64()).floor().to_i64()
-                if o >= bound || o < 0i64 { 0i32 } else { o.to_i32() }
+                srv.stage8.rng.next_int_bounded(bound.to_i32())
             }
             let val = lo + off
+            outcome = .Some(val)
             if roll {
                 let line = "$player_name rolled $val (from $lo to $hi)"
                 broadcast_system_chat(mut srv, line, .None, false)
@@ -4736,6 +4796,7 @@ pub fn handle_extra_command(
                     "The sound is too far away to be heard",
                 )
             }
+            outcome = .Some(heard.to_i32())
             if heard == 1u64 {
                 let single_name = match srv.sessions.get_view(single_conn) {
                     .Some(ps) => ps.name.clone(),
@@ -4793,6 +4854,7 @@ pub fn handle_extra_command(
                 return extra_tr_or(srv, "argument.entity.notfound.player", [], "No player was found")
             }
             srv.writer.clear()
+            outcome = .Some(conns.len().to_i32())
             xb_proto.StopSoundCb { source: src_id, name: sound_norm.clone() }.encode(mut srv.writer)
             for i in 0..conns.len() {
                 let _ = send_packet_from_writer(mut srv, xb_net.ConnId { raw: conns[i] }, xb_proto.PLAY_CB_STOP_SOUND)
@@ -4918,7 +4980,7 @@ pub fn handle_extra_command(
             if find_conn_by_entity_id(srv, veh).is_some() {
                 return "Players can't be ridden"
             }
-            if tgt == veh {
+            if extra_ride_cycle(srv, tgt, veh) {
                 return "Can't mount entity on itself or any of its passengers"
             }
             if s8_mount_entity(mut srv, tgt, veh) {
@@ -5504,16 +5566,12 @@ pub fn handle_extra_command(
             for i in 0..eids.len() {
                 let eid = eids[i]
                 let .Some(ep) = s7_entity_pos(srv, eid) else { continue }
-                let ny: f32 = if mode == 0 {
-                    xb_math.wrap_degrees_f32(ry_c.resolve(yaw.to_f64()).to_f32())
+                let (ny, np) = if mode == 0 {
+                    let ry = xb_math.wrap_degrees_f32(ry_c.resolve(yaw.to_f64()).to_f32())
+                    let rp = xb_math.wrap_degrees_f32(rp_c.resolve(pitch.to_f64()).to_f32())
+                    (ry, std.num.clamp<f32>(rp, -90.0f32, 90.0f32))
                 } else {
-                    xb_math.wrap_degrees_f32(extra_look_angles(ep.0, ep.1, ep.2, false, fx, fy, fz).0)
-                }
-                let np: f32 = if mode == 0 {
-                    let raw_p = rp_c.resolve(pitch.to_f64()).to_f32()
-                    if raw_p > 90.0f32 { 90.0f32 } else if raw_p < -90.0f32 { -90.0f32 } else { raw_p }
-                } else {
-                    extra_look_angles(ep.0, ep.1, ep.2, false, fx, fy, fz).1
+                    extra_look_angles(ep.0, ep.1, ep.2, false, fx, fy, fz)
                 }
                 extra_apply_rotation(mut srv, eid, ny, np)
                 let nm = s7_entity_display_name(srv, eid)
@@ -5530,6 +5588,7 @@ pub fn handle_extra_command(
             "Rotated $names"
         },
         .Trigger { objective, mode, value } => {
+            if conn_id.raw == 0u64 { return "Only players may use this command" }
             let obj_opt = srv.stage7.scoreboard.get_objective_view(objective.clone())
             let .Some(objv) = obj_opt else {
                 return "Unknown scoreboard objective '$objective'"
@@ -5542,14 +5601,15 @@ pub fn handle_extra_command(
             }
             let cur = srv.stage7.scoreboard.get_score(objective, player_name) ?? 0
             let next: i32 = if mode == 1 {
-                cur + value
+                s7_score_sum(cur, value)
             } else if mode == 2 {
                 value
             } else {
-                cur + 1
+                s7_score_sum(cur, 1)
             }
             let _ = srv.stage7.scoreboard.set_score(objective.clone(), player_name.clone(), next)
             srv.scoreboard.set_score(objective.clone(), player_name.clone(), next.to_i64())
+            outcome = .Some(next)
             let _ = extra_trigger_set_open(mut srv, objective.clone(), player_name.clone(), false)
             if mode == 1 {
                 "Triggered [$objective] (added $value to value)"
@@ -5563,21 +5623,9 @@ pub fn handle_extra_command(
             if extra_op_level(srv, conn_id.raw) < 2u8 {
                 return "You do not have permission to use this command"
             }
-            if has_seed {
-                srv.extra.rand_salt = seed
-                srv.extra.rand_inc_world = inc_world
-                srv.extra.rand_inc_id = inc_id
-            }
-            if target == "*" {
-                let count = srv.stage8.loot_rng.sequences.len()
-                srv.stage8.loot_rng.sequences.clear()
-                "Reset $count random sequence(s)"
-            } else {
-                let _ = srv.stage8.loot_rng.sequences.remove(target.clone())
-                let fresh = xb_rng.RandomSource.Xoroshiro(extra_rand_seed(target, srv.level_dat.seed, srv.extra.rand_salt, srv.extra.rand_inc_world, srv.extra.rand_inc_id))
-                srv.stage8.loot_rng.sequences.insert(target.clone(), move fresh)
-                "Reset random sequence $target"
-            }
+            let count = extra_reset_sequences(mut srv, target, has_seed, seed, inc_world, inc_id)
+            outcome = .Some(count.to_i32())
+            if target == "*" { "Reset $count random sequence(s)" } else { "Reset random sequence $target" }
         },
         .Particle { raw_name, pos, delta, speed, count, force, viewers, force_invalid } => {
             if extra_op_level(srv, conn_id.raw) < 2u8 {
@@ -5738,20 +5786,11 @@ pub fn handle_extra_command(
             }
             extra_ensure_packs(mut srv)
             if clear {
-                let removed: u64 = 0u64
-                let kept: Vec<ExtraSchedule> = Vec.with_capacity(srv.extra.schedules.len())
-                for i in 0..srv.extra.schedules.len() {
-                    if srv.extra.schedules[i].function == function {
-                        removed += 1u64
-                        let _ = std.mem.replace(mut srv.extra.schedules[i], extra_empty_schedule())
-                    } else {
-                        kept.push(std.mem.replace(mut srv.extra.schedules[i], extra_empty_schedule()))
-                    }
-                }
-                srv.extra.schedules = move kept
+                let removed = extra_cancel_schedule(mut srv, function)
                 if removed == 0u64 {
                     return "No schedules with ID $function"
                 }
+                outcome = .Some(removed.to_i32())
                 return "Removed $removed schedule(s) with ID $function"
             }
             let fids = extra_function_ids(srv, function.clone())
@@ -5761,19 +5800,19 @@ pub fn handle_extra_command(
             if time_ticks < 0i64 {
                 return "Cannot schedule function in the past"
             }
+            if time_ticks == 0i64 { return "Cannot schedule function for the same tick" }
+            if time_ticks > 2147483647i64 || srv.stage7.world_time.world_age > 9223372036854775807i64 - time_ticks { return "Scheduled time is out of range" }
+            let due = srv.stage7.world_time.world_age + time_ticks
+            outcome = .Some((due % 2147483647i64).to_i32())
             if !append {
-                let kept2: Vec<ExtraSchedule> = Vec.with_capacity(srv.extra.schedules.len())
-                for i in 0..srv.extra.schedules.len() {
-                    if srv.extra.schedules[i].function == function {
-                        let _ = std.mem.replace(mut srv.extra.schedules[i], extra_empty_schedule())
-                    } else {
-                        kept2.push(std.mem.replace(mut srv.extra.schedules[i], extra_empty_schedule()))
+                let _ = extra_cancel_schedule(mut srv, function)
+            } else {
+                for pending in srv.extra.schedules {
+                    if pending.due_tick == due && pending.function == function {
+                        return "Scheduled function '$function' in $time_ticks tick(s) at gametime $due"
                     }
                 }
-                srv.extra.schedules = move kept2
             }
-                    let age = srv.stage7.world_time.world_age
-            let due = age + time_ticks
             let is_console = conn_id.raw == 0u64
             srv.extra.schedules.push(ExtraSchedule {
                 id: function.clone(),
@@ -5909,6 +5948,7 @@ pub fn handle_extra_command(
                 if srv.extra.stopwatches.contains(id.clone()) {
                     return "Stopwatch '$id' already exists"
                 }
+                outcome = .Some(1)
                 srv.extra.stopwatches.insert(id.clone(), now)
                 return "Created stopwatch '$id'"
             } else if action == "query" {
@@ -5916,8 +5956,9 @@ pub fn handle_extra_command(
                     return "Stopwatch '$id' does not exist"
                 }
                 let created = srv.extra.stopwatches.lookup(id.clone()) ?? now
-                let ms_f = (now - created).to_f64() * scale
-                let total = xb_math.floor_f64(ms_f + 0.5).to_i64()
+                // Scale affects the integer command result only, never the displayed duration.
+                let total = if now >= created { now - created } else { 0i64 }
+                outcome = .Some(s7_java_int(total.to_f64() / 1000.0 * scale))
                 let whole = total / 1000i64
                 let frac = total - whole * 1000i64
                 return "Stopwatch '$id' has run for $whole.${extra_time_pad3(frac)}s"
@@ -5925,12 +5966,14 @@ pub fn handle_extra_command(
                 if !srv.extra.stopwatches.contains(id.clone()) {
                     return "Stopwatch '$id' does not exist"
                 }
+                outcome = .Some(1)
                 srv.extra.stopwatches.insert(id.clone(), now)
                 return "Restarted stopwatch '$id'"
             }
             if !srv.extra.stopwatches.contains(id.clone()) {
                 return "Stopwatch '$id' does not exist"
             }
+            outcome = .Some(1)
             let _ = srv.extra.stopwatches.remove(id.clone())
             "Removed stopwatch '$id'"
         },

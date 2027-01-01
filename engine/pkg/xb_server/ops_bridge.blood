@@ -230,6 +230,17 @@ pub fn ops_startup_live(
     if !srv.extra.packs_scanned {
         extra_on_world_open(mut srv)
     }
+    let instance_dir = ops_work_datapacks_dir(srv.config.work_dir)
+    let names = xb_datapack.discover_instance_datapack_zips(instance_dir)
+    if !names.is_empty() {
+        ops_instance_disabled(mut srv)
+        let root = ops_resolve_datapacks_dir(srv)
+        let cfg = extra_prepare_pack_config(mut srv, root.clone(), true)
+        let selected = xb_datapack.load_with_instance_zips(root, instance_dir, names.view_of(), cfg)
+        if ops_install_selection(mut srv, root, move selected) is .Some(reason) {
+            return .Err("Failed to load datapacks ($reason)")
+        }
+    }
     if srv.ops_state.datapacks_loaded {
         // World persistence has selected packs and built the function index.
         // Install their gameplay data before the first player joins.
@@ -941,11 +952,32 @@ priv fn ops_apply_resources(mut srv: ServerState, ov: xb_datapack.DatapackOverla
     .None
 }
 
+// extra_load_pack_state reads file/ IDs from level.dat and all saved sidecar
+// decisions. A sidecar enable takes priority over an older disabled entry.
+priv fn ops_instance_disabled(mut srv: ServerState) needs { std.sys.Fs } {
+    let .Some(world) = srv.config.world_dir else { return }
+    let .Some(named) = xb_anvil.read_named_root_file(std.path.join(world,"level.dat")) else { return }
+    let .Some(data) = named.root.get_compound("Data") else { return }
+    let .Some(dp) = data.get_compound("DataPacks") else { return }
+    let .Some(disabled) = dp.get_list("Disabled") else { return }
+    for i in 0..disabled.len() {
+        if disabled.get_str(i) is .Some(id) && id.starts_with(xb_datapack.INSTANCE_DATAPACK_PREFIX)
+            && !srv.extra.pack_enabled.contains(id) { let _ = srv.extra.pack_disabled.insert(id) }
+    }
+}
+
 priv fn ops_pack_list(srv: ServerState, root: str) -> Vec<ExtraPack> needs { std.sys.Fs } {
     let packs: Vec<ExtraPack> = [ExtraPack { id: "vanilla", path: "", enabled: !srv.extra.pack_disabled.contains("vanilla"), is_builtin: true }]
+    let dir = ops_work_datapacks_dir(srv.config.work_dir)
+    let infos = srv.ops_state.datapacks.all_packs()
+    for p in infos.view_of() {
+        if p.id.starts_with(xb_datapack.INSTANCE_DATAPACK_PREFIX) {
+            packs.push(ExtraPack { id: p.id.clone(), path: std.path.join(dir, p.name), enabled: p.status == .Enabled, is_builtin: false })
+        }
+    }
     let entries = std.sys.Fs.list(root) catch { _ => return packs }
     for e in entries.view_of() {
-        let include = match e.kind { .Dir => true, .File => e.name.ends_with(".zip"), _ => false }
+        let include = match e.kind { .Dir => true, .File => root != dir && e.name.ends_with(".zip"), _ => false }
         if !include { continue }
         let id = "file/${e.name}"
         let enabled = srv.extra.pack_enabled.contains(id) && !srv.extra.pack_disabled.contains(id)
@@ -954,12 +986,8 @@ priv fn ops_pack_list(srv: ServerState, root: str) -> Vec<ExtraPack> needs { std
     packs
 }
 
-priv fn ops_reload(mut srv: ServerState, discover: bool) -> Option<str>
-    needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
-    if srv.ops_state.running_load { return .Some("Cannot reload inside #minecraft:load") }
-    let root = ops_resolve_datapacks_dir(srv)
-    let cfg = extra_prepare_pack_config(mut srv, root.clone(), discover)
-    let ov = xb_datapack.DatapackOverlay.reload(root, cfg)
+priv fn ops_install_selection(mut srv: ServerState, root: str, move ov: xb_datapack.DatapackOverlay)
+    -> Option<str> needs { std.sys.Fs } {
     if ops_apply_resources(mut srv, ov) is .Some(err) {
         return .Some("Reload failed, keeping old data ($err)")
     }
@@ -969,11 +997,27 @@ priv fn ops_reload(mut srv: ServerState, discover: bool) -> Option<str>
     for p in infos.view_of() {
         if p.status == .Enabled { let _ = srv.extra.pack_enabled.insert(p.id.clone()) }
     }
-    srv.extra.packs = ops_pack_list(srv, root)
     srv.extra.packs_scanned = true
-    srv.ops_state.datapacks_loaded = extra_fs_exists(root)
+    srv.ops_state.datapacks_loaded = extra_fs_exists(root) || !infos.is_empty()
     srv.ops_state.datapacks = move ov
+    srv.extra.packs = ops_pack_list(srv, root)
     extra_rebuild_functions(mut srv)
+    .None
+}
+
+priv fn ops_reload(mut srv: ServerState, discover: bool) -> Option<str>
+    needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader } {
+    if srv.ops_state.running_load { return .Some("Cannot reload inside #minecraft:load") }
+    let root = ops_resolve_datapacks_dir(srv)
+    let cfg = extra_prepare_pack_config(mut srv, root.clone(), discover)
+    let dir = ops_work_datapacks_dir(srv.config.work_dir)
+    let names = xb_datapack.discover_instance_datapack_zips(dir)
+    let ov = if names.is_empty() && root != dir {
+        xb_datapack.DatapackOverlay.reload(root, cfg)
+    } else {
+        xb_datapack.load_with_instance_zips(root, dir, names.view_of(), cfg)
+    }
+    if ops_install_selection(mut srv, root, move ov) is .Some(reason) { return .Some(reason) }
     let conns = snapshot_play_conns(srv)
     // The join cache includes the configuration packet id (14). Play uses 138.
     let play_tags = std.bytes.Bytes.new()

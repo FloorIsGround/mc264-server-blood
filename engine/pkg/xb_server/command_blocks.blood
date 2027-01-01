@@ -53,6 +53,22 @@ priv fn command_run(
         dim: dim_of_code(srv.active_dim),
     }
     if s7_validate_command_line(srv, raw) is .Some(err) { return (err, 0) }
+    if s7_extra_result_command(raw) || raw.starts_with("execute store ") || raw.starts_with("attribute ")
+        || raw.starts_with("damage ") || raw.starts_with("scoreboard objectives setdisplay sidebar.team.") {
+        let active = dim_suspend(mut srv)
+        let extra: Option<(bool, str, Option<i32>)> = if s7_extra_result_command(raw) {
+            if s7_run_extra_result(mut srv, raw, ctx) is .Some((msg, value)) {
+                .Some((value.is_some(), msg, value))
+            } else { .None }
+        } else { s7_extended_command(mut srv, raw, ctx) }
+        dim_resume(mut srv, active)
+        if extra is .Some((ok, msg, _)) {
+            if ok && !msg.is_empty() && srv.stage7.gamerules.command_block_output {
+                s7_broadcast_admin_tc(mut srv, .None, "@", xb_proto.TextComponent.plain(msg))
+            }
+            return (msg, if ok { 1 } else { 0 })
+        }
+    }
     let parsed = xb_commands.parse_command(raw) catch {
         xb_commands.ParseError { message, cursor } => { return (s7_error_reply(raw, message, cursor), 0) },
     }
@@ -78,7 +94,8 @@ priv fn command_run(
 }
 
 priv fn command_reply_succeeded(reply: str) -> bool {
-    !reply.is_empty() && !reply.starts_with("Test failed") && !reply.starts_with("Failed:")
+    !reply.is_empty() && reply != "Cannot divide by zero" && !reply.starts_with("Target is invulnerable")
+        && !reply.starts_with("Nothing changed") && !reply.starts_with("Test failed") && !reply.starts_with("Failed:")
         && !reply.starts_with("Could not ") && !reply.starts_with("Unknown ")
         && !reply.starts_with("Syntax error") && !reply.starts_with("No entity")
         && !reply.starts_with("No player") && !reply.starts_with("No blocks")
@@ -110,7 +127,8 @@ priv fn command_run_one(
                     cb.success = success
                     if pass && !program.is_empty() {
                         cb.last_execution = if cb.update_execution { now } else { -1i64 }
-                        if cb.track_output && !reply.is_empty() && srv.stage7.gamerules.send_command_feedback {
+                        if srv.stage7.gamerules.command_blocks_work { let _ = cb.extra.remove("LastOutput") }
+                        if cb.track_output && !reply.is_empty() && (success == 0 || srv.stage7.gamerules.send_command_feedback) {
                             cb.extra.put_str("LastOutput", reply.clone())
                         }
                     }
@@ -121,7 +139,7 @@ priv fn command_run_one(
             other => srv.stage6.block_entities.entries.insert(key, move other),
         }
     }
-    true
+    chain || pass
 }
 
 priv fn command_pulse(mut srv: ServerState, pos: xb_math.BlockPos)
@@ -132,9 +150,8 @@ priv fn command_pulse(mut srv: ServerState, pos: xb_math.BlockPos)
     let limit = srv.stage7.gamerules.max_command_chain_length
     if limit <= 0 { return }
     let next = pos.offset_dir(circuit_facing(srv, state), 1)
-    let visited: Set<i64> = Set.new()
+    // UpdateLastExecution=false permits revisits up to the gamerule limit.
     for _ in 0..limit.to_u32() {
-        if !visited.insert(next.pack_long()) { break }
         let st = srv.world.get_block(next)
         if !s6_state_name_is(srv, st, "minecraft:chain_command_block") || !command_in_range(srv, next) {
             break

@@ -1,0 +1,166 @@
+namespace xb_server
+
+test "P0 commands_board floor arithmetic and Java overflow" {
+    assert s7_score_divmod(-7, 3, false) == .Some(-3)
+    assert s7_score_divmod(-7, 3, true) == .Some(2)
+    assert s7_score_divmod(7, -3, false) == .Some(-3)
+    assert s7_score_divmod(7, -3, true) == .Some(-2)
+    assert s7_score_divmod(std.i32.MIN, -1, false) == .Some(std.i32.MIN)
+    assert s7_score_divmod(std.i32.MIN, -1, true) == .Some(0)
+    assert s7_score_divmod(1, 0, true).is_none()
+    assert s7_score_sum(std.i32.MAX, 1) == std.i32.MIN
+}
+
+test "P0 commands_board operation results, bossbars and teams" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        for raw in [
+            "scoreboard objectives add n dummy", "scoreboard players set a n -7",
+            "scoreboard players set b n 3", "execute store result score result n run scoreboard players operation a n /= b n",
+            "bossbar add test:bar Test", "bossbar set test:bar value 250", "bossbar set test:bar max 10",
+            "execute store result score bar n run bossbar get test:bar value",
+            "team add red", "team add blue", "team join red Alice", "team join blue Alice",
+        ] {
+            let _ = handle_rcon_command(mut srv, raw)
+        }
+        assert srv.stage7.scoreboard.get_score("n", "a") == .Some(-3)
+        assert srv.stage7.scoreboard.get_score("n", "result") == .Some(-3)
+        assert srv.stage7.scoreboard.get_score("n", "bar") == .Some(250)
+        assert s7_bb_progress(250, 10) == 1.0f32
+        assert srv.stage7.scoreboard.team_of("Alice") == .Some("blue")
+        let .Some(red) = srv.stage7.scoreboard.get_team_view("red") else { assert false; return }
+        assert !red.members.contains("Alice")
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 commands_board random defaults and ride ancestry" {
+    let srv = ServerState.minimal(ServerConfig.default())
+    assert extra_reset_sequences(mut srv, "*", true, 17, false, true) == 0u64
+    let _ = extra_reset_sequences(mut srv, "test:a", true, 99, false, false)
+    let _ = extra_reset_sequences(mut srv, "test:b", true, 99, false, false)
+    assert srv.extra.rand_salt == 17 && !srv.extra.rand_inc_world && srv.extra.rand_inc_id
+    for _ in 0..8u64 {
+        let a = extra_rand_sample(mut srv, "test:a", 2147483647)
+        assert a == extra_rand_sample(mut srv, "test:b", 2147483647)
+    }
+    assert extra_reset_sequences(mut srv, "*", false, 0, true, true) == 2u64
+    assert srv.extra.rand_salt == 17
+    srv.stage8.rider_vehicle.insert(1, 2u32)
+    srv.stage8.rider_vehicle.insert(2, 3u32)
+    assert extra_ride_cycle(srv, 3, 1)
+    assert extra_ride_cycle(srv, 1, 1)
+    assert !extra_ride_cycle(srv, 4, 1)
+}
+
+test "P0 commands_board trigger lifecycle, team sidebar, attribute reset and stopwatch" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let cid = join_offline_player(mut srv, hub, "Alice")
+        let _ = handle_rcon_command(mut srv, "scoreboard objectives add t trigger")
+        let _ = handle_rcon_command(mut srv, "scoreboard players enable Alice t")
+        assert srv.stage7.scoreboard.get_score("t", "Alice") == .Some(0)
+        for _ in 0..2u64 {
+            let cmd = xb_commands.parse_extra_command("trigger t") catch { _ => { assert false; return } }
+            let _ = handle_extra_command(mut srv, cid, "Alice", 0.0, 0.0, 0.0, 0.0f32, 0.0f32, move cmd)
+        }
+        assert srv.stage7.scoreboard.get_score("t", "Alice") == .Some(1)
+        assert !extra_trigger_is_open(srv, "t", "Alice")
+        let _ = handle_rcon_command(mut srv, "scoreboard players enable Alice t")
+        let _ = handle_rcon_command(mut srv, "scoreboard players reset Alice t")
+        assert !extra_trigger_is_open(srv, "t", "Alice")
+        let _ = handle_rcon_command(mut srv, "scoreboard objectives setdisplay sidebar.team.red t")
+        assert srv.extra.team_sidebars.get_cloned(15) == .Some("t")
+        let _ = handle_rcon_command(mut srv, "scoreboard objectives remove t")
+        assert srv.extra.team_sidebars.is_empty()
+        let _ = handle_rcon_command(mut srv, "scoreboard objectives add clock dummy")
+        for action in ["set 30", "reset"] {
+            let _ = handle_rcon_command(mut srv, "execute store result score attr clock run attribute Alice minecraft:max_health base $action")
+            assert srv.stage7.scoreboard.get_score("clock", "attr") == .Some(1)
+            let _ = handle_rcon_command(mut srv, "scoreboard players reset attr clock")
+        }
+        let .Some(player) = srv.sessions.get_view(cid.raw) else { assert false; return }
+        assert player.vitals.max_health == 20.0f32
+        let _ = handle_rcon_command(mut srv, "stopwatch create test:sw")
+        srv.unix_millis += 1234i64
+        let (reply, _) = handle_rcon_command(mut srv, "stopwatch query test:sw 100")
+        assert reply.contains("1.234")
+        assert srv.extra.last_result_value == 123
+        let _ = handle_rcon_command(mut srv, "execute store result score ticks clock run stopwatch query test:sw 1000")
+        assert srv.stage7.scoreboard.get_score("clock", "ticks") == .Some(1234)
+        srv.unix_millis -= 2000i64
+        let (backward, _) = handle_rcon_command(mut srv, "stopwatch query test:sw")
+        assert backward.contains("0.000s") && srv.extra.last_result_value == 0
+        srv.stage7.gamerules.command_blocks_work = true
+        for raw in ["stopwatch query missing", "trigger t", "execute store result score ticks clock run stopwatch query missing"] {
+            let (err, count) = command_run(mut srv, xb_math.BlockPos.new(0, 64, 0), raw)
+            assert !err.is_empty() && count == 0
+        }
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 commands_board schedule append, duplicate, replace and clear" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        srv.extra.packs_scanned = true
+        srv.extra.funcs.insert("test:f", ["say Hello"])
+        for token in ["2s", "3s", "2s", "0t"] {
+            let _ = handle_rcon_command(mut srv, "schedule function test:f $token append")
+        }
+        assert srv.extra.schedules.len() == 2u64
+        let _ = handle_rcon_command(mut srv, "schedule function test:f 1d replace")
+        assert srv.extra.schedules.len() == 1u64
+        assert srv.extra.schedules[0].due_tick == srv.stage7.world_time.world_age + 24000i64
+        let _ = handle_rcon_command(mut srv, "schedule clear test:f")
+        assert srv.extra.schedules.is_empty() && srv.extra.last_result_value == 1
+        let _ = handle_rcon_command(mut srv, "schedule function test:f 2147483648t")
+        srv.stage7.world_time.world_age = std.i64.MAX
+        let _ = handle_rcon_command(mut srv, "schedule function test:f 1t")
+        assert srv.extra.schedules.is_empty()
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}
+
+test "P0 commands_board team and ordinary sidebars share objective lifetime in both orders" {
+    let hub = std.sync.Shared.new_mutex(xb_net.LoopbackHub.new())
+    let layer = hub.share()
+    provide { std.sys.MemFs, xb_net.NetTransport.Loopback(layer), xb_plugins.HotLoader.Noop } {
+        let srv = ServerState.minimal(ServerConfig.default())
+        let cid = join_offline_player(mut srv, hub, "Alice")
+        let _ = handle_rcon_command(mut srv, "scoreboard objectives add n dummy")
+        let _ = handle_rcon_command(mut srv, "scoreboard objectives setdisplay sidebar.team.red n extra")
+        assert srv.extra.team_sidebars.is_empty()
+        let _ = test_drain_packets(hub, cid)
+        for first in ["sidebar", "sidebar.team.red"] {
+            let second = if first == "sidebar" { "sidebar.team.red" } else { "sidebar" }
+            let _ = handle_rcon_command(mut srv, "scoreboard objectives setdisplay $first n")
+            sb_flush(mut srv)
+            let initial = test_drain_packets(hub, cid)
+            assert test_count_pkt(initial.view_of(), PLAY_CB_SET_OBJECTIVE_ID) == 1u64
+            let _ = handle_rcon_command(mut srv, "scoreboard objectives setdisplay $second n")
+            sb_flush(mut srv)
+            let _ = handle_rcon_command(mut srv, "scoreboard objectives setdisplay sidebar")
+            sb_flush(mut srv)
+            let shared = test_drain_packets(hub, cid)
+            assert test_count_pkt(shared.view_of(), PLAY_CB_SET_OBJECTIVE_ID) == 0u64
+            assert srv.stage7.sb_sent.objectives.contains("n")
+            let _ = handle_rcon_command(mut srv, "scoreboard objectives setdisplay sidebar.team.red")
+            sb_flush(mut srv)
+            let last = test_drain_packets(hub, cid)
+            assert test_count_pkt(last.view_of(), PLAY_CB_SET_OBJECTIVE_ID) == 1u64
+            assert !srv.stage7.sb_sent.objectives.contains("n")
+        }
+    }
+    std.sync.Shared.release_mutex(move layer)
+    std.sync.Shared.release_mutex(move hub)
+}

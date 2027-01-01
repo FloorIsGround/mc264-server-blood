@@ -234,17 +234,11 @@ priv fn chunk_batch_effective_desired(raw: f32) -> f32 {
     }
 }
 
-// The workshop limits each ready burst to 32 columns, even if a fast
-// client requests more. Cap accumulated credit too, before compression
-// queues can compete with the other players and the simulation.
-priv const BAM_BURST_COLUMNS: u64 = 32
+// PlayerChunkSender accrues at most one batch and waits for a whole column.
+priv const BAM_BURST_COLUMNS: u64 = 64
 
 priv fn chunk_batch_max_quota(per_tick: f32) -> f32 {
-    xb_math.clamp_f32(
-        per_tick * 2.0f32,
-        xb_world_sim.MIN_CHUNKS_PER_TICK,
-        BAM_BURST_COLUMNS.to_f64().to_f32(),
-    )
+    std.f32.max(1.0f32, per_tick)
 }
 
 priv fn chunk_batch_current_desired(srv: ServerState, cid: u64) -> f32 {
@@ -261,15 +255,7 @@ priv fn chunk_batch_current_desired(srv: ServerState, cid: u64) -> f32 {
 }
 
 priv fn chunk_batch_congestion_cap(unacked: u32) -> u64 {
-    if unacked == 0u32 {
-        BAM_BURST_COLUMNS
-    } else if unacked == 1u32 {
-        24u64
-    } else if unacked == 2u32 {
-        12u64
-    } else {
-        6u64
-    }
+    BAM_BURST_COLUMNS
 }
 
 priv fn new_chunk_batch_pacing(dim: u8, mark_accrued: bool, tick: u64) -> ChunkBatchPacing {
@@ -316,52 +302,23 @@ priv fn chunk_batch_clock(srv: ServerState) -> u64 {
     srv.tick + srv.frozen_stream_ticks
 }
 
-/// Advances a player's per-tick stall counter or bounded `batch_quota` credit at most
-/// once per server frame, so multiple movement flushes or `process_io_once` subpolls in
-/// the same tick cannot double-accrue credit or burn extra stall ticks.
+/// Accrue credit once per frame, even across multiple movement subpolls.
 priv fn chunk_batch_advance_for_tick(mut srv: ServerState, cid: u64, has_pending: bool) {
-    let .Some(existing) = srv.chunk_batch_pacing.remove(cid) else {
-        return
-    }
+    if !has_pending { return }
     let cur_dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, cid))
+    let .Some(prev) = srv.chunk_batch_pacing.get_view(cid) else { return }
+    if prev.last_dim == cur_dim && (prev.unacked_batches >= prev.max_unacked_batches
+        || (prev.has_accrued && prev.last_accrued_tick == chunk_batch_clock(srv))) { return }
+    let .Some(existing) = srv.chunk_batch_pacing.remove(cid) else { return }
     let p = if existing.last_dim != cur_dim {
         reset_chunk_batch_pacing_window(existing, cur_dim, false, chunk_batch_clock(srv), false)
     } else {
         existing
     }
-    if p.unacked_batches >= p.max_unacked_batches {
-        if !has_pending {
-            srv.chunk_batch_pacing.insert(cid, p)
-            return
-        }
-        if !p.has_stall_tick || p.last_stall_tick != chunk_batch_clock(srv) {
-            p.has_stall_tick = true
-            p.last_stall_tick = chunk_batch_clock(srv)
-            if p.unacked_stall_ticks < CHUNK_ACK_STALL_TICKS {
-                p.unacked_stall_ticks += 1u32
-            }
-        }
-        if p.unacked_stall_ticks < CHUNK_ACK_STALL_TICKS {
-            srv.chunk_batch_pacing.insert(cid, p)
-            return
-        }
-        p.unacked_batches = 0u32
-        p.unacked_stall_ticks = 0u32
-        p.has_stall_tick = false
-        p.last_stall_tick = 0u64
-        if p.batch_quota < xb_world_sim.MIN_CHUNKS_PER_TICK {
-            p.batch_quota = xb_world_sim.MIN_CHUNKS_PER_TICK
-        }
-    }
     let per_tick = chunk_batch_current_desired(srv, cid)
-    let max_batch = chunk_batch_max_quota(per_tick)
-    if !p.has_accrued || p.last_accrued_tick != chunk_batch_clock(srv) {
-        p.batch_quota = std.f32.min(p.batch_quota + per_tick, max_batch)
-        p.has_accrued = true
-        p.last_accrued_tick = chunk_batch_clock(srv)
-    } else {
-        p.batch_quota = std.f32.min(p.batch_quota, max_batch)
-    }
+    p.batch_quota = std.f32.min(p.batch_quota + per_tick, chunk_batch_max_quota(per_tick))
+    p.has_accrued = true
+    p.last_accrued_tick = chunk_batch_clock(srv)
     srv.chunk_batch_pacing.insert(cid, p)
 }
 
@@ -397,46 +354,8 @@ priv fn chunk_batch_advance_overworld_players(mut srv: ServerState) {
     srv.play_cids_buf = move ids
 }
 
-/// Bounded movement-triggered grace before the first `PLAY_SB_CHUNK_BATCH_RECEIVED`
-/// (capped at `CHUNK_PRE_ACK_MOVE_GRACE_BATCHES` total unacked batches, still bounded
-/// by `batch_quota` and congestion cap) so transport-neutral no-ACK border-crossing
-/// workloads keep making finite progress without leaving real clients unlimited.
-priv fn chunk_batch_take_pre_ack_move_budget(mut srv: ServerState, cid: u64) -> u64 {
-    let .Some(existing) = srv.chunk_batch_pacing.remove(cid) else {
-        return 0u64
-    }
-    let cur_dim = s8_dim_to_u8(stage10_player_dim(srv.stage10, cid))
-    let p = if existing.last_dim != cur_dim {
-        reset_chunk_batch_pacing_window(existing, cur_dim, false, chunk_batch_clock(srv), false)
-    } else {
-        existing
-    }
-    if p.has_acked || p.unacked_batches >= CHUNK_PRE_ACK_MOVE_GRACE_BATCHES {
-        srv.chunk_batch_pacing.insert(cid, p)
-        return 0u64
-    }
-    let per_tick = chunk_batch_current_desired(srv, cid)
-    let max_batch = chunk_batch_max_quota(per_tick)
-    if !p.has_accrued || p.last_accrued_tick != chunk_batch_clock(srv) {
-        p.batch_quota = std.f32.min(p.batch_quota + per_tick, max_batch)
-        p.has_accrued = true
-        p.last_accrued_tick = chunk_batch_clock(srv)
-    } else {
-        p.batch_quota = std.f32.min(p.batch_quota, max_batch)
-    }
-    srv.chunk_batch_pacing.insert(cid, p)
-    if p.batch_quota < xb_world_sim.MIN_CHUNKS_PER_TICK {
-        return 0u64
-    }
-    let slots = std.num.min(p.batch_quota.to_u64(), BAM_BURST_COLUMNS)
-    std.num.min(slots, chunk_batch_congestion_cap(p.unacked_batches))
-}
-
-/// Per-player chunk send budget mirroring `PlayerChunkSender`: enforces an initial
-/// 1-batch handshake window, widens to 10 outstanding batches after the first valid
-/// `PLAY_SB_CHUNK_BATCH_RECEIVED`, recovers after `CHUNK_ACK_STALL_TICKS` consecutive
-/// gated ticks with pending chunks, bounds `batch_quota` credit to `[1.0, 32.0]`, and
-/// tapers in-flight batch size (`32 -> 24 -> 12 -> 6`).
+/// Movement and tick flushes share the same one-batch handshake and
+/// ten-batch window. Only a client ACK can reopen a saturated window.
 priv fn chunk_send_budget(srv: ServerState, cid: u64) -> u64 {
     let pdim = stage10_player_dim(srv.stage10, cid)
     let pv_opt = if pdim == .Overworld {
@@ -455,38 +374,18 @@ priv fn chunk_send_budget(srv: ServerState, cid: u64) -> u64 {
     }
     let cur_dim = s8_dim_to_u8(pdim)
     let unacked: u32 = if p.last_dim != cur_dim { 0u32 } else { p.unacked_batches }
-    let stall: u32 = if p.last_dim != cur_dim { 0u32 } else { p.unacked_stall_ticks }
     let quota: f32 = if p.last_dim != cur_dim { 0.0f32 } else { p.batch_quota }
     let accrued_this_tick = p.last_dim == cur_dim && p.has_accrued && p.last_accrued_tick == chunk_batch_clock(srv)
-    let stall_counted_this_tick = p.last_dim == cur_dim && p.has_stall_tick && p.last_stall_tick == chunk_batch_clock(srv)
-    if unacked >= p.max_unacked_batches {
-        if pv.pending_send.is_empty() {
-            return 0u64
-        }
-        let next_stall = if stall_counted_this_tick || stall >= CHUNK_ACK_STALL_TICKS {
-            stall
-        } else {
-            stall + 1u32
-        }
-        if next_stall < CHUNK_ACK_STALL_TICKS {
-            return 0u64
-        }
-        unacked = 0u32
-        if quota < xb_world_sim.MIN_CHUNKS_PER_TICK {
-            quota = xb_world_sim.MIN_CHUNKS_PER_TICK
-        }
-        accrued_this_tick = false
-    }
+    if unacked >= p.max_unacked_batches { return 0u64 }
     let eff_quota = if accrued_this_tick {
         std.f32.min(quota, max_batch)
     } else {
         std.f32.min(quota + per_tick, max_batch)
     }
-    if eff_quota < xb_world_sim.MIN_CHUNKS_PER_TICK {
+    if eff_quota < 1.0f32 {
         return 0u64
     }
-    let slots = std.num.min(eff_quota.to_u64(), BAM_BURST_COLUMNS)
-    std.num.min(slots, chunk_batch_congestion_cap(unacked))
+    eff_quota.to_u64()
 }
 
 priv fn chunk_batch_on_sent(mut srv: ServerState, cid: u64, sent_chunks: u64) {
@@ -506,11 +405,7 @@ priv fn chunk_batch_on_sent(mut srv: ServerState, cid: u64, sent_chunks: u64) {
     }
     let raw_next_quota = p.batch_quota - sent_chunks.to_f64().to_f32()
     let next_quota = if raw_next_quota < 0.0f32 { 0.0f32 } else { raw_next_quota }
-    let next_unacked = if p.unacked_batches < 1000u32 {
-        p.unacked_batches + 1u32
-    } else {
-        1000u32
-    }
+    let next_unacked = p.unacked_batches + 1u32
     srv.chunk_batch_pacing.insert(cid, ChunkBatchPacing {
         unacked_batches: next_unacked,
         max_unacked_batches: p.max_unacked_batches,
@@ -544,7 +439,7 @@ priv fn chunk_batch_on_received(mut srv: ServerState, cid: u64) {
                 0u32
             }
             let next_quota = if next_unacked == 0u32 {
-                xb_world_sim.MIN_CHUNKS_PER_TICK
+                1.0f32
             } else {
                 std.f32.min(p.batch_quota, max_batch)
             }
@@ -568,7 +463,7 @@ priv fn chunk_batch_on_received(mut srv: ServerState, cid: u64) {
             unacked_batches: 0u32,
             max_unacked_batches: CHUNK_BATCH_MAX_UNACKED_PIPELINE,
             unacked_stall_ticks: 0u32,
-            batch_quota: xb_world_sim.MIN_CHUNKS_PER_TICK,
+            batch_quota: 1.0f32,
             last_accrued_tick: 0u64,
             has_accrued: false,
             last_stall_tick: 0u64,
@@ -817,7 +712,7 @@ priv fn open_world_persistence_prepare(
     if ld_opt is .Some(ld) {
         srv.initial_world_time = ld.time
         srv.initial_day_time = ld.day_time
-        srv.stage7.world_time = xb_rules.WorldTime.new(ld.time, ld.day_time)
+        srv.stage7.world_time = xb_rules.WorldTime { world_age: ld.time, day_time: ld.day_time }
         srv.uuid_salt = ld.time
         if srv.stage9.enabled {
             srv.spawn_x = ld.spawn_x.to_f64() + 0.5
@@ -1192,9 +1087,6 @@ priv fn update_stream_window(
         if !srv.stage9.enabled && viewer_requests_terrain(srv, conn_id.raw) {
             chunk_batch_advance_for_tick(mut srv, conn_id.raw, srv.streamer.pending_send_len(conn_id.raw) > 0u64)
             let budget = chunk_send_budget(srv, conn_id.raw)
-            if budget == 0u64 {
-                budget = chunk_batch_take_pre_ack_move_budget(mut srv, conn_id.raw)
-            }
             if budget > 0u64 && try_flush_pending_chunk_batch_finish(mut srv, conn_id) {
                 let to_send = std.mem.replace(mut srv.stream_send_buf, [])
                 to_send.clear()
@@ -1291,14 +1183,15 @@ priv fn flush_pending_chunk_streams(mut srv: ServerState) needs { std.sys.Fs, xb
             continue
         }
         to_send.clear()
-        if viewer_requests_terrain(srv, cid) {
+        let generates = viewer_requests_terrain(srv, cid)
+        if generates {
             srv.streamer.pop_send_batch(cid, budget, mut to_send)
         } else {
             spectator_columns(mut srv, cid, 0, budget, mut to_send)
         }
         if !to_send.is_empty() {
-            for j in 0..to_send.len() {
-                ensure_chunk_loaded(mut srv, to_send[j])
+            if generates {
+                for j in 0..to_send.len() { ensure_chunk_loaded(mut srv, to_send[j]) }
             }
             let batch_cid = xb_net.ConnId { raw: cid }
             let res = send_chunk_batch_to_player_result(mut srv, batch_cid, to_send.view_of())
@@ -1362,9 +1255,12 @@ pub fn default_player_spawn_pos(
     dim: xb_survival.SurvivalDim,
     gm: xb_player.GameMode,
 ) -> (f64, f64, f64) {
-    let ex = srv.spawn_x
+    let half = srv.stage7.world_border.current_size(srv.tick) * 0.5
+    let (xmin, xmax) = border_axis(srv.stage7.world_border.center_x, half)
+    let (zmin, zmax) = border_axis(srv.stage7.world_border.center_z, half)
+    let ex = std.f64.max(xmin, std.f64.min(xmax - 0.00001f32.to_f64(), srv.spawn_x))
     let ey = srv.spawn_y
-    let ez = srv.spawn_z
+    let ez = std.f64.max(zmin, std.f64.min(zmax - 0.00001f32.to_f64(), srv.spawn_z))
     if dim != .Overworld || gm == .Adventure || gm == .Spectator {
         return (ex, ey, ez)
     }
@@ -1409,7 +1305,9 @@ pub fn default_player_spawn_pos(
         let row = idx / w
         let bx = x0 + col.to_i32()
         let bz = z0 + row.to_i32()
-        if spawn_column_feet(srv, bx, bz) is .Some(fy) {
+        let x = bx.to_f64() + 0.5
+        let z = bz.to_f64() + 0.5
+        if x >= xmin && x < xmax && z >= zmin && z < zmax && spawn_column_feet(srv, bx, bz) is .Some(fy) {
             return (bx.to_f64() + 0.5, fy.to_f64(), bz.to_f64() + 0.5)
         }
         if total <= 1i64 {
@@ -1735,18 +1633,14 @@ pub fn step_tick_timed(
         tick_mark(mut srv, 9, clock())
         return
     }
-    let sprinting = srv.stage7.tick_ctrl.is_sprinting()
-    if sprinting {
-        srv.stage7.sprint_ticks_run += 1u32
-    } else {
-        s7_finish_sprint(mut srv)
-    }
+    tick_sprint_state(mut srv)
     if !srv.stage7.tick_ctrl.should_step_world_tick() {
         srv.frozen_stream_ticks += 1u64
         // A frozen world still ticks its players.
         s8_tick_player_timers(mut srv)
         tick_open_containers(mut srv)
         tick_players(mut srv)
+        if !srv.pending_console_cmds.is_empty() { flush_pending_console_cmds(mut srv) }
         adv_tick_players(mut srv)
         step_other_dimensions(mut srv, false)
         if !srv.stage7.falling_blocks.is_empty() && !srv.stage8.tracking.scan_now.is_empty() {
@@ -1755,12 +1649,29 @@ pub fn step_tick_timed(
     } else {
         // Game time advances first: everything in this tick sees the new time.
         srv.tick += 1
+        tick_level_weather(mut srv)
+        // Block simulation consumes Level.isRaining/isThundering. Keep
+        // WeatherData's independent target flags for the next timer tick.
+        let rain_target = srv.stage7.weather.raining
+        let thunder_target = srv.stage7.weather.thundering
+        srv.stage7.weather.raining = srv.stage7.weather.shows_rain()
+        srv.stage7.weather.thundering = level_thundering(srv.stage7.weather)
         step_stage6_timed(mut srv, clock)
+        srv.stage7.weather.raining = rain_target
+        srv.stage7.weather.thundering = thunder_target
+        tick_inhabited_time(mut srv)
         tick_mark(mut srv, 5, clock())
         step_other_dimensions(mut srv, true)
         command_blocks_tick(mut srv)
         tick_open_containers(mut srv)
-        step_stage7_world_tick(mut srv)
+        // Keep total daylight ticks for moon phase and regional difficulty.
+        srv.stage7.world_time.world_age = srv.stage7.world_time.world_age.wrapping_add(1i64)
+        if srv.stage7.gamerules.do_daylight_cycle {
+            srv.stage7.world_time.day_time = srv.stage7.world_time.day_time.wrapping_add(1i64)
+        }
+        s7_step_falling_blocks(mut srv)
+        s7_prune_extra_summon_nbt(mut srv)
+        tick_level_border(mut srv)
         tick_mark(mut srv, 6, clock())
         step_stage8_tick(mut srv)
         tick_mark(mut srv, 7, clock())
@@ -1768,7 +1679,15 @@ pub fn step_tick_timed(
         tick_mark(mut srv, 8, clock())
         s6_bell_apply_glow(mut srv)
         plugin_check_pending_consumables(mut srv)
+        let before_sleep = srv.stage7.world_time.day_time
         tick_pvp_entities(mut srv)
+        // The sleep bridge sets the time of day to zero. Preserve the
+        // calendar across that reset so sleeping advances the moon too.
+        if before_sleep != 0 && srv.stage7.world_time.day_time == 0 {
+            srv.stage7.world_time.day_time = if srv.stage7.gamerules.do_daylight_cycle {
+                before_sleep.wrapping_add(24000i64 - xb_rules.normalize_day_time(before_sleep))
+            } else { before_sleep }
+        }
         blast_flush_motion(mut srv)
         adv_tick_players(mut srv)
         flush_pending_plugin_events(mut srv)
@@ -2156,6 +2075,9 @@ priv fn chunk_pacing_send_move(
         horizontal_collision: false,
     }.encode(mut w)
     xb_net.client_send_raw_frame(hub, id, w.view_of())
+    w.clear()
+    w.write_varint(xb_proto.PLAY_SB_CLIENT_TICK_END)
+    xb_net.client_send_raw_frame(hub, id, w.view_of())
 }
 
 test "Paper chunk controls defer dirty writes and reject moves into missing terrain" {
@@ -2203,7 +2125,7 @@ test "Paper chunk controls defer dirty writes and reject moves into missing terr
     std.sync.Shared.release_mutex(move hub)
 }
 
-test "chunk batch initial handshake gates until ack or stall recovery" {
+test "chunk batch initial handshake stays gated until ack" {
     let cfg = ServerConfig.default()
     cfg.compression_threshold = -1
     cfg.view_distance = 2u8
@@ -2226,36 +2148,23 @@ test "chunk batch initial handshake gates until ack or stall recovery" {
         while srv.streamer.pending_send_len(bob.raw) != 0 {
             srv.streamer.pop_send_batch(bob.raw, 16u64, mut idle)
         }
-        // Both joins ran a frame. The paced opening leaves more columns
-        // waiting, so Alice has already waited twice and Bob once.
-        let .Some(a) = srv.chunk_batch_pacing.get_view(alice.raw) else { assert false; return }
-        assert a.unacked_stall_ticks == 2u32 && chunk_batch_clock(srv) == 2u64
-        let .Some(b) = srv.chunk_batch_pacing.get_view(bob.raw) else { assert false; return }
-        assert b.unacked_stall_ticks == 1u32
-        while chunk_batch_clock(srv) < CHUNK_ACK_STALL_TICKS.to_u64() - 1u64 {
+        for _ in 0..CHUNK_ACK_STALL_TICKS {
             step_tick(mut srv, .Some(0u64))
-            let a_frames = chunk_pacing_drain(hub, alice)
-            assert chunk_pacing_count_pkt(a_frames.view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT) == 0u64
-            assert chunk_pacing_count_pkt(a_frames.view_of(), xb_proto.PLAY_CB_CHUNK_BATCH_FINISHED) == 0u64
+            assert chunk_send_budget(srv, alice.raw) == 0
         }
-
-        let .Some(alice_wait) = srv.chunk_batch_pacing.get_view(alice.raw) else { assert false; return }
-        assert alice_wait.unacked_stall_ticks == CHUNK_ACK_STALL_TICKS - 1u32
-        let .Some(bob_wait) = srv.chunk_batch_pacing.get_view(bob.raw) else { assert false; return }
-        assert bob_wait.unacked_stall_ticks == 1u32
         // Bob was idle with empty pending_send. New chunks must still be gated.
         entered.clear()
         srv.streamer.add_player(bob.raw, xb_math.ChunkPos.new(0, 0), 4u8, mut entered)
         assert chunk_send_budget(srv, bob.raw) == 0u64
 
-        // Tick 200 triggers stall recovery for Alice only and re-gates her at 1 unacked batch.
+        // An ACK releases Alice only.
+        chunk_pacing_send_ack(hub, alice, 9.0f32)
         step_tick(mut srv, .Some(0u64))
         let rec_frames = chunk_pacing_drain(hub, alice)
         let b_frames = chunk_pacing_drain(hub, bob)
         assert chunk_pacing_count_pkt(rec_frames.view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT) >= 1u64
         assert chunk_pacing_count_pkt(rec_frames.view_of(), xb_proto.PLAY_CB_CHUNK_BATCH_FINISHED) == 1u64
         assert chunk_pacing_count_pkt(b_frames.view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT) == 0u64
-        assert chunk_send_budget(srv, alice.raw) == 0u64
         assert chunk_send_budget(srv, bob.raw) == 0u64
     }
 
@@ -2263,7 +2172,7 @@ test "chunk batch initial handshake gates until ack or stall recovery" {
     std.sync.Shared.release_mutex(move hub)
 }
 
-test "chunk batch invalid and extra acks and ten-batch congestion taper" {
+test "chunk batch invalid and extra acks and ten-batch window" {
     let cfg = ServerConfig.default()
     cfg.compression_threshold = -1
     cfg.view_distance = 2u8
@@ -2276,7 +2185,7 @@ test "chunk batch invalid and extra acks and ten-batch congestion taper" {
         let _ = chunk_pacing_drain(hub, alice)
 
         let entered: Vec<xb_math.ChunkPos> = []
-        srv.streamer.add_player(alice.raw, xb_math.ChunkPos.new(0, 0), 10u8, mut entered)
+        srv.streamer.add_player(alice.raw, xb_math.ChunkPos.new(0, 0), 16u8, mut entered)
 
         // Invalid ACKs must neither unlock the handshake nor change demand.
         let invalid: Vec<f32> = [0.0f32, -4.0f32, std.f32.NAN, 1.0f32 / 0.0f32, -1.0f32 / 0.0f32]
@@ -2312,12 +2221,11 @@ test "chunk batch invalid and extra acks and ten-batch congestion taper" {
             assert false
         }
 
-        // Initial burst of 32, then 24, 12 and seven batches of 6.
-        let expected: Vec<u64> = [32u64, 24u64, 12u64, 6u64, 6u64, 6u64, 6u64, 6u64, 6u64, 6u64]
-        for i in 0..expected.len() {
+        // All ten outstanding batches may use the full negotiated rate.
+        for _ in 0..10 {
             step_tick(mut srv, .Some(0u64))
             let frames = chunk_pacing_drain(hub, alice)
-            assert chunk_pacing_count_pkt(frames.view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT) == expected[i]
+            assert chunk_pacing_count_pkt(frames.view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT) == 64u64
         }
 
         // Batch 11 is gated at 10 outstanding.
@@ -2325,13 +2233,13 @@ test "chunk batch invalid and extra acks and ten-batch congestion taper" {
         step_tick(mut srv, .Some(0u64))
         assert chunk_pacing_count_pkt(chunk_pacing_drain(hub, alice).view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT) == 0u64
 
-        // Wait 150 ticks, then send one ACK: stall ticks reset and one batch of 6 flows.
+        // Wait 150 ticks, then send one ACK: stall ticks reset and one batch of 64 flows.
         for _ in 0..149u32 {
             step_tick(mut srv, .Some(0u64))
         }
         chunk_pacing_send_ack(hub, alice, 64.0f32)
         step_tick(mut srv, .Some(0u64))
-        assert chunk_pacing_count_pkt(chunk_pacing_drain(hub, alice).view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT) == 6u64
+        assert chunk_pacing_count_pkt(chunk_pacing_drain(hub, alice).view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT) == 64u64
 
         // After returning to 10 outstanding, stall counter starts fresh (51 ticks still gated).
         for _ in 0..51u32 {
@@ -2358,24 +2266,17 @@ test "chunk batch fractional credit bounds and same tick subpolls" {
         let entered: Vec<xb_math.ChunkPos> = []
         srv.streamer.add_player(alice.raw, xb_math.ChunkPos.new(0, 0), 4u8, mut entered)
 
-        // Sub-floor positive demand clamps to Blood MIN_CHUNKS_PER_TICK (1.0).
+        // Fractional demand accumulates until one full column is ready.
         chunk_pacing_send_ack(hub, alice, 0.25f32)
         process_io_once(mut srv, .Some(0u64))
-        if srv.streamer.get_player_view(alice.raw) is .Some(pv) {
-            assert pv.desired_chunks_per_tick == 1.0f32
-        } else {
-            assert false
-        }
-        // The helper finished the join tick. Clearing the last outstanding
-        // batch restores one credit; this new tick may accrue one more.
-        if srv.chunk_batch_pacing.get_view(alice.raw) is .Some(acked) {
-            assert acked.batch_quota == 1.0f32
-        } else {
-            assert false
-        }
-        assert chunk_send_budget(srv, alice.raw) == 2u64
         chunk_batch_advance_for_tick(mut srv, alice.raw, true)
-        assert chunk_send_budget(srv, alice.raw) == 2u64
+        assert chunk_send_budget(srv, alice.raw) == 1
+        chunk_batch_on_sent(mut srv, alice.raw, 1)
+        for frame in 1..=4 {
+            srv.tick += 1
+            chunk_batch_advance_for_tick(mut srv, alice.raw, true)
+            assert chunk_send_budget(srv, alice.raw) == (if frame == 4 { 1u64 } else { 0u64 })
+        }
 
         // Over-cap demand clamps to Blood MAX_CHUNKS_PER_TICK (64.0).
         chunk_pacing_send_ack(hub, alice, 200.0f32)
@@ -2386,12 +2287,10 @@ test "chunk batch fractional credit bounds and same tick subpolls" {
             assert false
         }
         srv.tick += 1u64
-        // Keep the reported preference but bound the actual burst.
-        assert chunk_send_budget(srv, alice.raw) == 32u64
-        assert chunk_batch_max_quota(64.0f32) == 32.0f32
-        assert chunk_batch_congestion_cap(1) == 24 && chunk_batch_congestion_cap(2) == 12
+        assert chunk_send_budget(srv, alice.raw) == 64u64
+        assert chunk_batch_max_quota(64.0f32) == 64.0f32
 
-        // Lowering demand while unacked > 0 clamps buffered credit to the new 2*rate bound.
+        // Lowering demand while unacked > 0 clamps buffered credit to the new rate bound.
         chunk_batch_advance_for_tick(mut srv, alice.raw, true)
         chunk_batch_on_sent(mut srv, alice.raw, 24u64)
         chunk_batch_on_sent(mut srv, alice.raw, 1u64)
@@ -2399,18 +2298,18 @@ test "chunk batch fractional credit bounds and same tick subpolls" {
         process_io_once(mut srv, .Some(0u64))
         if srv.chunk_batch_pacing.get_view(alice.raw) is .Some(p) {
             assert p.unacked_batches == 1u32
-            assert p.batch_quota == 4.0f32
+            assert p.batch_quota == 2.0f32
         } else {
             assert false
         }
 
-        // Fractional carryover (2.5/tick, max_batch=5.0), partial deduction, and zero-send no-op.
+        // Fractional carryover (2.5/tick, max_batch=2.5), partial deduction, and zero-send no-op.
         chunk_pacing_send_ack(hub, alice, 2.5f32)
         process_io_once(mut srv, .Some(0u64))
         srv.tick += 1u64
         chunk_batch_advance_for_tick(mut srv, alice.raw, true)
-        assert chunk_send_budget(srv, alice.raw) == 3u64
-        chunk_batch_on_sent(mut srv, alice.raw, 3u64)
+        assert chunk_send_budget(srv, alice.raw) == 2u64
+        chunk_batch_on_sent(mut srv, alice.raw, 2u64)
         if srv.chunk_batch_pacing.get_view(alice.raw) is .Some(p) {
             assert p.batch_quota == 0.5f32
             assert p.unacked_batches == 1u32
@@ -2429,22 +2328,22 @@ test "chunk batch fractional credit bounds and same tick subpolls" {
         }
         srv.tick += 1u64
         chunk_batch_advance_for_tick(mut srv, alice.raw, true)
-        assert chunk_send_budget(srv, alice.raw) == 3u64
+        assert chunk_send_budget(srv, alice.raw) == 2u64
         // Deduct only the 1 actually sent chunk.
         chunk_batch_on_sent(mut srv, alice.raw, 1u64)
         if srv.chunk_batch_pacing.get_view(alice.raw) is .Some(p) {
-            assert p.batch_quota == 2.0f32
+            assert p.batch_quota == 1.5f32
             assert p.unacked_batches == 2u32
         } else {
             assert false
         }
-        // Credit remains capped at max_batch = 5.0 after many ticks.
+        // Credit remains capped at max_batch = 2.5 after many ticks.
         for _ in 0..20 {
             srv.tick += 1u64
             chunk_batch_advance_for_tick(mut srv, alice.raw, true)
         }
         if srv.chunk_batch_pacing.get_view(alice.raw) is .Some(p) {
-            assert p.batch_quota == 5.0f32
+            assert p.batch_quota == 2.5f32
         } else {
             assert false
         }
@@ -2480,7 +2379,7 @@ test "chunk batch fractional credit bounds and same tick subpolls" {
     std.sync.Shared.release_mutex(move hub)
 }
 
-test "chunk batch pre-ack move grace stops at four and cache caps at thirty-two" {
+test "chunk batch pre-ack movement respects handshake and cache caps at thirty-two" {
     let cfg = ServerConfig.default()
     cfg.compression_threshold = -1
     cfg.view_distance = 2u8
@@ -2492,46 +2391,12 @@ test "chunk batch pre-ack move grace stops at four and cache caps at thirty-two"
         let alice = chunk_pacing_join(mut srv, hub, "Alice")
         let _ = chunk_pacing_drain(hub, alice)
 
-        // Pre-ACK movement grace permits cx=1,2,3 (4 total unacked batches including join).
-        for cx in 1i32..=3i32 {
+        for cx in 1i32..=4i32 {
             chunk_pacing_send_move(hub, alice, cx.to_f64() * 16.0 + 0.5, -60.0, 0.5)
             step_tick(mut srv, .Some(0u64))
-            let sent = chunk_pacing_count_pkt(chunk_pacing_drain(hub, alice).view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT)
-            assert sent > 0u64 && sent <= 16u64
-        }
-
-        // The larger window leaves a pending tail after the last move.
-        // Its end-of-frame flush counts the first gated interval.
-        assert srv.streamer.pending_send_len(alice.raw) > 0
-        let .Some(before) = srv.chunk_batch_pacing.get_view(alice.raw) else { assert false; return }
-        assert before.unacked_stall_ticks == 1u32
-        assert before.last_stall_tick + 1 == chunk_batch_clock(srv)
-
-        // Batch 5 without any ACK is strictly gated.
-        chunk_pacing_send_move(hub, alice, 4.0 * 16.0 + 0.5, -60.0, 0.5)
-        step_tick(mut srv, .Some(0u64))
-        assert chunk_pacing_count_pkt(chunk_pacing_drain(hub, alice).view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT) == 0u64
-
-        // Movement and the flush share the next single interval.
-        if srv.chunk_batch_pacing.get_view(alice.raw) is .Some(p) {
-            assert p.unacked_batches == CHUNK_PRE_ACK_MOVE_GRACE_BATCHES
-            assert p.unacked_stall_ticks == 2u32
-            assert p.last_stall_tick + 1 == chunk_batch_clock(srv)
-        } else {
-            assert false
-        }
-        // Repeated subpolls stay on the same third gated frame.
-        for _ in 0..5 {
-            chunk_batch_advance_for_tick(mut srv, alice.raw, true)
-            let .Some(p) = srv.chunk_batch_pacing.get_view(alice.raw) else { assert false; return }
-            assert p.last_stall_tick == chunk_batch_clock(srv)
-            assert p.unacked_stall_ticks == 3u32
-        }
-        if srv.chunk_batch_pacing.get_view(alice.raw) is .Some(p) {
-            assert p.unacked_batches == CHUNK_PRE_ACK_MOVE_GRACE_BATCHES
-            assert p.unacked_stall_ticks == 3u32
-        } else {
-            assert false
+            let frames = chunk_pacing_drain(hub, alice)
+            assert chunk_pacing_count_pkt(frames.view_of(), xb_proto.PLAY_CB_LEVEL_CHUNK_WITH_LIGHT) == 0
+            assert chunk_send_budget(srv, alice.raw) == 0
         }
     }
 
@@ -2646,4 +2511,45 @@ test "chunk batch resets across view change dimension switch and restart" {
 
     std.sync.Shared.release_mutex(move hub_lay)
     std.sync.Shared.release_mutex(move hub)
+}
+
+// ServerChunkCache increments inhabited time once per spawning column,
+// even with random ticks or spawning disabled. A forced ticket alone
+// does not qualify. The block-ticking ring extends one past entity ticks.
+priv fn tick_inhabited_time(mut srv: ServerState) {
+    if srv.play_conns.is_empty() || srv.world.chunks.is_empty() { return }
+    let reach = std.num.min(8i32, configured_simulation_distance(srv).to_i32() + 1)
+    let overlap = srv.play_conns.len() > 1
+    let seen = std.mem.replace(mut srv.stage6.rt_visited_chunks_buf, Set.new())
+    seen.clear()
+    for cid in srv.play_conns.items_view() {
+        if stage10_player_dim(srv.stage10, cid) != .Overworld { continue }
+        let .Some(s) = srv.sessions.get_view(cid) else { continue }
+        if s.vitals.gamemode == .Spectator { continue }
+        let px = s.x
+        let pz = s.z
+        let cx = floor_to_i32(px) >> 4
+        let cz = floor_to_i32(pz) >> 4
+        for x in (cx - reach)..=(cx + reach) {
+            let dx = (x * 16 + 8).to_f64() - px
+            for z in (cz - reach)..=(cz + reach) {
+                let dz = (z * 16 + 8).to_f64() - pz
+                if dx * dx + dz * dz >= NS_SPAWN_CHUNK_RANGE_SQR { continue }
+                let key = xb_math.ChunkPos.new(x, z).pack_long()
+                if !srv.world.chunks.contains(key) || (overlap && !seen.insert(key)) { continue }
+                if srv.chunk_meta.index_of_opt(key) is .Some(idx) {
+                    srv.chunk_meta.with_value_mut(idx) { mut meta =>
+                        meta.inhabited_time = meta.inhabited_time.wrapping_add(1i64)
+                    }
+                } else {
+                    // Persist the first tick too. Empty containers have no backing storage.
+                    srv.chunk_meta.insert(key, PersistedChunkMeta {
+                        block_entities: [], extra_root: xb_nbt.NbtCompound.new(), inhabited_time: 1,
+                    })
+                }
+            }
+        }
+    }
+    seen.clear()
+    srv.stage6.rt_visited_chunks_buf = move seen
 }

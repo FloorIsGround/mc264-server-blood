@@ -504,13 +504,13 @@ test "streamer closest-first join, multi-border walk, pacing, viewer routing, an
         prev_d2 = d2
     }
 
-    // Default pacing is 16.0; ignore NaN/Inf/<=0 and clamp to [1.0, 64.0].
+    // Default pacing is 9.0; ignore NaN/Inf/<=0 and clamp to [0.01, 64.0].
     st.on_chunk_batch_received(1u64, 0.0)
     st.on_chunk_batch_received(1u64, -5.0)
     st.on_chunk_batch_received(1u64, 0.0 / 0.0)
     st.on_chunk_batch_received(1u64, 1.0 / 0.0)
     st.pop_send_batch(1u64, 64u64, mut sent)
-    assert sent.len() == 16
+    assert sent.len() == 9
     assert sent[0] == xb_math.ChunkPos.new(0, 0)
     assert st.has_chunk_loaded(1u64, xb_math.ChunkPos.new(0, 0))
 
@@ -828,6 +828,7 @@ test "ChunkStreamer VD=6 delivers full 213-chunk ring past 121 and across tp/bor
     st.pop_send_batch(1u64, 9u64, mut got)
     assert got.len() == 9
     assert st.pending_send_len(1u64) == 204
+    st.on_chunk_batch_received(1u64, 16.0)
     let steps = 0u64
     while st.pending_send_len(1u64) > 0u64 {
         let before = got.len()
@@ -928,4 +929,58 @@ test "ChunkStreamer requeue_unsent restores order clears loaded dedupes and drop
     st.requeue_unsent(1u64, out_of_window.view_of())
     assert st.pending_send_len(1u64) == before_move
     assert !st.has_chunk_loaded(1u64, old_pos)
+}
+
+test "P0 chunk_light_world fractional demand and vanilla batch limits" {
+    let st = ChunkStreamer.new()
+    let entered: Vec<xb_math.ChunkPos> = []
+    st.add_player(1, xb_math.ChunkPos.new(0, 0), 6, mut entered)
+    let .Some(initial) = st.get_player_view(1) else { assert false; return }
+    assert initial.desired_chunks_per_tick == 9.0f32
+    st.on_chunk_batch_received(1, 0.001f32)
+    let .Some(slow) = st.get_player_view(1) else { assert false; return }
+    assert slow.desired_chunks_per_tick == 0.01f32
+    st.on_chunk_batch_received(1, 0.25f32)
+    let .Some(fraction) = st.get_player_view(1) else { assert false; return }
+    assert fraction.desired_chunks_per_tick == 0.25f32
+    st.on_chunk_batch_received(1, 1000.0f32)
+    let sent: Vec<xb_math.ChunkPos> = []
+    st.pop_send_batch(1, 100, mut sent)
+    assert sent.len() == 64
+}
+
+test "P0 chunk_light_world forced load survives temporary ticket expiry during generation" {
+    let mgr = ChunkTicketManager.new()
+    let p = xb_math.ChunkPos.new(1, -7)
+    let dirty: Vec<xb_math.ChunkPos> = []
+    let ready: Vec<xb_math.ChunkPos> = []
+    assert mgr.add_ticket(p, .Temp, .Some(2))
+    assert !mgr.add_ticket(p, .Forced, .None)
+    mgr.tick_unload_candidates(10, 0, mut dirty, mut ready)
+    assert mgr.ticket_count(p) == 2
+    mgr.tick_unload_candidates(12, 0, mut dirty, mut ready)
+    assert mgr.ticket_count(p) == 1 && mgr.total_tickets() == 1
+    mgr.mark_loaded(p, false)
+    mgr.tick_unload_candidates(13, 0, mut dirty, mut ready)
+    assert ready.is_empty() && !mgr.complete_unload(p)
+    assert mgr.remove_ticket(p, .Forced)
+    assert mgr.complete_unload(p)
+}
+
+test "forced ticket removal starts a full unload grace period" {
+    let mgr = ChunkTicketManager.new()
+    let p = xb_math.ChunkPos.new(3, 4)
+    let dirty: Vec<xb_math.ChunkPos> = []
+    let ready: Vec<xb_math.ChunkPos> = []
+    mgr.tick_unload_candidates(1, 4, mut dirty, mut ready)
+    assert mgr.add_ticket(p, .Forced, .None)
+    mgr.mark_loaded(p, false)
+    assert !mgr.add_ticket(p, .PlayerView, .None)
+    assert mgr.remove_ticket(p, .PlayerView)
+    mgr.tick_unload_candidates(20, 4, mut dirty, mut ready)
+    assert mgr.remove_ticket(p, .Forced)
+    mgr.tick_unload_candidates(23, 4, mut dirty, mut ready)
+    assert ready.is_empty()
+    mgr.tick_unload_candidates(24, 4, mut dirty, mut ready)
+    assert ready.len() == 1 && ready[0] == p
 }

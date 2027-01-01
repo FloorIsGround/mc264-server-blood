@@ -50,7 +50,7 @@ def verify(addr, expected=None, *, description='mc264-server-blood | Java 26.4.1
             c.settings(distance)
             c.phase(f'distance {distance}')
             assert c.radius == distance and c.loaded.keys() == window(c.center, distance)
-        assert c.forgotten and c.batches and 0 < max(c.batches) <= 32
+        assert c.forgotten and c.batches and 0 < max(c.batches) <= 64
         # Verify the legacy shortcut still works without advertising it.
         for name, expected in [('chunks', b'Overworld |'), ('stats', b'mc264-server-blood'),
                                ('arm', b'Terrain workers'), ('bam', b'Terrain workers')]:

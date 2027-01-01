@@ -311,3 +311,97 @@ pub fn split_data_entry(rel_path: str) -> Option<(str, str)> {
     }
     .Some((ns, rest))
 }
+
+pub const MAX_INSTANCE_DATAPACKS: u64 = 256
+pub const INSTANCE_DATAPACK_PREFIX: str = "marrow-datapack/"
+
+/// MarrowPackResources scans exactly one directory and caps the sorted list
+/// before opening archives. A broken archive still occupies its place.
+pub fn discover_instance_datapack_zips(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let stat = std.sys.Fs.lstat(dir) catch { _ => return [] }
+    if stat.kind != .Dir { return [] }
+    let entries = std.sys.Fs.list(dir) catch { _ => return [] }
+    let names: Vec<str> = []
+    for e in entries.view_of() {
+        let n = e.name.len()
+        if e.kind != .File || n <= 4 || e.name.starts_with(".") { continue }
+        if e.name.byte(n-4) != 46 || (e.name.byte(n-3) | 32u8) != 122
+            || (e.name.byte(n-2) | 32u8) != 105 || (e.name.byte(n-1) | 32u8) != 112 { continue }
+        let info = std.sys.Fs.lstat(std.path.join(dir, e.name)) catch { _ => continue }
+        if info.kind == .File { names.push(e.name.clone()) }
+    }
+    names.sort_by { a, b => std.text.cmp(a, b) }
+    while names.len() > MAX_INSTANCE_DATAPACKS { let _ = names.pop() catch { _ => break } }
+    names
+}
+
+/// Build once so cross-pack tags and references resolve across both roots.
+/// A slash in the logical instance name cannot collide with a direct world child.
+pub fn load_with_instance_zips(root: str, dir: str, names: [str], config: LoadConfig)
+    -> DatapackOverlay needs { std.sys.Fs } {
+    let packs: Vec<InMemoryPack> = []
+    let cfg = config.clone()
+    let diags: Vec<Diagnostic> = []
+    let total = 0u64
+    let remaining = cfg.zip_limits.max_entries
+    let entries = std.sys.Fs.list(root) catch { _ => [] }
+    let order: Vec<u64> = []
+    for i in 0..entries.len() { order.push(i) }
+    order.sort_by { a, b => std.text.cmp(entries[a].name, entries[b].name) }
+    for i in order.view_of() {
+        let e = entries[i]
+        let source: PackSource = match e.kind {
+            .Dir => .Directory,
+            .File if root != dir && e.name.ends_with(".zip") => .Zip,
+            _ => continue,
+        }
+        let path = std.path.join(root, e.name)
+        let files: Map<str, Vec<u8>> = Map.new()
+        if !contains_key(cfg.disabled, e.name) {
+            if source == .Directory {
+                total = walk_pack_dir(path, "", mut files, e.name, mut diags, cfg.zip_limits.max_entry_bytes,
+                    cfg.zip_limits.max_total_bytes, total, mut remaining, 0)
+            } else {
+                let raw = std.sys.Fs.read_regular_bounded(path, cfg.zip_limits.max_total_bytes) catch { _ => continue }
+                files = read_pack_zip(raw.view_of(), cfg.zip_limits, mut total, mut remaining) catch { _ => continue }
+            }
+        }
+        cfg.enabled_order.push(e.name.clone())
+        packs.push(InMemoryPack { name: e.name.clone(), source, files: move files })
+    }
+    for name in names {
+        if name.contains("/") || name.contains("\\") || name.contains("..") { continue }
+        let nul = false
+        for i in 0..name.len() { if name.byte(i) == 0 { nul = true; break } }
+        if nul { continue }
+        let id = "$INSTANCE_DATAPACK_PREFIX$name"
+        let raw = std.sys.Fs.read_regular_bounded(std.path.join(dir, name), cfg.zip_limits.max_total_bytes) catch { _ => continue }
+        let files: Map<str, Vec<u8>> = Map.new()
+        if contains_key(cfg.disabled,id) {
+            // Validate only metadata. Disabled resources never consume the active pack budget.
+            let entries = ZipArchive.read_entries(raw.view_of(),cfg.zip_limits) catch { _ => continue }
+            for entry in entries.view_of() {
+                if entry.name != "pack.mcmeta" { continue }
+                let meta = ZipArchive.extract_entry(raw.view_of(),entry,cfg.zip_limits) catch { _ => break }
+                files.insert("pack.mcmeta",move meta)
+                break
+            }
+        } else {
+            files = read_pack_zip(raw.view_of(),cfg.zip_limits,mut total,mut remaining) catch { _ => continue }
+        }
+        let .Some(meta) = files.get_view("pack.mcmeta") else { continue }
+        let _ = parse_pack_mcmeta(meta.view_of()) catch { _ => continue }
+        cfg.enabled_order.push(id.clone())
+        packs.push(InMemoryPack { name: id, source: .Zip, files: move files })
+    }
+    let ov = DatapackOverlay.build_from_packs(packs, cfg)
+    for i in 0..ov.packs.len() {
+        let id = ov.packs[i].name.clone()
+        if id.starts_with(INSTANCE_DATAPACK_PREFIX) {
+            ov.packs[i].name = id[INSTANCE_DATAPACK_PREFIX.len()..id.len()].clone()
+            ov.packs[i].id = id
+        }
+    }
+    for diag in diags.view_of() { ov.diagnostics.push(diag.clone()) }
+    ov
+}

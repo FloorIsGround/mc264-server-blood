@@ -230,10 +230,10 @@ priv fn exec_s7_with_result(
         .Spawnpoint { targets, pos, angle } => (exec_s7_spawnpoint(mut srv, targets, pos, angle, ctx), false),
         .Gamerule { name, value } => (exec_s7_gamerule(mut srv, name, value, ctx), false),
         .WorldBorder(wb_cmd) => (exec_s7_worldborder(mut srv, wb_cmd, ctx), false),
-        .Scoreboard(sb_cmd) => (exec_s7_scoreboard(mut srv, sb_cmd, ctx), false),
+        .Scoreboard(sb_cmd) => (exec_s7_scoreboard(mut srv, sb_cmd, ctx, mut result), false),
         .Team(tcmd) => (exec_s7_team(mut srv, tcmd, ctx), false),
         .Tag(tag_cmd) => (exec_s7_tag(mut srv, tag_cmd, ctx), false),
-        .Bossbar(bb_cmd) => (exec_s7_bossbar(mut srv, bb_cmd, clone_exec_ctx(ctx)), false),
+        .Bossbar(bb_cmd) => (exec_s7_bossbar(mut srv, bb_cmd, clone_exec_ctx(ctx), mut result), false),
         .Data(dcmd) => match move dcmd {
             .GetEntity { target, path, scale } => (
                 s7_data_get_entity_result(mut srv, target, path, scale, ctx, mut result),
@@ -564,6 +564,7 @@ priv fn exec_s7_with_result(
         .Time(tcmd) => match tcmd {
             .Set(t) => {
                 let n = xb_rules.normalize_day_time(t)
+                result = .Some(((t) % 2147483647i64).to_i32())
                 srv.stage7.world_time.day_time = n
                 (
                     s7_reply_tr_tc(
@@ -603,6 +604,7 @@ priv fn exec_s7_with_result(
                     )
                 }
                 srv.stage7.world_time.day_time = xb_rules.normalize_day_time(n)
+                result = .Some(((n) % 2147483647i64).to_i32())
                 (
                     s7_reply_tr_tc(
                         mut srv,
@@ -617,6 +619,7 @@ priv fn exec_s7_with_result(
             },
             .Add(d) => {
                 let n = xb_rules.normalize_day_time(srv.stage7.world_time.day_time + d)
+                result = .Some(((srv.stage7.world_time.day_time + d) % 2147483647i64).to_i32())
                 srv.stage7.world_time.day_time = n
                 (
                     s7_reply_tr_tc(
@@ -633,6 +636,7 @@ priv fn exec_s7_with_result(
             .Query(kind) => {
                 if kind == "gametime" {
                     let wt = srv.stage7.world_time.world_age
+                    result = .Some(((wt) % 2147483647i64).to_i32())
                     (
                         s7_reply_tr_tc(
                             mut srv,
@@ -646,6 +650,7 @@ priv fn exec_s7_with_result(
                     )
                 } else if kind == "time" {
                     let dt = srv.stage7.world_time.day_time
+                    result = .Some(((dt) % 2147483647i64).to_i32())
                     (
                         s7_reply_tr_tc(
                             mut srv,
@@ -665,6 +670,7 @@ priv fn exec_s7_with_result(
                     }
                     let now = srv.stage7.world_time.day_time
                     let n = if period == 0 { now } else { now % period }
+                    result = .Some(((n) % 2147483647i64).to_i32())
                     (
                         s7_reply_tr_tc(
                             mut srv,
@@ -685,6 +691,7 @@ priv fn exec_s7_with_result(
                     return ("Can't find element '$tl' of type 'minecraft:timeline'", true)
                 }
                 if period == 0 {
+                    result = .Some(0)
                     return (
                         s7_reply_tr_tc(
                             mut srv,
@@ -698,6 +705,7 @@ priv fn exec_s7_with_result(
                     )
                 }
                 let reps = srv.stage7.world_time.day_time / period
+                result = .Some(((reps) % 2147483647i64).to_i32())
                 (
                     s7_reply_tr_tc(
                         mut srv,
@@ -750,7 +758,11 @@ priv fn exec_s7_with_result(
                 false,
             ),
         },
-        .Weather(wcmd) => (s7_apply_weather_command(mut srv, wcmd, ctx), false),
+        .Weather(wcmd) => {
+            let duration = match wcmd { .Clear(t) | .Rain(t) | .Thunder(t) => t }
+            result = .Some(if duration is .Some(t) { t.to_i32() } else { -1 })
+            (s7_apply_weather_command(mut srv, wcmd, ctx), false)
+        },
         .Gamemode { mode, targets } => {
             let .Some(gm) = parse_gamemode(mode) else {
                 return ("Unknown gamemode: $mode", false)
@@ -1233,7 +1245,7 @@ priv fn exec_s7_with_result(
                 }
             }
         },
-        .Damage { targets, amount, damage_type, by, from } => (exec_s7_damage(mut srv, targets, amount, damage_type, by, from, ctx), false),
+        .Damage { targets, amount, damage_type, by, from } => (exec_s7_damage(mut srv, targets, amount, damage_type, by, from, ctx, .None, mut result), false),
         .Difficulty { mode } => (exec_s7_difficulty(mut srv, mode), false),
         .Item(icmd) => match move icmd {
             .ReplaceEntity { targets, slot, item, count } => (
@@ -1260,11 +1272,11 @@ priv fn exec_s7_with_result(
             exec_s7_experience(mut srv, op, targets, amount, unit, ctx),
             false,
         ),
-        .Attribute(acmd) => (exec_s7_attribute(mut srv, acmd, ctx), false),
-        .Enchant { targets, enchantment, level } => (
-            exec_s7_enchant(mut srv, targets, enchantment, level, ctx),
-            false,
-        ),
+        .Attribute(acmd) => (exec_s7_attribute(mut srv, acmd, ctx, mut result), false),
+        .Enchant { targets, enchantment, level } => {
+            let reply = exec_s7_enchant(mut srv, targets, enchantment, level, ctx, mut result)
+            (reply, false)
+        },
         .Seed => (
             s7_reply_tr_tc(
                 mut srv,
@@ -1484,6 +1496,7 @@ priv fn s7_exec_command_with_ctx_inner(
         depth: 0u32,
         dim: dim,
     }
+    if s7_extended_command(mut srv, raw, ctx) is .Some((_, reply, _)) { return reply }
     if adv_is_command(raw) {
         return adv_handle_command(mut srv, raw, ctx)
     }
@@ -1570,6 +1583,7 @@ pub fn handle_stage7_command(
         }
         return .Some((val.error_text, false))
     }
+    if s7_extended_command(mut srv, raw, ctx) is .Some((_, reply, _)) { return .Some((reply, false)) }
     if is_adv {
         return .Some((adv_handle_command(mut srv, raw, ctx), false))
     }
@@ -1625,4 +1639,107 @@ pub fn handle_stage7_command(
         return .Some(("", stop))
     }
     .Some((reply, stop))
+}
+
+/// Brigadier has validated these forms, but the shared command AST lacks
+/// colored slots, base reset and an explicit damage source position.
+priv fn s7_extended_command(mut srv: ServerState, line: str, ctx: CmdExecCtx) -> Option<(bool, str, Option<i32>)>
+    needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader }
+{
+    let raw = if line.starts_with("/") { line[1..line.len()] } else { line }
+    if raw.starts_with("execute store ") && ctx.op_level >= 2u8 {
+        let .Some(split) = s7_find_opt(raw, " run ") else { return .None }
+        let tail = raw[split + 5u64..raw.len()].trim()
+        let reset = tail.starts_with("attribute ") && tail.ends_with(" base reset")
+        if !reset && !s7_extra_result_command(tail) { return .None }
+        // The normal parser checks the run tail against ParsedCommand; extra
+        // commands instead have a separate AST. Reuse its store parsing.
+        let prefix = xb_commands.parse_command(raw[0..split]) catch { _ => return .None }
+        let .Execute(chain) = prefix else { return .None }
+        for step in chain.subcommands {
+            match step {
+                .StoreResultScore { .. } | .StoreSuccessScore { .. }
+                | .StoreResultStorage { .. } | .StoreSuccessStorage { .. }
+                | .StoreResultEntity { .. } | .StoreSuccessEntity { .. }
+                | .StoreResultBossbar { .. } | .StoreSuccessBossbar { .. } => {},
+                _ => return .None,
+            }
+        }
+        if srv.stage7.gamerules.max_command_chain_length <= 0 { return .Some((false, "Failed: command chain budget exceeded", .None)) }
+        let (reply, value) = if reset {
+            let .Some((_, msg, count)) = s7_extended_command(mut srv, tail, ctx) else { return .None }
+            (msg, count)
+        } else {
+            let .Some(pair) = s7_run_extra_result(mut srv, tail, ctx) else { return .None }
+            pair
+        }
+        for idx in 0..chain.subcommands.len() {
+            commit_store(mut srv, chain.subcommands.view_of(), idx, ctx, value.is_some(), value ?? 0)
+        }
+        return .Some((value.is_some(), reply, value))
+    }
+    if !raw.starts_with("scoreboard objectives setdisplay sidebar.team.")
+        && !(raw.starts_with("attribute ") && raw.ends_with(" base reset"))
+        && !(raw.starts_with("damage ") && raw.contains(" at ")) { return .None }
+    if !ctx.is_rcon && ctx.op_level < 2u8 { return .Some((false, "Failed: permission denied", .None)) }
+    let r = xb_commands.CmdReader.new(raw.clone())
+    let result: Option<i32> = .None
+    let root = r.read_word()
+    r.skip_whitespace()
+    if root == "scoreboard" {
+        let _ = r.read_word()
+        r.skip_whitespace()
+        let _ = r.read_word()
+        r.skip_whitespace()
+        let slot = r.read_word()
+        r.skip_whitespace()
+        let objective = r.read_word()
+        r.skip_whitespace()
+        if r.can_read() { return .Some((false, "Failed: unexpected trailing arguments", .None)) }
+        let reply = s7_set_team_sidebar(mut srv, slot, objective, mut result)
+        return .Some((result.is_some(), reply, result))
+    }
+    let target = xb_commands.parse_selector(mut r) catch { _ => return .None }
+    r.skip_whitespace()
+    if root == "damage" {
+        let amount = r.read_float() catch { _ => return .None }
+        r.skip_whitespace()
+        let kind = r.read_resource_location() catch { _ => return .None }
+        r.skip_whitespace()
+        if r.read_word() != "at" { return .None }
+        r.skip_whitespace()
+        let pos = r.read_coord3() catch { _ => return .None }
+        let v = pos.resolve_vec3(ctx.ox, ctx.oy, ctx.oz, ctx.yaw, ctx.pitch)
+        let reply = exec_s7_damage(mut srv, target, amount, .Some(kind), .None, .None, ctx, .Some((v.x, v.z)), mut result)
+        return .Some((result.is_some(), reply, result))
+    }
+    let attr = s7_normalize_attr(r.read_word())
+    let ids = resolve_selector_entities(mut srv, target, ctx)
+    if ids.is_empty() { return .Some((false, "No entity was found", .None)) }
+    let eid = ids[0]
+    let value = if attr == "max_health" {
+        if srv.stage8.mobs.kind_of(eid.cast_unsigned()) is .Some(k) {
+            xb_mobs.mob_spec(k).max_hp.to_f64()
+        } else { 20.0 }
+    } else { s7_attr_default(srv, eid, attr) }
+    let reply = s7_attribute_for_entity(mut srv, .BaseSet { target: move target, attr: attr.clone(), value }, eid, mut result)
+    if result.is_some() { let _ = srv.stage7.player_attributes.remove(s7_attr_key(eid, attr)) }
+    .Some((result.is_some(), reply, result))
+}
+
+priv fn s7_extra_result_command(raw: str) -> bool {
+    raw.starts_with("random ") || raw.starts_with("stopwatch ") || raw.starts_with("schedule ")
+        || raw.starts_with("title ") || raw.starts_with("playsound ") || raw.starts_with("stopsound ")
+        || raw.starts_with("trigger ")
+}
+
+priv fn s7_run_extra_result(mut srv: ServerState, raw: str, ctx: CmdExecCtx) -> Option<(str, Option<i32>)>
+    needs { std.sys.Fs, xb_net.NetTransport, xb_plugins.HotLoader }
+{
+    let parsed = xb_commands.parse_extra_command(raw) catch { _ => return .None }
+    let cid = find_conn_by_entity_id(srv, ctx.origin_id) ?? 0u64
+    let value: Option<i32> = .None
+    let reply = extra_command_result(mut srv, xb_net.ConnId { raw: cid }, ctx.origin_name,
+        ctx.ox, ctx.oy, ctx.oz, ctx.yaw, ctx.pitch, move parsed, mut value)
+    .Some((reply, value))
 }

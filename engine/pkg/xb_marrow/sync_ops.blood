@@ -1,8 +1,8 @@
-/// Marrow `0.3.29` `CFG_HOST_SYNC_CALL` (`marrow.host_sync_call`) native
+/// Marrow `0.3.31` `CFG_HOST_SYNC_CALL` (`marrow.host_sync_call`) native
 /// callback bridge and strict typed server `SyncOp` binary codecs.
 ///
 /// Opcode numbers, byte offsets, endianness, and request/response sizes are
-/// verified against the Marrow `0.3.29` host codecs:
+/// verified against the Marrow `0.3.31` host codecs:
 ///   - `PlayerOpsCodec.java` (1..49)
 ///   - `HostCallCodec.java` (100..199)
 ///   - `CombatEntityCodec.java` (500..599)
@@ -53,6 +53,49 @@ pub fn format_sync_u64_decimal(v: u64) -> str {
 // ---------------------------------------------------------------------------
 // Canonical server SyncOp opcode IDs
 // ---------------------------------------------------------------------------
+
+pub const SYNC_OP_REGION_CLONE: u32 = 984u32
+pub const SYNC_OP_REGION_FILL: u32 = 985u32
+pub const SYNC_OP_REGION_DIFF: u32 = 986u32
+pub const SYNC_OP_REGION_FIRST_BLOCK: u32 = 987u32
+pub const SYNC_OP_TICK_HOLD: u32 = 988u32
+pub const SYNC_OP_WORLD_SAVE: u32 = 989u32
+pub const SYNC_OP_WORLD_SAVE_STATE: u32 = 990u32
+pub const SYNC_OP_REGION_LOADED: u32 = 991u32
+pub const REGION_CLONE_REQ_BYTES: u64 = 52u64
+pub const REGION_FILL_REQ_BYTES: u64 = 40u64
+pub const REGION_DIFF_REQ_BYTES: u64 = 56u64
+pub const REGION_FIRST_BLOCK_REQ_BYTES: u64 = 32u64
+pub const TICK_HOLD_REQ_BYTES: u64 = 8u64
+pub const WORLD_SAVE_REQ_BYTES: u64 = 0u64
+pub const WORLD_SAVE_STATE_REQ_BYTES: u64 = 0u64
+pub const REGION_LOADED_REQ_BYTES: u64 = 32u64
+pub const REGION_CLONE_RESP_BYTES: u64 = 12u64
+pub const WORLD_SAVE_STATE_RESP_BYTES: u64 = 24u64
+pub const REGION_MAX_BLOCKS: u32 = 262144u32
+pub const REGION_ANY_STATE: u32 = 0xffffffffu32
+pub const REGION_ENTITIES: u32 = 1u32
+pub const REGION_SKIP_AIR: u32 = 2u32
+pub const REGION_ALLOW_OPERATOR: u32 = 4u32
+pub const REGION_CLONE_FLAGS_MASK: u32 = 7u32
+pub const REGION_FILL_FLAGS_MASK: u32 = 4u32
+pub const REGION_NONE: i64 = -1i64
+pub const REGION_OK: i32 = 0i32
+pub const REGION_ERR_NOT_LOADED: i32 = -2i32
+pub const REGION_ERR_BAD_ARG: i32 = -3i32
+pub const REGION_ERR_UNAVAILABLE: i32 = -4i32
+pub const REGION_ERR_OVERLAP: i32 = -5i32
+pub const REGION_ERR_OPERATOR: i32 = -6i32
+pub const REGION_ERR_ENTITY: i32 = -7i32
+pub const REGION_ERR_ENTITY_LIMIT: i32 = -8i32
+pub const TICK_HOLD_MAX_TICKS: u32 = 1200u32
+pub const WORLD_SAVE_WINDOW_TICKS: u64 = 80u64
+pub const WORLD_SAVE_MAX_PER_WINDOW: u64 = 4u64
+
+pub struct RegionBox {
+    pub dim: i32, pub x: i32, pub y: i32, pub z: i32,
+    pub sx: i32, pub sy: i32, pub sz: i32,
+}
 
 // PlayerOpsCodec (1..49)
 pub const SYNC_OP_XP_ORB_GET: u32 = 3u32
@@ -317,6 +360,13 @@ pub struct ContainerInfoResp {
 
 /// Decoded server-side `SyncOp` request variants.
 pub enum SyncReq {
+    RegionPlacement { src: RegionBox, dim: i32, x: i32, y: i32, z: i32, rotation: u32, flags: u32, ignore: u32 }
+    RegionFill { src: RegionBox, state: u32, only: u32, flags: u32 }
+    RegionFirstBlock { src: RegionBox, ignore: u32 }
+    RegionLoaded { src: RegionBox, entities: u32 }
+    TickHold { slot: u32, ticks: u32 }
+    WorldSave
+    WorldSaveState
     ContainerInfo { dim: i32, x: i32, y: i32, z: i32, player_id: u32 }
     ContainerSlotGet { dim: i32, x: i32, y: i32, z: i32, slot: u16 }
     RedstoneSignal { dim: i32, x: i32, y: i32, z: i32, face: u8 }
@@ -362,6 +412,9 @@ pub enum SyncReq {
 
 /// Typed response variants accepted by `encode_sync_resp`.
 pub enum SyncResp {
+    RegionClone { status: i32, blocks: u32, entities: u32 }
+    Long { value: i64 }
+    WorldSaveState { writing: u64, done: u64, ok: bool }
     Ok { ok: bool }
     Empty
     Int { value: i32 }
@@ -494,6 +547,37 @@ priv fn sync_be_nbt_write_flags_valid(flags: u32) -> bool {
 
 /// Decodes and strictly validates one `CFG_HOST_SYNC_CALL` request.
 pub fn decode_sync_req(op: u32, req: [u8]) -> Result<SyncReq, SyncOpError> {
+    // Value errors have typed replies, so only reject malformed frames here.
+    if op == SYNC_OP_TICK_HOLD {
+        sync_exact(op, req.len(), TICK_HOLD_REQ_BYTES)?
+        return .Ok(.TickHold { slot: get_u32_le(req, 0), ticks: get_u32_le(req, 4) })
+    }
+    if op == SYNC_OP_WORLD_SAVE || op == SYNC_OP_WORLD_SAVE_STATE {
+        sync_exact(op, req.len(), 0)?
+        if op == SYNC_OP_WORLD_SAVE { return .Ok(.WorldSave) }
+        return .Ok(.WorldSaveState)
+    }
+    if (op >= SYNC_OP_REGION_CLONE && op <= SYNC_OP_REGION_FIRST_BLOCK) || op == SYNC_OP_REGION_LOADED {
+        let size = if op == SYNC_OP_REGION_CLONE { REGION_CLONE_REQ_BYTES }
+            else if op == SYNC_OP_REGION_DIFF { REGION_DIFF_REQ_BYTES }
+            else if op == SYNC_OP_REGION_FILL { REGION_FILL_REQ_BYTES }
+            else if op == SYNC_OP_REGION_LOADED { REGION_LOADED_REQ_BYTES }
+            else { REGION_FIRST_BLOCK_REQ_BYTES }
+        sync_exact(op, req.len(), size)?
+        let src = RegionBox {
+            dim: get_i32_le(req, 0), x: get_i32_le(req, 4), y: get_i32_le(req, 8), z: get_i32_le(req, 12),
+            sx: get_i32_le(req, 16), sy: get_i32_le(req, 20), sz: get_i32_le(req, 24),
+        }
+        if op == SYNC_OP_REGION_FILL {
+            return .Ok(.RegionFill { src, state: get_u32_le(req, 28), only: get_u32_le(req, 32), flags: get_u32_le(req, 36) })
+        }
+        if op == SYNC_OP_REGION_FIRST_BLOCK { return .Ok(.RegionFirstBlock { src, ignore: get_u32_le(req, 28) }) }
+        if op == SYNC_OP_REGION_LOADED { return .Ok(.RegionLoaded { src, entities: get_u32_le(req, 28) }) }
+        let ignore = if op == SYNC_OP_REGION_DIFF { get_u32_le(req, 52) } else { REGION_ANY_STATE }
+        return .Ok(.RegionPlacement { src, dim: get_i32_le(req, 28), x: get_i32_le(req, 32),
+            y: get_i32_le(req, 36), z: get_i32_le(req, 40), rotation: get_u32_le(req, 44),
+            flags: get_u32_le(req, 48), ignore })
+    }
     if op == HC_CONTAINER_INFO {
         sync_exact(op, req.len(), CONTAINER_INFO_REQ_BYTES)?
         return .Ok(.ContainerInfo {
@@ -988,6 +1072,8 @@ priv fn sync_supports_op(op: u32) -> bool {
         || op == SYNC_OP_PLAYER_SET_RESPAWN
         || op == SYNC_OP_DIMENSION_FLAGS
         || op == SYNC_OP_PLAYER_TOSS
+        || op == SYNC_OP_TICK_HOLD || op == SYNC_OP_REGION_LOADED
+        || (op >= SYNC_OP_REGION_CLONE && op <= SYNC_OP_WORLD_SAVE_STATE)
         || op == SYNC_OP_EXEC_CMD_RESERVE
         || op == SYNC_OP_EXEC_CMD_RELEASE
         || op == SYNC_OP_EXEC_CMD_TAKE
@@ -1022,6 +1108,7 @@ priv fn sync_resp_ok_op(op: u32) -> bool {
         || op == SYNC_OP_PLAYER_SET_FOOD_MAX
         || op == SYNC_OP_PLAYER_SET_RESPAWN
         || op == SYNC_OP_PLAYER_TOSS
+        || op == SYNC_OP_TICK_HOLD || op == SYNC_OP_REGION_LOADED
 }
 
 priv fn sync_resp_int_op(op: u32) -> bool {
@@ -1100,6 +1187,30 @@ pub fn encode_sync_resp(op: u32, resp: SyncResp) -> Result<Vec<u8>, SyncOpError>
         return .Err(.Unsupported { op: op })
     }
     match resp {
+        .Long { value } => {
+            if op != SYNC_OP_REGION_FILL && op != SYNC_OP_REGION_DIFF && op != SYNC_OP_REGION_FIRST_BLOCK && op != SYNC_OP_WORLD_SAVE {
+                return sync_resp_wrong_op(op)
+            }
+            let out = Vec.filled<u8>(8, 0)
+            put_i64_le(mut out.view_of_mut(), 0, value)
+            .Ok(out)
+        },
+        .RegionClone { status, blocks, entities } => {
+            if op != SYNC_OP_REGION_CLONE { return sync_resp_wrong_op(op) }
+            let out = Vec.filled<u8>(REGION_CLONE_RESP_BYTES, 0)
+            put_i32_le(mut out.view_of_mut(), 0, status)
+            put_u32_le(mut out.view_of_mut(), 4, blocks)
+            put_u32_le(mut out.view_of_mut(), 8, entities)
+            .Ok(out)
+        },
+        .WorldSaveState { writing, done, ok } => {
+            if op != SYNC_OP_WORLD_SAVE_STATE { return sync_resp_wrong_op(op) }
+            let out = Vec.filled<u8>(WORLD_SAVE_STATE_RESP_BYTES, 0)
+            put_u64_le(mut out.view_of_mut(), 0, writing)
+            put_u64_le(mut out.view_of_mut(), 8, done)
+            put_u64_le(mut out.view_of_mut(), 16, if ok { 1u64 } else { 0u64 })
+            .Ok(out)
+        },
         .Ok { ok } => {
             if !sync_resp_ok_op(op) {
                 return sync_resp_wrong_op(op)

@@ -660,3 +660,64 @@ test "tag member copy budget spans roots sharing a memoized child" {
     }
     assert pass.remaining == 262141
 }
+
+test "instance ZIP discovery filters direct children and caps after sorting" {
+    provide { std.sys.MemFs } {
+        assert discover_instance_datapack_zips("/packs").is_empty()
+        std.sys.Fs.make_dir_all("/packs/B.zip")?
+        try {
+            for i in 0..257u64 { std.sys.Fs.write("/packs/z$i.zip", [1u8])? }
+            std.sys.Fs.write("/packs/A.ZiP", [1u8])?
+            std.sys.Fs.write("/packs/.hidden.zip", [1u8])?
+            std.sys.Fs.write("/packs/B.zip/sub.zip", [1u8])?
+            std.sys.Fs.write("/packs/C.txt", [1u8])?
+        } catch { _ => { assert false } }
+        let names = discover_instance_datapack_zips("/packs")
+        assert names.len() == 256 && names[0] == "A.ZiP" && names[1] == "z0.zip"
+    }
+}
+
+test "instance ZIPs reject broken metadata and honor separate disabled identity" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/world")?
+        std.sys.Fs.make_dir_all("/packs")?
+        let zip = build_zip([zip_text_input("pack.mcmeta", r#"{"pack":{"pack_format":1,"description":"ok"}}"#, true)])
+        std.sys.Fs.write("/world/a.zip", zip.clone())?
+        std.sys.Fs.write("/packs/a.zip", zip)?
+        std.sys.Fs.write("/packs/b.zip", [1u8])?
+        let cfg = LoadConfig.default()
+        cfg.disabled.push("marrow-datapack/a.zip")
+        let names = discover_instance_datapack_zips("/packs")
+        let ov = load_with_instance_zips("/world", "/packs", names.view_of(), cfg)
+        assert ov.enabled_packs().len() == 1 && ov.disabled_packs().len() == 1
+        assert ov.enabled_packs()[0].id == "file/a.zip"
+        assert ov.disabled_packs()[0].id == "marrow-datapack/a.zip"
+    }
+}
+
+test "instance ZIPs share world limits and skip disabled payloads" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/world")?
+        std.sys.Fs.make_dir_all("/packs")?
+        let meta = r#"{"pack":{"pack_format":1,"description":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#
+        let zip = build_zip([zip_text_input("pack.mcmeta",meta,true)])
+        std.sys.Fs.write("/world/bad.zip",[1u8])?
+        std.sys.Fs.write("/world/base.zip",zip.clone())?
+        std.sys.Fs.write("/packs/off.zip",build_zip([zip_text_input("pack.mcmeta",meta,true),
+            zip_text_input("payload","ignored",true)]))?
+        std.sys.Fs.write("/packs/a.zip",zip.clone())?
+        std.sys.Fs.write("/packs/b.zip",zip)?
+        let cfg = LoadConfig.default()
+        cfg.zip_limits.max_entries = 2
+        cfg.disabled.push("marrow-datapack/off.zip")
+        let ov = load_with_instance_zips("/world","/packs",["../world/base.zip","off.zip","a.zip","b.zip"],cfg)
+        assert ov.enabled_packs().len() == 2
+        assert ov.enabled_packs()[1].id == "marrow-datapack/a.zip"
+        assert ov.disabled_packs().len() == 1
+        let bytes = LoadConfig.default()
+        bytes.zip_limits.max_total_bytes = meta.len()*2
+        let limited = load_with_instance_zips("/world","/packs",["a.zip","b.zip"],bytes)
+        assert limited.enabled_packs().len() == 2
+        assert limited.enabled_packs()[1].id == "marrow-datapack/a.zip"
+    }
+}

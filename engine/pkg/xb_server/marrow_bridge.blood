@@ -102,6 +102,7 @@ pub struct MarrowPlayPayload {
 }
 
 pub struct MarrowBridgeState {
+    pub control: MarrowWorldControl = MarrowWorldControl {},
     pub enabled: bool = false,
     pub required: bool = false,
     pub pack_hash: u64 = 0u64,
@@ -2902,4 +2903,652 @@ pub fn ServerState.marrow_sync_exec_cmd_clear_all(mut srv: ServerState) -> bool 
 
 pub fn ServerState.marrow_sync_exec_cmd_clear(mut srv: ServerState) -> bool {
     marrow_sync_exec_cmd_clear(mut srv)
+}
+
+// ServerPolicyCodec 984..991. Signed sizes preserve oversized unsigned inputs.
+@derive(Copy)
+pub struct MarrowRegion {
+    pub dim: i32, pub x: i32, pub y: i32, pub z: i32,
+    pub sx: i32, pub sy: i32, pub sz: i32,
+}
+
+pub const MARROW_REGION_MAX_BLOCKS: i32 = 262144
+pub const MARROW_REGION_ANY: u32 = 0xffffffffu32
+priv const MR_BAD: i32 = -3
+priv const MR_OPERATOR: i32 = -6
+
+priv fn mr_axis(lo: i32, size: i32) -> bool {
+    size > 0 && size <= MARROW_REGION_MAX_BLOCKS && lo.to_i64() + size.to_i64() <= 2147483648i64
+}
+
+pub fn MarrowRegion.valid(b: MarrowRegion) -> bool {
+    mr_axis(b.x, b.sx) && mr_axis(b.y, b.sy) && mr_axis(b.z, b.sz)
+        && b.sx.to_i64() * b.sy.to_i64() * b.sz.to_i64() <= MARROW_REGION_MAX_BLOCKS.to_i64()
+}
+
+priv fn mr_overlap(a: MarrowRegion, b: MarrowRegion) -> bool {
+    a.dim == b.dim && a.x <= b.x + (b.sx-1) && b.x <= a.x + (a.sx-1)
+        && a.y <= b.y + (b.sy-1) && b.y <= a.y + (a.sy-1)
+        && a.z <= b.z + (b.sz-1) && b.z <= a.z + (a.sz-1)
+}
+
+priv fn mr_ready(srv: ServerState, b: MarrowRegion, entities: bool) -> i32 {
+    if !b.valid() { return MR_BAD }
+    let .Some(code) = marrow_sync_dim_code(srv, b.dim) else { return -2 }
+    let min_y = srv.custom_dims.min_y(code)
+    if b.y < min_y || b.y + (b.sy-1) >= min_y + srv.custom_dims.height(code)
+        || b.x < -30000000 || b.z < -30000000 || b.x + (b.sx-1) >= 30000000 || b.z + (b.sz-1) >= 30000000 { return MR_BAD }
+    let cx = b.x >> 4
+    while cx <= ((b.x + b.sx - 1) >> 4) {
+        let cz = b.z >> 4
+        while cz <= ((b.z + b.sz - 1) >> 4) {
+            let chunk = xb_math.ChunkPos.new(cx, cz)
+            if !dim_has_chunk(srv, code, chunk) { return -2 }
+            if entities && code.to_u64() < srv.stage8.suspended_entities.len()
+                && srv.stage8.suspended_entities[code.to_u64()].contains(chunk.pack_long()) { return -2 }
+            cz += 1
+        }
+        cx += 1
+    }
+    0
+}
+
+pub fn marrow_region_loaded(srv: ServerState, b: MarrowRegion, entities: u32) -> bool {
+    // The server loads entities with the owning chunk.
+    entities <= 1 && !srv.should_stop && mr_ready(srv, b, entities == 1) == 0
+}
+
+priv fn mr_pos(b: MarrowRegion, i: i32) -> xb_math.BlockPos {
+    xb_math.BlockPos.new(b.x + i % b.sx, b.y + i / b.sx / b.sz, b.z + (i / b.sx) % b.sz)
+}
+
+priv fn mr_target(a: MarrowRegion, b: MarrowRegion, p: xb_math.BlockPos, rot: str) -> xb_math.BlockPos {
+    let (x,y,z) = sp_transform_pos(p.x-a.x, p.y-a.y, p.z-a.z, a.sx, a.sz, rot, "none")
+    xb_math.BlockPos.new(b.x+x, b.y+y, b.z+z)
+}
+
+priv fn mr_operator(name: str) -> bool {
+    name == "minecraft:command_block" || name == "minecraft:repeating_command_block"
+        || name == "minecraft:chain_command_block" || name == "minecraft:structure_block"
+        || name == "minecraft:jigsaw" || name == "minecraft:test_block" || name == "minecraft:test_instance_block"
+}
+
+priv fn mr_protected(srv: ServerState, code: u8, pos: xb_math.BlockPos, state: u32, copying: bool) -> bool {
+    let name = s6_block_name_for_state(srv, state)
+    if mr_operator(name) { return true }
+    if name == "minecraft:moving_piston" && marrow_sync_stage6_view(srv,code) is .Some(st) {
+        if xb_redstone.moving_piston_at(st.redstone,pos) is .Some(mp) && mr_operator(s6_block_name_for_state(srv,mp.moved)) { return true }
+    }
+    if name == "minecraft:moving_piston" && marrow_sync_be_view(srv, code, pos) is .Some(be) {
+        let tag = xb_block_entities.encode_block_entity_nbt(pos, be, items_reg_view(srv))
+        if tag.get_compound("blockState") is .Some(moved) { return mr_operator(moved.get_str("Name") ?? "") }
+    }
+    copying && (name == "minecraft:spawner" || name == "minecraft:trial_spawner")
+}
+
+priv fn mr_valid_state(srv: ServerState, state: u32) -> bool {
+    if srv.block_registry is .Some(reg) { return reg.state_by_id(state).is_some() }
+    state == 0 || state == DEFAULT_STONE_STATE_ID || state.to_u64() < srv.stage6.blocks.block_count()
+}
+
+pub fn marrow_region_first_block(srv: ServerState, b: MarrowRegion, ignore: u32) -> i64 {
+    if !b.valid() { return -3 }
+    if srv.should_stop { return -4 }
+    let ready = mr_ready(srv, b, false)
+    if ready != 0 { return ready.to_i64() }
+    if ignore != MARROW_REGION_ANY && !mr_valid_state(srv, ignore) { return -3 }
+    let code = marrow_sync_dim_code(srv, b.dim) ?? 0u8
+    for i in 0..(b.sx*b.sy*b.sz).to_u64() {
+        let state = dim_get_block(srv, code, mr_pos(b, i.to_i32()))
+        if state != ignore && !er_state_is_air(srv, state) { return i.to_i64() }
+    }
+    -1
+}
+
+// Strict writes bypass placement, drops and neighbor scheduling. Flush light
+// once for the whole operation, after all final block states are in place.
+priv fn mr_write(mut srv: ServerState, pos: xb_math.BlockPos, state: u32, copying: bool) -> bool {
+    let old = srv.world.get_block(pos)
+    if old == state && !copying { return false }
+    if old != state {
+        if !srv.world.set_block_checked(pos, state) { return false }
+        srv.light.on_block_changed(srv.world, pos, old, state)
+        srv.block_mutation_epoch += 1
+    }
+    if copying || s6_block_name_for_state(srv, old) != s6_block_name_for_state(srv, state) {
+        let _ = s6_remove_replaced_be(mut srv, pos, "")
+        s6_prune_retained_be(mut srv, pos)
+    }
+    let name = s6_block_name_for_state(srv, state)
+    if !s6_be_registry_name(name).is_empty() && srv.stage6.block_entities.get_view(pos).is_none() {
+        let _ = s6_create_block_entity(mut srv, pos, name, state)
+    }
+    stage6_broadcast_block_update(mut srv, pos, state)
+    true
+}
+
+priv fn mr_finish(mut srv: ServerState, prev: u8) needs { xb_net.NetTransport } {
+    let _ = srv.light.run_updates(srv.world)
+    let dirty = srv.light.take_dirty_chunks()
+    for dl in dirty.view_of() {
+        stage6_mark_chunk_dirty(mut srv, dl.pos)
+        send_light_update_to_viewers(mut srv, dl)
+    }
+    dim_leave(mut srv)
+    dim_resume(mut srv, prev)
+}
+
+pub fn marrow_region_fill(mut srv: ServerState, b: MarrowRegion, state: u32, only: u32, flags: u32)
+    -> i64 needs { xb_net.NetTransport } {
+    if !b.valid() || (flags & ~4u32) != 0 { return -3 }
+    if srv.should_stop { return -4 }
+    let ready = mr_ready(srv, b, false)
+    if ready != 0 { return ready.to_i64() }
+    if !mr_valid_state(srv, state) || (only != MARROW_REGION_ANY && !mr_valid_state(srv, only)) { return -3 }
+    let code = marrow_sync_dim_code(srv, b.dim) ?? 0u8
+    let count = (b.sx*b.sy*b.sz).to_u64()
+    if flags == 0 {
+        if mr_operator(s6_block_name_for_state(srv, state)) { return -6 }
+        for i in 0..count {
+            let pos = mr_pos(b, i.to_i32())
+            let cur = dim_get_block(srv, code, pos)
+            if cur != state && (only == MARROW_REGION_ANY || only == cur) && mr_protected(srv, code, pos, cur, false) { return -6 }
+        }
+    }
+    let prev = dim_suspend(mut srv)
+    dim_resume(mut srv, code)
+    let changed = 0i64
+    for i in 0..count {
+        let pos = mr_pos(b, i.to_i32())
+        if only != MARROW_REGION_ANY && srv.world.get_block(pos) != only { continue }
+        if mr_write(mut srv, pos, state, false) { changed += 1 }
+    }
+    mr_finish(mut srv, prev)
+    changed
+}
+
+priv fn mr_turned(srv: ServerState, state: u32, rot: str) -> u32 {
+    if rot == "none" || state == 0 { return state }
+    let .Some(reg) = srv.block_registry else { return state }
+    let .Some(props) = reg.state_props(state) else { return state }
+    if props.is_empty() { return state }
+    let name = s6_block_name_for_state(srv, state)
+    reg.state_from_name_and_props(name, sp_transform_props(props.view_of(), rot, "none")) ?? state
+}
+
+priv fn mr_be(srv: ServerState, code: u8, pos: xb_math.BlockPos) -> Option<xb_nbt.NbtCompound> {
+    let .Some(be) = marrow_sync_be_view(srv, code, pos) else { return .None }
+    let tag = xb_block_entities.encode_block_entity_nbt(pos, be, items_reg_view(srv))
+    let _ = tag.remove("x")
+    let _ = tag.remove("y")
+    let _ = tag.remove("z")
+    .Some(move tag)
+}
+
+priv fn mr_same_be(srv: ServerState, src: u8, p: xb_math.BlockPos, dst: u8, q: xb_math.BlockPos) -> bool {
+    let .Some(a) = mr_be(srv, src, p) else { return marrow_sync_be_view(srv, dst, q).is_none() }
+    let .Some(b) = mr_be(srv, dst, q) else { return false }
+    xb_nbt.compounds_equal_unordered(a,b)
+}
+
+priv fn mr_piston(srv: ServerState, code: u8, p: xb_math.BlockPos, q: xb_math.BlockPos, rotation: u32) -> Option<xb_redstone.MovingPiston> {
+    let .Some(st) = marrow_sync_stage6_view(srv,code) else { return .None }
+    let .Some(mp) = xb_redstone.moving_piston_at(st.redstone,p) else { return .None }
+    mp.pos = q
+    mp.moved = mr_turned(srv,mp.moved,sp_rot_name(rotation))
+    for i in 0..rotation.to_u64() {
+        mp.direction = match mp.direction {
+            .North => .East, .East => .South, .South => .West, .West => .North, _ => mp.direction,
+        }
+    }
+    .Some(mp)
+}
+
+priv fn mr_same_piston(a: Option<xb_redstone.MovingPiston>, b: Option<xb_redstone.MovingPiston>) -> bool {
+    let .Some(x) = a else { return b.is_none() }
+    let .Some(y) = b else { return false }
+    x.moved == y.moved && x.direction == y.direction && x.extending == y.extending
+        && x.source == y.source && x.progress == y.progress && x.progress_o == y.progress_o
+}
+
+priv fn mr_spawn_tree(mut srv: ServerState, tag: xb_nbt.NbtCompound, dst: u8, parent: Option<i32>, mut made: Vec<i32>) -> bool {
+    let .Some(id) = tag.get_str("id") else { return false }
+    let .Some(eid) = pb_load_entity_compound(mut srv,id,tag,dst) else { return false }
+    made.push(eid)
+    if parent is .Some(vehicle) && !s8_mount_entity_loaded(mut srv,eid,vehicle) { return false }
+    if tag.get_list("Passengers") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(child) = list.get_compound(i) else { return false }
+            if !mr_spawn_tree(mut srv,child,dst,.Some(eid),mut made) { return false }
+        }
+    }
+    true
+}
+
+/// Clone returns (status, blocks, entities). Diff returns its index in the
+/// first field, which fits i32 because the validated volume is at most 64^3.
+pub fn marrow_region_placement(mut srv: ServerState, a: MarrowRegion, dim: i32, x: i32, y: i32, z: i32,
+    rotation: u32, flags: u32, ignore: u32, diff: bool) -> (i32,u32,u32) needs { xb_net.NetTransport } {
+    let mask = if diff { 2u32 } else { 7u32 }
+    if !a.valid() || rotation > 3 || (flags & ~mask) != 0 { return (MR_BAD,0,0) }
+    let rot = sp_rot_name(rotation)
+    let (sx,sy,sz) = sp_transformed_size(a.sx,a.sy,a.sz,rot)
+    let b = MarrowRegion { dim,x,y,z,sx,sy,sz }
+    if !b.valid() { return (MR_BAD,0,0) }
+    if !diff && mr_overlap(a,b) { return (-5,0,0) }
+    if srv.should_stop { return (-4,0,0) }
+    let first = mr_ready(srv,a,(flags & 1) != 0)
+    if first != 0 { return (first,0,0) }
+    let second = mr_ready(srv,b,(flags & 1) != 0)
+    if second != 0 { return (second,0,0) }
+    if diff && ignore != MARROW_REGION_ANY && !mr_valid_state(srv,ignore) { return (MR_BAD,0,0) }
+    let src = marrow_sync_dim_code(srv,a.dim) ?? 0u8
+    let dst = marrow_sync_dim_code(srv,b.dim) ?? 0u8
+    let count = (a.sx*a.sy*a.sz).to_u64()
+    let writes: Vec<(xb_math.BlockPos,u32)> = []
+    let pistons: Map<i64,xb_redstone.MovingPiston> = Map.new()
+    let data: Map<i64,xb_nbt.NbtCompound> = Map.new()
+    let operator = (flags & 4) != 0
+    for i in 0..count {
+        let p = mr_pos(a,i.to_i32())
+        let state = dim_get_block(srv,src,p)
+        if !diff && !operator && mr_protected(srv,src,p,state,true) { return (MR_OPERATOR,0,0) }
+        if ((flags & 2) != 0 && er_state_is_air(srv,state)) || (diff && state == ignore) { continue }
+        let q = mr_target(a,b,p,rot)
+        let cur = dim_get_block(srv,dst,q)
+        let turned = mr_turned(srv,state,rot)
+        let piston = mr_piston(srv,src,p,q,rotation)
+        if diff {
+            if cur != turned || !mr_same_piston(piston,mr_piston(srv,dst,q,q,0)) || !mr_same_be(srv,src,p,dst,q) { return (i.to_i32(),0,0) }
+        } else {
+            if !operator && mr_protected(srv,dst,q,cur,false) { return (MR_OPERATOR,0,0) }
+            writes.push((q,turned))
+            if piston is .Some(mp) { pistons.insert(q.pack_long(),mp) }
+            if mr_be(srv,src,p) is .Some(tag) { data.insert(q.pack_long(),move tag) }
+        }
+    }
+    if diff { return (-1,0,0) }
+    let copies: Vec<xb_nbt.NbtCompound> = []
+    let entities = 0u32
+    let ids: Map<str,xb_proto.Uuid> = Map.new()
+    if (flags & 1) != 0 {
+        let roots = mr_roots(srv,a,src)
+        let bytes = 0u64
+        for id in roots.view_of() {
+            if srv.stage8.rider_vehicle.contains(id) { continue }
+            let .Some(tag) = persistence_entity_tree_nbt(srv,id,0) else { return (-7,0,0) }
+            let buf = std.bytes.Bytes.new()
+            xb_nbt.encode_network(tag,mut buf) catch { _ => return (-7,0,0) }
+            bytes += buf.len() - 1
+            let n = mr_move_tree(mut tag,a,b,rotation,operator)
+            if n < 0 { return (n,0,0) }
+            entities += n.to_u32()
+            if entities > 4096 || bytes > 16777216 { return (-8,0,0) }
+            mr_tree_ids(mut tag,mut ids,srv.uuid_salt,srv.next_entity_id,false)
+            copies.push(move tag)
+        }
+    }
+    let prev = dim_suspend(mut srv)
+    let timers = mr_timers(srv,src,a,b,rot,(flags & 2) != 0)
+    dim_resume(mut srv,dst)
+    mr_clear_ticks(mut srv.stage6,writes.view_of())
+    for w in writes.view_of() {
+        let _ = srv.stage6.arrow_buttons.remove(w.0.pack_long())
+        let _ = srv.stage6.target_reset.remove(w.0.pack_long())
+        let _ = srv.stage6.composter_ready.remove(w.0.pack_long())
+        let _ = xb_redstone.remove_moving_piston(mut srv.stage6.redstone,w.0)
+        let _ = mr_write(mut srv,w.0,w.1,true)
+        if pistons.remove(w.0.pack_long()) is .Some(mp) { xb_redstone.set_moving_piston(mut srv.stage6.redstone,mp) }
+        if data.remove(w.0.pack_long()) is .Some(tag) {
+            let _ = marrow_sync_be_nbt_set_active_compound(mut srv,w.0,tag)
+            stage6_broadcast_be_at(mut srv,w.0)
+        }
+    }
+    mr_resume_timers(mut srv,move timers)
+    mr_finish(mut srv,prev)
+    let made: Vec<i32> = []
+    let ok = true
+    for tag in move copies {
+        mr_tree_ids(mut tag,mut ids,0,0,true)
+        if !mr_spawn_tree(mut srv,tag,dst,.None,mut made) { ok = false; break }
+    }
+    if !ok || made.len() != entities.to_u64() {
+        while !made.is_empty() {
+            let eid = made.pop() catch { _ => break }
+            s8_remove_entity_tree(mut srv,eid.to_u32())
+            s8_cleanup_entity_state(mut srv,eid)
+        }
+        return (-7,writes.len().to_u32(),0)
+    }
+    (0,writes.len().to_u32(),entities)
+}
+
+pub const TICK_HOLD_MAX_TICKS: u32 = 1200
+pub const WORLD_SAVE_MAX_PER_WINDOW: u64 = 4
+pub const WORLD_SAVE_WINDOW_TICKS: u64 = 80
+
+pub struct MarrowWorldControl {
+    pub now: u64 = 0,
+    pub nanos: u64 = 0,
+    leases: Map<u32,(u64,u64)> = Map.new(),
+    overruled: Map<u32,u64> = Map.new(),
+    held: bool = false,
+    frozen_before: bool = false,
+    pending: u64 = 0,
+    pub writing: u64 = 0,
+    pub done: u64 = 0,
+    pub ok: bool = false,
+    starts: [u64; 4] = [0u64; 4],
+    count: u64 = 0,
+}
+
+priv fn mr_give_way(mut srv: ServerState) {
+    if !srv.marrow.control.held { return }
+    if srv.stage7.tick_ctrl.frozen {
+        if !srv.stage7.tick_ctrl.is_sprinting() && srv.stage7.sprint_ticks_run == 0 { return }
+        srv.stage7.tick_ctrl.frozen = srv.marrow.control.frozen_before
+    }
+    let until = srv.marrow.control.nanos + 60000000000u64
+    for slot in srv.marrow.control.leases.keys_view() {
+        srv.marrow.control.overruled.insert(slot,until)
+    }
+    srv.marrow.control.leases.clear()
+    srv.marrow.control.held = false
+}
+
+priv fn mr_apply_hold(mut srv: ServerState) needs { xb_net.NetTransport } {
+    let hold = !srv.marrow.control.leases.is_empty()
+    if srv.marrow.control.held == hold { return }
+    if hold { srv.marrow.control.frozen_before = srv.stage7.tick_ctrl.frozen }
+    srv.marrow.control.held = hold
+    let frozen = hold || srv.marrow.control.frozen_before
+    if frozen != srv.stage7.tick_ctrl.frozen {
+        srv.stage7.tick_ctrl.frozen = frozen
+        s7_broadcast_ticking_state(mut srv)
+    }
+}
+
+pub fn marrow_tick_hold(mut srv: ServerState, slot: u32, ticks: u32) -> bool needs { xb_net.NetTransport } {
+    if slot >= 1024 || ticks > TICK_HOLD_MAX_TICKS || srv.should_stop { return false }
+    mr_give_way(mut srv)
+    let ns = srv.marrow.control.nanos
+    if ticks == 0 {
+        let _ = srv.marrow.control.leases.remove(slot)
+    } else {
+        if srv.stage7.tick_ctrl.is_sprinting() || srv.stage7.tick_ctrl.step_ticks_remaining > 0 { return false }
+        if (srv.marrow.control.overruled.lookup(slot) ?? 0u64) > ns { return false }
+        let end = srv.marrow.control.now + ticks.to_u64()
+        srv.marrow.control.leases.insert(slot,(end,ns + 60000000000u64))
+    }
+    let _ = srv.marrow.control.overruled.remove(slot)
+    mr_apply_hold(mut srv)
+    true
+}
+
+pub fn marrow_world_save(mut srv: ServerState) -> i64 {
+    if srv.should_stop || !srv.extra.auto_save || srv.anvil.is_none() { return 0 }
+    if srv.marrow.control.pending == 0 {
+        srv.marrow.control.pending = std.num.max(srv.marrow.control.done,srv.marrow.control.writing) + 1
+    }
+    srv.marrow.control.pending.to_i64()
+}
+
+priv fn mr_start_save(mut c: MarrowWorldControl) -> bool {
+    if c.pending == 0 || c.writing != 0 { return false }
+    let i = c.count % WORLD_SAVE_MAX_PER_WINDOW
+    if c.count >= WORLD_SAVE_MAX_PER_WINDOW && c.now - c.starts[i] < WORLD_SAVE_WINDOW_TICKS { return false }
+    c.starts[i] = c.now
+    c.count += 1
+    c.writing = c.pending
+    c.pending = 0
+    true
+}
+
+/// Called outside the native callback. World age does not advance under a hold.
+pub fn marrow_world_after_tick(mut srv: ServerState) needs { std.sys.Fs, xb_net.NetTransport } {
+    if srv.marrow.control.held {
+        mr_give_way(mut srv)
+        let expired: Vec<u32> = []
+        for slot in srv.marrow.control.leases.keys_view() {
+            if srv.marrow.control.leases.lookup(slot) is .Some(end) {
+                if end.0 <= srv.marrow.control.now || end.1 <= srv.marrow.control.nanos { expired.push(slot) }
+            }
+        }
+        for slot in expired.view_of() { let _ = srv.marrow.control.leases.remove(slot) }
+        mr_apply_hold(mut srv)
+    }
+    if !srv.should_stop && mr_start_save(mut srv.marrow.control) {
+        let ok = srv.extra.auto_save && save_all_world(mut srv) is .Ok(_)
+        srv.marrow.control.done = srv.marrow.control.writing
+        srv.marrow.control.writing = 0
+        srv.marrow.control.ok = ok
+    }
+}
+
+priv fn mr_inside(a: MarrowRegion, x: f64, y: f64, z: f64) -> bool {
+    x >= a.x.to_f64() && x < (a.x+a.sx).to_f64() && y >= a.y.to_f64() && y < (a.y+a.sy).to_f64()
+        && z >= a.z.to_f64() && z < (a.z+a.sz).to_f64()
+}
+
+priv fn mr_roots(srv: ServerState, a: MarrowRegion, src: u8) -> Vec<i32> {
+    let ids: Vec<i32> = []
+    let v = srv.stage8.mobs.hot.view_of()
+    for i in 0..srv.stage8.mobs.hot.len() {
+        if v.alive[i] && mr_inside(a,v.x[i],v.y[i],v.z[i]) {
+            let id = v.entity_id[i].cast_signed()
+            if s8_entity_dim_u8(srv,id) == src { ids.push(id) }
+        }
+    }
+    for e in srv.stage8.xp_orbs {
+        if e.alive && e.dim == src && mr_inside(a,e.x,e.y,e.z) { ids.push(e.entity_id) }
+    }
+    for e in srv.stage8.extras {
+        if e.alive && e.dim == src && e.kind != S8_EXTRA_LEASH_KNOT && mr_inside(a,e.x,e.y,e.z) { ids.push(e.entity_id) }
+    }
+    for e in srv.stage7.falling_blocks {
+        if e.alive && s8_entity_dim_u8(srv,e.entity_id) == src && mr_inside(a,e.pos_x,e.pos_y,e.pos_z) { ids.push(e.entity_id) }
+    }
+    let rows = srv.entities.rows.view_of()
+    for id in srv.ground_stacks.keys_view() {
+        let .Some(slot) = srv.entities.slot_by_entity_id(id) else { continue }
+        let i = slot.to_u64()
+        if rows.alive[i] && s8_entity_dim_u8(srv,id) == src && mr_inside(a,rows.x[i],rows.y[i],rows.z[i]) { ids.push(id) }
+    }
+    ids
+}
+
+priv fn mr_turn_vector(x: f64, z: f64, rotation: u32) -> (f64,f64) {
+    match rotation { 1 => (-z,x), 2 => (-x,-z), 3 => (z,-x), _ => (x,z) }
+}
+
+// Reuse the Anvil entity codec so item stacks, mob attributes and riders
+// survive the copy. UUID references are remapped after collecting all roots.
+priv fn mr_move_tree(mut tag: xb_nbt.NbtCompound, a: MarrowRegion, b: MarrowRegion,
+    rotation: u32, operator: bool) -> i32 {
+    let .Some(raw) = tag.get_str("id") else { return -7 }
+    let id = if raw.contains(":") { raw.clone() } else { "minecraft:$raw" }
+    tag.put_str("id",id.clone())
+    if !operator {
+        if id == "minecraft:command_block_minecart" || id == "minecraft:spawner_minecart" { return -6 }
+        if id == "minecraft:falling_block" && tag.get_compound("BlockState") is .Some(st) {
+            let name = st.get_str("Name") ?? ""
+            if mr_operator(name) || name == "minecraft:spawner" || name == "minecraft:trial_spawner" { return -6 }
+        }
+    }
+
+    if pb_read_vec3(tag,"Pos") is .Some((x,y,z)) {
+        let (dx,dz) = mr_turn_vector(x-a.x.to_f64(),z-a.z.to_f64(),rotation)
+        let ox = if rotation == 1 || rotation == 2 { b.sx } else { 0i32 }
+        let oz = if rotation == 2 || rotation == 3 { b.sz } else { 0i32 }
+        pb_put_vec3(mut tag,"Pos",(b.x+ox).to_f64()+dx,y+(b.y-a.y).to_f64(),(b.z+oz).to_f64()+dz)
+    }
+    if pb_read_vec3(tag,"Motion") is .Some((x,y,z)) {
+        let (dx,dz) = mr_turn_vector(x,z,rotation)
+        pb_put_vec3(mut tag,"Motion",dx,y,dz)
+    }
+    let (yaw,pitch) = pb_read_rotation(tag,"Rotation")
+    pb_put_rotation(mut tag,yaw+rotation.to_f32()*90.0f32,pitch)
+    for key in ["leash","anchor_pos","beam_target","block_pos","bound_pos","flower_pos","hive_pos","home_pos","patrol_target","sleeping_pos","wander_target"] {
+        if tag.get_int_array(key) is .Some(v) && v.len() == 3 {
+            if mr_inside(a,v[0].to_f64(),v[1].to_f64(),v[2].to_f64()) {
+                let p = mr_target(a,b,xb_math.BlockPos.new(v[0],v[1],v[2]),sp_rot_name(rotation))
+                tag.put_int_array(key.clone(),[p.x,p.y,p.z])
+            } else if key == "sleeping_pos" || key == "leash" { let _ = tag.remove(key) }
+        }
+    }
+    let count = 1i32
+    if tag.get_list("Passengers") is .Some(list) {
+        let moved = xb_nbt.NbtList.new()
+        for i in 0..list.len() {
+            let .Some(child) = list.get_compound(i) else { return -7 }
+            let n = mr_move_tree(mut child,a,b,rotation,operator)
+            if n < 0 { return n }
+            count += n
+            moved.push(.Compound(move child))
+        }
+        tag.put_list("Passengers",move moved)
+    }
+    count
+}
+
+priv struct MarrowTimers {
+    blocks: Vec<xb_blocks.LiveBlockTick> = [],
+    fluids: Vec<xb_blocks.LiveFluidTick> = [],
+}
+
+priv fn mr_tick_source(srv: ServerState, src: u8, a: MarrowRegion, pos: xb_math.BlockPos, skip: bool) -> bool {
+    pos.x >= a.x && pos.x < a.x+a.sx && pos.y >= a.y && pos.y < a.y+a.sy
+        && pos.z >= a.z && pos.z < a.z+a.sz && (!skip || !er_state_is_air(srv,dim_get_block(srv,src,pos)))
+}
+
+priv fn mr_timers(srv: ServerState, src: u8, a: MarrowRegion, b: MarrowRegion, rot: str, skip: bool) -> MarrowTimers {
+    let out = MarrowTimers {}
+    let .Some(st) = marrow_sync_stage6_view(srv,src) else { return out }
+    let cx = a.x >> 4
+    while cx <= ((a.x+a.sx-1) >> 4) {
+        let cz = a.z >> 4
+        while cz <= ((a.z+a.sz-1) >> 4) {
+            let key = xb_math.ChunkPos.new(cx,cz).pack_long()
+            let blocks: Vec<xb_blocks.LiveBlockTick> = []
+            let fluids: Vec<xb_blocks.LiveFluidTick> = []
+            if st.obu_level is .Some(level) {
+                blocks = xb_blocks.live_block_snapshot(level,key,srv.tick.to_i64())
+                fluids = xb_blocks.live_fluid_snapshot(level,key,srv.tick.to_i64())
+            }
+            if st.deferred_ticks.get_view(key) is .Some(record) {
+                for tick in record.blocks { blocks.push(tick.clone()) }
+                for tick in record.ticks { fluids.push(tick) }
+            }
+            for tick in move blocks {
+                if !mr_tick_source(srv,src,a,tick.pos,skip) { continue }
+                tick.pos = mr_target(a,b,tick.pos,rot)
+                out.blocks.push(move tick)
+            }
+            for tick in fluids {
+                if !mr_tick_source(srv,src,a,tick.pos,skip) { continue }
+                let copy = tick
+                copy.pos = mr_target(a,b,tick.pos,rot)
+                out.fluids.push(copy)
+            }
+            cz += 1
+        }
+        cx += 1
+    }
+    for index in 0..3u64 {
+        let queue = if index == 0 { st.arrow_buttons.keys_view() } else if index == 1 { st.target_reset.keys_view() } else { st.composter_ready.keys_view() }
+        for key in queue {
+            let p = xb_math.BlockPos.unpack_long(key)
+            if !mr_tick_source(srv,src,a,p,skip) { continue }
+            let due = if index == 0 { st.arrow_buttons.lookup(key) ?? srv.tick }
+                else if index == 1 { st.target_reset.lookup(key) ?? srv.tick }
+                else { st.composter_ready.lookup(key) ?? srv.tick }
+            let delay = std.num.clamp(due.to_i64()-srv.tick.to_i64(),-2147483648i64,2147483647i64)
+            out.blocks.push(xb_blocks.LiveBlockTick { pos: mr_target(a,b,p,rot),
+                name: s6_block_name_for_state(srv,dim_get_block(srv,src,p)), delay: delay.to_i32(), priority: 0 })
+        }
+    }
+    out
+}
+
+priv fn mr_clear_ticks(mut st: Stage6State, writes: [(xb_math.BlockPos,u32)]) {
+    if writes.is_empty() { return }
+    let overwritten = Set.new<i64>()
+    let chunks = Set.new<i64>()
+    for w in writes {
+        let _ = overwritten.insert(w.0.pack_long())
+        let key = w.0.chunk_pos().pack_long()
+        let _ = chunks.insert(key)
+    }
+    for w in writes {
+        let key = w.0.chunk_pos().pack_long()
+        if !chunks.remove(key) { continue }
+        let .Some(record) = st.deferred_ticks.remove(key) else { continue }
+        let keep = S9DeferredTicks { positions: [] }
+        for p in record.positions { if !overwritten.contains(p.pack_long()) { keep.positions.push(p) } }
+        for t in record.ticks { if !overwritten.contains(t.pos.pack_long()) { keep.ticks.push(t) } }
+        for t in move record.blocks { if !overwritten.contains(t.pos.pack_long()) { keep.blocks.push(move t) } }
+        st.deferred_ticks.insert(key,move keep)
+    }
+    let .Some(level) = std.mem.replace(mut st.obu_level,.None) else { return }
+    let old_bt = std.mem.replace(mut level.bt,[])
+    for t in move old_bt {
+        let p = xb_math.BlockPos.new(t.x,t.y,t.z)
+        if !overwritten.contains(p.pack_long()) { level.bt.push(move t); continue }
+        let key = p.chunk_pos().pack_long()
+        let n = level.block_counts.remove(key) ?? 0u32
+        if n > 1 { level.block_counts.insert(key,n-1) }
+    }
+    let old_ft = std.mem.replace(mut level.ft,[])
+    for t in move old_ft {
+        let p = xb_math.BlockPos.new(t.x,t.y,t.z)
+        if !overwritten.contains(p.pack_long()) { level.ft.push(move t); continue }
+        let key = p.chunk_pos().pack_long()
+        let n = level.fluid_counts.remove(key) ?? 0u32
+        if n > 1 { level.fluid_counts.insert(key,n-1) }
+    }
+    st.obu_level = .Some(move level)
+}
+
+priv fn mr_resume_timers(mut srv: ServerState, move timers: MarrowTimers) {
+    if timers.blocks.is_empty() && timers.fluids.is_empty() { return }
+    let active: Vec<xb_blocks.LiveBlockTick> = []
+    for tick in move timers.blocks {
+        if control_timer_name(tick.name) { resume_control_timer(mut srv,tick) }
+        else { active.push(move tick) }
+    }
+    if !s6_live_ensure(mut srv) { return }
+    let .Some(level) = std.mem.replace(mut srv.stage6.obu_level,.None) else { return }
+    xb_blocks.obu_live_sync_env(mut level,s6_live_dim_name(srv.active_dim),srv.tick.to_i64(),
+        srv.stage7.weather.raining,srv.stage7.weather.thundering)
+    xb_blocks.live_restore_block_ticks(mut level,srv.stage6.blocks,active.view_of())
+    xb_blocks.live_restore_fluid_ticks(mut level,timers.fluids.view_of())
+    srv.stage6.obu_level = .Some(move level)
+}
+
+/// First allocate every copied UUID, then resolve leashes across root trees.
+priv fn mr_tree_ids(mut tag: xb_nbt.NbtCompound, mut ids: Map<str,xb_proto.Uuid>, salt: i64, first: i32, link: bool) {
+    if !link {
+        if pb_comp_uuid(tag) is .Some(old) {
+            let key = "${old.hi}:${old.lo}"
+            let fresh = xb_proto.Uuid.offline_player("marrow_clone_${salt}_${first}_$key")
+            ids.insert(key,fresh)
+            pb_put_uuid(mut tag,fresh)
+        }
+    } else if tag.get_compound("leash") is .Some(leash) {
+        let _ = tag.remove("leash")
+        if pb_comp_uuid(leash) is .Some(old) && ids.lookup("${old.hi}:${old.lo}") is .Some(holder) {
+            pb_put_uuid(mut leash,holder)
+            tag.put_compound("leash",move leash)
+        }
+    }
+    if tag.get_list("Passengers") is .Some(list) {
+        let riders = xb_nbt.NbtList.new()
+        for i in 0..list.len() {
+            if list.get_compound(i) is .Some(child) {
+                mr_tree_ids(mut child,mut ids,salt,first,link)
+                riders.push(.Compound(move child))
+            }
+        }
+        tag.put_list("Passengers",move riders)
+    }
 }
