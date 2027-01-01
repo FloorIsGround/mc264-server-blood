@@ -203,7 +203,7 @@ def check_packets(c, locations, expected):
 
 
 def preview_tools(c):
-    for name, token in [('chunks', b'loaded'), ('stats', b'Blood & Metal'), ('biome', b'minecraft:')]:
+    for name, token in [('chunks', b'loaded'), ('stats', b'mc264-server-blood'), ('biome', b'minecraft:')]:
         assert string(name) in c.initial[17]
         c.issue(name)
         c.await_packet(125, lambda data: token in data, 8)

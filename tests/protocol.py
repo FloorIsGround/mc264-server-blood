@@ -266,7 +266,7 @@ class Client:
         self.state = 'configuration'
         self.settings(radius)
         self.send(2, string('test:opaque') + bytes(550))
-        assert self.until(1) == string('minecraft:brand') + string('Blood & Metal')
+        assert self.until(1) == string('minecraft:brand') + string('mc264-server-blood')
         known = self.until(15)
         assert known == b'\1' + string('minecraft') + string('core') + string('26.4.1')
         self.send(7, known)
@@ -280,7 +280,7 @@ class Client:
         chunks = self.await_window(center, radius, feedback)
         assert self.teleports and self.received[0] == center
         self.send(44)
-        assert any('Blood & Metal' in text for text in self.chat)
+        assert any('mc264-server-blood' in text for text in self.chat)
         return chunks
 
 
@@ -306,7 +306,7 @@ def check_stats(address):
 def exercise(address, trace, extended):
     with closing(Client(address, trace)) as client:
         baseline = client.status()
-        assert client.description == 'Blood & Metal | Overworld'
+        assert client.description == 'mc264-server-blood | Overworld'
     with closing(Client(address)) as invalid:
         invalid.sock.sendall(b'\x80\x80\x80')
         assert invalid.sock.recv(1) == b''

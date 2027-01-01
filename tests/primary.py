@@ -30,7 +30,7 @@ class Guest(Reader):
         return super().send(kind, body)
 
 
-def verify(addr, expected=None, *, description='Blood & Metal | Java 26.4.1'):
+def verify(addr, expected=None, *, description='mc264-server-blood | Java 26.4.1'):
     with closing(Client(addr)) as c:
         online = c.status()
         icon = Path(__file__).resolve().parents[1] / 'assets/server-icon.png'
@@ -38,7 +38,7 @@ def verify(addr, expected=None, *, description='Blood & Metal | Java 26.4.1'):
         assert c.description == {'text': description}, c.description
     with closing(Guest(addr, None, 'BamHealth')) as c:
         c.login()
-        assert c.brand == string("minecraft:brand") + string("Blood & Metal")
+        assert c.brand == string("minecraft:brand") + string("mc264-server-blood")
         assert len(c.tables) == 34 and len(c.tags) == 807
         c.phase('join')
         difficulty = ('peaceful','easy','normal','hard')[c.initial[11][0]]
@@ -52,7 +52,7 @@ def verify(addr, expected=None, *, description='Blood & Metal | Java 26.4.1'):
             assert c.radius == distance and c.loaded.keys() == window(c.center, distance)
         assert c.forgotten and c.batches and 0 < max(c.batches) <= 32
         # Verify the legacy shortcut still works without advertising it.
-        for name, expected in [('chunks', b'Overworld |'), ('stats', b'Blood & Metal'),
+        for name, expected in [('chunks', b'Overworld |'), ('stats', b'mc264-server-blood'),
                                ('arm', b'Terrain workers'), ('bam', b'Terrain workers')]:
             c.feedback.clear()
             c.issue(name)
@@ -67,7 +67,7 @@ def verify(addr, expected=None, *, description='Blood & Metal | Java 26.4.1'):
         assert 0 <= late <= samples and 0 < samples <= 64
         reading = dict(tps=float(perf[1]), p95_ms=float(perf[2]), over_budget=late, samples=samples,
                        queued=queued, writer=config[5].decode())
-        return dict(version='26.4.1', protocol=779, brand='Blood & Metal', icon_bytes=icon.stat().st_size,
+        return dict(version='26.4.1', protocol=779, brand='mc264-server-blood', icon_bytes=icon.stat().st_size,
                     difficulty=difficulty, view=limit, simulation=simulation, workers=workers, bam=reading,
                     registries=len(c.tables), tags=len(c.tags),
                     online_before=online, received=len(c.received), forgotten=len(c.forgotten),

@@ -55,7 +55,7 @@ class Traveler(Observer):
         if label == 'login':
             self.login()
             assert len(self.tables) == 34 and len(self.tags) == 807
-            assert self.brand == string('minecraft:brand') + string('Blood & Metal')
+            assert self.brand == string('minecraft:brand') + string('mc264-server-blood')
             self.wait_for(lambda: self.center is not None and self.pos is not None, 'initial position')
             center = self.center
         elif distance is not None:

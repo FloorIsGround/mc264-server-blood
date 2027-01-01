@@ -20,7 +20,7 @@ def check_cli(exe, folder):
     def run(flag):
         return subprocess.run([exe,flag],cwd=folder,check=True,capture_output=True,text=True,timeout=20).stdout
     version=run('--version').strip()
-    assert version=='Blood & Metal | Java Edition 26.4.1 | protocol 779'
+    assert version=='mc264-server-blood | Java Edition 26.4.1 | protocol 779'
     assert 'Usage: bam ' in run('--help')
     credits=run('--credits')
     assert 'Blood & Metal Contributors' in credits and 'LICENSE' in credits
@@ -28,7 +28,7 @@ def check_cli(exe, folder):
     assert not list(folder.iterdir())
     run('--generate-config')
     config=tomllib.loads((folder/'server.toml').read_text())
-    assert config['motd']=='Blood & Metal | Java 26.4.1'
+    assert config['motd']=='mc264-server-blood | Java 26.4.1'
     return version
 
 
@@ -111,7 +111,10 @@ def empty_start(exe,runtime,folder):
 
 def main():
     parser=ArgumentParser(description=__doc__)
-    parser.add_argument('--exe',type=Path,default=ROOT/'build/bam-amd64')
+    default_exe=ROOT/'build/mc264-server-amd64'
+    if not default_exe.exists():
+        default_exe=ROOT/'build/bam-amd64'
+    parser.add_argument('--exe',type=Path,default=default_exe)
     parser.add_argument('--runtime',type=Path,default=FULL)
     parser.add_argument('--distance',type=int,choices=range(3,17),default=8)
     parser.add_argument('--output',type=Path)

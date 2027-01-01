@@ -156,8 +156,8 @@ flock -n 7
 test -z "$(ss -H -lnt 'sport = :25980')"
 cat >server.toml <<'TOML'
 max_connections = 8
-motd = "Blood & Metal | LAN preview"
-brand = "Blood & Metal"
+motd = "mc264-server-blood | LAN preview"
+brand = "mc264-server-blood"
 [rcon]
 enabled = false
 [native_plugins]
@@ -358,7 +358,7 @@ def smoke(address, mode):
     with trace.open('w') as out:
         with closing(Client(address, out)) as client:
             assert client.status() == 0
-            assert client.description == {'text': 'Blood & Metal | LAN preview'}
+            assert client.description == {'text': 'mc264-server-blood | LAN preview'}
             print('26.4.1 status, ping OK')
         with closing(Observer(address, out)) as player:
             player.login()
